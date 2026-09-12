@@ -809,3 +809,814 @@ struct SubagentWorkerArgs {
     #[arg(long)]
     child_cwd: PathBuf,
 
+    /// Provider implementation (internal, for testing).
+    #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
+    provider: ProviderKind,
+
+    /// Model to use (overrides config file and DEEPANVIL_MODEL (or DEEPANVIL_MODEL) env).
+    #[arg(short = 'm', long)]
+    model: Option<String>,
+
+    /// API key to use (overrides config file and DEEPANVIL_API_KEY (or DEEPANVIL_API_KEY) env).
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Read the API key once from stdin (internal worker handoff).
+    #[arg(long, hide = true)]
+    api_key_stdin: bool,
+
+    /// API base URL (overrides config file and DEEPANVIL_BASE_URL (or DEEPANVIL_BASE_URL) env).
+    #[arg(long)]
+    base_url: Option<String>,
+
+    /// Persisted task session identifier.
+    #[arg(long)]
+    session_id: String,
+
+    /// Persisted async subagent task identifier.
+    #[arg(long)]
+    agent_id: String,
+
+    /// Child subagent depth.
+    #[arg(long)]
+    subagent_depth: u32,
+
+    /// Full subagent request payload as JSON.
+    #[arg(long)]
+    request_json: String,
+
+    /// Actor-issued public key used to authenticate detached permission responses.
+    #[arg(long, hide = true)]
+    permission_response_public_key: String,
+
+    /// Logical child turn identity allocated by the admitting actor.
+    #[arg(long, hide = true)]
+    child_turn_id: String,
+
+    /// Whether the admitting actor already committed source sequence one.
+    #[arg(long, hide = true)]
+    activity_start_precommitted: bool,
+
+    /// Preserve the parent's advertisement-only exec mode in a detached worker.
+    #[arg(long, hide = true)]
+    headless_exec: bool,
+
+    /// Parent git repository root for isolated worktree cleanup.
+    #[arg(long)]
+    worktree_repo_root: Option<PathBuf>,
+
+    /// Child git worktree path for isolated worktree cleanup.
+    #[arg(long)]
+    worktree_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum OutputFormatArg {
+    Jsonl,
+    Text,
+}
+
+impl From<OutputFormatArg> for OutputFormat {
+    fn from(value: OutputFormatArg) -> Self {
+        match value {
+            OutputFormatArg::Jsonl => OutputFormat::Jsonl,
+            OutputFormatArg::Text => OutputFormat::Text,
+        }
+    }
+}
+
+impl ExecOptions {
+    fn merge(&mut self, child: Self) -> Result<(), String> {
+        self.output_format = merge_option(
+            "--output-format",
+            self.output_format.take(),
+            child.output_format,
+        )?;
+        self.cwd = merge_option("--cwd", self.cwd.take(), child.cwd)?;
+        self.approval_mode =
+            merge_option("--mode", self.approval_mode.take(), child.approval_mode)?;
+        self.model = merge_option("--model", self.model.take(), child.model)?;
+        self.api_key = merge_option("--api-key", self.api_key.take(), child.api_key)?;
+        self.base_url = merge_option("--base-url", self.base_url.take(), child.base_url)?;
+        self.verifier = merge_option("--verifier", self.verifier.take(), child.verifier)?;
+        self.max_turns = merge_option("--max-turns", self.max_turns.take(), child.max_turns)?;
+        self.max_tool_calls = merge_option(
+            "--max-tool-calls",
+            self.max_tool_calls.take(),
+            child.max_tool_calls,
+        )?;
+        self.max_cost_usd = merge_option(
+            "--max-cost-usd",
+            self.max_cost_usd.take(),
+            child.max_cost_usd,
+        )?;
+        self.max_wall_time_secs = merge_option(
+            "--max-wall-time-secs",
+            self.max_wall_time_secs.take(),
+            child.max_wall_time_secs,
+        )?;
+        self.max_budget = merge_option("--max-budget", self.max_budget.take(), child.max_budget)?;
+        self.provider = merge_option("--provider", self.provider.take(), child.provider)?;
+        self.json |= child.json;
+        self.yolo |= child.yolo;
+        self.plan |= child.plan;
+        self.validate()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if (self.yolo && (self.plan || self.approval_mode.is_some()))
+            || (self.plan && self.approval_mode.is_some())
+        {
+            return Err("--yolo, --plan, and --mode/--approval-mode cannot be combined".into());
+        }
+        if self.json && self.output_format.is_some() {
+            return Err("--json and --output-format cannot be combined".into());
+        }
+        Ok(())
+    }
+}
+
+impl ExecArgs {
+    fn merge_resume_options(&mut self) -> Result<(), String> {
+        if let Some(ExecCommand::Resume(args)) = &mut self.command {
+            self.options.merge(std::mem::take(&mut args.options))?;
+        }
+        self.options.validate()
+    }
+
+    fn into_request(mut self) -> Result<deepanvil_runtime::command::exec::ExecCommandRequest, String> {
+        self.merge_resume_options()?;
+        let approval_mode = if self.options.yolo {
+            Some(ApprovalMode::FullAuto)
+        } else if self.options.plan {
+            Some(ApprovalMode::Plan)
+        } else {
+            self.options.approval_mode
+        };
+        let output_format = if self.options.json {
+            OutputFormat::Jsonl
+        } else {
+            self.options
+                .output_format
+                .unwrap_or(OutputFormatArg::Text)
+                .into()
+        };
+        let (resume, continue_latest, resume_at, prompt) = match self.command {
+            Some(ExecCommand::Resume(resume_args)) => {
+                if self.resume.is_some() || self.fork.is_some() || self.continue_latest {
+                    return Err(
+                        "the 'resume' subcommand cannot be combined with --resume/--fork/--continue"
+                            .to_string(),
+                    );
+                }
+                if self.no_history {
+                    return Err(
+                        "the 'resume' subcommand cannot be combined with --no-history".to_string(),
+                    );
+                }
+                // With --last every positional belongs to the prompt, including
+                // the first word Clap assigned to the optional session selector.
+                let (selector, prompt) = if resume_args.last {
+                    let mut prompt = resume_args.session_id.into_iter().collect::<Vec<_>>();
+                    prompt.extend(resume_args.prompt);
+                    (Some("latest".to_string()), prompt)
+                } else {
+                    (resume_args.session_id, resume_args.prompt)
+                };
+                let resume_at = merge_option("--resume-at", self.resume_at, resume_args.resume_at)?;
+                return Ok(deepanvil_runtime::command::exec::ExecCommandRequest {
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    output_format,
+                    cwd: self.options.cwd,
+                    approval_mode,
+                    model: self.options.model,
+                    api_key: self.options.api_key,
+                    base_url: self.options.base_url,
+                    verifier: self.options.verifier,
+                    max_budget: self.options.max_budget,
+                    max_turns: self.options.max_turns,
+                    max_tool_calls: self.options.max_tool_calls,
+                    max_cost_usd: self.options.max_cost_usd,
+                    max_wall_time_secs: self.options.max_wall_time_secs,
+                    resume: selector,
+                    resume_at,
+                    fork: None,
+                    continue_latest: false,
+                    no_history: false,
+                    save_history: false,
+                    provider: self.options.provider.unwrap_or(ProviderKind::DeepSeek),
+                    prompt,
+                });
+            }
+            None => (
+                self.resume,
+                self.continue_latest,
+                self.resume_at,
+                self.prompt,
+            ),
+        };
+        Ok(deepanvil_runtime::command::exec::ExecCommandRequest {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            output_format,
+            cwd: self.options.cwd,
+            approval_mode,
+            model: self.options.model,
+            api_key: self.options.api_key,
+            base_url: self.options.base_url,
+            verifier: self.options.verifier,
+            max_budget: self.options.max_budget,
+            max_turns: self.options.max_turns,
+            max_tool_calls: self.options.max_tool_calls,
+            max_cost_usd: self.options.max_cost_usd,
+            max_wall_time_secs: self.options.max_wall_time_secs,
+            resume,
+            resume_at,
+            fork: self.fork,
+            continue_latest,
+            no_history: self.no_history,
+            save_history: self.save_history,
+            provider: self.options.provider.unwrap_or(ProviderKind::DeepSeek),
+            prompt,
+        })
+    }
+}
+
+fn merge_option<T: PartialEq>(
+    name: &str,
+    root: Option<T>,
+    command: Option<T>,
+) -> Result<Option<T>, String> {
+    match (root, command) {
+        (Some(root), Some(command)) if root != command => Err(format!(
+            "conflicting {name} values before and after the subcommand"
+        )),
+        (root, command) => Ok(command.or(root)),
+    }
+}
+
+impl Cli {
+    fn normalize_options(&mut self) -> Result<(), String> {
+        if let Some(Command::Exec(args)) = &mut self.command {
+            args.merge_resume_options()?;
+        }
+        let exec_yolo = matches!(&self.command, Some(Command::Exec(args)) if args.options.yolo);
+        let exec_plan = matches!(&self.command, Some(Command::Exec(args)) if args.options.plan);
+        if (self.yolo || exec_yolo) && (self.mode.is_some() || self.plan || exec_plan) {
+            return Err("--yolo cannot be combined with --mode, --approval-mode, or --plan".into());
+        }
+        if (self.plan || exec_plan) && self.mode.is_some() {
+            return Err("--plan cannot be combined with --mode or --approval-mode".into());
+        }
+        let history_selected = self.resume.is_some()
+            || self.fork.is_some()
+            || self.continue_latest
+            || self.session_picker;
+        let legacy_protocol = matches!(self.mode.as_deref(), Some("server" | "acp"));
+        let named_protocol = matches!(self.command, Some(Command::AppServer(_) | Command::Acp(_)));
+        if legacy_protocol
+            && (self.command.is_some() || !self.prompt.is_empty() || history_selected)
+        {
+            return Err("--mode server/acp cannot be combined with a subcommand, prompt, --resume, --fork, or --continue".into());
+        }
+        if named_protocol && (history_selected || self.mode.is_some() || self.yolo || self.plan) {
+            return Err("protocol subcommands cannot be combined with --resume, --fork, --continue, --mode, --yolo, or --plan".into());
+        }
+        if self.command.is_some() && history_selected {
+            return Err("TUI --resume/--fork/--continue options cannot be combined with a subcommand; use 'exec resume' for headless recovery".into());
+        }
+        match &mut self.command {
+            Some(Command::Exec(args)) => {
+                args.options.approval_mode = merge_option(
+                    "--mode",
+                    self.mode
+                        .as_deref()
+                        .map(deepanvil_core::config::file::parse_approval_mode_value)
+                        .transpose()?,
+                    args.options.approval_mode,
+                )?;
+                if (self.yolo || self.plan) && args.options.approval_mode.is_some() {
+                    return Err(
+                        "--yolo/--plan cannot be combined with --mode or --approval-mode".into(),
+                    );
+                }
+                args.options.yolo |= self.yolo;
+                args.options.plan |= self.plan;
+                args.options.cwd = merge_option("--cwd", self.cwd.take(), args.options.cwd.take())?;
+                args.options.model =
+                    merge_option("--model", self.model.take(), args.options.model.take())?;
+                args.options.api_key = merge_option(
+                    "--api-key",
+                    self.api_key.take(),
+                    args.options.api_key.take(),
+                )?;
+                args.options.base_url = merge_option(
+                    "--base-url",
+                    self.base_url.take(),
+                    args.options.base_url.take(),
+                )?;
+                args.options.provider = merge_option(
+                    "--provider",
+                    self.provider.take(),
+                    args.options.provider.take(),
+                )?;
+            }
+            Some(Command::AppServer(args) | Command::Acp(args)) => {
+                self.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
+                self.model = merge_option("--model", self.model.take(), args.model.take())?;
+                self.api_key = merge_option("--api-key", self.api_key.take(), args.api_key.take())?;
+                self.base_url =
+                    merge_option("--base-url", self.base_url.take(), args.base_url.take())?;
+                self.provider =
+                    merge_option("--provider", self.provider.take(), args.provider.take())?;
+            }
+            Some(Command::Daemon(args)) => {
+                args.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
+                if self.yolo {
+                    self.mode = Some("full-auto".into());
+                }
+                if self.plan {
+                    self.mode = Some("plan".into());
+                }
+            }
+            None => {
+                if self.yolo {
+                    self.mode = Some("full-auto".into());
+                }
+                if self.plan {
+                    self.mode = Some("plan".into());
+                }
+            }
+            _ if self.yolo || self.plan || self.mode.is_some() => {
+                return Err("--mode, --yolo, and --plan are supported for interactive sessions, exec, and daemon startup".into());
+            }
+            _ => {}
+        }
+        if let Some(Command::Attach(args)) = &mut self.command {
+            args.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
+        }
+        if let Some(Command::Trust(args)) = &mut self.command {
+            args.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
+        }
+        if let Some(Command::Doctor(args)) = &mut self.command {
+            if args.json {
+                args.format = DoctorFormatArg::Json;
+            }
+            args.cwd = merge_option("--cwd", self.cwd.take(), args.cwd.take())?;
+        }
+        Ok(())
+    }
+}
+
+impl From<TrustArgs> for deepanvil_runtime::command::trust::TrustCommandRequest {
+    fn from(args: TrustArgs) -> Self {
+        use deepanvil_runtime::command::trust::TrustAction as RuntimeTrustAction;
+
+        Self {
+            cwd: args.cwd,
+            action: match args.action {
+                TrustAction::Show => RuntimeTrustAction::Show,
+                TrustAction::Add => RuntimeTrustAction::Add,
+                TrustAction::Remove => RuntimeTrustAction::Remove,
+            },
+        }
+    }
+}
+
+impl From<SubagentWorkerArgs> for deepanvil_runtime::command::launch::SubagentWorkerLaunchRequest {
+    fn from(args: SubagentWorkerArgs) -> Self {
+        Self {
+            app_version: args.app_version,
+            cwd: args.cwd,
+            child_cwd: args.child_cwd,
+            provider: args.provider,
+            model: args.model,
+            api_key: args.api_key,
+            api_key_stdin: args.api_key_stdin,
+            base_url: args.base_url,
+            session_id: args.session_id,
+            agent_id: args.agent_id,
+            subagent_depth: args.subagent_depth,
+            request_json: args.request_json,
+            permission_response_public_key: args.permission_response_public_key,
+            child_turn_id: args.child_turn_id,
+            activity_start_precommitted: args.activity_start_precommitted,
+            headless_exec: args.headless_exec,
+            worktree_repo_root: args.worktree_repo_root,
+            worktree_path: args.worktree_path,
+        }
+    }
+}
+
+pub fn run() -> i32 {
+    let mut cli = Cli::parse();
+    if let Err(message) = cli.normalize_options() {
+        eprintln!("deepanvil: {message}");
+        return 2;
+    }
+
+    let retired_history_command = matches!(
+        cli.prompt.as_slice(),
+        [group, action, ..]
+            if group == "history"
+                && matches!(
+                    action.as_str(),
+                    "list" | "show" | "archive" | "delete" | "rename" | "search" | "compress"
+                )
+    );
+    if cli.command.is_none() && retired_history_command {
+        eprintln!(
+            "error: unrecognized subcommand 'history'\n\nUse `{} --resume` to choose a saved conversation or `{} --resume <SESSION>` to resume one directly.",
+            deepanvil_core::brand::launched_command_name(),
+            deepanvil_core::brand::launched_command_name()
+        );
+        return 2;
+    }
+
+    let interactive =
+        cli.command.is_none() && !matches!(cli.mode.as_deref(), Some("server" | "acp"));
+    if !interactive
+        && !matches!(cli.command, Some(Command::Doctor(_) | Command::Migrate(_)))
+        && let Err(error) = deepanvil_core::home::claim_startup_home()
+    {
+        eprintln!("deepanvil: warning: could not claim the default home: {error}");
+    }
+
+    if matches!(cli.mode.as_deref(), Some("server")) {
+        return deepanvil_runtime::command::launch::run_protocol(protocol_request(
+            cli,
+            deepanvil_runtime::command::launch::ProtocolMode::Server,
+        ));
+    }
+    if matches!(cli.mode.as_deref(), Some("acp")) {
+        return deepanvil_runtime::command::launch::run_protocol(protocol_request(
+            cli,
+            deepanvil_runtime::command::launch::ProtocolMode::Acp,
+        ));
+    }
+
+    if let Some(mode) = match &cli.command {
+        Some(Command::AppServer(_)) => Some(deepanvil_runtime::command::launch::ProtocolMode::Server),
+        Some(Command::Acp(_)) => Some(deepanvil_runtime::command::launch::ProtocolMode::Acp),
+        _ => None,
+    } {
+        return deepanvil_runtime::command::launch::run_protocol(protocol_request(cli, mode));
+    }
+
+    match cli.command {
+        Some(Command::AppServer(_) | Command::Acp(_)) => unreachable!("protocol dispatched above"),
+        Some(Command::AcpBridge(args)) => local_result(
+            resolve_socket(args.socket)
+                .and_then(|socket| deepanvil_runtime::acp::daemon::bridge(&socket)),
+        ),
+        Some(Command::Daemon(args)) => {
+            let config = deepanvil_runtime::command::launch::prepare_daemon(
+                deepanvil_runtime::command::launch::InteractiveLaunchRequest {
+                    app_version: env!("CARGO_PKG_VERSION").into(),
+                    resume: None,
+                    fork: None,
+                    continue_latest: false,
+                    session_picker: false,
+                    cwd: args.cwd.or(cli.cwd),
+                    model: cli.model,
+                    mode: cli.mode,
+                    api_key: cli.api_key,
+                    base_url: cli.base_url,
+                    provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+                    prompt: Vec::new(),
+                },
+            );
+            local_result(config.map_err(std::io::Error::other).and_then(|config| {
+                resolve_socket(args.socket)
+                    .and_then(|socket| deepanvil_runtime::acp::daemon::run(config, socket))
+            }))
+        }
+        Some(Command::Attach(args)) => {
+            let cwd = args
+                .cwd
+                .or(cli.cwd)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let cwd = match cwd.canonicalize() {
+                Ok(cwd) => cwd,
+                Err(error) => return local_result(Err(error)),
+            };
+            let socket = match resolve_socket(args.socket) {
+                Ok(socket) => socket,
+                Err(error) => return local_result(Err(error)),
+            };
+            if let Some(prompt) = args.prompt {
+                return local_result(deepanvil_runtime::acp::client::run_headless(
+                    &socket,
+                    &cwd,
+                    &args.session,
+                    prompt,
+                ));
+            }
+            let config = deepanvil_runtime::command::launch::prepare_interactive(
+                deepanvil_runtime::command::launch::InteractiveLaunchRequest {
+                    app_version: env!("CARGO_PKG_VERSION").into(),
+                    resume: None,
+                    fork: None,
+                    continue_latest: false,
+                    session_picker: false,
+                    cwd: Some(cwd),
+                    model: cli.model,
+                    mode: None,
+                    api_key: None,
+                    base_url: None,
+                    provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+                    prompt: Vec::new(),
+                },
+            );
+            match config {
+                Ok(config) => deepanvil_tui::cli::run_attached(config, socket, args.session),
+                Err(error) => local_result(Err(std::io::Error::other(error))),
+            }
+        }
+        Some(Command::Storage(args)) => {
+            let policy = deepanvil_runtime::thread_store::SessionRetentionPolicy {
+                max_bytes: args.max_bytes,
+                older_than_days: args.older_than_days,
+                include_scheduled_runs: args.include_scheduled_runs,
+            };
+            match deepanvil_runtime::thread_store::retain_sessions(&policy, args.apply) {
+                Ok(report) => {
+                    println!(
+                        "{}: {} bytes; {} bytes after cleanup; quota satisfied: {}",
+                        if report.applied { "Applied" } else { "Dry run" },
+                        report.bytes_before,
+                        report.bytes_after,
+                        report.quota_satisfied,
+                    );
+                    for candidate in &report.candidates {
+                        let status = if report.deleted.contains(&candidate.path) {
+                            "deleted"
+                        } else if report.skipped.contains(&candidate.path) {
+                            "skipped"
+                        } else {
+                            "candidate"
+                        };
+                        println!(
+                            "{status}: {} bytes {}",
+                            candidate.bytes,
+                            candidate.path.display()
+                        );
+                    }
+                    for path in &report.skipped {
+                        if !report
+                            .candidates
+                            .iter()
+                            .any(|candidate| &candidate.path == path)
+                        {
+                            println!("skipped: {}", path.display());
+                        }
+                    }
+                    if !report.kept_scheduled_runs.is_empty() {
+                        println!(
+                            "{}",
+                            kept_scheduled_runs_line(report.kept_scheduled_runs.len())
+                        );
+                    }
+                    0
+                }
+                Err(error) => {
+                    eprintln!("deepanvil: {error}");
+                    1
+                }
+            }
+        }
+        Some(Command::Rewind(args)) => deepanvil_runtime::command::rewind::run(args.into_request()),
+        Some(Command::Doctor(args)) => {
+            deepanvil_runtime::diagnostics::run(deepanvil_runtime::diagnostics::DoctorRequest {
+                cwd: args.cwd,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                online: args.online,
+                format: match args.format {
+                    DoctorFormatArg::Json => deepanvil_runtime::diagnostics::DoctorOutputFormat::Json,
+                    DoctorFormatArg::Text => deepanvil_runtime::diagnostics::DoctorOutputFormat::Text,
+                },
+            })
+        }
+        Some(Command::Migrate(args)) => deepanvil_runtime::command::migrate::run(args.into()),
+        Some(Command::Exec(args)) => match args.into_request() {
+            Ok(request) => deepanvil_runtime::command::exec::run(request),
+            Err(message) => {
+                eprintln!("deepanvil: {message}");
+                1
+            }
+        },
+        Some(Command::Workflow(args)) => {
+            deepanvil_runtime::workflow::command::run(args.into_request(cli.cwd))
+        }
+        Some(Command::Trust(args)) => deepanvil_runtime::command::trust::run(args.into()),
+        Some(Command::Mcp(args)) => deepanvil_runtime::command::mcp::run(args.into_request()),
+        Some(Command::ComputerUseDriver) => deepanvil_runtime::command::computer_use_driver::run(),
+        Some(Command::SubagentWorker(args)) => {
+            deepanvil_runtime::command::launch::run_subagent_worker(args.into())
+        }
+        None => {
+            if let Some(code) =
+                deepanvil_tui::migration_prompt::run_before_launch(env!("CARGO_PKG_VERSION"))
+            {
+                return code;
+            }
+            if let Err(error) = deepanvil_core::home::claim_startup_home() {
+                eprintln!("deepanvil: warning: could not claim the default home: {error}");
+            }
+            let resume_without_selector = cli.resume.as_deref() == Some("");
+            let request = deepanvil_runtime::command::launch::InteractiveLaunchRequest {
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                resume: cli.resume.filter(|selector| !selector.is_empty()),
+                fork: cli.fork,
+                continue_latest: cli.continue_latest,
+                session_picker: cli.session_picker || resume_without_selector,
+                cwd: cli.cwd,
+                model: cli.model,
+                mode: cli.mode,
+                api_key: cli.api_key,
+                base_url: cli.base_url,
+                provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+                prompt: cli.prompt,
+            };
+            match deepanvil_runtime::command::launch::prepare_interactive(request) {
+                Ok(config) => deepanvil_tui::cli::run(config),
+                Err(error) => {
+                    eprintln!("deepanvil: {error}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn resolve_socket(socket: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    socket
+        .map(Ok)
+        .unwrap_or_else(deepanvil_runtime::acp::daemon::default_socket_path)
+}
+
+fn local_result(result: std::io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("deepanvil: {error}");
+            1
+        }
+    }
+}
+
+fn protocol_request(
+    cli: Cli,
+    mode: deepanvil_runtime::command::launch::ProtocolMode,
+) -> deepanvil_runtime::command::launch::ProtocolLaunchRequest {
+    deepanvil_runtime::command::launch::ProtocolLaunchRequest {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        mode,
+        has_command: cli.command.is_some()
+            && !matches!(cli.command, Some(Command::AppServer(_) | Command::Acp(_))),
+        prompt: cli.prompt,
+        cwd: cli.cwd,
+        provider: cli.provider.unwrap_or(ProviderKind::DeepSeek),
+        model: cli.model,
+        api_key: cli.api_key,
+        base_url: cli.base_url,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use serde_json::Value;
+
+    #[test]
+    fn storage_scheduled_run_flag_and_help_use_the_published_copy() {
+        let help = Cli::try_parse_from(["deepanvil", "storage", "--help"]).unwrap_err();
+        assert!(
+            help.to_string()
+                .contains("Include the conversations of recurring tasks' runs")
+        );
+        let cli = Cli::try_parse_from(["deepanvil", "storage", "--include-scheduled-runs"]).unwrap();
+        let Some(Command::Storage(args)) = cli.command else {
+            panic!("storage command");
+        };
+        assert!(args.include_scheduled_runs);
+        assert!(!args.apply);
+        assert_eq!(
+            kept_scheduled_runs_line(1),
+            "Kept 1 conversation of recurring tasks' runs (--include-scheduled-runs to include them)."
+        );
+        assert_eq!(
+            kept_scheduled_runs_line(2),
+            "Kept 2 conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
+        );
+        assert_eq!(
+            kept_scheduled_runs_line(0),
+            "Kept 0 conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
+        );
+    }
+
+    #[test]
+    fn subagent_worker_accepts_headless_advertisement_signal() {
+        let parsed = Cli::try_parse_from([
+            "deepanvil",
+            "subagent-worker",
+            "--cwd",
+            "/workspace",
+            "--child-cwd",
+            "/workspace",
+            "--session-id",
+            "session",
+            "--agent-id",
+            "agent",
+            "--subagent-depth",
+            "1",
+            "--request-json",
+            "{}",
+            "--permission-response-public-key",
+            "key",
+            "--child-turn-id",
+            "turn",
+            "--headless-exec",
+        ]);
+        let parsed = parsed.expect("headless worker flag");
+        let Some(Command::SubagentWorker(args)) = parsed.command else {
+            panic!("worker command");
+        };
+        let request: deepanvil_runtime::command::launch::SubagentWorkerLaunchRequest = args.into();
+        assert!(request.headless_exec);
+    }
+
+    fn parse_exec(args: &[&str]) -> ExecArgs {
+        let mut argv = vec!["deepanvil", "exec"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv) {
+            Ok(cli) => match cli.command {
+                Some(Command::Exec(args)) => args,
+                other => panic!("expected exec command, got {other:?}"),
+            },
+            Err(error) => panic!("parse failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn terminal_resume_requires_the_resume_option() {
+        let bare = Cli::try_parse_from(["deepanvil", "resume", "session-id"]).unwrap();
+        assert!(bare.command.is_none());
+        assert!(bare.resume.is_none());
+        assert_eq!(bare.prompt.join(" "), "resume session-id");
+
+        let explicit = Cli::try_parse_from(["deepanvil", "--resume", "session-id"]).unwrap();
+        assert_eq!(explicit.resume.as_deref(), Some("session-id"));
+        assert!(explicit.prompt.is_empty());
+    }
+
+    #[test]
+    fn yolo_selects_full_auto_for_exec_and_resume() {
+        for args in [
+            vec!["--yolo", "fix the test"],
+            vec!["resume", "--last", "--yolo", "continue"],
+            vec!["--yolo", "--resume", "session-id", "continue"],
+        ] {
+            let request = parse_exec(&args).into_request().expect("exec request");
+            assert_eq!(request.approval_mode, Some(ApprovalMode::FullAuto));
+        }
+    }
+
+    #[test]
+    fn yolo_selects_full_auto_for_interactive_launch_and_resume() {
+        for args in [
+            vec!["deepanvil", "--yolo"],
+            vec!["deepanvil", "--yolo", "--continue"],
+            vec!["deepanvil", "--resume", "session-id", "--yolo"],
+        ] {
+            let mut cli = Cli::try_parse_from(args).expect("interactive Full Access flag");
+            cli.normalize_options().expect("normalize Full Access flag");
+            assert_eq!(cli.mode.as_deref(), Some("full-auto"));
+        }
+    }
+
+    #[test]
+    fn yolo_before_exec_is_forwarded_and_rejects_cross_level_mode_conflicts() {
+        let mut cli = Cli::try_parse_from(["deepanvil", "--yolo", "exec", "fix the test"])
+            .expect("root yolo with exec");
+        cli.normalize_options().expect("forward Full Access flag");
+        let Some(Command::Exec(args)) = cli.command else {
+            panic!("exec command");
+        };
+        assert_eq!(
+            args.into_request().unwrap().approval_mode,
+            Some(ApprovalMode::FullAuto)
+        );
+        for args in [
+            vec!["deepanvil", "--yolo", "exec", "--mode", "suggest", "fix"],
+            vec!["deepanvil", "--mode", "suggest", "exec", "--yolo", "fix"],
+            vec!["deepanvil", "--mode", "server", "exec", "--yolo", "fix"],
+        ] {
+            let mut cli = Cli::try_parse_from(args).expect("separate flag scopes");
+            assert!(
+                cli.normalize_options()
+                    .unwrap_err()
+                    .contains("cannot be combined")
+            );
+        }
+    }
