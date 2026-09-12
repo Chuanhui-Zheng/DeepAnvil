@@ -632,3 +632,636 @@ mod tests {
             rules: vec![whole_allow.clone()],
         });
         assert_eq!(
+            compiled.matching_decision("computer", Some("com.apple.Safari#secure")),
+            Some(Decision::Allow)
+        );
+        for pattern in ["com.apple.*", "com.apple.Safari#secure", "*"] {
+            let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![
+                    whole_allow.clone(),
+                    PermissionRule::new("computer", pattern, Decision::Deny),
+                ],
+            });
+            assert_eq!(
+                compiled.matching_decision("computer", Some("com.apple.Safari#secure")),
+                Some(Decision::Deny),
+                "deny pattern {pattern:?} must still cover secure input"
+            );
+        }
+    }
+
+    #[test]
+    fn denied_app_bundles_still_deny_secure_input() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::whole_tool("computer", Decision::Allow),
+                PermissionRule::new("computer", "com.apple.Safari", Decision::Deny),
+            ],
+        });
+        assert_eq!(
+            compiled.matching_decision("computer", Some("com.apple.Safari#secure")),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            compiled.matching_decision("computer", Some("com.apple.Safari")),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            compiled.matching_decision("computer", Some("com.apple.TextEdit#secure")),
+            Some(Decision::Allow)
+        );
+        let unrelated_tool = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![PermissionRule::new(
+                "read_file",
+                "credentials",
+                Decision::Deny,
+            )],
+        });
+        assert_eq!(
+            unrelated_tool.matching_decision("read_file", Some("credentials#secure")),
+            None
+        );
+    }
+
+    #[test]
+    fn secure_input_rule_exclusion_preserves_other_matching() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::new("computer", "com.apple.*", Decision::Allow),
+                PermissionRule::new("read_file", "*", Decision::Allow),
+            ],
+        });
+        assert_eq!(
+            compiled.matching_decision("computer", Some("com.apple.Safari")),
+            Some(Decision::Allow)
+        );
+        assert_eq!(
+            compiled.matching_decision("read_file", Some("credentials#secure")),
+            Some(Decision::Allow)
+        );
+        let prompt = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![PermissionRule::new(
+                "computer",
+                "com.apple.*",
+                Decision::Prompt,
+            )],
+        });
+        assert_eq!(
+            prompt.matching_decision("computer", Some("com.apple.Safari#secure")),
+            Some(Decision::Prompt)
+        );
+    }
+
+    #[test]
+    fn window_denies_and_prompts_cover_only_that_windows_password_fields() {
+        for decision in [Decision::Deny, Decision::Prompt] {
+            let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new(
+                    "computer",
+                    "com.apple.finder#window:7",
+                    decision,
+                )],
+            });
+            assert_eq!(
+                compiled.matching_decision("computer", Some("com.apple.finder#window:7#secure")),
+                Some(decision)
+            );
+            for target in [
+                "com.apple.finder#window:8",
+                "com.apple.finder#window:8#secure",
+            ] {
+                assert_eq!(compiled.matching_decision("computer", Some(target)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_exact_window_allow_covers_one_of_the_users_windows() {
+        let compile = |rules: Vec<PermissionRule>| {
+            CompiledPermissionRules::from_rules(PermissionRules { rules })
+        };
+        let window = Some("com.apple.finder#window:7");
+        for allow in [
+            PermissionRule::whole_tool("computer", Decision::Allow),
+            PermissionRule::new("computer", "com.apple.finder", Decision::Allow),
+            PermissionRule::new("computer", "com.apple.*", Decision::Allow),
+            PermissionRule::new("computer", "*", Decision::Allow),
+            PermissionRule::new("computer", "com.apple.finder#window:*", Decision::Allow),
+        ] {
+            assert_eq!(
+                compile(vec![allow.clone()]).matching_decision("computer", window),
+                None,
+                "{allow:?}"
+            );
+        }
+        let exact = compile(vec![PermissionRule::new(
+            "computer",
+            "com.apple.finder#window:7",
+            Decision::Allow,
+        )]);
+        assert_eq!(
+            exact.matching_decision("computer", window),
+            Some(Decision::Allow)
+        );
+        for other in [
+            "com.apple.finder#window:8",
+            "com.apple.finder#window:7#secure",
+            "com.apple.finder",
+        ] {
+            assert_eq!(
+                exact.matching_decision("computer", Some(other)),
+                None,
+                "{other}"
+            );
+        }
+        let exact_secure = compile(vec![PermissionRule::new(
+            "computer",
+            "com.apple.finder#window:7#secure",
+            Decision::Allow,
+        )]);
+        assert_eq!(
+            exact_secure.matching_decision("computer", Some("com.apple.finder#window:7#secure")),
+            None
+        );
+        for decision in [Decision::Deny, Decision::Prompt] {
+            let app = compile(vec![PermissionRule::new(
+                "computer",
+                "com.apple.finder",
+                decision,
+            )]);
+            for target in [
+                "com.apple.finder#window:7",
+                "com.apple.finder#window:7#secure",
+            ] {
+                assert_eq!(
+                    app.matching_decision("computer", Some(target)),
+                    Some(decision),
+                    "{decision:?} {target}"
+                );
+            }
+        }
+        // A terminal's window also needs an allow for that exact window.
+        let terminal = compile(vec![PermissionRule::new(
+            "computer",
+            "com.apple.Terminal",
+            Decision::Allow,
+        )]);
+        assert_eq!(
+            terminal.matching_decision("computer", Some("com.apple.Terminal#window:3")),
+            None
+        );
+    }
+
+    #[test]
+    fn compiled_permission_rules_cache_globs_for_runtime_matching() {
+        let rules = PermissionRules {
+            rules: vec![
+                PermissionRule::new("bash", "cargo *", Decision::Allow),
+                PermissionRule::new("bash", "rm -rf *", Decision::Deny),
+            ],
+        };
+
+        let compiled = CompiledPermissionRules::from_rules(rules);
+
+        assert_eq!(
+            compiled.matching_decision("bash", Some("cargo test")),
+            Some(Decision::Allow)
+        );
+        assert_eq!(
+            compiled.matching_decision("bash", Some("rm -rf target")),
+            Some(Decision::Deny)
+        );
+        assert_eq!(compiled.matching_decision("bash", Some("npm test")), None);
+    }
+
+    #[test]
+    fn compiled_permission_rules_return_strictest_matching_decision() {
+        let rules = PermissionRules {
+            rules: vec![
+                PermissionRule::new("bash", "cargo *", Decision::Allow),
+                PermissionRule::new("bash", "cargo publish *", Decision::Prompt),
+                PermissionRule::new("bash", "cargo publish secret*", Decision::Deny),
+            ],
+        };
+
+        let compiled = CompiledPermissionRules::from_rules(rules);
+
+        assert_eq!(
+            compiled.matching_decision("bash", Some("cargo publish secret-crate")),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            compiled.matching_decision("bash", Some("cargo publish public-crate")),
+            Some(Decision::Prompt)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_compiled_rules_match_command_case_insensitively() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "cargo *", Decision::Allow)],
+        });
+
+        assert_eq!(
+            compiled.matching_decision("bash", Some("Cargo test")),
+            Some(Decision::Allow)
+        );
+    }
+
+    /// A Windows path with the prefix a resolved one has, `\\?\`, names the
+    /// same file as one without it, in a rule and in what a call reaches.
+    #[cfg(windows)]
+    #[test]
+    fn windows_name_rules_do_not_mind_the_prefix_of_a_resolved_path() {
+        for (pattern, name) in [
+            (r"\\?\C:\work\secret.txt", "C:/work/secret.txt"),
+            (r"C:\work\**", r"\\?\c:\work\deep\secret.txt"),
+            (r"\\?\UNC\nas\share\**", "//nas/share/secret.txt"),
+        ] {
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("read_file", pattern, Decision::Deny)],
+            });
+            assert_eq!(
+                rules.strictest_for_name("read_file", name),
+                Some(Decision::Deny),
+                "{pattern} for {name}"
+            );
+            // A relative rule still leaves an absolute name alone.
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("read_file", "**", Decision::Deny)],
+            });
+            assert_eq!(rules.strictest_for_name("read_file", name), None, "{name}");
+        }
+    }
+
+    /// On Windows `\` is between two folders as `/` is, in a rule for a path
+    /// and in the path a call gives; `*` crosses neither. In a command line
+    /// it is a character like any other.
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_rules_read_a_backslash_as_a_slash() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::new("write_file", r"src\**", Decision::Allow),
+                PermissionRule::new("edit", "src/*", Decision::Allow),
+                PermissionRule::new("bash", r"type src\*", Decision::Allow),
+            ],
+        });
+
+        for (tool, target, decision) in [
+            ("write_file", "src/a.rs", Some(Decision::Allow)),
+            ("write_file", r"src\deep\a.rs", Some(Decision::Allow)),
+            ("edit", r"src\a.rs", Some(Decision::Allow)),
+            ("edit", r"src\deep\a.rs", None),
+            ("bash", r"type src\a.rs", Some(Decision::Allow)),
+            ("bash", "type src/a.rs", None),
+        ] {
+            assert_eq!(
+                compiled.matching_decision(tool, Some(target)),
+                decision,
+                "{tool} {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_rule_wildcards_span_slashes_in_the_command() {
+        // A command line is not a path: a deny rule must still catch a
+        // command whose arguments contain `/`, and `git push *` covers a
+        // branch name with a slash in it.
+        let deny =
+            CompiledPermissionRule::new(PermissionRule::new("bash", "rm -rf *", Decision::Deny));
+        assert!(deny.matches("bash", Some("rm -rf /tmp/build")));
+        let allow =
+            CompiledPermissionRule::new(PermissionRule::new("bash", "git push *", Decision::Allow));
+        assert!(allow.matches("bash", Some("git push origin feature/login")));
+        let one_char = CompiledPermissionRule::new(PermissionRule::new(
+            "bash",
+            "cat ?etc/hosts",
+            Decision::Deny,
+        ));
+        assert!(one_char.matches("bash", Some("cat /etc/hosts")));
+        assert!(!allow.matches("bash", Some("git pull origin feature/login")));
+    }
+
+    #[test]
+    fn path_rule_star_stays_within_one_directory() {
+        let rule = CompiledPermissionRule::new(PermissionRule::new(
+            "write_file",
+            "src/*",
+            Decision::Allow,
+        ));
+        assert!(rule.matches("write_file", Some("src/main.rs")));
+        assert!(!rule.matches("write_file", Some("src/nested/main.rs")));
+    }
+
+    #[test]
+    fn glob_single_star_does_not_match_path_separator() {
+        assert!(glob_matches(b"src/*", b"src/main.rs", GlobTarget::Path));
+        assert!(!glob_matches(
+            b"src/*",
+            b"src/nested/main.rs",
+            GlobTarget::Path
+        ));
+    }
+
+    #[test]
+    fn glob_double_star_matches_across_directories() {
+        assert!(glob_matches(b"/etc/**", b"/etc/passwd", GlobTarget::Path));
+        assert!(glob_matches(
+            b"/etc/**",
+            b"/etc/ssh/config",
+            GlobTarget::Path
+        ));
+        assert!(glob_matches(
+            b"/etc/**",
+            b"/etc/deep/nested/path",
+            GlobTarget::Path
+        ));
+        assert!(!glob_matches(b"/etc/**", b"/usr/bin/env", GlobTarget::Path));
+        assert!(glob_matches(
+            b"src/**/*.rs",
+            b"src/foo/bar.rs",
+            GlobTarget::Path
+        ));
+        assert!(glob_matches(
+            b"src/**/*.rs",
+            b"src/a/b/c.rs",
+            GlobTarget::Path
+        ));
+    }
+
+    #[test]
+    fn a_rule_without_a_pattern_matches_a_call_without_a_target() {
+        let rule: PermissionRule = toml::from_str(
+            r#"
+tool = "mcp__github__create_issue"
+decision = "allow"
+"#,
+        )
+        .expect("rule without a pattern");
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules { rules: vec![rule] });
+
+        assert_eq!(
+            compiled.matching_decision("mcp__github__create_issue", None),
+            Some(Decision::Allow)
+        );
+    }
+
+    fn rules_from_toml(source: &str) -> CompiledPermissionRules {
+        let rules: PermissionRules = toml::from_str(source).expect("permission rules");
+        CompiledPermissionRules::from_rules(rules)
+    }
+
+    #[test]
+    fn a_deny_rule_without_a_pattern_covers_nested_and_absolute_paths() {
+        let compiled = rules_from_toml(
+            r#"
+[[rules]]
+tool = "write_file"
+decision = "deny"
+"#,
+        );
+
+        for target in [
+            "main.rs",
+            "src/main.rs",
+            "src/nested/main.rs",
+            "/Users/x/a.rs",
+        ] {
+            assert_eq!(
+                compiled.matching_decision("write_file", Some(target)),
+                Some(Decision::Deny),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            compiled.matching_decision("write_file", None),
+            Some(Decision::Deny)
+        );
+        assert_eq!(compiled.matching_decision("edit", Some("main.rs")), None);
+    }
+
+    #[test]
+    fn a_bash_allow_rule_without_a_pattern_allows_every_command() {
+        let compiled = rules_from_toml(
+            r#"
+[[rules]]
+tool = "bash"
+decision = "allow"
+"#,
+        );
+
+        for command in [
+            "cargo test",
+            "rm -rf /tmp/build",
+            "git push origin feature/x",
+        ] {
+            assert_eq!(
+                compiled.matching_decision("bash", Some(command)),
+                Some(Decision::Allow),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_star_keeps_its_glob_meaning() {
+        let compiled = rules_from_toml(
+            r#"
+[[rules]]
+tool = "write_file"
+pattern = "*"
+decision = "deny"
+"#,
+        );
+
+        assert_eq!(
+            compiled.matching_decision("write_file", Some("main.rs")),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            compiled.matching_decision("write_file", Some("src/main.rs")),
+            None
+        );
+        assert_eq!(
+            compiled.matching_decision("write_file", Some("/Users/x/a.rs")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rule_keeps_its_pattern_or_its_absence_when_saved_and_loaded() {
+        let rules: PermissionRules = toml::from_str(
+            r#"
+[[rules]]
+tool = "bash"
+decision = "allow"
+
+[[rules]]
+tool = "write_file"
+pattern = "*"
+decision = "deny"
+"#,
+        )
+        .expect("permission rules");
+        assert_eq!(
+            rules.rules,
+            [
+                PermissionRule::whole_tool("bash", Decision::Allow),
+                PermissionRule::new("write_file", "*", Decision::Deny),
+            ]
+        );
+
+        let saved = serde_json::to_value(&rules).expect("serialize the rules");
+        assert_eq!(
+            saved,
+            serde_json::json!({"rules": [
+                {"tool": "bash", "decision": "allow"},
+                {"tool": "write_file", "pattern": "*", "decision": "deny"},
+            ]})
+        );
+        let loaded: PermissionRules = serde_json::from_value(saved).expect("load the rules");
+        assert_eq!(loaded, rules);
+    }
+
+    #[test]
+    fn a_rule_with_a_specific_pattern_does_not_match_a_call_without_a_target() {
+        let rule: PermissionRule = toml::from_str(
+            r#"
+tool = "mcp__github__create_issue"
+pattern = "src/**"
+decision = "allow"
+"#,
+        )
+        .expect("rule with a specific pattern");
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules { rules: vec![rule] });
+
+        assert_eq!(
+            compiled.matching_decision("mcp__github__create_issue", None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_server_rule_matches_only_that_servers_tools() {
+        for rule_tool in ["mcp__github__*", "mcp__github"] {
+            let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new(rule_tool, "*", Decision::Allow)],
+            });
+
+            for tool in ["mcp__github__create_issue", "mcp__github__list"] {
+                assert_eq!(
+                    compiled.matching_decision(tool, None),
+                    Some(Decision::Allow),
+                    "{rule_tool} should match {tool}"
+                );
+            }
+            for tool in ["mcp__githubx__tool", "mcp__gitlab__x", "bash"] {
+                assert_eq!(
+                    compiled.matching_decision(tool, None),
+                    None,
+                    "{rule_tool} should not match {tool}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_rule_tool_names_take_the_canonical_form() {
+        for (written, canonical) in [
+            ("mcp__GitHub__deleteRepo", "mcp__github__deleterepo"),
+            (
+                "mcp__My-Server__search.repos",
+                "mcp__my_server__search_repos",
+            ),
+            ("mcp__My-Server__*", "mcp__my_server__*"),
+            ("mcp__My-Server", "mcp__my_server"),
+            ("mcp__github__create_issue", "mcp__github__create_issue"),
+            ("bash", "bash"),
+            ("write_file", "write_file"),
+            ("Bash", "Bash"),
+        ] {
+            assert_eq!(canonical_rule_tool(written), canonical, "{written}");
+        }
+    }
+
+    /// How the runtime asks about a call to the MCP tool `tool`: its target
+    /// is the tool's own name.
+    fn mcp_decision(compiled: &CompiledPermissionRules, tool: &str) -> Option<Decision> {
+        compiled.matching_decision(tool, Some(tool))
+    }
+
+    #[test]
+    fn a_deny_rule_matches_an_mcp_tool_however_its_name_is_spelled() {
+        // DeepAnvil names the tools of server `My-Server` `mcp__my_server__…`,
+        // lowercased, with other characters turned into `_`.
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::whole_tool("mcp__My-Server__*", Decision::Allow),
+                PermissionRule::whole_tool("mcp__My-Server__deleteRepo", Decision::Deny),
+                PermissionRule::whole_tool("mcp__My-Server__drop-table", Decision::Deny),
+            ],
+        });
+
+        assert_eq!(
+            mcp_decision(&compiled, "mcp__my_server__deleterepo"),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            mcp_decision(&compiled, "mcp__my_server__drop_table"),
+            Some(Decision::Deny)
+        );
+        assert_eq!(
+            mcp_decision(&compiled, "mcp__my_server__list_repos"),
+            Some(Decision::Allow)
+        );
+        assert_eq!(mcp_decision(&compiled, "mcp__other__deleterepo"), None);
+    }
+
+    #[test]
+    fn a_server_rule_written_with_the_config_name_matches_its_tools() {
+        for rule_tool in [
+            "mcp__GitHub",
+            "mcp__GitHub__*",
+            "mcp__My-Server",
+            "mcp__My-Server__*",
+        ] {
+            let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::whole_tool(rule_tool, Decision::Allow)],
+            });
+            let tool = if rule_tool.contains("GitHub") {
+                "mcp__github__create_issue"
+            } else {
+                "mcp__my_server__create_issue"
+            };
+
+            assert_eq!(
+                mcp_decision(&compiled, tool),
+                Some(Decision::Allow),
+                "{rule_tool} should match {tool}"
+            );
+            assert_eq!(
+                mcp_decision(&compiled, "mcp__gitlab__create_issue"),
+                None,
+                "{rule_tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_still_wins_over_a_server_allow() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::new("mcp__github__*", "*", Decision::Allow),
+                PermissionRule::new("mcp__github__delete_repo", "*", Decision::Deny),
+            ],
+        });
+
+        assert_eq!(
+            compiled.matching_decision("mcp__github__delete_repo", None),
+            Some(Decision::Deny)
+        );
+    }
+}
