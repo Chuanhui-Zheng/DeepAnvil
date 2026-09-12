@@ -1,0 +1,34 @@
+[package]
+name = "deepanvil-core"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Test builds resolve the DeepAnvil home to a temporary directory instead of
+# `~/.deepanvil` (see `home::deepanvil_home`). Other crates turn it on through a
+# dev-dependency, so release builds never carry it.
+test-utils = ["dep:tempfile"]
+
+[dependencies]
+deepanvil-platform = { path = "../deepanvil-platform" }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = "0.10"
+sha2 = { workspace = true }
+clap = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+dirs = { workspace = true }
+tempfile = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+# toml 0.8 is the TOML library of the releases up to v0.5.7. An older DeepAnvil on the same
+# machine reads the files this one writes, so the `with_toml_0_8` tests parse them with it.
+toml_v08 = { package = "toml", version = "0.8" }
+tempfile = { workspace = true }
