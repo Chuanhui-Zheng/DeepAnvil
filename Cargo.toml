@@ -1,0 +1,105 @@
+[workspace]
+members = [".", "crates/*"]
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+# Digests over re-serialized payloads (child relay envelopes, surface batches)
+# need every f64 to parse back to the exact value it was written from.
+serde_json = { version = "1.0.145", features = ["float_roundtrip", "raw_value"] }
+clap = { version = "4.5.50", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.0", features = ["v4", "v7"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "net", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+async-trait = "0.1"
+futures = { version = "0.3", default-features = false }
+agent-client-protocol = "=3.2.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "form", "hickory-dns", "json", "query", "rustls-no-provider", "stream"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint", "functions"] }
+hickory-resolver = "0.26.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+toml = "1.1"
+toml_edit = "0.25"
+tiktoken-rs = "0.12.0"
+dirs = "7"
+flate2 = "1.1"
+globset = "0.4"
+walkdir = "2"
+ignore = "0.4"
+regex = "1"
+tracing = "0.1"
+nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "8c16d47cdfa9607d3e44df5f81c635c6f43c65ee" }
+crossbeam-channel = "0.5"
+crossterm = "0.29"
+ratatui = "0.30.2"
+ratatui-image = { version = "=11.1.0", default-features = false, features = ["crossterm"] }
+ratatui-textarea = "0.9.3"
+qwertty = { version = "=0.1.6", features = ["tokio"] }
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+shlex = "2"
+url = "2"
+supports-color = "3.0.2"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
+zstd = "0.14"
+# QuickJS, for `run_script`. The engine gives QuickJS an allocator of its own
+# (`Runtime::new_with_alloc`, wrapping the binding's `RustAllocator`), which
+# enforces a script's memory limit and records each refusal. That interface
+# is in the default features of 0.14; the `allocator` feature is deprecated
+# there and adds nothing, so no feature is enabled.
+rquickjs = "0.14"
+similar = "3.1.1"
+tempfile = "3.27.0"
+sha2 = "0.11"
+ring = "0.17"
+base64 = "0.23"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "dump-load", "parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+libc = "0.2"
+landlock = "0.4.5"
+seccompiler = "0.5.0"
+windows-sys = "0.61"
+arboard = { version = "3", features = ["wayland-data-control"] }
+
+[package]
+name = "deepanvil-agent"
+version = "1.0.0"
+edition = "2024"
+description = "DeepAnvil: a DeepSeek-native terminal coding agent"
+license = "MIT"
+repository = "https://github.com/Chuanhui-Zheng/DeepAnvil"
+default-run = "deepanvil"
+
+[[bin]]
+name = "deepanvil"
+path = "src/main.rs"
+
+[dependencies]
+deepanvil-core = { path = "crates/deepanvil-core" }
+deepanvil-runtime = { path = "crates/deepanvil-runtime" }
+deepanvil-tui = { path = "crates/deepanvil-tui" }
+clap = { workspace = true }
+
+[dev-dependencies]
+deepanvil-approval = { path = "crates/deepanvil-approval" }
+deepanvil-core = { path = "crates/deepanvil-core", features = ["test-utils"] }
+deepanvil-mcp = { path = "crates/deepanvil-mcp", features = ["test-utils"] }
+deepanvil-platform = { path = "crates/deepanvil-platform" }
+deepanvil-provider = { path = "crates/deepanvil-provider" }
+deepanvil-tools = { path = "crates/deepanvil-tools" }
+tempfile = { workspace = true }
+base64 = { workspace = true }
+crossterm = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+deepanvil-windows-sandbox = { path = "crates/deepanvil-windows-sandbox" }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
+# release v0.6.8
