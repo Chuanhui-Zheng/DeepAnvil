@@ -1590,3 +1590,799 @@ impl Conversation {
         self.refresh_retained_tool_images();
         Some(prompt)
     }
+
+    /// Drops summary/compaction-derived state. Used after a conversation rewind
+    /// whose kept transcript no longer contains any summary records.
+    pub fn clear_summary_state(&mut self) {
+        self.rolling_summary = None;
+        self.summary = SummaryState::default();
+    }
+
+    /// Anchors measurement on a request built from the first `message_count`
+    /// messages.
+    pub fn record_usage_anchor(
+        &mut self,
+        prompt_tokens: u64,
+        estimated_tokens: usize,
+        message_count: usize,
+    ) {
+        self.usage_anchor = message_count
+            .checked_sub(1)
+            .and_then(|index| self.messages.get(index))
+            .map(|boundary| UsageAnchor {
+                prompt_tokens,
+                estimated_tokens,
+                message_count,
+                boundary: message_fingerprint(boundary),
+            });
+    }
+
+    /// The anchor while the messages it measured are still in place.
+    pub fn valid_usage_anchor(&self) -> Option<UsageAnchor> {
+        let anchor = self.usage_anchor?;
+        let boundary = self.messages.get(anchor.message_count.checked_sub(1)?)?;
+        (message_fingerprint(boundary) == anchor.boundary).then_some(anchor)
+    }
+
+    pub fn clear_usage_anchor(&mut self) {
+        self.usage_anchor = None;
+    }
+}
+
+// Identifies the last message an anchor measured, so an edit or rewind of
+// the history shows up as a different fingerprint.
+fn message_fingerprint(message: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match message {
+        Message::System { content, .. } => (0_u8, content).hash(&mut hasher),
+        Message::User {
+            content, images, ..
+        } => (1_u8, content, images.len()).hash(&mut hasher),
+        Message::Assistant {
+            content,
+            tool_calls,
+            ..
+        } => {
+            (2_u8, content).hash(&mut hasher);
+            for call in tool_calls {
+                call.id.hash(&mut hasher);
+            }
+        }
+        Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        } => (3_u8, tool_call_id, content).hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+pub fn assistant_message_has_payload(content: Option<&str>, tool_calls: &[RawToolCall]) -> bool {
+    content.is_some_and(|text| !text.trim().is_empty()) || !tool_calls.is_empty()
+}
+
+pub fn normalize_tool_boundaries(messages: &mut Vec<Message>) {
+    let mut normalized = Vec::with_capacity(messages.len());
+    let mut index = 0usize;
+
+    while index < messages.len() {
+        match &messages[index] {
+            Message::Tool { .. } => {
+                index += 1;
+            }
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } if !assistant_message_has_payload(content.as_deref(), tool_calls) => {
+                index += 1;
+            }
+            Message::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                cut_short,
+                pinned,
+            } if !tool_calls.is_empty() => {
+                let mut seen_call_ids = HashSet::new();
+                let unique_tool_calls = tool_calls
+                    .iter()
+                    .filter(|tool_call| seen_call_ids.insert(tool_call.id.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let expected = unique_tool_calls
+                    .iter()
+                    .map(|tool_call| tool_call.id.as_str())
+                    .collect::<HashSet<_>>();
+                let mut collected_tools = HashMap::new();
+                let mut reminders = Vec::new();
+                let mut next = index + 1;
+
+                while next < messages.len() {
+                    match &messages[next] {
+                        Message::Tool { tool_call_id, .. } => {
+                            if expected.contains(tool_call_id.as_str()) {
+                                collected_tools
+                                    .entry(tool_call_id.clone())
+                                    .or_insert_with(|| messages[next].clone());
+                            }
+                        }
+                        Message::System {
+                            content,
+                            pinned: false,
+                            ..
+                        } if is_repeat_tool_reminder(content) => {
+                            reminders.push(messages[next].clone());
+                        }
+                        _ => break,
+                    }
+                    next += 1;
+                }
+
+                normalized.push(Message::Assistant {
+                    content: content.clone(),
+                    reasoning_content: reasoning_content.clone(),
+                    tool_calls: unique_tool_calls.clone(),
+                    cut_short: *cut_short,
+                    pinned: *pinned,
+                });
+                for tool_call in &unique_tool_calls {
+                    normalized.push(
+                        collected_tools
+                            .remove(&tool_call.id)
+                            .unwrap_or_else(|| repaired_missing_tool_result(tool_call)),
+                    );
+                }
+                // Providers expect all results in a tool group to be adjacent.
+                normalized.extend(reminders);
+                index = next.max(index + 1);
+            }
+            message => {
+                normalized.push(message.clone());
+                index += 1;
+            }
+        }
+    }
+
+    *messages = normalized;
+}
+
+pub fn repaired_missing_tool_result(tool_call: &RawToolCall) -> Message {
+    let request = ToolRequest {
+        id: tool_call.id.clone(),
+        name: ToolName::from_str(&tool_call.function_name)
+            .unwrap_or_else(|| ToolName::plain(&tool_call.function_name)),
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(tool_call.arguments.clone()),
+    };
+    let result = ToolResult::indeterminate(&request, MISSING_TOOL_TERMINAL_ERROR)
+        .with_terminal_source(ToolTerminalSource::CompatibilityRepair);
+    Message::Tool {
+        tool_call_id: tool_call.id.clone(),
+        content: format!("ERROR: {MISSING_TOOL_TERMINAL_ERROR}"),
+        images: Vec::new(),
+        terminal: Some(result.terminal().clone()),
+        pinned: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_target_round_trips_main_and_subagent() {
+        assert_eq!(ConversationTarget::default().task_id(), None);
+        let target = ConversationTarget::subagent("child-a");
+        assert_eq!(target.task_id(), Some("child-a"));
+        let encoded = serde_json::to_string(&target).unwrap();
+        assert_eq!(encoded, r#"{"kind":"subagent","task_id":"child-a"}"#);
+        assert_eq!(
+            serde_json::from_str::<ConversationTarget>(&encoded).unwrap(),
+            target
+        );
+    }
+
+    #[test]
+    fn image_source_debug_never_exposes_payload_or_remote_identifier() {
+        let base64 = ImageSource::Base64 {
+            media_type: "image/png".to_string(),
+            data: "secret-base64-payload".to_string(),
+        };
+        let url = ImageSource::Url {
+            url: "https://example.com/private?token=secret".to_string(),
+        };
+        let file = ImageSource::File {
+            file_id: "file-secret".to_string(),
+        };
+
+        assert!(!format!("{base64:?}").contains("secret-base64-payload"));
+        assert!(!format!("{url:?}").contains("token=secret"));
+        assert!(!format!("{file:?}").contains("file-secret"));
+    }
+
+    #[test]
+    fn new_conversation_is_empty() {
+        let conv = Conversation::new();
+        assert!(conv.messages.is_empty());
+    }
+
+    #[test]
+    fn add_system_pushes_system_message() {
+        let mut conv = Conversation::new();
+        conv.add_system("you are helpful".to_string());
+        assert!(
+            matches!(&conv.messages[0], Message::System { content, .. } if content == "you are helpful")
+        );
+    }
+
+    #[test]
+    fn set_today_keeps_one_date_fragment_outside_the_history() {
+        let mut conv = Conversation::new();
+        conv.set_today(chrono::NaiveDate::from_ymd_opt(2026, 11, 14).expect("date"));
+        conv.set_today(chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("date"));
+
+        let dates: Vec<_> = conv
+            .internal_context
+            .rendered_fragments()
+            .into_iter()
+            .filter(|fragment| fragment.id == DATE_CONTEXT_FRAGMENT_ID)
+            .collect();
+        assert_eq!(dates.len(), 1);
+        assert_eq!(dates[0].content, "[Date] Today's date is 2026-11-15.");
+        assert!(
+            conv.messages.is_empty(),
+            "the date never enters the history"
+        );
+    }
+
+    #[test]
+    fn add_user_pushes_user_message() {
+        let mut conv = Conversation::new();
+        conv.add_user("hello".to_string());
+        assert!(matches!(&conv.messages[0], Message::User { content, .. } if content == "hello"));
+    }
+
+    #[test]
+    fn add_pinned_user_marks_message_pinned() {
+        let mut conv = Conversation::new();
+        conv.add_user_pinned("keep this constraint".to_string());
+
+        assert!(conv.messages[0].is_pinned());
+    }
+
+    #[test]
+    fn replace_goal_state_keeps_single_internal_fragment() {
+        let mut conv = Conversation::new();
+        conv.replace_goal_state(Some("first".to_string()));
+        conv.replace_goal_state(Some("second".to_string()));
+
+        assert!(conv.messages.is_empty());
+        let fragment = conv
+            .internal_context
+            .get(GOAL_CONTEXT_FRAGMENT_ID)
+            .expect("goal fragment");
+        assert_eq!(fragment.kind, InternalContextKind::Goal);
+        assert_eq!(fragment.origin, InternalContextOrigin::GoalRuntime);
+        assert!(fragment.content.contains("second"));
+        assert!(!fragment.content.contains("first"));
+        assert_eq!(conv.internal_context.len(), 1);
+
+        conv.replace_goal_state(None);
+        assert!(
+            conv.internal_context
+                .get(GOAL_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+        conv.replace_goal_state(Some("  ".to_string()));
+        assert!(
+            conv.internal_context
+                .get(GOAL_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replace_skill_context_updates_internal_fragment() {
+        let mut conv = Conversation::new();
+        conv.replace_skill_context(Some("first".to_string()));
+        conv.replace_skill_context(Some("second".to_string()));
+
+        assert!(conv.messages.is_empty());
+        assert!(
+            conv.internal_context
+                .get(SKILL_CONTEXT_FRAGMENT_ID)
+                .unwrap()
+                .content
+                .contains("second")
+        );
+
+        conv.replace_skill_context(None);
+        assert!(
+            conv.internal_context
+                .get(SKILL_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replace_memory_context_keeps_recalled_memory_out_of_transcript_messages() {
+        let mut conv = Conversation::new();
+        conv.add_user("prepare a release".to_string());
+        conv.replace_memory_context(Some(
+            "- Run the workspace verification before publishing.".to_string(),
+        ));
+
+        assert_eq!(conv.messages.len(), 1);
+        let fragment = conv
+            .internal_context
+            .get(MEMORY_CONTEXT_FRAGMENT_ID)
+            .expect("memory context");
+        assert_eq!(fragment.kind, InternalContextKind::Memory);
+        assert_eq!(fragment.origin, InternalContextOrigin::System);
+        assert!(fragment.content.contains("workspace verification"));
+
+        conv.replace_memory_context(None);
+        assert!(
+            conv.internal_context
+                .get(MEMORY_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replace_mode_context_is_independent_from_runtime_context() {
+        let mut conv = Conversation::new();
+        conv.replace_runtime_context(Some("resume hint".to_string()));
+        conv.replace_mode_context(Some("plan instructions".to_string()));
+
+        assert!(
+            conv.internal_context
+                .get(RUNTIME_CONTEXT_FRAGMENT_ID)
+                .unwrap()
+                .content
+                .contains("resume hint")
+        );
+        assert!(
+            conv.internal_context
+                .get(MODE_CONTEXT_FRAGMENT_ID)
+                .unwrap()
+                .content
+                .contains("plan instructions")
+        );
+
+        conv.replace_mode_context(None);
+        assert!(
+            conv.internal_context
+                .get(MODE_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+        assert!(
+            conv.internal_context
+                .get(RUNTIME_CONTEXT_FRAGMENT_ID)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn add_assistant_with_content_and_reasoning() {
+        let mut conv = Conversation::new();
+        conv.add_assistant(
+            Some("answer".to_string()),
+            Some("thinking".to_string()),
+            vec![],
+        );
+        match &conv.messages[0] {
+            Message::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                ..
+            } => {
+                assert_eq!(content.as_deref(), Some("answer"));
+                assert_eq!(reasoning_content.as_deref(), Some("thinking"));
+                assert!(tool_calls.is_empty());
+            }
+            _ => panic!("expected Assistant message"),
+        }
+    }
+
+    #[test]
+    fn add_assistant_with_tool_calls() {
+        let mut conv = Conversation::new();
+        let tc = RawToolCall {
+            id: "call_1".to_string(),
+            function_name: "read_file".to_string(),
+            arguments: r#"{"path":"x.rs"}"#.to_string(),
+        };
+        conv.add_assistant(None, None, vec![tc]);
+        match &conv.messages[0] {
+            Message::Assistant { tool_calls, .. } => {
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].function_name, "read_file");
+            }
+            _ => panic!("expected Assistant message"),
+        }
+    }
+
+    #[test]
+    fn add_tool_result_pushes_tool_message() {
+        let mut conv = Conversation::new();
+        conv.add_tool_result("call_1".to_string(), "file contents".to_string());
+        match &conv.messages[0] {
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "call_1");
+                assert_eq!(content, "file contents");
+            }
+            _ => panic!("expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn add_tool_result_with_terminal_preserves_canonical_terminal() {
+        let request = ToolRequest {
+            id: "call_1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let result = ToolResult::indeterminate(&request, "terminal missing")
+            .with_terminal_source(ToolTerminalSource::CompatibilityRepair);
+        let mut conv = Conversation::new();
+
+        conv.add_tool_result_with_terminal(&result, "ERROR: terminal missing".to_string());
+
+        assert!(matches!(
+            &conv.messages[0],
+            Message::Tool { terminal: Some(terminal), .. }
+                if terminal == result.terminal()
+        ));
+    }
+
+    #[test]
+    fn a_turn_remembers_the_external_content_it_read_until_the_next_turn() {
+        use crate::external_content::ExternalSource;
+        let request = |id: &str, name: ToolName| ToolRequest {
+            id: id.to_string(),
+            name,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let search = ExternalSource::new("web_search", None);
+        let mut conversation = Conversation::new();
+        let read = ToolResult::completed(&request("read", ToolName::ReadFile), "x".into(), false);
+        conversation.add_tool_result_with_terminal(&read, "x".into());
+        assert!(conversation.external_reads().is_empty());
+
+        for (id, source) in [("a", &page), ("b", &search), ("c", &page)] {
+            let result =
+                ToolResult::completed(&request(id, ToolName::WebFetch), "page".into(), false)
+                    .with_external(source.clone());
+            conversation.add_tool_result_with_terminal(&result, "page".into());
+        }
+        // Each source once, the latest last.
+        assert_eq!(
+            conversation.external_reads(),
+            [search.clone(), page.clone()]
+        );
+        assert_eq!(
+            conversation.clone().external_reads(),
+            [search.clone(), page.clone()]
+        );
+        let mut replaced = Conversation::new();
+        replaced.adopt(Conversation::new());
+        assert!(replaced.external_reads().is_empty());
+        let mut compacted = conversation.clone();
+        compacted.adopt(Conversation::new());
+        assert_eq!(compacted.external_reads(), [search, page]);
+
+        conversation.start_turn_external_reads();
+        assert!(conversation.external_reads().is_empty());
+    }
+
+    #[test]
+    fn a_notice_read_outside_a_turn_counts_for_the_next_turn() {
+        use crate::external_content::ExternalSource;
+        let child = ExternalSource::new("subagent", Some("via web_fetch https://example.com/a"));
+        let report = ExternalSource::new("schedule", Some("via web_search"));
+        let mut conversation = Conversation::new();
+        conversation.note_external_read(&child);
+        conversation.note_external_read_for_next_turn(&report);
+        // The turn that read the child's report has not read this one.
+        assert_eq!(conversation.external_reads(), std::slice::from_ref(&child));
+        let mut compacted = conversation.clone();
+        compacted.adopt(Conversation::new());
+
+        // A new turn has read it and nothing else; the one after, nothing.
+        for conversation in [&mut conversation, &mut compacted] {
+            conversation.start_turn_external_reads();
+            assert_eq!(conversation.external_reads(), std::slice::from_ref(&report));
+            conversation.start_turn_external_reads();
+            assert!(conversation.external_reads().is_empty());
+        }
+
+        // A turn that goes on adds it to what it read.
+        conversation.note_external_read(&report);
+        conversation.note_external_read(&child);
+        conversation.note_external_read_for_next_turn(&report);
+        conversation.continue_turn_external_reads();
+        assert_eq!(
+            conversation.external_reads(),
+            [child.clone(), report.clone()]
+        );
+        conversation.continue_turn_external_reads();
+        assert_eq!(conversation.external_reads(), [child, report]);
+    }
+
+    #[test]
+    fn mcp_tool_load_receipt_is_pinned_for_compaction_and_resume() {
+        let request = ToolRequest {
+            id: "load_1".to_string(),
+            name: ToolName::Mcp("mcp__catalog__load_tools".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"names":["lookup"]}"#.to_string()),
+        };
+        let result = ToolResult::completed(&request, "loaded".to_string(), false)
+            .with_mcp_tool_load(Some(crate::tool_types::McpToolLoad {
+                server: "catalog".to_string(),
+                names: ["lookup".to_string()].into_iter().collect(),
+            }));
+        let mut conversation = Conversation::new();
+
+        conversation.add_tool_result_with_terminal(&result, "loaded".to_string());
+
+        assert!(conversation.messages[0].is_pinned());
+    }
+
+    #[test]
+    fn the_live_conversation_keeps_only_the_three_newest_tool_images() {
+        let png = crate::tool_images::tool_image("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string()).unwrap();
+        let mut conv = Conversation::new();
+        for index in 0..5 {
+            let request = ToolRequest {
+                id: format!("call_{index}"),
+                name: ToolName::ReadFile,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: None,
+            };
+            let result = ToolResult::completed(&request, format!("screenshot {index}"), false)
+                .with_images(vec![png.clone()]);
+            conv.add_tool_result_with_terminal(&result, result.output.clone().unwrap());
+            assert_eq!(result.images, vec![png.clone()]);
+        }
+        for (index, message) in conv.messages.iter().enumerate() {
+            let Message::Tool {
+                images, content, ..
+            } = message
+            else {
+                panic!("expected a tool message");
+            };
+            if index < 2 {
+                assert!(images.is_empty());
+                assert!(content.ends_with(crate::tool_images::SUPERSEDED_TOOL_IMAGE_NOTE));
+                assert_eq!(
+                    content
+                        .matches(crate::tool_images::SUPERSEDED_TOOL_IMAGE_NOTE)
+                        .count(),
+                    1
+                );
+            } else {
+                assert_eq!(images, std::slice::from_ref(&png));
+                assert!(!content.contains(crate::tool_images::SUPERSEDED_TOOL_IMAGE_NOTE));
+            }
+        }
+    }
+
+    fn screenshot_result(call_id: &str, details: &[ImageDetail]) -> ToolResult {
+        let request = ToolRequest {
+            id: call_id.to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let images = details.iter().map(|detail| ImageInput {
+            source: ImageSource::Base64 { media_type: "image/png".to_string(), data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string() },
+            detail: *detail,
+        }).collect();
+        ToolResult::completed(&request, "[1 image attached]".to_string(), false).with_images(images)
+    }
+
+    #[test]
+    fn retained_tool_images_follow_live_trimming_replacement_and_backtrack() {
+        let mut conversation = Conversation::new();
+        let retained = conversation.retained_tool_images();
+        let first = screenshot_result(
+            "call-1",
+            &[
+                ImageDetail::Low,
+                ImageDetail::High,
+                ImageDetail::Original,
+                ImageDetail::Auto,
+            ],
+        );
+        conversation.add_tool_result_with_terminal(&first, first.output.clone().unwrap());
+        assert_eq!(
+            retained
+                .for_call("call-1")
+                .unwrap()
+                .iter()
+                .map(|image| image.detail)
+                .collect::<Vec<_>>(),
+            vec![ImageDetail::High, ImageDetail::Original, ImageDetail::Auto]
+        );
+        let second = screenshot_result("call-2", &[ImageDetail::Low]);
+        conversation.add_tool_result_with_terminal(&second, second.output.clone().unwrap());
+        assert_eq!(
+            retained
+                .for_call("call-1")
+                .unwrap()
+                .iter()
+                .map(|image| image.detail)
+                .collect::<Vec<_>>(),
+            vec![ImageDetail::Original, ImageDetail::Auto]
+        );
+        assert_eq!(retained.for_call("call-2"), Some(second.images.clone()));
+
+        let mut replacement = conversation.clone();
+        replacement.messages.retain(|message| !matches!(message, Message::Tool { tool_call_id, .. } if tool_call_id == "call-1"));
+        conversation.adopt(replacement);
+        assert!(retained.for_call("call-1").is_none());
+        assert_eq!(retained.for_call("call-2"), Some(second.images.clone()));
+
+        conversation.add_user("new turn".to_string());
+        let third = screenshot_result("call-3", &[ImageDetail::High]);
+        conversation.add_tool_result_with_terminal(&third, third.output.clone().unwrap());
+        assert_eq!(retained.for_call("call-3"), Some(third.images));
+        assert_eq!(
+            conversation.backtrack_last_user().as_deref(),
+            Some("new turn")
+        );
+        assert!(retained.for_call("call-3").is_none());
+        assert_eq!(retained.for_call("call-2"), Some(second.images));
+    }
+
+    #[test]
+    fn retained_tool_images_of_conversation_clones_are_independent() {
+        let mut parent = Conversation::new();
+        let first = screenshot_result("parent-call", &[ImageDetail::High]);
+        parent.add_tool_result_with_terminal(&first, first.output.clone().unwrap());
+        let parent_retained = parent.retained_tool_images();
+        let mut child = parent.clone();
+        let child_retained = child.retained_tool_images();
+        let second = screenshot_result("child-call", &[ImageDetail::Low]);
+        child.add_tool_result_with_terminal(&second, second.output.clone().unwrap());
+        assert!(parent_retained.for_call("child-call").is_none());
+        assert_eq!(
+            parent_retained.for_call("parent-call"),
+            Some(first.images.clone())
+        );
+        assert_eq!(child_retained.for_call("child-call"), Some(second.images));
+        assert_eq!(child_retained.for_call("parent-call"), Some(first.images));
+    }
+
+    #[test]
+    fn a_tool_result_keeps_its_images_on_the_tool_message() {
+        let request = ToolRequest {
+            id: "call_1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let png = ImageInput {
+            source: ImageSource::Base64 {
+                media_type: "image/png".to_string(),
+                data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+            },
+            detail: ImageDetail::High,
+        };
+        let result = ToolResult::completed(&request, "took a screenshot".to_string(), false)
+            .with_images(vec![png.clone()]);
+        let mut conv = Conversation::new();
+
+        conv.add_tool_result_with_terminal(&result, "took a screenshot".to_string());
+
+        match conv.messages.last().unwrap() {
+            Message::Tool { images, .. } => {
+                assert_eq!(images, &[png]);
+            }
+            other => panic!("expected Tool message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn last_user_message_returns_most_recent() {
+        let mut conv = Conversation::new();
+        conv.add_user("first".to_string());
+        conv.add_assistant(Some("reply".to_string()), None, vec![]);
+        conv.add_user("second".to_string());
+        assert_eq!(conv.last_user_message(), Some("second"));
+    }
+
+    #[test]
+    fn last_user_message_returns_none_when_empty() {
+        let conv = Conversation::new();
+        assert_eq!(conv.last_user_message(), None);
+    }
+
+    #[test]
+    fn last_user_message_skips_non_user_messages() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_assistant(Some("hi".to_string()), None, vec![]);
+        assert_eq!(conv.last_user_message(), None);
+    }
+
+    #[test]
+    fn backtrack_last_user_removes_user_and_later_messages() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("first".to_string());
+        conv.add_assistant(Some("reply".to_string()), None, vec![]);
+        conv.add_user("second".to_string());
+        conv.add_assistant(Some("later".to_string()), None, vec![]);
+
+        assert_eq!(conv.backtrack_last_user(), Some("second".to_string()));
+        assert_eq!(conv.messages.len(), 3);
+        assert_eq!(conv.last_user_message(), Some("first"));
+    }
+
+    #[test]
+    fn backtrack_last_user_skips_pinned_user_context() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("first".to_string());
+        conv.add_assistant(Some("reply".to_string()), None, vec![]);
+        conv.add_user_pinned("workflow notification".to_string());
+        conv.add_assistant(Some("notification reply".to_string()), None, vec![]);
+
+        assert_eq!(conv.backtrack_last_user(), Some("first".to_string()));
+        assert_eq!(conv.messages.len(), 1);
+    }
+
+    #[test]
+    fn retry_review_backtrack_skips_complete_internal_image_records() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".into());
+        conv.add_user("inspect this window".into());
+        conv.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: "capture".into(),
+                function_name: "screen.capture".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        conv.add_tool_result("capture".into(), "window snapshot".into());
+        for provenance in [
+            serde_json::Value::Null,
+            serde_json::json!({
+                "kind": "tool_snapshot", "tool_call_id": "capture", "observation": "window snapshot",
+                "observation_ordinal": 0, "observation_id": "b".repeat(64), "snapshot_id": "c".repeat(64),
+                "tool_name": "screen.capture", "tool_arguments": "{}",
+                "images": [{ "image_number": 1, "width": 1280, "height": 720 }]
+            }),
+        ] {
+            let mut record = serde_json::json!({
+                "trust": "untrusted_observation_data", "description": "Save button",
+                "query": "inspect this window", "image_count": 1, "provenance": provenance,
+            });
+            conv.add_user(format!("[Image analysis:{}]\n{record}", "a".repeat(64)));
+            record["additional_observation"] = serde_json::json!({"elapsed_ms": 12});
+            conv.add_user(format!("[Image analysis:{}]\n{record}", "a".repeat(64)));
+        }
+        conv.add_assistant(Some("found it".into()), None, vec![]);
+        assert_eq!(
