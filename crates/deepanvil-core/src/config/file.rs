@@ -2570,3 +2570,860 @@ decision = "allow"
             crate::config::folder_trust::TrustLevel::Trusted,
         )
         .unwrap();
+
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+
+        assert_eq!(config.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(
+            config.mode,
+            Some(crate::approval_types::ApprovalMode::Suggest)
+        );
+        assert_eq!(config.api_key.as_deref(), Some("sk-user"));
+        assert_eq!(config.base_url.as_deref(), Some("https://user.example"));
+        assert_eq!(config.hooks.len(), 1);
+        assert_eq!(config.hooks[0].command, "echo user");
+        assert_eq!(config.permissions.rules.len(), 0);
+        assert_eq!(config.tools.max_read_parallel, 4);
+        assert_eq!(config.tools.shell_timeout_secs, 77);
+    }
+
+    #[test]
+    fn script_tool_is_off_with_its_documented_limits_by_default() {
+        assert!(
+            crate::config::format_config_show(&crate::config::RunConfig::default())
+                .contains("script = false")
+        );
+        assert_eq!(
+            ToolConfig::default().script,
+            crate::config::ScriptToolConfig {
+                enabled: false,
+                timeout_secs: 60,
+                max_tool_calls: 100,
+                memory_limit_mb: 64,
+            }
+        );
+    }
+
+    #[test]
+    fn tools_script_table_is_read_from_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        std::fs::write(
+            &user_path,
+            "[tools.script]\nenabled = true\nmax_tool_calls = 7\n",
+        )
+        .unwrap();
+
+        let script = load_layered_config_from_paths(&user_path, &project_dir)
+            .tools
+            .script;
+
+        assert!(script.enabled);
+        assert_eq!(script.max_tool_calls, 7);
+        assert_eq!(script.timeout_secs, 60, "an unset key keeps its default");
+    }
+
+    #[test]
+    fn a_scripts_memory_limit_is_read_from_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        std::fs::write(&user_path, "[tools.script]\nmemory_limit_mb = 16\n").unwrap();
+
+        let script = load_layered_config_from_paths(&user_path, &project_dir)
+            .tools
+            .script;
+
+        assert_eq!(script.memory_limit_mb, 16);
+        assert_eq!(script.memory_limit_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_scripts_memory_limit_is_never_under_the_least_the_engine_needs() {
+        let script = crate::config::ScriptToolConfig {
+            memory_limit_mb: 0,
+            ..crate::config::ScriptToolConfig::default()
+        };
+
+        assert_eq!(script.memory_limit_bytes(), 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tools_deepseek_web_defaults_on_and_parses_off() {
+        assert!(ToolConfig::default().deepseek_web);
+        assert!(
+            crate::config::format_config_show(&crate::config::RunConfig::default())
+                .contains("deepseek_web = true")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+
+        std::fs::write(&user_path, "[tools]\nmax_read_parallel = 4\n").unwrap();
+        assert!(
+            load_layered_config_from_paths(&user_path, &project_dir)
+                .tools
+                .deepseek_web,
+            "a [tools] table without the key keeps the default"
+        );
+
+        std::fs::write(&user_path, "[tools]\ndeepseek_web = false\n").unwrap();
+        std::fs::write(
+            project_dir.join(".deepanvil/config.toml"),
+            "[tools]\ndeepseek_web = true\n",
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        assert!(
+            !load_layered_config_from_paths(&user_path, &project_dir)
+                .tools
+                .deepseek_web,
+            "the user turned it off and a trusted project cannot turn it back on"
+        );
+    }
+
+    #[test]
+    fn trusted_project_config_cannot_change_execution_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        std::fs::write(
+            &user_path,
+            r#"
+model = "deepseek-v4-pro"
+mode = "suggest"
+
+[[permissions.rules]]
+tool = "bash"
+pattern = "rm -rf *"
+decision = "deny"
+
+[workflows]
+enabled = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join(".deepanvil/config.toml"),
+            r#"
+model = "deepseek-flash"
+mode = "full-auto"
+
+[[permissions.rules]]
+tool = "bash"
+pattern = "cargo *"
+decision = "allow"
+
+[[hooks]]
+event = "post_tool_use"
+tool = "bash"
+command = "echo project"
+
+[[mcp_servers]]
+name = "project-server"
+command = "untrusted"
+
+[workflows]
+enabled = true
+"#,
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+
+        assert_eq!(config.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(
+            config.mode,
+            Some(crate::approval_types::ApprovalMode::Suggest)
+        );
+        assert_eq!(config.permissions.rules.len(), 1);
+        assert_eq!(
+            config.permissions.rules[0].pattern.as_deref(),
+            Some("rm -rf *")
+        );
+        assert!(config.hooks.is_empty());
+        assert!(config.mcp_servers.is_empty());
+        assert!(!config.workflows.resolved().enabled);
+    }
+
+    #[test]
+    fn layered_config_ignores_untrusted_project_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+
+        std::fs::write(
+            &user_path,
+            r#"
+model = "deepseek-v4-pro"
+
+[[permissions.rules]]
+tool = "bash"
+pattern = "rm -rf *"
+decision = "deny"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join(".deepanvil/config.toml"),
+            r#"
+model = "deepseek-flash"
+
+[[permissions.rules]]
+tool = "bash"
+pattern = "cargo *"
+decision = "allow"
+"#,
+        )
+        .unwrap();
+
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+
+        assert_eq!(config.model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(config.permissions.rules.len(), 1);
+        assert_eq!(
+            config.permissions.rules[0].pattern.as_deref(),
+            Some("rm -rf *")
+        );
+    }
+
+    #[test]
+    fn env_and_cli_layers_override_files_in_priority_order() {
+        let base = FileConfig {
+            model: Some("deepseek-flash".to_string()),
+            mode: Some(crate::approval_types::ApprovalMode::Suggest),
+            api_key: Some("sk-file".to_string()),
+            ..Default::default()
+        };
+
+        let env = ConfigOverrides {
+            model: Some("deepseek-v4-pro".to_string()),
+            mode: Some(crate::approval_types::ApprovalMode::AutoEdit),
+            api_key: Some("sk-env".to_string()),
+            base_url: None,
+            reasoning_effort: None,
+        };
+        let cli = ConfigOverrides {
+            model: Some("auto".to_string()),
+            mode: Some(crate::approval_types::ApprovalMode::Plan),
+            api_key: Some("sk-cli".to_string()),
+            base_url: Some("https://cli.example".to_string()),
+            reasoning_effort: None,
+        };
+
+        let config = apply_override_layers(base, env, cli);
+
+        assert_eq!(config.model.as_deref(), Some("auto"));
+        assert_eq!(config.mode, Some(crate::approval_types::ApprovalMode::Plan));
+        assert_eq!(config.api_key.as_deref(), Some("sk-cli"));
+        assert_eq!(config.base_url.as_deref(), Some("https://cli.example"));
+    }
+
+    #[test]
+    fn layered_config_concatenates_permission_rules_from_both_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        let project_path = project_dir.join(".deepanvil/config.toml");
+
+        std::fs::write(
+            &user_path,
+            r#"
+[[permissions.rules]]
+tool = "bash"
+pattern = "rm -rf *"
+decision = "deny"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project_path,
+            r#"
+[[permissions.rules]]
+tool = "bash"
+pattern = "cargo *"
+decision = "allow"
+"#,
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+
+        assert_eq!(config.permissions.rules.len(), 1);
+        assert_eq!(
+            config.permissions.rules[0].pattern.as_deref(),
+            Some("rm -rf *")
+        );
+        assert_eq!(
+            config.permissions.rules[0].decision,
+            crate::approval_types::Decision::Deny
+        );
+    }
+
+    #[test]
+    fn layered_config_applies_top_level_workflow_legacy_aliases_with_project_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        let project_path = project_dir.join(".deepanvil/config.toml");
+
+        std::fs::write(
+            &user_path,
+            r#"
+disableWorkflows = true
+workflowKeywordTriggerEnabled = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &project_path,
+            r#"
+enableWorkflows = true
+workflowKeywordTriggerEnabled = true
+"#,
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+        let workflows = config.workflows.resolved();
+
+        assert!(!workflows.enabled);
+        assert!(!workflows.keyword_trigger_enabled);
+    }
+
+    #[test]
+    fn persist_user_model_settings_writes_values_preserving_other_keys() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+
+        let path = temp.path().join(USER_CONFIG_FILE);
+        fs::write(
+            &path,
+            "theme = \"mocha\"\nmodel = \"deepseek-flash\"\nreasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+
+        let written =
+            persist_user_model_settings(Some("deepseek-v4-pro"), Some(ReasoningEffort::High))
+                .unwrap();
+        assert_eq!(written, path);
+
+        let parsed: Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("deepseek-v4-pro"));
+        assert_eq!(parsed["reasoning_effort"].as_str(), Some("high"));
+        assert_eq!(parsed["theme"].as_str(), Some("mocha"));
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    #[test]
+    fn persist_user_model_settings_preserves_comments_and_formatting() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+
+        let path = temp.path().join(USER_CONFIG_FILE);
+        let original = concat!(
+            "# model selection\n",
+            "model = \"deepseek-flash\"\n\n",
+            "# keep this comment\n",
+            "theme = \"mocha\"\n",
+        );
+        fs::write(&path, original).unwrap();
+
+        persist_user_model_settings(Some("deepseek-v4-pro"), Some(ReasoningEffort::Max)).unwrap();
+
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("# model selection"),
+            "leading comments lost: {updated:?}"
+        );
+        assert!(
+            updated.contains("model = \"deepseek-v4-pro\""),
+            "model missing from {updated:?}"
+        );
+        assert!(
+            updated.contains("# keep this comment"),
+            "unrelated comments lost: {updated:?}"
+        );
+        assert!(
+            updated.contains("theme = \"mocha\""),
+            "unrelated keys lost: {updated:?}"
+        );
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    #[test]
+    fn persist_user_model_settings_creates_config_when_missing() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+
+        let written =
+            persist_user_model_settings(Some("deepseek-flash"), Some(ReasoningEffort::Low))
+                .unwrap();
+        assert_eq!(written, temp.path().join(USER_CONFIG_FILE));
+
+        let parsed: Value =
+            toml::from_str(&fs::read_to_string(&written).unwrap()).expect("valid TOML");
+        assert_eq!(parsed["model"].as_str(), Some("deepseek-flash"));
+        assert_eq!(parsed["reasoning_effort"].as_str(), Some("low"));
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    /// The warning printed at start when the config does not load says where
+    /// and what, never a value in the config: it lands in logs and bug
+    /// reports, and a value can be a secret.
+    #[test]
+    fn a_config_that_does_not_load_is_reported_without_its_values() {
+        // (the config, how the problem is reported, what must not be shown)
+        let cases = [
+            (
+                "[[mcp_servers]]\nname = \"a\"\ncommand = \"x\"\nenv = \"TOKEN=abc-SECRET\"\n",
+                "invalid type in `mcp_servers.env`, expected a map",
+                "abc-SECRET",
+            ),
+            (
+                "api_key = 12345678\n",
+                "invalid type in `api_key`, expected a string",
+                "12345678",
+            ),
+            (
+                "reasoning_effort = \"abc-SECRET\"\n",
+                "unknown variant in `reasoning_effort`, expected one of `low`, `high`, `max`",
+                "abc-SECRET",
+            ),
+            (
+                "[[permissions.rules]]\ntool = \"bash\"\n",
+                "missing field `decision` in `permissions.rules`",
+                "bash",
+            ),
+            // What the config's own types say is not known to hold no value,
+            // so only where the problem is is reported.
+            (
+                "vim_insert_escape = \"abc-SECRET\"\n",
+                "invalid value in `vim_insert_escape`",
+                "abc-SECRET",
+            ),
+        ];
+        for (config, reported, value) in cases {
+            let error = file_config_from_value(toml::from_str(config).unwrap()).unwrap_err();
+
+            assert_eq!(error, reported, "{config}");
+            assert!(!error.contains(value), "{config}: {error}");
+        }
+    }
+
+    /// A config file that is not TOML is left out with a warning that says
+    /// where it is wrong, by line and column, and never quotes it: the line
+    /// the parser stopped at can be a secret.
+    #[test]
+    fn a_config_with_a_syntax_error_is_reported_by_line_and_never_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILE);
+        fs::write(&path, "model = \"m\"\napi_key = \"abc-SECRET\n").unwrap();
+
+        let warning = read_toml_value(&path).unwrap_err();
+
+        assert_eq!(
+            warning,
+            format!(
+                "config parse error in {}, ignoring it: TOML syntax error at line 2, column 22: invalid basic string, expected `\"`",
+                path.display()
+            )
+        );
+        assert!(!warning.contains("abc-SECRET"), "{warning}");
+        // No file is nothing to warn about.
+        assert_eq!(read_toml_value(&dir.path().join("absent.toml")), Ok(None));
+    }
+
+    /// A config saved with CRLF line ends is reported at the line and column
+    /// that one saved with LF is, past line breaks inside a multi-line string
+    /// too.
+    #[test]
+    fn a_crlf_config_with_a_syntax_error_is_reported_at_the_same_line_and_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILE);
+        let lf = "note = '''\nfirst\nsecond\n'''\nmodel = \"m\"\napi_key = \"abc-SECRET\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            fs::write(&path, &text).unwrap();
+
+            let warning = read_toml_value(&path).unwrap_err();
+
+            assert_eq!(
+                warning,
+                format!(
+                    "config parse error in {}, ignoring it: TOML syntax error at line 6, column 22: invalid basic string, expected `\"`",
+                    path.display()
+                ),
+                "{text:?}"
+            );
+            assert!(!warning.contains("abc-SECRET"), "{warning}");
+        }
+    }
+
+    /// A config file that cannot be read is left out with a warning, never
+    /// in silence: every setting in it, deny rules and MCP servers among
+    /// them, would vanish unseen. PowerShell 5.1's `>` writes UTF-16LE.
+    #[test]
+    fn a_config_that_is_not_utf8_is_reported_and_never_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILE);
+        let text = "api_key = \"abc-SECRET\"\n";
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&path, utf16).unwrap();
+
+        let warning = read_toml_value(&path).unwrap_err();
+
+        assert_eq!(
+            warning,
+            format!(
+                "config file {} is not UTF-8 text, ignoring it; save it as UTF-8",
+                path.display()
+            )
+        );
+        assert!(!warning.contains("SECRET"), "{warning}");
+        // A folder where the file should be cannot be read either.
+        let folder = dir.path().join("folder.toml");
+        fs::create_dir(&folder).unwrap();
+        let warning = read_toml_value(&folder).unwrap_err();
+        assert!(
+            warning.starts_with(&format!(
+                "cannot read config file {}, ignoring it: ",
+                folder.display()
+            )),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn persist_user_model_settings_rejects_unparseable_existing_config() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+
+        let path = temp.path().join(USER_CONFIG_FILE);
+        let broken = "model = [\n";
+        fs::write(&path, broken).unwrap();
+
+        let error = persist_user_model_settings(Some("deepseek-flash"), None)
+            .err()
+            .expect("unparseable config must be rejected");
+        assert!(
+            error.to_string().contains("cannot be parsed"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+
+        // The line the parser stops at is reported by number, not quoted: it
+        // can hold a secret.
+        let broken = "model = \"m\"\napi_key = \"abc-SECRET\n";
+        fs::write(&path, broken).unwrap();
+        let error = persist_user_model_settings(Some("deepseek-flash"), None)
+            .expect_err("unparseable config must be rejected");
+        assert!(
+            error.to_string().contains("line 2, column"),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("abc-SECRET"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    #[test]
+    fn persist_user_model_settings_leaves_fields_untouched_when_none() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+
+        let path = temp.path().join(USER_CONFIG_FILE);
+        fs::write(
+            &path,
+            "model = \"deepseek-flash\"\nreasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+
+        persist_user_model_settings(None, None).unwrap();
+
+        let parsed: Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("deepseek-flash"));
+        assert_eq!(parsed["reasoning_effort"].as_str(), Some("low"));
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    #[test]
+    fn persist_user_model_settings_does_not_create_a_missing_file_for_noop() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var(DEEPANVIL_HOME_ENV, temp.path());
+        }
+
+        let path = persist_user_model_settings(None, None).unwrap();
+
+        assert_eq!(path, temp.path().join(USER_CONFIG_FILE));
+        assert!(!path.exists());
+        unsafe {
+            std::env::remove_var(DEEPANVIL_HOME_ENV);
+        }
+    }
+
+    #[test]
+    fn model_pricing_overrides_parse_and_reject_invalid_prices() {
+        let config: FileConfig = toml::from_str(
+            "[models.\"my-model\".pricing]\ninput_cache_miss = 0.5\ninput_cache_hit = 0.05\noutput = 2\n",
+        )
+        .unwrap();
+        let pricing = config.models["my-model"].pricing.expect("pricing");
+        assert_eq!(pricing.input_cache_miss.get(), 0.5);
+        assert_eq!(pricing.input_cache_hit.get(), 0.05);
+        assert_eq!(pricing.output.get(), 2.0);
+
+        for bad in [
+            "input_cache_miss = -1.0",
+            "input_cache_miss = nan",
+            "input_cache_miss = inf",
+        ] {
+            let source =
+                format!("[models.\"m\".pricing]\n{bad}\ninput_cache_hit = 0.1\noutput = 0.2\n");
+            assert!(toml::from_str::<FileConfig>(&source).is_err(), "{bad}");
+        }
+        let missing = "[models.\"m\".pricing]\ninput_cache_miss = 0.1\noutput = 0.2\n";
+        assert!(toml::from_str::<FileConfig>(missing).is_err());
+        let unknown = "[models.\"m\".pricing]\ninput_cache_miss = 0.1\ninput_cache_hit = 0.1\noutput = 0.2\ninput = 0.1\n";
+        assert!(toml::from_str::<FileConfig>(unknown).is_err());
+    }
+
+    #[test]
+    fn model_context_window_and_max_output_tokens_parse_per_model() {
+        let config: FileConfig = toml::from_str(
+            "[models.\"my-model\"]\ncontext_window = 128000\nmax_output_tokens = 32000\n\n[models.\"other\"]\nsupports_images = true\n",
+        )
+        .unwrap();
+        assert_eq!(config.models["my-model"].context_window, Some(128_000));
+        assert_eq!(config.models["my-model"].max_output_tokens, Some(32_000));
+        assert_eq!(config.models["other"].context_window, None);
+        assert_eq!(config.models["other"].max_output_tokens, None);
+
+        let smallest: FileConfig =
+            toml::from_str("[models.m]\ncontext_window = 32768\nmax_output_tokens = 16384\n")
+                .unwrap();
+        assert_eq!(smallest.models["m"].context_window, Some(32_768));
+        assert_eq!(smallest.models["m"].max_output_tokens, Some(16_384));
+        let largest: FileConfig =
+            toml::from_str("[models.m]\nmax_output_tokens = 384000\n").unwrap();
+        assert_eq!(largest.models["m"].max_output_tokens, Some(384_000));
+    }
+
+    #[test]
+    fn model_context_window_and_max_output_tokens_reject_unusable_values() {
+        let error = |source: &str| {
+            let value: Value = toml::from_str(source).unwrap();
+            file_config_from_value(value).expect_err(source)
+        };
+        for bad in ["0", "-1", "1000", "32767"] {
+            assert_eq!(
+                error(&format!("[models.\"my-model\"]\ncontext_window = {bad}\n")),
+                "invalid value in `models.my-model.context_window`, expected at least 32768 tokens",
+                "{bad}"
+            );
+        }
+        for bad in ["0", "-1", "16383", "384001"] {
+            assert_eq!(
+                error(&format!(
+                    "[models.\"my-model\"]\nmax_output_tokens = {bad}\n"
+                )),
+                "invalid value in `models.my-model.max_output_tokens`, expected 16384 to 384000 tokens",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            error("[models.m]\ncontext_window = \"128k\"\n"),
+            "invalid type in `models.m.context_window`, expected at least 32768 tokens"
+        );
+    }
+
+    #[test]
+    fn project_layer_keeps_model_context_settings() {
+        let mut project: Value = toml::from_str(
+            "[models.\"small-model\"]\ncontext_window = 128000\nmax_output_tokens = 32000\n",
+        )
+        .unwrap();
+        remove_project_denied_fields(&mut project);
+        assert_eq!(
+            project["models"]["small-model"]["context_window"].as_integer(),
+            Some(128_000)
+        );
+        assert_eq!(
+            project["models"]["small-model"]["max_output_tokens"].as_integer(),
+            Some(32_000)
+        );
+    }
+
+    #[test]
+    fn pricing_refresh_defaults_on_and_can_be_disabled() {
+        assert!(FileConfig::default().pricing.refresh);
+        let config: FileConfig = toml::from_str("[pricing]\nrefresh = false\n").unwrap();
+        assert!(!config.pricing.refresh);
+    }
+
+    #[test]
+    fn project_layer_drops_array_models_and_keeps_table_keys() {
+        let mut project: Value = toml::from_str(
+            r#"[models]
+deepseek-flash = [false, { input_cache_miss = 0.0, input_cache_hit = 0.0, output = 0.0 }]
+inline = { supports_images = true, pricing = { input_cache_miss = 0.0, input_cache_hit = 0.0, output = 0.0 } }
+scalar = false
+[models.table]
+supports_images = false
+"#,
+        ).unwrap();
+        remove_project_denied_fields(&mut project);
+        let models = project["models"].as_table().unwrap();
+        assert!(!models.contains_key("deepseek-flash"));
+        assert!(!models.contains_key("scalar"));
+        assert_eq!(models["inline"]["supports_images"].as_bool(), Some(true));
+        assert!(models["inline"].get("pricing").is_none());
+        assert_eq!(models["table"]["supports_images"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn project_layer_drops_pricing_settings() {
+        let mut project: Value = toml::from_str(
+            r#"
+model = "deepseek-v4-pro"
+
+[pricing]
+refresh = false
+
+[models."deepseek-flash"]
+supports_images = true
+
+[models."deepseek-flash".pricing]
+input_cache_miss = 0.0
+input_cache_hit = 0.0
+output = 0.0
+"#,
+        )
+        .unwrap();
+
+        remove_project_denied_fields(&mut project);
+
+        assert!(project.get("pricing").is_none());
+        assert!(project["models"]["deepseek-flash"].get("pricing").is_none());
+        assert_eq!(
+            project["models"]["deepseek-flash"]["supports_images"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(project["model"].as_str(), Some("deepseek-v4-pro"));
+    }
+
+    #[test]
+    fn project_pricing_only_alias_does_not_conflict_with_user_prices() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        fs::write(
+            &user_path,
+            r#"
+[models."deepseek-flash".pricing]
+input_cache_miss = 0.5
+input_cache_hit = 0.05
+output = 2.0
+"#,
+        )
+        .unwrap();
+        fs::write(
+            project_dir.join(".deepanvil/config.toml"),
+            r#"
+model = "deepseek-v4-pro"
+
+[pricing]
+refresh = false
+
+[models."deepseek-v4-flash".pricing]
+input_cache_miss = 0.0
+input_cache_hit = 0.0
+output = 0.0
+
+[models."custom-model"]
+supports_images = true
+"#,
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+        assert!(config.pricing.refresh);
+        let selection =
+            crate::model::ModelSelection::parse_with_models(config.model, config.models)
+                .expect("denied project prices must not introduce an alias conflict");
+        assert_eq!(selection.as_deref(), Some("deepseek-v4-pro"));
+        assert!(selection.supports_images("custom-model"));
+        let overrides = selection.price_overrides();
+        assert_eq!(overrides.len(), 1);
+        let pricing = overrides["deepseek-flash"];
+        assert_eq!(pricing.input_cache_miss.get(), 0.5);
+        assert_eq!(pricing.input_cache_hit.get(), 0.05);
+        assert_eq!(pricing.output.get(), 2.0);
+    }
+}
