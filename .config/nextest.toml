@@ -1,0 +1,145 @@
+[profile.default]
+# Give the output collector more time to observe EOF during local load runs.
+leak-timeout = "3s"
+
+[profile.ci]
+default-filter = "not binary(=tui_pty_contract)"
+fail-fast = false
+test-threads = 2
+retries = 2
+slow-timeout = { period = "60s", terminate-after = 2 }
+# Keep CI's diagnostic grace at nextest's built-in default. Local runs use a
+# longer grace to avoid spurious leak marks under load.
+leak-timeout = "200ms"
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(/^runtime_host::tests::(capability_mark_rails|older_incomplete_background_completion)/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-tools) & test(/^external::tests::external_tool_timeout_/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-provider) & test(=context::tests::in_flight_summary_request_stops_waiting_for_headers_when_cancelled)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=workflow_cli_contract) & test(=workflow_pause_resume_and_clone_control_persisted_run)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=session_server_contract) & test(=server_mode_input_eof_cancels_pending_permission_request)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(/^acp::supervisor::tests::(production_connection_enforces_terminal_wait_canonical_result_limit|cancelling_prompt_terminalizes_outstanding_read_text_file_call|concurrent_terminals_from_one_tool_keep_cleanup_identity_exact)$/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(/^((hooks::tests::hook_timeout_kills_descendant_processes)|(subagent_execution::tests::subagent_batch_cancellation_stops_blocked_hook_and_unstarted_sibling))$/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-tools) & test(/^bash::tests::(streaming_reports_output_chunks_and_final_result|streaming_large_unterminated_output_is_bounded_before_result_truncation|bash_commands_receive_eof_on_stdin_instead_of_inheriting_terminal|streaming_respects_shell_timeout_and_returns_partial_output|noisy_streaming_timeout_does_not_deadlock_reader_shutdown|bash_wait_observes_cancel_callback|bash_wait_preserves_one_shot_cancel_observation|streaming_bash_wait_observes_cancel_callback|noisy_streaming_cancel_does_not_deadlock_reader_shutdown)$/)"
+threads-required = 2
+
+# Cold Windows runners need exclusive I/O and process capacity for these
+# durability and multi-process contracts.
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & binary(=task_output_store)"
+threads-required = 2
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(=task_output::tests::persistent_store_keeps_output_before_memory_eviction_and_after_reopen)"
+threads-required = 2
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.ci.overrides]]
+filter = "binary(=subagent_recovery_contract) & test(/^(custom_agent_exec_continue_recovers_original_owner_and_rejects_other_sessions|detached_custom_agent_recovers_across_modes_and_rejects_other_sessions)$/)"
+threads-required = 2
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[[profile.ci.overrides]]
+filter = "binary(=cli_contracts) & test(=exec_jsonl::exec_post_model_hook_observes_usage_environment)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-core) & test(=verification::tests::verifier_command_timeout_kills_descendant_processes)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(=server::tests::command_exec_streaming_filesystem_sandbox_denial_requests_permission_and_retries)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=session_server_contract) & test(/^(server_mode_interrupt_cancels_active_bash_tool_wait_and_accepts_next_turn|server_mode_reads_runtime_shell_session_incrementally)$/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(/^(runtime_host::tests::surface_goal_max_inner_continuation_is_durable_before_successor_execution|server::tests::workflow_submit_streams_background_result)$/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(=runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(=runtime_host::tests::workflow_cancel_checkpoint_failure_retries_exact_batch_before_signalling_worker)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & binary(=runtime_host) & test(/^(operation_panic_has_one_terminal_and_actor_reclaims_thread_state|panicking_goal_run_settles_outer_turn_and_fails_closed_to_paused|runtime_host_launches_saved_workflow_without_blocking_the_next_turn)$/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=subagent_contract)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=session_server_contract)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(/^acp::supervisor::tests::/)"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & test(/^runtime_host::tests::(failed_private_winner_append_retries_before_capability_reroute|distinct_capability_loss_is_reconciled_after_retained_retry|typed_task_foreground_commits_ownership_before_registry_visibility)$/)"
+threads-required = 2
+
+# Serial gate for the Unix PTY contract excluded from profile.ci's default-filter:
+# one test process at a time, with the same retry budget.
+[profile.ci-serial]
+fail-fast = false
+test-threads = 1
+retries = 2
+slow-timeout = { period = "60s", terminate-after = 2 }
+leak-timeout = "200ms"
+
+# Isolate process-, git-, and RuntimeHost-heavy deepanvil-tui unit-test modules while
+# letting the 2,250+ pure TUI unit tests run in parallel under profile.ci.
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-tui) & test(/^(console::review::|app::tests::|hosted_child::|hosted_controller::tests::|surface_client::tests::|operation_controller::tests::|command_ends::tests::|prestart_mcp::tests::|git_command::tests::)/)"
+threads-required = 2
+
+# Run the heavy runtime integration suites serially once inside profile.ci instead
+# of repeating them in a separate serial rerun step.
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & (binary(=runtime_host) | binary(=runtime_surface_interaction))"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & binary(=runtime_contracts) & test(/^subagent_observability_contract::/)"
+threads-required = 2
+
+# Both contracts include cold process startup and durable child receipt I/O.
+[[profile.ci.overrides]]
+filter = "package(=deepanvil-runtime) & (test(=terminal_service::tests::execution_deadline_terminates_the_process_tree_and_reports_timed_out) | (binary(=runtime_host) & test(=untracked_hosted_turn_does_not_recount_an_earlier_child_write)))"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=runtime_host) & test(=scheduled_runs::scheduled_refusal_settlement_does_not_slow_as_runs_accumulate)"
+threads-required = 2
+slow-timeout = { period = "120s", terminate-after = 2 }
