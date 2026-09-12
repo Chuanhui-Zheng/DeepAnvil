@@ -771,3 +771,776 @@ impl<'de> Deserialize<'de> for PermissionProfileFilesystemConfig {
             match entry {
                 PermissionProfileFilesystemEntry::Access(access) => {
                     entries.insert(path, access);
+                }
+                PermissionProfileFilesystemEntry::Scoped(scoped) => {
+                    for (subpath, access) in scoped {
+                        entries.insert(
+                            normalize_permission_profile_filesystem_path(path.join(subpath)),
+                            access,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            glob_scan_max_depth: raw.glob_scan_max_depth.map(normalize_glob_scan_max_depth),
+            entries,
+        })
+    }
+}
+
+fn normalize_glob_scan_max_depth(depth: usize) -> usize {
+    depth.clamp(1, MAX_PERMISSION_PROFILE_GLOB_SCAN_MAX_DEPTH)
+}
+
+fn normalize_permission_profile_filesystem_path(path: PathBuf) -> PathBuf {
+    let Some(path_str) = path.to_str() else {
+        return path;
+    };
+    let Some(stripped) = path_str.strip_suffix("/**") else {
+        return path;
+    };
+    if stripped.is_empty() {
+        return path;
+    }
+    PathBuf::from(stripped)
+}
+
+impl PermissionProfileFilesystemConfig {
+    pub fn glob_scan_max_depth(&self) -> Option<usize> {
+        self.glob_scan_max_depth
+    }
+
+    pub fn get(&self, path: &std::path::Path) -> Option<&PermissionProfileFileAccess> {
+        self.entries.get(path)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&PathBuf, &PermissionProfileFileAccess)> {
+        self.entries.iter()
+    }
+
+    pub fn from_parts(
+        glob_scan_max_depth: Option<usize>,
+        entries: HashMap<PathBuf, PermissionProfileFileAccess>,
+    ) -> Self {
+        Self {
+            glob_scan_max_depth: glob_scan_max_depth.map(normalize_glob_scan_max_depth),
+            entries,
+        }
+    }
+}
+
+impl From<HashMap<PathBuf, PermissionProfileFileAccess>> for PermissionProfileFilesystemConfig {
+    fn from(entries: HashMap<PathBuf, PermissionProfileFileAccess>) -> Self {
+        Self {
+            glob_scan_max_depth: None,
+            entries,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PermissionProfileNetworkConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub domains: PermissionProfileNetworkDomainsConfig,
+    #[serde(default)]
+    pub unix_sockets: PermissionProfileNetworkUnixSocketsConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PermissionProfileNetworkDomainsConfig {
+    #[serde(flatten)]
+    entries: HashMap<String, PermissionProfileNetworkAccess>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PermissionProfileNetworkUnixSocketsConfig {
+    #[serde(flatten)]
+    entries: HashMap<PathBuf, PermissionProfileNetworkAccess>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionProfileNetworkAccess {
+    Allow,
+    Deny,
+}
+
+impl PermissionProfileNetworkDomainsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, domain: &str) -> Option<&PermissionProfileNetworkAccess> {
+        self.entries.get(domain)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &PermissionProfileNetworkAccess)> {
+        self.entries
+            .iter()
+            .map(|(domain, access)| (domain.as_str(), access))
+    }
+}
+
+impl PermissionProfileNetworkUnixSocketsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(
+        &self,
+    ) -> impl Iterator<Item = (&std::path::Path, &PermissionProfileNetworkAccess)> {
+        self.entries
+            .iter()
+            .map(|(path, access)| (path.as_path(), access))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionProfileFileAccess {
+    Read,
+    Write,
+    ReadWrite,
+    Deny,
+}
+
+impl PermissionProfileFileAccess {
+    pub fn allows_read(self) -> bool {
+        matches!(self, Self::Read | Self::ReadWrite)
+    }
+
+    pub fn allows_write(self) -> bool {
+        matches!(self, Self::Write | Self::ReadWrite)
+    }
+
+    pub fn denies_write(self) -> bool {
+        matches!(self, Self::Deny)
+    }
+}
+
+impl ActivePermissionProfile {
+    pub fn new(id: impl Into<String>, extends: Option<impl Into<String>>) -> Self {
+        Self {
+            id: id.into(),
+            extends: extends.map(Into::into),
+        }
+    }
+}
+
+impl AdditionalWorkingDirectory {
+    pub fn new(path: impl Into<PathBuf>, source: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            source: source.into(),
+        }
+    }
+}
+
+pub fn format_config_show(config: &RunConfig) -> String {
+    let api_key = if config.api_key.is_some() {
+        "<redacted>"
+    } else {
+        "<unset>"
+    };
+    let base_url = config.base_url.as_deref().unwrap_or("<default>");
+    let cwd = config
+        .cwd
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<current>".to_string());
+    let verifier = config.verifier.as_deref().unwrap_or("<unset>");
+    let budget = budget_summary(&config.budget);
+    let runtime = runtime_summary(config);
+    let vim_insert_escape = config
+        .vim_insert_escape
+        .as_ref()
+        .map(|sequence| toml::Value::String(sequence.as_str().to_string()).to_string())
+        .unwrap_or_else(|| "\"<unset>\"".to_string());
+
+    format!(
+        concat!(
+            "model = \"{}\"\n",
+            "mode = \"{}\"\n",
+            "api_key = \"{}\"\n",
+            "base_url = \"{}\"\n",
+            "provider = \"{}\"\n",
+            "reasoning_effort = \"{}\"\n",
+            "model_context_window = \"{}\"\n",
+            "model_auto_compact_token_limit = \"{}\"\n",
+            "model_soft_compact_token_limit = \"{}\"\n",
+            "cwd = \"{}\"\n",
+            "verifier = \"{}\"\n",
+            "theme = \"{}\"\n",
+            "vim_mode = {}\n",
+            "vim_insert_escape = {}\n",
+            "update_check = {}\n",
+            "pricing_refresh = {}\n",
+            "desktop_notifications = {}\n",
+            "terminal_notifications = {}\n",
+            "auto_memory = {}\n",
+            "agent_memory = {}\n",
+            "\n",
+            "[budget]\n",
+            "max_turns = {}\n",
+            "max_tool_calls = {}\n",
+            "max_cost_usd_micros = {}\n",
+            "max_wall_time_ms = {}\n",
+            "\n",
+            "[runtime]\n",
+            "approval = \"{}\"\n",
+            "filesystem = \"{}\"\n",
+            "network = \"{}\"\n",
+            "history = \"{}\"\n",
+            "context_window = \"{}\"\n",
+            "auto_compact_token_limit = \"{}\"\n",
+            "soft_compact_token_limit = \"{}\"\n",
+            "tool_output_truncation = \"{}\"\n",
+            "workflow_agents = \"{}\"\n",
+            "\n",
+            "[tools]\n",
+            "max_read_parallel = {}\n",
+            "output_truncation = \"{}\"\n",
+            "shell_timeout_secs = {}\n",
+            "deepseek_web = {}\n",
+            "script = {}\n",
+            "\n",
+            "[subagents]\n",
+            "max_depth = {}\n",
+            "delegation = \"{}\"\n",
+            "max_running = {}\n",
+            "max_queued = {}\n",
+            "max_live_tasks = {}\n",
+            "max_investigation_turns = {}\n",
+            "max_investigation_tool_calls = {}\n",
+            "\n",
+            "[counts]\n",
+            "mcp_servers = {}\n",
+            "external_tools = {}\n",
+            "hooks = {}\n",
+            "permission_rules = {}\n",
+            "additional_working_directories = {}"
+        ),
+        config.model.display_name(),
+        config.approval_mode.as_str(),
+        api_key,
+        base_url,
+        config.provider.as_str(),
+        config.reasoning_effort.as_str(),
+        config
+            .model_runtime
+            .context_window
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<default>".to_string()),
+        config
+            .model_runtime
+            .auto_compact_token_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<default>".to_string()),
+        config
+            .model_runtime
+            .soft_compact_token_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<default>".to_string()),
+        cwd,
+        verifier,
+        config.theme.as_str(),
+        config.vim_mode,
+        vim_insert_escape,
+        config.update_check,
+        config.pricing_refresh,
+        config.desktop_notifications,
+        config.terminal_notifications,
+        config.auto_memory,
+        config.agent_memory,
+        budget.max_turns,
+        budget.max_tool_calls,
+        budget.max_cost_usd_micros,
+        budget.max_wall_time_ms,
+        runtime.approval,
+        runtime.filesystem,
+        runtime.network,
+        runtime.history,
+        runtime.context_window,
+        runtime.auto_compact_token_limit,
+        runtime.soft_compact_token_limit,
+        runtime.tool_output_truncation,
+        runtime.workflow_agents,
+        config.tools.max_read_parallel,
+        config.tools.output_truncation,
+        config.tools.shell_timeout_secs,
+        config.tools.deepseek_web,
+        config.tools.script.enabled,
+        config.subagents.max_depth,
+        config.subagents.delegation.as_str(),
+        config.subagents.max_running(),
+        config.subagents.max_queued(),
+        config.subagents.max_live_tasks(),
+        config.subagents.max_investigation_turns,
+        config.subagents.max_investigation_tool_calls,
+        config.mcp_servers.len(),
+        config.external_tools.len(),
+        config.hooks.len(),
+        config.permission_rules.rules.len(),
+        config.additional_working_directories.len()
+    )
+}
+
+struct RuntimeSummary {
+    approval: &'static str,
+    filesystem: &'static str,
+    network: &'static str,
+    history: &'static str,
+    context_window: String,
+    auto_compact_token_limit: String,
+    soft_compact_token_limit: String,
+    tool_output_truncation: String,
+    workflow_agents: String,
+}
+
+fn runtime_summary(config: &RunConfig) -> RuntimeSummary {
+    RuntimeSummary {
+        approval: config.approval_mode.as_str(),
+        filesystem: filesystem_posture(config.approval_mode),
+        network: network_posture(config),
+        history: history_posture(&config.history_mode),
+        context_window: config
+            .model_runtime
+            .context_window
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<model-default>".to_string()),
+        auto_compact_token_limit: config
+            .model_runtime
+            .auto_compact_token_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<model-default>".to_string()),
+        soft_compact_token_limit: config
+            .model_runtime
+            .soft_compact_token_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<model-default>".to_string()),
+        tool_output_truncation: config.tools.output_truncation.to_string(),
+        workflow_agents: format!(
+            "max_parallel={}, max_per_run={}, max_agent_tokens={}",
+            config.workflows.max_concurrent_agents,
+            config.workflows.max_agents_per_run,
+            config
+                .workflows
+                .max_agent_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<unset>".to_string())
+        ),
+    }
+}
+
+fn option_or_unset(value: Option<u64>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "<unset>".to_string())
+}
+
+fn budget_summary(budget: &BudgetConfig) -> BudgetSummary {
+    BudgetSummary {
+        max_turns: budget
+            .max_turns
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<unset>".to_string()),
+        max_tool_calls: budget
+            .max_tool_calls
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "<unset>".to_string()),
+        max_cost_usd_micros: option_or_unset(budget.max_cost_usd_micros),
+        max_wall_time_ms: option_or_unset(budget.max_wall_time_ms),
+    }
+}
+
+struct BudgetSummary {
+    max_turns: String,
+    max_tool_calls: String,
+    max_cost_usd_micros: String,
+    max_wall_time_ms: String,
+}
+
+fn filesystem_posture(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Plan => "read-only",
+        ApprovalMode::Suggest | ApprovalMode::AutoEdit => "workspace-write",
+        ApprovalMode::FullAuto => "danger-full-access",
+    }
+}
+
+fn network_posture(config: &RunConfig) -> &'static str {
+    if config.provider == ProviderKind::Mock && config.mcp_servers.is_empty() {
+        "not-configured"
+    } else {
+        "allowed"
+    }
+}
+
+fn history_posture(history_mode: &HistoryMode) -> &'static str {
+    match history_mode {
+        HistoryMode::Record => "recording",
+        HistoryMode::Disabled => "disabled",
+        HistoryMode::Resume(_) => "resume",
+        HistoryMode::ResumeAt { .. } => "resume-at",
+        HistoryMode::Fork(_) => "fork",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval_rules::PermissionRule;
+    use crate::approval_types::ApprovalMode;
+    use crate::approval_types::Decision;
+    use crate::capability::{EnforcementState, SandboxEnforcementDecision};
+    use crate::model::{AUTO_MODEL, FLASH_MODEL, ModelSelection};
+
+    #[test]
+    fn tool_config_never_serializes_or_restores_runtime_enforcement_evidence() {
+        let tools = ToolConfig {
+            shell_enforcement_decision: Some(SandboxEnforcementDecision::new(
+                EnforcementState::Enforced,
+                "test-sandbox",
+                Vec::new(),
+            )),
+            ..ToolConfig::default()
+        };
+
+        let encoded = serde_json::to_value(&tools).expect("serialize tool config");
+        assert!(encoded.get("shell_enforcement_decision").is_none());
+
+        let decoded: ToolConfig = serde_json::from_value(encoded).expect("deserialize tool config");
+        assert!(decoded.shell_enforcement_decision.is_none());
+    }
+
+    #[test]
+    fn theme_name_defaults_to_auto_and_round_trips_all_values() {
+        assert_eq!(ThemeName::default(), ThemeName::Auto);
+
+        for (wire, theme) in [
+            ("\"auto\"", ThemeName::Auto),
+            ("\"dark\"", ThemeName::Dark),
+            ("\"light\"", ThemeName::Light),
+            ("\"solarized\"", ThemeName::Solarized),
+            ("\"catppuccin\"", ThemeName::Catppuccin),
+        ] {
+            assert_eq!(serde_json::from_str::<ThemeName>(wire).unwrap(), theme);
+            assert_eq!(serde_json::to_string(&theme).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn vim_insert_escape_validates_exactly_two_printable_non_whitespace_scalars() {
+        for (value, first, second) in [("jj", 'j', 'j'), ("jk", 'j', 'k'), ("你好", '你', '好')]
+        {
+            let sequence = VimInsertEscapeSequence::parse(value).unwrap();
+            assert_eq!(sequence.first(), first);
+            assert_eq!(sequence.second(), second);
+            assert_eq!(sequence.as_str(), value);
+        }
+
+        for value in ["", "j", "jjj", "j ", " j", "\nj", "j\u{7f}"] {
+            let error = VimInsertEscapeSequence::parse(value).unwrap_err();
+            assert!(error.contains("exactly two"), "{value:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn format_config_show_redacts_api_key_and_includes_effective_values() {
+        let config = RunConfig {
+            app_version: "0.0.0-test".to_string(),
+            prompt: String::new(),
+            cwd: None,
+            output_format: OutputFormat::Text,
+            approval_mode: ApprovalMode::FullAuto,
+            startup_approval_mode: None,
+            execution_profile: crate::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::DeepSeekFixture,
+            verifier: None,
+            model: ModelSelection::from_unchecked(Some("deepseek-flash".to_string())),
+            model_runtime: ModelRuntimeConfig {
+                context_window: Some(128_000),
+                auto_compact_token_limit: Some(96_000),
+                soft_compact_token_limit: Some(64_000),
+                max_output_tokens: None,
+            },
+            reasoning_effort: ReasoningEffort::Max,
+            api_key: Some("sk-secret".to_string()),
+            base_url: Some("https://api.example".to_string()),
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            permission_rules: PermissionRules::default(),
+            additional_working_directories: Vec::new(),
+            budget: BudgetConfig {
+                max_cost_usd_micros: Some(1_250_000),
+                ..BudgetConfig::default()
+            },
+            subagents: SubagentConfig::default(),
+            computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::Auto,
+            vim_mode: true,
+            vim_insert_escape: Some(VimInsertEscapeSequence::parse("j\\").unwrap()),
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: true,
+            terminal_notifications: false,
+            auto_memory: true,
+            agent_memory: true,
+        };
+
+        let shown = format_config_show(&config);
+
+        assert!(shown.contains("pricing_refresh = false\n"), "{shown}");
+
+        assert!(shown.contains("model = \"deepseek-flash\""));
+        assert!(shown.contains("reasoning_effort = \"max\""));
+        assert!(shown.contains("model_context_window = \"128000\""));
+        assert!(shown.contains("model_auto_compact_token_limit = \"96000\""));
+        assert!(shown.contains("model_soft_compact_token_limit = \"64000\""));
+        assert!(shown.contains("mode = \"full-auto\""));
+        assert!(shown.contains("[runtime]"));
+        assert!(shown.contains("filesystem = \"danger-full-access\""));
+        assert!(shown.contains("network = \"allowed\""));
+        assert!(shown.contains("approval = \"full-auto\""));
+        assert!(shown.contains("history = \"disabled\""));
+        assert!(shown.contains("theme = \"auto\""));
+        let vim_insert_escape_line = shown
+            .lines()
+            .find(|line| line.starts_with("vim_insert_escape = "))
+            .expect("vim insert escape line");
+        let parsed: toml::Table = vim_insert_escape_line.parse().unwrap();
+        assert_eq!(
+            parsed
+                .get("vim_insert_escape")
+                .and_then(toml::Value::as_str),
+            Some("j\\")
+        );
+        assert!(shown.contains("desktop_notifications = true"));
+        assert!(shown.contains("terminal_notifications = false"));
+        assert!(shown.contains("agent_memory = true\n"));
+        assert!(shown.contains("api_key = \"<redacted>\""));
+        assert!(!shown.contains("sk-secret"));
+        // The delegation policy and the scope limits are first-class
+        // settings, not hidden fields.
+        assert!(shown.contains("[subagents]"));
+        assert!(shown.contains("delegation = \"adaptive\""));
+        assert!(shown.contains("max_running = 32"));
+        assert!(shown.contains("max_queued = 256"));
+        assert!(shown.contains("max_live_tasks = 512"));
+        assert!(shown.contains("max_investigation_turns = 6"));
+        assert!(shown.contains("max_investigation_tool_calls = 8"));
+    }
+
+    #[test]
+    fn a_default_run_config_has_no_credentials_path() {
+        assert_eq!(RunConfig::default().mcp_credentials_path, None);
+    }
+
+    #[test]
+    fn delegation_snapshot_carries_the_policy_to_a_child() {
+        let parent = RunConfig {
+            app_version: "test".to_string(),
+            prompt: String::new(),
+            cwd: None,
+            output_format: OutputFormat::Text,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: crate::capability::ExecutionProfile::Workspace,
+            provider: crate::config::ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).unwrap(),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: HashMap::new(),
+            runtime_workspace_roots: None,
+            permission_rules: PermissionRules::default(),
+            additional_working_directories: Vec::new(),
+            budget: BudgetConfig::default(),
+            subagents: SubagentConfig {
+                delegation: crate::subagent_config::DelegationPolicy::Adaptive,
+                ..SubagentConfig::default()
+            },
+            computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        };
+
+        let encoded = serde_json::to_string(&DelegationSnapshot::from_config(&parent)).unwrap();
+        let decoded: DelegationSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.delegation,
+            crate::subagent_config::DelegationPolicy::Adaptive
+        );
+
+        let mut child = parent.clone();
+        child.subagents.delegation = crate::subagent_config::DelegationPolicy::Off;
+        decoded.apply_to(&mut child, None);
+        assert_eq!(
+            child.subagents.delegation,
+            crate::subagent_config::DelegationPolicy::Adaptive,
+            "a child must inherit the admitting owner's delegation policy"
+        );
+    }
+
+    #[test]
+    fn legacy_delegation_snapshot_without_the_policy_defaults_to_adaptive() {
+        let legacy = serde_json::json!({
+            "approvalMode": "suggest",
+            "executionProfile": "workspace",
+            "activePermissionProfile": null,
+            "permissionProfiles": {},
+            "runtimeWorkspaceRoots": null,
+            "permissionRules": {"rules": []},
+            "additionalWorkingDirectories": [],
+            "model": null
+        });
+
+        let decoded: DelegationSnapshot =
+            serde_json::from_value(legacy).expect("legacy snapshot decodes");
+
+        assert_eq!(
+            decoded.delegation,
+            crate::subagent_config::DelegationPolicy::Adaptive,
+            "a snapshot written before this field existed reads the current default"
+        );
+    }
+
+    #[test]
+    fn delegation_snapshot_round_trips_execution_policy_and_applies_child_model() {
+        let mut parent = RunConfig {
+            app_version: "test".to_string(),
+            prompt: String::new(),
+            cwd: Some(PathBuf::from("/workspace")),
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::Plan,
+            startup_approval_mode: Some(ApprovalMode::FullAuto),
+            execution_profile: crate::capability::ExecutionProfile::ReadOnly,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(Some(AUTO_MODEL.to_string())).unwrap(),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: ReasoningEffort::default(),
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: Some(ActivePermissionProfile::new("strict", Some("base"))),
+            permission_profiles: HashMap::new(),
+            runtime_workspace_roots: Some(vec![PathBuf::from("/workspace"), PathBuf::from("job")]),
+            permission_rules: PermissionRules {
+                rules: vec![PermissionRule::new("bash", "cargo *", Decision::Allow)],
+            },
+            additional_working_directories: vec![AdditionalWorkingDirectory::new(
+                "job",
+                "delegation",
+            )],
+            budget: BudgetConfig::default(),
+            subagents: SubagentConfig::default(),
+            computer_use: ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        };
+
+        let snapshot = DelegationSnapshot::from_config(&parent);
+        let encoded = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let decoded: DelegationSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize snapshot");
+        parent.approval_mode = ApprovalMode::FullAuto;
+        let restricted_snapshot = DelegationSnapshot::from_config(&parent);
+        assert_eq!(
+            restricted_snapshot.execution_profile,
+            crate::capability::ExecutionProfile::ReadOnly
+        );
+        parent.execution_profile = crate::capability::ExecutionProfile::TrustedHost;
+        let future_snapshot = DelegationSnapshot::from_config(&parent);
+        assert_eq!(
+            decoded.execution_profile,
+            crate::capability::ExecutionProfile::ReadOnly
+        );
+        assert_eq!(
+            future_snapshot.execution_profile,
+            crate::capability::ExecutionProfile::TrustedHost
+        );
+        decoded.apply_to(&mut parent, Some(FLASH_MODEL.to_string()));
+
+        assert_eq!(decoded.approval_mode, ApprovalMode::Plan);
+        assert_eq!(decoded.execution_profile, parent.execution_profile);
+        assert_eq!(
+            decoded.active_permission_profile,
+            parent.active_permission_profile
+        );
+        assert_eq!(
+            decoded.runtime_workspace_roots,
+            parent.runtime_workspace_roots
+        );
+        assert_eq!(decoded.permission_rules, parent.permission_rules);
+        assert_eq!(
+            decoded.additional_working_directories,
+            parent.additional_working_directories
+        );
+        assert_eq!(parent.approval_mode, ApprovalMode::Plan);
+        assert_eq!(parent.startup_approval_mode, None);
+        assert_eq!(parent.model.as_deref(), Some(FLASH_MODEL));
+    }
+
+    #[test]
+    fn model_runtime_clamps_the_reply_budget() {
+        let clamp = |tokens| {
+            ModelRuntimeConfig {
+                max_output_tokens: Some(tokens),
+                ..ModelRuntimeConfig::default()
+            }
+            .normalized()
+            .max_output_tokens
+        };
+        assert_eq!(clamp(1_000), Some(16_384));
+        assert_eq!(clamp(500_000), Some(384_000));
+        assert_eq!(clamp(100_000), Some(100_000));
+    }
+}
