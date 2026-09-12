@@ -856,3 +856,860 @@ mod tests {
         };
         toml::from_str(&content).unwrap_or_default()
     }
+
+    #[test]
+    fn computer_use_foreground_fallback_defaults_on_and_reads_from_the_file() {
+        let config: FileConfig = toml::from_str("").unwrap();
+        assert!(config.computer_use.foreground_fallback);
+        let config: FileConfig =
+            toml::from_str("[computer_use]\nforeground_fallback = false\n").unwrap();
+        assert!(!config.computer_use.foreground_fallback);
+    }
+
+    #[test]
+    fn rewind_defaults_on_and_reads_from_the_file() {
+        let config: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(config.rewind, RewindFileConfig::default());
+        assert!(config.rewind.enabled);
+        assert!(config.rewind.observe_untracked);
+        assert_eq!(
+            config.rewind.max_checkpoints,
+            DEFAULT_REWIND_MAX_CHECKPOINTS
+        );
+
+        let config: FileConfig = toml::from_str(
+            "[rewind]\nenabled = false\nobserve_untracked = false\nmax_checkpoints = 7\n",
+        )
+        .unwrap();
+        assert!(!config.rewind.enabled);
+        assert!(!config.rewind.observe_untracked);
+        assert_eq!(config.rewind.max_checkpoints, 7);
+
+        // A partial table keeps the documented defaults for the other keys,
+        // and `0` survives parsing so the runtime can clamp it to one.
+        let config: FileConfig = toml::from_str("[rewind]\nmax_checkpoints = 0\n").unwrap();
+        assert!(config.rewind.enabled);
+        assert!(config.rewind.observe_untracked);
+        assert_eq!(config.rewind.max_checkpoints, 0);
+    }
+
+    #[test]
+    fn project_config_prefers_deepanvil_with_deepanvil_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user_config = home.path().join("config.toml");
+        let legacy = project.path().join(".deepanvil/config.toml");
+        let current = project.path().join(".deepanvil/config.toml");
+        fs::write(&user_config, "").unwrap();
+        super::super::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            super::super::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        assert_eq!(project_config_path(project.path()), current);
+        fs::create_dir(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "[rewind]\nmax_checkpoints = 7\n").unwrap();
+        assert_eq!(project_config_path(project.path()), legacy);
+        assert_eq!(
+            load_layered_config_from_paths(&user_config, project.path())
+                .rewind
+                .max_checkpoints,
+            7
+        );
+        fs::create_dir(current.parent().unwrap()).unwrap();
+        fs::write(&current, "[rewind]\nmax_checkpoints = 9\n").unwrap();
+        assert_eq!(project_config_path(project.path()), current);
+        assert_eq!(
+            load_layered_config_from_paths(&user_config, project.path())
+                .rewind
+                .max_checkpoints,
+            9
+        );
+    }
+
+    #[test]
+    fn a_project_config_cannot_turn_off_the_foreground_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.toml");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".deepanvil")).unwrap();
+        std::fs::write(&user_path, "").unwrap();
+        std::fs::write(
+            project_dir.join(".deepanvil/config.toml"),
+            "[computer_use]\nforeground_fallback = false\n",
+        )
+        .unwrap();
+        crate::config::folder_trust::set_trust_with_config_dir(
+            &project_dir,
+            dir.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let config = load_layered_config_from_paths(&user_path, &project_dir);
+        assert!(config.computer_use.foreground_fallback);
+    }
+
+    #[test]
+    fn computer_use_foreground_config_never_persists_interactive() {
+        let config: FileConfig =
+            toml::from_str("[computer_use]\nforeground_fallback = false\ninteractive = true\n")
+                .unwrap();
+        assert!(!config.computer_use.interactive);
+        let serialized = toml::to_string(&crate::config::ComputerUseConfig {
+            foreground_fallback: false,
+            interactive: true,
+        })
+        .unwrap();
+        assert!(!serialized.contains("interactive"));
+        let restored: crate::config::ComputerUseConfig = toml::from_str(&serialized).unwrap();
+        assert!(!restored.foreground_fallback);
+        assert!(!restored.interactive);
+        assert_eq!(
+            FileConfig::default().computer_use,
+            crate::config::ComputerUseConfig::default()
+        );
+        assert_eq!(
+            crate::config::RunConfig::default().computer_use,
+            crate::config::ComputerUseConfig::default()
+        );
+    }
+
+    #[test]
+    fn effective_config_applies_file_environment_and_cli_in_order() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("config.toml"), "model = 'file-model'\n").unwrap();
+        unsafe {
+            std::env::set_var("DEEPANVIL_HOME", temp.path());
+            std::env::set_var("DEEPANVIL_MODEL", "env-model");
+        }
+
+        let config = load_effective_config(
+            temp.path(),
+            ConfigOverrides {
+                model: Some("cli-model".to_string()),
+                ..ConfigOverrides::default()
+            },
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::remove_var("DEEPANVIL_MODEL");
+            std::env::remove_var("DEEPANVIL_HOME");
+        }
+        assert_eq!(config.model.as_deref(), Some("cli-model"));
+    }
+
+    #[test]
+    fn deepanvil_env_overrides_win_over_deepanvil_and_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = lock_effective_config_env();
+        let names = ["DEEPANVIL_MODEL", "DEEPANVIL_MODEL", "DEEPSEEK_MODEL"];
+        let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
+        for (name, value) in names.into_iter().zip(["a", "b", "c"]) {
+            unsafe { std::env::set_var(name, value) };
+        }
+
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("a"));
+        unsafe { std::env::remove_var("DEEPANVIL_MODEL") };
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("b"));
+        unsafe { std::env::remove_var("DEEPANVIL_MODEL") };
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn empty_deepanvil_api_key_still_wins_over_deepanvil_and_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = lock_effective_config_env();
+        let names = ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
+        let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
+        unsafe {
+            std::env::set_var("DEEPANVIL_API_KEY", "");
+            std::env::set_var("DEEPANVIL_API_KEY", "legacy-key");
+            std::env::set_var("DEEPSEEK_API_KEY", "deepseek-key");
+        }
+
+        assert_eq!(
+            environment_overrides().unwrap().api_key.as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn effective_config_rejects_invalid_environment_mode() {
+        let _guard = lock_effective_config_env();
+        let temp = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("DEEPANVIL_HOME", temp.path());
+            std::env::set_var("DEEPANVIL_MODE", "reckless");
+        }
+
+        let error = load_effective_config(temp.path(), ConfigOverrides::default()).unwrap_err();
+
+        unsafe {
+            std::env::remove_var("DEEPANVIL_MODE");
+            std::env::remove_var("DEEPANVIL_HOME");
+        }
+        assert_eq!(
+            error,
+            "unsupported mode 'reckless'. Use suggest, auto-edit, full-auto, or plan"
+        );
+    }
+
+    #[test]
+    fn environment_base_url_is_trimmed_and_empty_means_default() {
+        with_base_url_env(" https://api.siliconflow.cn/v1/// ", || {
+            assert_eq!(
+                environment_overrides().unwrap().base_url.as_deref(),
+                Some("https://api.siliconflow.cn/v1")
+            );
+        });
+        with_base_url_env("", || {
+            assert_eq!(environment_overrides().unwrap().base_url, None);
+        });
+    }
+
+    #[test]
+    fn checked_api_key_save_returns_only_after_the_file_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = save_api_key_checked_to_dir(dir.path(), "sk-test").unwrap();
+
+        assert_eq!(path, dir.path().join("auth.json"));
+        let saved: HashMap<String, String> =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            saved.get("DEEPSEEK_API_KEY").map(String::as_str),
+            Some("sk-test")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_api_key_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+
+        let path = save_api_key_checked_to_dir(dir.path(), "sk-test").unwrap();
+        assert_eq!(mode(&path), 0o600);
+
+        // A key file an older version left readable by everyone is tightened.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        save_api_key_checked_to_dir(dir.path(), "sk-rotated").unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn omitted_and_explicit_auto_theme_parse_as_auto() {
+        assert_eq!(
+            toml::from_str::<FileConfig>("").unwrap().theme,
+            ThemeName::Auto
+        );
+        assert_eq!(
+            toml::from_str::<FileConfig>("theme = \"auto\"")
+                .unwrap()
+                .theme,
+            ThemeName::Auto
+        );
+    }
+
+    #[test]
+    fn parse_full_config() {
+        let toml = r#"
+model = "deepseek-flash"
+base_url = "https://custom.api.com"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(config.base_url.as_deref(), Some("https://custom.api.com"));
+    }
+
+    #[test]
+    fn parse_budget_section_defaults_to_unlimited() {
+        let config: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(config.budget, BudgetConfig::default());
+        assert!(config.budget.max_turns.is_none());
+        assert!(config.budget.max_tool_calls.is_none());
+        assert!(config.budget.max_cost_usd_micros.is_none());
+        assert!(config.budget.max_wall_time_ms.is_none());
+    }
+
+    #[test]
+    fn parse_budget_section_carries_explicit_dimensions() {
+        let toml = r#"
+[budget]
+max_turns = 16
+max_tool_calls = 64
+max_cost_usd_micros = 1250000
+max_wall_time_ms = 3600000
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.budget.max_turns, Some(16));
+        assert_eq!(config.budget.max_tool_calls, Some(64));
+        assert_eq!(config.budget.max_cost_usd_micros, Some(1_250_000));
+        assert_eq!(config.budget.max_wall_time_ms, Some(3_600_000));
+    }
+
+    #[test]
+    fn parse_permission_rules() {
+        let toml = r#"
+[[permissions.rules]]
+tool = "bash"
+pattern = "cargo *"
+decision = "allow"
+
+[[permissions.rules]]
+tool = "write_file"
+pattern = "/etc/**"
+decision = "deny"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.permissions.rules.len(), 2);
+        assert_eq!(config.permissions.rules[0].tool, "bash");
+        assert_eq!(
+            config.permissions.rules[0].pattern.as_deref(),
+            Some("cargo *")
+        );
+        assert_eq!(
+            config.permissions.rules[0].decision,
+            crate::approval_types::Decision::Allow
+        );
+        assert_eq!(config.permissions.rules[1].tool, "write_file");
+        assert_eq!(
+            config.permissions.rules[1].pattern.as_deref(),
+            Some("/etc/**")
+        );
+        assert_eq!(
+            config.permissions.rules[1].decision,
+            crate::approval_types::Decision::Deny
+        );
+    }
+
+    #[test]
+    fn parse_permission_profiles() {
+        let toml = r#"
+[permission_profiles.locked-down]
+extends = ":read-only"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(
+            config
+                .permission_profiles
+                .get("locked-down")
+                .unwrap()
+                .extends,
+            Some(":read-only".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_permission_profile_filesystem_entries() {
+        let toml = r#"
+[permission_profiles.extra-write]
+extends = ":read-only"
+
+[permission_profiles.extra-write.filesystem]
+"/tmp/deepanvil-extra" = "write"
+"/tmp/deepanvil-read" = "read"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("extra-write").unwrap();
+
+        assert_eq!(profile.extends.as_deref(), Some(":read-only"));
+        assert_eq!(
+            profile.filesystem.get(Path::new("/tmp/deepanvil-extra")),
+            Some(&crate::config::PermissionProfileFileAccess::Write)
+        );
+        assert_eq!(
+            profile.filesystem.get(Path::new("/tmp/deepanvil-read")),
+            Some(&crate::config::PermissionProfileFileAccess::Read)
+        );
+    }
+
+    #[test]
+    fn parse_permission_profile_trailing_globstar_filesystem_entries_as_subtree_roots() {
+        let toml = r#"
+[permission_profiles.extra-write]
+extends = ":read-only"
+
+[permission_profiles.extra-write.filesystem]
+"/tmp/deepanvil-extra/**" = "write"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("extra-write").unwrap();
+
+        assert_eq!(
+            profile.filesystem.get(Path::new("/tmp/deepanvil-extra")),
+            Some(&crate::config::PermissionProfileFileAccess::Write)
+        );
+        assert_eq!(
+            profile.filesystem.get(Path::new("/tmp/deepanvil-extra/**")),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_permission_profile_scoped_filesystem_entries() {
+        let toml = r#"
+[permission_profiles.docs]
+extends = ":read-only"
+
+[permission_profiles.docs.filesystem.":workspace_roots"]
+docs = "write"
+secrets = "deny"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("docs").unwrap();
+
+        assert_eq!(
+            profile.filesystem.get(Path::new(":workspace_roots/docs")),
+            Some(&crate::config::PermissionProfileFileAccess::Write)
+        );
+        assert_eq!(
+            profile
+                .filesystem
+                .get(Path::new(":workspace_roots/secrets")),
+            Some(&crate::config::PermissionProfileFileAccess::Deny)
+        );
+    }
+
+    #[test]
+    fn parse_permission_profile_filesystem_glob_scan_max_depth() {
+        let toml = r#"
+[permission_profiles.docs]
+extends = ":read-only"
+
+[permission_profiles.docs.filesystem]
+glob_scan_max_depth = 2
+"/tmp/deepanvil-docs/**/*.md" = "read"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("docs").unwrap();
+
+        assert_eq!(profile.filesystem.glob_scan_max_depth(), Some(2));
+        assert_eq!(
+            profile.filesystem.get(Path::new("/tmp/deepanvil-docs/**/*.md")),
+            Some(&crate::config::PermissionProfileFileAccess::Read)
+        );
+    }
+
+    #[test]
+    fn parse_permission_profile_filesystem_glob_scan_max_depth_alias() {
+        let toml = r#"
+[permission_profiles.docs]
+extends = ":read-only"
+
+[permission_profiles.docs.filesystem]
+globScanMaxDepth = 3
+"/tmp/deepanvil-docs/**/*.md" = "read"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("docs").unwrap();
+
+        assert_eq!(profile.filesystem.glob_scan_max_depth(), Some(3));
+    }
+
+    #[test]
+    fn parse_permission_profile_network_enabled() {
+        let toml = r#"
+[permission_profiles.net-on]
+extends = ":read-only"
+
+[permission_profiles.net-on.network]
+enabled = true
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("net-on").unwrap();
+
+        assert_eq!(profile.network.enabled, Some(true));
+    }
+
+    #[test]
+    fn parse_permission_profile_network_domain_policy() {
+        let toml = r#"
+[permission_profiles.limited-network]
+extends = ":read-only"
+
+[permission_profiles.limited-network.network]
+enabled = true
+
+[permission_profiles.limited-network.network.domains]
+"api.example.com" = "allow"
+"blocked.example.com" = "deny"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("limited-network").unwrap();
+
+        assert_eq!(
+            profile.network.domains.get("api.example.com"),
+            Some(&crate::config::PermissionProfileNetworkAccess::Allow)
+        );
+        assert_eq!(
+            profile.network.domains.get("blocked.example.com"),
+            Some(&crate::config::PermissionProfileNetworkAccess::Deny)
+        );
+    }
+
+    #[test]
+    fn parse_permission_profile_network_unix_socket_policy() {
+        let toml = r#"
+[permission_profiles.browser-socket]
+extends = ":read-only"
+
+[permission_profiles.browser-socket.network.unix_sockets]
+"/tmp/deepanvil-browser.sock" = "allow"
+"/tmp/deepanvil-denied.sock" = "deny"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        let profile = config.permission_profiles.get("browser-socket").unwrap();
+        let entries = profile
+            .network
+            .unix_sockets
+            .entries()
+            .map(|(path, access)| (path.to_path_buf(), *access))
+            .collect::<HashMap<_, _>>();
+
+        assert_eq!(
+            entries.get(std::path::Path::new("/tmp/deepanvil-browser.sock")),
+            Some(&crate::config::PermissionProfileNetworkAccess::Allow)
+        );
+        assert_eq!(
+            entries.get(std::path::Path::new("/tmp/deepanvil-denied.sock")),
+            Some(&crate::config::PermissionProfileNetworkAccess::Deny)
+        );
+    }
+
+    #[test]
+    fn parse_partial_config() {
+        let toml = r#"model = "deepseek-flash""#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.model.as_deref(), Some("deepseek-flash"));
+        assert!(config.api_key.is_none());
+        assert!(config.base_url.is_none());
+    }
+
+    #[test]
+    fn parse_empty_config() {
+        let config: FileConfig = toml::from_str("").unwrap();
+        assert!(config.model.is_none());
+        assert!(config.api_key.is_none());
+    }
+
+    #[test]
+    fn parse_mcp_servers() {
+        let toml = r#"
+[[mcp_servers]]
+name = "demo"
+transport = "stdio"
+command = "node"
+args = ["server.js"]
+startup_timeout_ms = 1000
+tool_timeout_ms = 2000
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.mcp_servers.len(), 1);
+        assert_eq!(config.mcp_servers[0].name, "demo");
+        assert_eq!(config.mcp_servers[0].startup_timeout_ms, Some(1000));
+        assert_eq!(config.mcp_servers[0].tool_timeout_ms, Some(2000));
+    }
+
+    #[test]
+    fn parse_hooks() {
+        let toml = r#"
+[[hooks]]
+event = "post_tool_use"
+tool = "bash"
+command = "echo done"
+"#;
+        let config: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.hooks.len(), 1);
+        assert_eq!(config.hooks[0].tool.as_deref(), Some("bash"));
+    }
+
+    /// A user config as v0.5.7 reads it, with a setting of nearly every kind:
+    /// strings with escapes, literal and multi-line strings, digit
+    /// separators, inline tables, quoted and dotted keys, arrays of tables
+    /// (`[[mcp_servers]]`, `[[hooks]]`), an inline array of rules, comments,
+    /// and Chinese text. A file in this form has to keep loading as the TOML
+    /// library changes.
+    const CONFIG_V0_5_7: &str = r#"# DeepAnvil configuration -- 配置文件
+model = "deepseek-v4-pro"
+base_url = "https://api.deepseek.com"
+mode = "auto-edit"
+reasoning_effort = "high"
+theme = "solarized"
+vim_mode = true
+vim_insert_escape = "jk"
+update_check = false
+desktop_notifications = true
+terminal_notifications = false
+auto_memory = true
+agent_memory = false
+
+[budget]
+max_turns = 20
+max_tool_calls = 80
+max_cost_usd_micros = 2_000_000 # digit separators
+max_wall_time_ms = 1800000
+
+[model_runtime]
+context_window = 128000
+auto_compact_token_limit = 96000
+soft_compact_token_limit = 64000
+max_output_tokens = 200000
+
+[models."deepseek-v4.1-flash-expires-on-0910"]
+supports_images = true
+
+[subagents]
+delegation = "explicit"
+max_depth = 3
+max_running = 8
+max_queued = 64
+max_live_tasks = 128
+max_investigation_turns = 5
+max_investigation_tool_calls = 7
+
+[tools]
+max_read_parallel = 5
+output_truncation = { mode = "tokens", limit = 512 }
+shell_timeout_secs = 900
+
+[workflows]
+enabled = true
+max_concurrent_agents = 7
+max_agents_per_run = 99
+max_agent_retries = 1
+max_agent_tokens = 12345
+workflowKeywordTriggerEnabled = false
+
+[workflows.teams.backend]
+max_agent_retries = 0
+max_agent_tokens = 100
+allowed_tools = ["read_file", "grep"]
+
+[permissions]
+rules = [
+  { tool = "bash", pattern = "cargo *", decision = "allow" }, # build tools
+  { tool = "write_file", pattern = "/etc/**", decision = "deny" },
+]
+
+[permission_profiles.docs]
+extends = ":read-only"
+
+[permission_profiles.docs.filesystem]
+glob_scan_max_depth = 2
+"/tmp/deepanvil-docs/**/*.md" = "read"
+"/tmp/deepanvil-extra/**" = "write"
+
+[permission_profiles.docs.filesystem.":workspace_roots"]
+docs = "write"
+secrets = "deny"
+
+[permission_profiles.docs.network]
+enabled = true
+
+[permission_profiles.docs.network.domains]
+"api.example.com" = "allow"
+"blocked.example.com" = "deny"
+
+[permission_profiles.docs.network.unix_sockets]
+"/tmp/deepanvil-browser.sock" = "allow"
+
+[[mcp_servers]]
+name = "repository"
+transport = "stdio"
+command = "node"
+args = ["/absolute/path/to/server.mjs", "--root", 'C:\Users\dev\项目']
+startup_timeout_ms = 10000
+tool_timeout_ms = 30000
+env = { API_KEY = "k", "X-Mixed.Key" = "v" }
+
+[mcp_servers.capabilities]
+read = true
+write = false
+metadata_write = false
+network = false
+shell = false
+agent = false
+
+[[mcp_servers]]
+name = "tracker"
+transport = "http"
+url = "https://tracker.example.test/mcp"
+oauth_client_id = "deepanvil-cli"
+oauth_callback_port = 51000
+bearer_token_env_var = "TRACKER_TOKEN"
+headers.X-Team = "a"
+enabled_tools = ["list_issues", "create_issue"]
+disabled_tools = ["create_issue"]
+
+[[hooks]]
+event = "post_tool_use"
+tool = "bash"
+command = "echo \"完成\" && printf '%s\\n' done"
+
+[[hooks]]
+event = "session_start"
+command = '''
+echo started
+'''
+"#;
+
+    /// The servers, hooks and rules of a config that writes them as inline
+    /// arrays, as `deepanvil mcp add` and the "always allow" choice keep them in a
+    /// file that already has one. A document names `mcp_servers` once, so
+    /// this is a second config beside `CONFIG_V0_5_7`.
+    const CONFIG_V0_5_7_INLINE_ARRAYS: &str = r#"# the servers
+mcp_servers = [
+  # docs server
+  { name = "docs", command = "npx", args = ["-y", "docs-mcp"], env = { API_KEY = "k" }, startup_timeout_ms = 5000, disabled = true }, # stable
+  { name = "remote", transport = "http", url = "https://mcp.example/mcp", headers = { "X-Team" = "a" }, bearer_token_env_var = "TOKEN", enabled_tools = ["search"] },
+  { name = "files", command = "node", capabilities = { read = true, write = true, metadata_write = false, network = false, shell = false, agent = false } },
+  # end of servers
+]
+hooks = [{ event = "pre_tool_use", tool = "bash", command = "echo pre" }]
+
+[permissions]
+rules = [{ tool = "bash", decision = "deny" }, { tool = "read_file", pattern = "/srv/*", decision = "allow" }]
+"#;
+
+    /// What `CONFIG_V0_5_7` says, as the config a load of it returned.
+    fn check_the_v0_5_7_config(config: &FileConfig) {
+        use crate::approval_rules::PermissionRule;
+        use crate::approval_types::Decision;
+        use crate::capability::CapabilitySet;
+        use crate::config::{PermissionProfileFileAccess, PermissionProfileNetworkAccess};
+
+        assert_eq!(config.model.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(config.base_url.as_deref(), Some("https://api.deepseek.com"));
+        assert_eq!(
+            config.mode,
+            Some(crate::approval_types::ApprovalMode::AutoEdit)
+        );
+        assert_eq!(config.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(config.theme, ThemeName::Solarized);
+        assert!(config.vim_mode);
+        assert_eq!(
+            config
+                .vim_insert_escape
+                .as_ref()
+                .map(crate::config::VimInsertEscapeSequence::as_str),
+            Some("jk")
+        );
+        assert!(!config.update_check);
+        assert!(config.desktop_notifications);
+        assert!(!config.terminal_notifications);
+        assert!(config.auto_memory);
+        assert!(!config.agent_memory);
+        assert_eq!(
+            config.budget,
+            BudgetConfig {
+                max_turns: Some(20),
+                max_tool_calls: Some(80),
+                max_cost_usd_micros: Some(2_000_000),
+                max_wall_time_ms: Some(1_800_000),
+            }
+        );
+        assert_eq!(
+            config.model_runtime,
+            ModelRuntimeConfig {
+                context_window: Some(128_000),
+                auto_compact_token_limit: Some(96_000),
+                soft_compact_token_limit: Some(64_000),
+                max_output_tokens: Some(200_000),
+            }
+        );
+        assert_eq!(
+            config
+                .models
+                .get("deepseek-v4.1-flash-expires-on-0910")
+                .and_then(|model| model.supports_images),
+            Some(true)
+        );
+        assert_eq!(
+            config.subagents.delegation,
+            crate::subagent_config::DelegationPolicy::Explicit
+        );
+        assert_eq!(config.subagents.max_depth, 3);
+        assert_eq!(config.subagents.max_running(), 8);
+        assert_eq!(config.subagents.max_queued(), 64);
+        assert_eq!(config.subagents.max_live_tasks(), 128);
+        assert_eq!(config.subagents.max_investigation_turns, 5);
+        assert_eq!(config.subagents.max_investigation_tool_calls, 7);
+        assert_eq!(config.tools.max_read_parallel, 5);
+        assert_eq!(
+            config.tools.output_truncation,
+            crate::tool_types::ToolOutputTruncation::tokens(512)
+        );
+        assert_eq!(config.tools.shell_timeout_secs, 900);
+
+        let workflows = config.workflows.resolved();
+        assert!(workflows.enabled);
+        assert_eq!(workflows.max_concurrent_agents, 7);
+        assert_eq!(workflows.max_agents_per_run, 99);
+        assert_eq!(workflows.max_agent_retries, 1);
+        assert_eq!(workflows.max_agent_tokens, Some(12_345));
+        assert!(!workflows.keyword_trigger_enabled);
+        let backend = workflows.teams.get("backend").expect("backend team");
+        assert_eq!(backend.max_agent_retries, Some(0));
+        assert_eq!(backend.max_agent_tokens, Some(100));
+        assert_eq!(
+            backend.allowed_tools.as_deref(),
+            Some(["read_file".to_string(), "grep".to_string()].as_slice())
+        );
+
+        assert_eq!(
+            config.permissions.rules,
+            [
+                PermissionRule::new("bash", "cargo *", Decision::Allow),
+                PermissionRule::new("write_file", "/etc/**", Decision::Deny),
+            ]
+        );
+
+        assert_eq!(config.permission_profiles.len(), 1);
+        let docs = &config.permission_profiles["docs"];
+        assert_eq!(docs.extends.as_deref(), Some(":read-only"));
+        assert_eq!(docs.filesystem.glob_scan_max_depth(), Some(2));
+        for (path, access) in [
+            ("/tmp/deepanvil-docs/**/*.md", PermissionProfileFileAccess::Read),
+            // A trailing `/**` names the subtree root.
+            ("/tmp/deepanvil-extra", PermissionProfileFileAccess::Write),
+            (":workspace_roots/docs", PermissionProfileFileAccess::Write),
+            (
+                ":workspace_roots/secrets",
+                PermissionProfileFileAccess::Deny,
+            ),
+        ] {
+            assert_eq!(
+                docs.filesystem.get(Path::new(path)),
