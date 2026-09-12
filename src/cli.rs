@@ -1620,3 +1620,814 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn yolo_is_not_silently_ignored_on_other_commands() {
+        for args in [
+            vec!["deepanvil", "--yolo", "doctor"],
+            vec!["deepanvil", "--yolo", "attach", "new"],
+            vec!["deepanvil", "--yolo", "workflow", "list"],
+            vec!["deepanvil", "--yolo", "storage"],
+        ] {
+            let mut cli = Cli::try_parse_from(args).expect("root flag");
+            assert!(cli.normalize_options().is_err());
+        }
+        let mut cli = Cli::try_parse_from(["deepanvil", "--yolo", "daemon"]).unwrap();
+        cli.normalize_options().unwrap();
+        assert_eq!(cli.mode.as_deref(), Some("full-auto"));
+    }
+
+    #[test]
+    fn yolo_rejects_a_second_explicit_mode() {
+        for args in [
+            vec!["deepanvil", "--yolo", "--mode", "suggest"],
+            vec!["deepanvil", "exec", "--yolo", "--mode", "plan", "inspect"],
+            vec!["deepanvil", "--yolo", "--mode", "acp"],
+        ] {
+            let error = Cli::try_parse_from(args).expect_err("conflicting mode");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn cli_habits_root_exec_options_are_forwarded() {
+        for argv in [
+            vec![
+                "deepanvil",
+                "--mode",
+                "plan",
+                "--model",
+                "custom-model",
+                "--cwd",
+                "/workspace",
+                "--api-key",
+                "cli-test-key",
+                "--base-url",
+                "http://localhost:9000",
+                "--provider",
+                "mock",
+                "exec",
+                "inspect",
+            ],
+            vec![
+                "deepanvil",
+                "exec",
+                "--mode",
+                "plan",
+                "--model",
+                "custom-model",
+                "--cwd",
+                "/workspace",
+                "--api-key",
+                "cli-test-key",
+                "--base-url",
+                "http://localhost:9000",
+                "--provider",
+                "mock",
+                "inspect",
+            ],
+            vec![
+                "deepanvil",
+                "--mode",
+                "plan",
+                "--model",
+                "custom-model",
+                "exec",
+                "resume",
+                "latest",
+                "--cwd",
+                "/workspace",
+                "--api-key",
+                "cli-test-key",
+                "--base-url",
+                "http://localhost:9000",
+                "--provider",
+                "mock",
+                "inspect",
+            ],
+        ] {
+            let mut cli = Cli::try_parse_from(argv).unwrap();
+            cli.normalize_options().unwrap();
+            let Some(Command::Exec(args)) = cli.command else {
+                panic!("exec");
+            };
+            let request = args.into_request().unwrap();
+            assert_eq!(request.approval_mode, Some(ApprovalMode::Plan));
+            assert_eq!(request.model.as_deref(), Some("custom-model"));
+            assert_eq!(request.cwd, Some(PathBuf::from("/workspace")));
+            assert_eq!(request.api_key.as_deref(), Some("cli-test-key"));
+            assert_eq!(request.base_url.as_deref(), Some("http://localhost:9000"));
+            assert_eq!(request.provider, ProviderKind::Mock);
+        }
+    }
+
+    #[test]
+    fn cli_habits_conflicting_root_exec_values_are_rejected() {
+        for argv in [
+            vec![
+                "deepanvil", "--mode", "suggest", "exec", "--mode", "plan", "inspect",
+            ],
+            vec![
+                "deepanvil", "--model", "one", "exec", "--model", "two", "inspect",
+            ],
+            vec!["deepanvil", "--cwd", "/one", "exec", "--cwd", "/two", "inspect"],
+            vec![
+                "deepanvil",
+                "--api-key",
+                "first-test-key",
+                "exec",
+                "--api-key",
+                "second-test-key",
+                "inspect",
+            ],
+            vec![
+                "deepanvil",
+                "--base-url",
+                "http://localhost:9000",
+                "exec",
+                "--base-url",
+                "http://localhost:9001",
+                "inspect",
+            ],
+            vec![
+                "deepanvil",
+                "--provider",
+                "deepseek",
+                "exec",
+                "--provider",
+                "mock",
+                "inspect",
+            ],
+        ] {
+            let mut cli = Cli::try_parse_from(argv).unwrap();
+            let error = cli.normalize_options().expect_err("conflicting root value");
+            assert!(error.contains("conflict"), "{error}");
+            assert!(!error.contains("first-test-key"));
+            assert!(!error.contains("second-test-key"));
+        }
+    }
+
+    #[test]
+    fn cli_habits_equal_root_exec_values_are_accepted() {
+        let mut cli = Cli::try_parse_from([
+            "deepanvil", "--mode", "plan", "--model", "same", "exec", "--mode", "plan", "--model",
+            "same", "inspect",
+        ])
+        .unwrap();
+        cli.normalize_options().unwrap();
+        let Some(Command::Exec(args)) = cli.command else {
+            panic!("exec");
+        };
+        let request = args.into_request().unwrap();
+        assert_eq!(request.approval_mode, Some(ApprovalMode::Plan));
+        assert_eq!(request.model.as_deref(), Some("same"));
+    }
+
+    #[test]
+    fn cli_habits_exec_last_preserves_every_prompt_word() {
+        let request = parse_exec(&["resume", "--last", "fix", "failing", "test"])
+            .into_request()
+            .unwrap();
+        assert_eq!(request.resume.as_deref(), Some("latest"));
+        assert_eq!(request.prompt, ["fix", "failing", "test"]);
+        let request = parse_exec(&["resume", "--last"]).into_request().unwrap();
+        assert!(request.prompt.is_empty());
+    }
+
+    #[test]
+    fn cli_habits_exec_resume_boundary_works_before_the_subcommand() {
+        let request = parse_exec(&["--resume-at", "message", "resume", "session", "continue"])
+            .into_request()
+            .unwrap();
+        assert_eq!(request.resume.as_deref(), Some("session"));
+        assert_eq!(request.resume_at.as_deref(), Some("message"));
+    }
+
+    #[test]
+    fn cli_habits_exec_resume_conflicting_boundaries_are_rejected() {
+        let args = parse_exec(&[
+            "--resume-at",
+            "one",
+            "resume",
+            "session",
+            "--resume-at",
+            "two",
+            "continue",
+        ]);
+        assert!(args.into_request().unwrap_err().contains("conflict"));
+    }
+
+    #[test]
+    fn cli_habits_protocol_modes_reject_history_selectors() {
+        for protocol in ["server", "acp"] {
+            for selector in [
+                vec!["--resume", "session"],
+                vec!["--fork", "session"],
+                vec!["--continue"],
+                vec!["--resume"],
+            ] {
+                let mut argv = vec!["deepanvil", "--mode", protocol];
+                argv.extend(selector);
+                let mut cli = Cli::try_parse_from(argv).unwrap();
+                assert!(
+                    cli.normalize_options()
+                        .unwrap_err()
+                        .contains("cannot be combined")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cli_habits_unused_root_modes_are_rejected() {
+        for argv in [
+            vec!["deepanvil", "--mode", "plan", "doctor"],
+            vec!["deepanvil", "--mode", "suggest", "mcp", "list"],
+            vec!["deepanvil", "--continue", "daemon"],
+        ] {
+            let mut cli = Cli::try_parse_from(argv).unwrap();
+            assert!(cli.normalize_options().is_err());
+        }
+    }
+
+    #[test]
+    fn cli_habits_plan_shortcut_works_before_and_after_exec() {
+        for argv in [
+            vec!["deepanvil", "--plan", "exec", "inspect"],
+            vec!["deepanvil", "exec", "--plan", "inspect"],
+            vec!["deepanvil", "exec", "resume", "--last", "--plan", "inspect"],
+        ] {
+            let mut cli = Cli::try_parse_from(argv).unwrap();
+            cli.normalize_options().unwrap();
+            let Some(Command::Exec(args)) = cli.command else {
+                panic!("exec");
+            };
+            assert_eq!(
+                args.into_request().unwrap().approval_mode,
+                Some(ApprovalMode::Plan)
+            );
+        }
+        let mut cli = Cli::try_parse_from(["deepanvil", "--plan"]).unwrap();
+        cli.normalize_options().unwrap();
+        assert_eq!(cli.mode.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn cli_habits_named_protocol_commands_use_protocol_requests() {
+        for (name, mode) in [
+            (
+                "app-server",
+                deepanvil_runtime::command::launch::ProtocolMode::Server,
+            ),
+            ("acp", deepanvil_runtime::command::launch::ProtocolMode::Acp),
+        ] {
+            let mut cli = Cli::try_parse_from([
+                "deepanvil",
+                name,
+                "--model",
+                "custom-model",
+                "--cwd",
+                "/workspace",
+                "--provider",
+                "mock",
+            ])
+            .unwrap();
+            assert!(cli.command.is_some(), "named protocol must be a subcommand");
+            cli.normalize_options().unwrap();
+            let request = protocol_request(cli, mode);
+            assert!(!request.has_command);
+            assert!(request.prompt.is_empty());
+            assert_eq!(request.model.as_deref(), Some("custom-model"));
+            assert_eq!(request.cwd, Some(PathBuf::from("/workspace")));
+            assert_eq!(request.provider, ProviderKind::Mock);
+        }
+    }
+
+    #[test]
+    fn cli_habits_json_shorthand_selects_the_documented_format() {
+        for argv in [
+            vec!["--json", "hello"],
+            vec!["resume", "--last", "--json", "hello"],
+        ] {
+            let request = parse_exec(&argv).into_request().unwrap();
+            assert_eq!(request.output_format, OutputFormat::Jsonl);
+        }
+        let mut cli = Cli::try_parse_from(["deepanvil", "doctor", "--json"]).unwrap();
+        cli.normalize_options().unwrap();
+        let Some(Command::Doctor(args)) = cli.command else {
+            panic!("doctor");
+        };
+        assert_eq!(args.format, DoctorFormatArg::Json);
+        assert!(!args.online, "doctor stays offline by default");
+    }
+
+    #[test]
+    fn doctor_online_parses() {
+        let cli = Cli::try_parse_from(["deepanvil", "doctor", "--online", "--json"]).unwrap();
+        let Some(Command::Doctor(args)) = cli.command else {
+            panic!("doctor");
+        };
+        assert!(args.online);
+    }
+
+    #[test]
+    fn migrate_flags_parse_into_request() {
+        for (flags, expected) in [
+            (&[][..], (false, false, false)),
+            (&["--dry-run"][..], (false, true, false)),
+            (&["--yes"][..], (true, false, false)),
+            (&["--rollback"][..], (false, false, true)),
+            (&["--rollback", "--dry-run"][..], (false, true, true)),
+        ] {
+            let mut cli =
+                Cli::try_parse_from(["deepanvil", "migrate"].into_iter().chain(flags.iter().copied()))
+                    .unwrap();
+            cli.normalize_options().unwrap();
+            let Some(Command::Migrate(args)) = cli.command else {
+                panic!("migrate");
+            };
+            let request: deepanvil_runtime::command::migrate::MigrateRequest = args.into();
+            assert_eq!((request.yes, request.dry_run, request.rollback), expected);
+        }
+    }
+
+    #[test]
+    fn cli_habits_familiar_model_and_directory_aliases_are_accepted() {
+        for argv in [
+            vec!["deepanvil", "-m", "model", "-C", "/workspace"],
+            vec!["deepanvil", "--cd", "/workspace", "exec", "-m", "model", "hello"],
+            vec![
+                "deepanvil",
+                "exec",
+                "resume",
+                "--last",
+                "-m",
+                "model",
+                "--cd",
+                "/workspace",
+                "hello",
+            ],
+        ] {
+            let mut cli = Cli::try_parse_from(argv).unwrap();
+            cli.normalize_options().unwrap();
+            if let Some(Command::Exec(args)) = cli.command {
+                let request = args.into_request().unwrap();
+                assert_eq!(request.model.as_deref(), Some("model"));
+                assert_eq!(request.cwd, Some(PathBuf::from("/workspace")));
+            } else {
+                assert_eq!(cli.model.as_deref(), Some("model"));
+                assert_eq!(cli.cwd, Some(PathBuf::from("/workspace")));
+            }
+        }
+    }
+
+    #[test]
+    fn cli_habits_equal_options_across_all_exec_scopes_are_accepted() {
+        let mut cli = Cli::try_parse_from([
+            "deepanvil",
+            "--mode",
+            "plan",
+            "-m",
+            "same",
+            "exec",
+            "--mode",
+            "plan",
+            "-m",
+            "same",
+            "--output-format",
+            "jsonl",
+            "--resume-at",
+            "message",
+            "resume",
+            "--last",
+            "--mode",
+            "plan",
+            "-m",
+            "same",
+            "--output-format",
+            "jsonl",
+            "--resume-at",
+            "message",
+            "inspect",
+        ])
+        .unwrap();
+        cli.normalize_options().unwrap();
+        let Some(Command::Exec(args)) = cli.command else {
+            panic!("exec");
+        };
+        let request = args.into_request().unwrap();
+        assert_eq!(request.approval_mode, Some(ApprovalMode::Plan));
+        assert_eq!(request.model.as_deref(), Some("same"));
+        assert_eq!(request.output_format, OutputFormat::Jsonl);
+        assert_eq!(request.resume_at.as_deref(), Some("message"));
+    }
+
+    #[test]
+    fn cli_habits_exec_resume_scope_conflicts_are_rejected() {
+        for (flag, first, second) in [
+            ("--model", "one", "two"),
+            ("--cwd", "/one", "/two"),
+            ("--api-key", "first-test-key", "second-test-key"),
+            ("--base-url", "http://localhost:1", "http://localhost:2"),
+            ("--provider", "deepseek", "mock"),
+            ("--mode", "plan", "full-auto"),
+            ("--output-format", "text", "jsonl"),
+            ("--max-turns", "1", "2"),
+        ] {
+            let args = parse_exec(&[flag, first, "resume", "--last", flag, second, "inspect"]);
+            let error = args.into_request().unwrap_err();
+            assert!(error.contains("conflict"), "{error}");
+            assert!(!error.contains("first-test-key") && !error.contains("second-test-key"));
+        }
+        for argv in [
+            vec![
+                "--plan",
+                "resume",
+                "--last",
+                "--mode",
+                "full-auto",
+                "inspect",
+            ],
+            vec!["--yolo", "resume", "--last", "--plan", "inspect"],
+            vec![
+                "--output-format",
+                "text",
+                "resume",
+                "--last",
+                "--json",
+                "inspect",
+            ],
+            vec![
+                "--json",
+                "resume",
+                "--last",
+                "--output-format",
+                "jsonl",
+                "inspect",
+            ],
+        ] {
+            assert!(parse_exec(&argv).into_request().is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn public_cli_manifest_matches_visible_clap_surface() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../docs/public-cli-manifest.json"))
+                .expect("valid public CLI manifest");
+        assert_eq!(manifest["schemaVersion"], 1);
+        assert_eq!(manifest["package"], "@deepanvil-agent/deepanvil");
+        assert_eq!(manifest["website"], "https://chuanhui-zheng.github.io/DeepAnvil");
+
+        let command = Cli::command();
+        let visible = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set())
+            .map(|subcommand| subcommand.get_name().to_string())
+            .collect::<Vec<_>>();
+        let expected = manifest["commands"]["root"]
+            .as_array()
+            .expect("root commands")
+            .iter()
+            .map(|value| value.as_str().expect("command name").to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, expected);
+
+        let doctor = command
+            .get_subcommands()
+            .find(|subcommand| subcommand.get_name() == "doctor")
+            .expect("doctor command");
+
+        for subcommand in command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set())
+        {
+            let name = subcommand.get_name();
+            let expected = manifest["commands"][name]
+                .as_object()
+                .unwrap_or_else(|| panic!("manifest entry missing for {name}"));
+            let options = subcommand
+                .get_arguments()
+                .filter(|argument| !argument.is_hide_set())
+                .filter_map(|argument| argument.get_long().map(str::to_string))
+                .collect::<Vec<_>>();
+            let expected_options = expected["options"]
+                .as_array()
+                .unwrap_or_else(|| panic!("options missing for {name}"))
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .expect("option name")
+                        .trim_start_matches("--")
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(options, expected_options, "options drifted for {name}");
+
+            let subcommands = subcommand
+                .get_subcommands()
+                .filter(|child| !child.is_hide_set())
+                .map(|child| child.get_name().to_string())
+                .filter(|child| child != "help")
+                .collect::<Vec<_>>();
+            let expected_subcommands = expected["subcommands"]
+                .as_array()
+                .unwrap_or_else(|| panic!("subcommands missing for {name}"))
+                .iter()
+                .map(|value| value.as_str().expect("subcommand name").to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                subcommands, expected_subcommands,
+                "subcommands drifted for {name}"
+            );
+        }
+
+        let doctor_options = doctor
+            .get_arguments()
+            .filter(|argument| !argument.is_hide_set())
+            .filter_map(|argument| argument.get_long())
+            .collect::<Vec<_>>();
+        assert_eq!(doctor_options, ["cwd", "format", "json", "online"]);
+    }
+
+    #[test]
+    fn exec_resume_subcommand_parses_session_id_and_prompt() {
+        let args = parse_exec(&[
+            "resume",
+            "a11864d0",
+            "--output-format",
+            "jsonl",
+            "continue the work",
+        ]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.resume.as_deref(), Some("a11864d0"));
+        assert!(!request.continue_latest);
+        assert_eq!(request.prompt, ["continue the work"]);
+    }
+
+    #[test]
+    fn exec_resume_subcommand_last_parses_without_session_id() {
+        let args = parse_exec(&["resume", "--last", "keep going"]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.resume.as_deref(), Some("latest"));
+        assert_eq!(request.prompt, ["keep going"]);
+    }
+
+    #[test]
+    fn exec_resume_subcommand_requires_session_id_or_last() {
+        let error = Cli::try_parse_from(["deepanvil", "exec", "resume"])
+            .expect_err("resume without selector must fail");
+        assert!(error.to_string().contains("SESSION_ID"));
+    }
+
+    #[test]
+    fn exec_prompt_positional_still_parses_without_subcommand() {
+        let args = parse_exec(&["inspect", "the", "repo"]);
+        let request = args.into_request().expect("request");
+        assert!(request.resume.is_none());
+        assert_eq!(request.prompt, ["inspect", "the", "repo"]);
+    }
+
+    #[test]
+    fn exec_resume_flag_still_parses() {
+        let args = parse_exec(&["--resume", "latest", "inspect the repo"]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.resume.as_deref(), Some("latest"));
+        assert_eq!(request.prompt, ["inspect the repo"]);
+    }
+
+    #[test]
+    fn exec_resume_subcommand_rejects_combined_resume_flag() {
+        let args = parse_exec(&["--resume", "old-id", "resume", "new-id", "prompt"]);
+        let error = args.into_request().expect_err("combined resume must fail");
+        assert!(error.contains("cannot be combined"));
+    }
+
+    #[test]
+    fn exec_resume_subcommand_rejects_no_history() {
+        let args = parse_exec(&["--no-history", "resume", "--last", "prompt"]);
+        let error = args
+            .into_request()
+            .expect_err("no-history resume must fail");
+        assert!(error.contains("--no-history"));
+    }
+
+    #[test]
+    fn exec_resume_subcommand_forwards_budget_scope_options() {
+        let args = parse_exec(&["resume", "--last", "--max-budget", "1.5", "prompt"]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.max_budget, Some(1.5));
+        assert_eq!(request.prompt, ["prompt"]);
+    }
+
+    #[test]
+    fn exec_forwards_explicit_budget_dimensions() {
+        let args = parse_exec(&[
+            "--max-turns",
+            "8",
+            "--max-tool-calls",
+            "64",
+            "--max-cost-usd",
+            "1.25",
+            "--max-wall-time-secs",
+            "3600",
+            "prompt",
+        ]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.max_turns, Some(8));
+        assert_eq!(request.max_tool_calls, Some(64));
+        assert_eq!(request.max_cost_usd, Some(1.25));
+        assert_eq!(request.max_wall_time_secs, Some(3600));
+    }
+
+    #[test]
+    fn exec_resume_subcommand_forwards_message_boundary() {
+        let args = parse_exec(&[
+            "resume",
+            "a11864d0",
+            "--resume-at",
+            "item_019f1234",
+            "continue",
+        ]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.resume.as_deref(), Some("a11864d0"));
+        assert_eq!(request.resume_at.as_deref(), Some("item_019f1234"));
+        assert_eq!(request.prompt, ["continue"]);
+    }
+
+    #[test]
+    fn exec_resume_flag_forwards_message_boundary() {
+        let args = parse_exec(&[
+            "--resume",
+            "latest",
+            "--resume-at",
+            "item_019f1234",
+            "continue",
+        ]);
+        let request = args.into_request().expect("request");
+        assert_eq!(request.resume.as_deref(), Some("latest"));
+        assert_eq!(request.resume_at.as_deref(), Some("item_019f1234"));
+    }
+
+    fn parse_mcp(args: &[&str]) -> McpArgs {
+        let mut argv = vec!["deepanvil", "mcp"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv) {
+            Ok(cli) => match cli.command {
+                Some(Command::Mcp(args)) => args,
+                other => panic!("expected mcp command, got {other:?}"),
+            },
+            Err(error) => panic!("parse failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn mcp_add_parses_a_stdio_command_after_double_dash() {
+        use deepanvil_runtime::command::mcp::McpCommandRequest;
+
+        let args = parse_mcp(&[
+            "add",
+            "docs",
+            "-e",
+            "API_KEY=secret",
+            "--",
+            "npx",
+            "-y",
+            "docs-mcp",
+        ]);
+        let request = args.into_request();
+        match request {
+            McpCommandRequest::Add(add) => {
+                assert_eq!(add.name, "docs");
+                assert_eq!(add.env, ["API_KEY=secret"]);
+                assert_eq!(add.command, ["npx", "-y", "docs-mcp"]);
+                assert!(add.url.is_none());
+            }
+            other => panic!("expected an add request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_add_parses_remote_options() {
+        use deepanvil_runtime::command::mcp::McpCommandRequest;
+
+        let args = parse_mcp(&[
+            "add",
+            "search",
+            "--url",
+            "https://example.test/mcp",
+            "--transport",
+            "sse",
+            "--header",
+            "Authorization: Bearer t",
+            "--bearer-token-env-var",
+            "TOK",
+            "--client-id",
+            "CID",
+            "--callback-port",
+            "8123",
+        ]);
+        let request = args.into_request();
+        match request {
+            McpCommandRequest::Add(add) => {
+                assert_eq!(add.name, "search");
+                assert_eq!(add.url.as_deref(), Some("https://example.test/mcp"));
+                assert_eq!(add.transport.as_deref(), Some("sse"));
+                assert_eq!(add.headers, ["Authorization: Bearer t"]);
+                assert_eq!(add.bearer_token_env_var.as_deref(), Some("TOK"));
+                assert_eq!(add.client_id.as_deref(), Some("CID"));
+                assert_eq!(add.callback_port, Some(8123));
+                assert!(add.command.is_empty());
+            }
+            other => panic!("expected an add request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_add_requires_exactly_one_of_url_or_command() {
+        let neither = Cli::try_parse_from(["deepanvil", "mcp", "add", "docs"]);
+        assert!(neither.is_err(), "neither url nor command must be rejected");
+
+        let both = Cli::try_parse_from([
+            "deepanvil",
+            "mcp",
+            "add",
+            "docs",
+            "--url",
+            "https://example.test",
+            "--",
+            "true",
+        ]);
+        assert!(both.is_err(), "both url and command must be rejected");
+    }
+
+    #[test]
+    fn mcp_env_conflicts_with_url() {
+        let result = Cli::try_parse_from([
+            "deepanvil",
+            "mcp",
+            "add",
+            "docs",
+            "--url",
+            "https://example.test",
+            "-e",
+            "FOO=bar",
+        ]);
+        assert!(result.is_err(), "-e/--env must conflict with --url");
+    }
+
+    #[test]
+    fn mcp_list_and_get_and_remove_parse_into_requests() {
+        use deepanvil_runtime::command::mcp::McpCommandRequest;
+
+        let list = parse_mcp(&["list", "--json"]).into_request();
+        assert!(matches!(list, McpCommandRequest::List { json: true }));
+
+        let get = parse_mcp(&["get", "docs"]).into_request();
+        match get {
+            McpCommandRequest::Get { name, json } => {
+                assert_eq!(name, "docs");
+                assert!(!json);
+            }
+            other => panic!("expected a get request, got {other:?}"),
+        }
+
+        let remove = parse_mcp(&["remove", "docs"]).into_request();
+        match remove {
+            McpCommandRequest::Remove { name } => assert_eq!(name, "docs"),
+            other => panic!("expected a remove request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_login_and_logout_parse_into_requests() {
+        use deepanvil_runtime::command::mcp::McpCommandRequest;
+
+        let login = parse_mcp(&["login", "docs"]).into_request();
+        match login {
+            McpCommandRequest::Login { name } => assert_eq!(name, "docs"),
+            other => panic!("expected a login request, got {other:?}"),
+        }
+
+        let logout = parse_mcp(&["logout", "docs"]).into_request();
+        match logout {
+            McpCommandRequest::Logout { name } => assert_eq!(name, "docs"),
+            other => panic!("expected a logout request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_mcp_requires_a_subcommand() {
+        let error = Cli::try_parse_from(["deepanvil", "mcp"]).expect_err("bare mcp must fail");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
+            "unexpected error kind: {error}"
+        );
+        assert!(
+            error.to_string().contains("Usage: deepanvil mcp <COMMAND>"),
+            "expected usage in output: {error}"
+        );
+    }
+}
