@@ -865,3 +865,869 @@ mod tests {
         for initial in ["", "mcp_servers = []\n"] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(user_config_path_in(dir.path()), initial).unwrap();
+            add_user_mcp_server_in(dir.path(), &fixture).unwrap();
+            assert_eq!(
+                list_user_mcp_servers_in(dir.path()).unwrap().servers,
+                std::slice::from_ref(&fixture)
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_servers_round_trip_through_the_user_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = stdio_server("docs", "docs-mcp");
+        server.disabled = true;
+        add_user_mcp_server_in(dir.path(), &server).unwrap();
+        let read = list_user_mcp_servers_in(dir.path()).unwrap();
+        assert!(read.servers[0].disabled);
+    }
+
+    #[test]
+    fn set_user_mcp_server_disabled_in_toggles_one_server() {
+        for inline in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if inline {
+                std::fs::write(
+                    user_config_path_in(dir.path()),
+                    "mcp_servers = [{ name = 'docs', command = 'docs-mcp' }]\n",
+                )
+                .unwrap();
+            } else {
+                add_user_mcp_server_in(dir.path(), &stdio_server("docs", "docs-mcp")).unwrap();
+            }
+            add_user_mcp_server_in(dir.path(), &stdio_server("notes", "notes-mcp")).unwrap();
+            for disabled in [true, false] {
+                set_user_mcp_server_disabled_in(dir.path(), "docs", disabled).unwrap();
+                let servers = list_user_mcp_servers_in(dir.path()).unwrap().servers;
+                assert_eq!(servers[0].disabled, disabled);
+                assert!(!servers[1].disabled);
+            }
+            assert!(set_user_mcp_server_disabled_in(dir.path(), "missing", true).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_mcp_server_name_accepts_letters_digits_dash_and_underscore() {
+        assert!(validate_mcp_server_name("docs").is_ok());
+        assert!(validate_mcp_server_name("docs-2").is_ok());
+        assert!(validate_mcp_server_name("docs_2").is_ok());
+        assert!(validate_mcp_server_name("Docs9").is_ok());
+    }
+
+    #[test]
+    fn validate_mcp_server_name_rejects_double_underscore_space_and_empty() {
+        assert_eq!(
+            validate_mcp_server_name("a__b"),
+            Err(
+                "invalid MCP server name 'a__b': use letters, digits, '-' and '_', without '__'"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            validate_mcp_server_name("bad name"),
+            Err(
+                "invalid MCP server name 'bad name': use letters, digits, '-' and '_', without '__'"
+                    .to_string()
+            )
+        );
+        assert!(validate_mcp_server_name("").is_err());
+    }
+
+    #[test]
+    fn validate_mcp_server_name_rejects_a_name_without_a_letter_or_digit() {
+        for name in ["_", "-", "-_-"] {
+            assert_eq!(
+                validate_mcp_server_name(name),
+                Err(format!(
+                    "invalid MCP server name '{name}': it needs a letter or a digit"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn the_user_permission_rules_are_read_in_every_form_the_config_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILE);
+        assert_eq!(
+            user_permission_rules_in(dir.path()).unwrap(),
+            PermissionRules::default()
+        );
+        for rules in [
+            "[[permissions.rules]]\ntool = \"bash\"\npattern = \"rm *\"\ndecision = \"deny\"\n",
+            "[permissions]\nrules = [{ tool = \"bash\", pattern = \"rm *\", decision = \"deny\" }]\n",
+            "permissions.rules = [{ tool = \"bash\", pattern = \"rm *\", decision = \"deny\" }]\n",
+        ] {
+            std::fs::write(&path, format!("model = \"auto\"\n{rules}")).unwrap();
+            assert_eq!(
+                user_permission_rules_in(dir.path()).unwrap().rules,
+                [PermissionRule::new("bash", "rm *", Decision::Deny)],
+                "{rules}"
+            );
+        }
+
+        // One that cannot be read says where it is, not what it holds.
+        std::fs::write(
+            &path,
+            "[[permissions.rules]]\ntool = \"bash\"\ndecision = \"token-SECRET\"\n",
+        )
+        .unwrap();
+        let error = user_permission_rules_in(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(USER_CONFIG_FILE), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
+        std::fs::write(&path, "permissions = \"token-SECRET\n").unwrap();
+        let error = user_permission_rules_in(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("TOML syntax error at line 1"), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
+    }
+
+    #[test]
+    fn an_allow_rule_for_a_target_is_written_with_its_pattern() {
+        for seed in [
+            "# keep this comment\n",
+            "# keep this comment\n[permissions]\nrules = []\n",
+            "# keep this comment\npermissions = { rules = [] }\n",
+            "# keep this comment\npermissions.rules = []\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(USER_CONFIG_FILE);
+            std::fs::write(&path, seed).unwrap();
+
+            assert!(
+                add_user_allow_rule_for_target_in(dir.path(), "computer", "com.apple.Safari")
+                    .unwrap()
+            );
+            assert_eq!(
+                user_permission_rules_in(dir.path()).unwrap().rules,
+                vec![PermissionRule::new(
+                    "computer",
+                    "com.apple.Safari",
+                    Decision::Allow
+                )]
+            );
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("# keep this comment\n"), "{saved}");
+            assert!(
+                !add_user_allow_rule_for_target_in(dir.path(), "computer", "com.apple.Safari")
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn a_target_allow_rule_keeps_other_patterns_and_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_CONFIG_FILE),
+            concat!(
+                "[[permissions.rules]]\ntool = \"computer\"\ndecision = \"allow\"\n",
+                "[[permissions.rules]]\ntool = \"computer\"\npattern = \"*\"\ndecision = \"allow\"\n",
+                "[[permissions.rules]]\ntool = \"computer\"\npattern = \"com.apple.Safari\"\ndecision = \"deny\"\n",
+                "[[permissions.rules]]\ntool = \"computer\"\npattern = \"com.apple.TextEdit\"\ndecision = \"allow\"\n",
+            ),
+        )
+        .unwrap();
+        assert!(
+            add_user_allow_rule_for_target_in(dir.path(), "computer", "com.apple.Safari").unwrap()
+        );
+        let rules = user_permission_rules_in(dir.path()).unwrap().rules;
+        assert_eq!(rules.len(), 5);
+        assert_eq!(
+            rules.last(),
+            Some(&PermissionRule::new(
+                "computer",
+                "com.apple.Safari",
+                Decision::Allow
+            ))
+        );
+    }
+
+    #[test]
+    fn saving_an_allow_rule_appends_once() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(add_user_allow_rule_in(dir.path(), "mcp__github__create_issue").unwrap());
+        assert!(!add_user_allow_rule_in(dir.path(), "mcp__github__create_issue").unwrap());
+
+        let path = dir.path().join(USER_CONFIG_FILE);
+        let document: DocumentMut = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let rules = document["permissions"]["rules"]
+            .as_array_of_tables()
+            .unwrap();
+        assert_eq!(rules.len(), 1, "{document}");
+
+        // A hand-written equivalent rule (`pattern = "*"` instead of an
+        // omitted pattern) also counts as already existing.
+        std::fs::write(
+            &path,
+            concat!(
+                "[[permissions.rules]]\n",
+                "tool = \"mcp__docs__search\"\n",
+                "pattern = \"*\"\n",
+                "decision = \"allow\"\n",
+            ),
+        )
+        .unwrap();
+        assert!(!add_user_allow_rule_in(dir.path(), "mcp__docs__search").unwrap());
+
+        // A server rule written with the config name is the same rule.
+        std::fs::write(
+            &path,
+            concat!(
+                "[[permissions.rules]]\n",
+                "tool = \"mcp__My-Docs__*\"\n",
+                "decision = \"allow\"\n",
+            ),
+        )
+        .unwrap();
+        assert!(!add_user_allow_rule_in(dir.path(), "mcp__my_docs__*").unwrap());
+
+        // For a tool whose target is a path, `*` covers only one directory,
+        // so it is not the rule the caller asked for.
+        std::fs::write(
+            &path,
+            concat!(
+                "[[permissions.rules]]\n",
+                "tool = \"write_file\"\n",
+                "pattern = \"*\"\n",
+                "decision = \"allow\"\n",
+            ),
+        )
+        .unwrap();
+        assert!(add_user_allow_rule_in(dir.path(), "write_file").unwrap());
+        let document: DocumentMut = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let rules = document["permissions"]["rules"]
+            .as_array_of_tables()
+            .unwrap();
+        assert_eq!(rules.len(), 2, "{document}");
+        assert!(rules.get(1).unwrap().get("pattern").is_none(), "{document}");
+    }
+
+    fn stdio_server(name: &str, command: &str) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            transport: McpTransportKind::Stdio,
+            command: Some(command.to_string()),
+            ..McpServerConfig::default()
+        }
+    }
+
+    fn listed_names(dir: &Path) -> Vec<String> {
+        let servers = list_user_mcp_servers_in(dir).unwrap().servers;
+        servers.into_iter().map(|server| server.name).collect()
+    }
+
+    /// Eight writers each add ten rules at once. An edit reads the file,
+    /// changes it, and replaces it whole, so without the lock a writer's
+    /// replace erases every rule another writer added after it read.
+    #[test]
+    fn concurrent_config_edits_keep_every_change() {
+        const THREADS: usize = 8;
+        const EDITS: usize = 10;
+        let dir = tempfile::tempdir().unwrap();
+        // Every writer starts together, so the first reads all see the same file.
+        let start = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (dir, start) = (dir.path(), &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for edit in 0..EDITS {
+                        let tool = format!("tool_{thread}_{edit}");
+                        assert!(add_user_allow_rule_in(dir, &tool).unwrap(), "{tool}");
+                    }
+                });
+            }
+        });
+
+        let content = std::fs::read_to_string(dir.path().join(USER_CONFIG_FILE)).unwrap();
+        let document: DocumentMut = content.parse().unwrap();
+        let rules = document["permissions"]["rules"]
+            .as_array_of_tables()
+            .unwrap();
+        assert_eq!(rules.len(), THREADS * EDITS, "{document}");
+    }
+
+    /// While another holder has `config.toml.lock`, an edit does not read,
+    /// change, or write anything; it goes ahead the moment the lock is free.
+    #[test]
+    fn a_config_edit_waits_for_the_config_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILE);
+        let lock =
+            deepanvil_platform::fs::ExclusiveFileLock::acquire(&dir.path().join("config.toml.lock"))
+                .unwrap();
+        let (finished_sender, finished) = std::sync::mpsc::channel();
+
+        let editor = std::thread::spawn({
+            let dir = dir.path().to_path_buf();
+            move || {
+                let appended = add_user_allow_rule_in(&dir, "bash");
+                let _ = finished_sender.send(());
+                appended
+            }
+        });
+
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the edit finished while the config lock was held"
+        );
+        assert!(
+            !path.exists(),
+            "the edit wrote while the config lock was held"
+        );
+        drop(lock);
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the edit finishes once the config lock is free");
+        assert!(editor.join().unwrap().unwrap());
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("tool = \"bash\"")
+        );
+    }
+
+    #[test]
+    fn inline_mcp_servers_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_CONFIG_FILE);
+        std::fs::write(
+            &path,
+            concat!(
+                "# keep this comment\n",
+                "model = \"deepseek-flash\"\n",
+                "\n",
+                "# the servers\n",
+                "mcp_servers = [{ name = \"a\", command = \"x\" }] # inline\n",
+                "\n",
+                "# and this one\n",
+                "theme = \"auto\"\n",
+            ),
+        )
+        .unwrap();
+
+        let UserMcpServers {
+            path: listed_path,
+            servers,
+            invalid,
+        } = list_user_mcp_servers_in(dir.path()).unwrap();
+        assert_eq!(listed_path, path);
+        assert_eq!(invalid, []);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "a");
+        assert_eq!(servers[0].command.as_deref(), Some("x"));
+
+        // `add` keeps the form the file uses, and still refuses a name that
+        // is taken or that clashes with one once normalized.
+        add_user_mcp_server_in(dir.path(), &stdio_server("b", "y")).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("[[mcp_servers]]"), "{content}");
+        let document: DocumentMut = content.parse().unwrap();
+        assert_eq!(document["mcp_servers"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(listed_names(dir.path()), ["a", "b"]);
+        let error = add_user_mcp_server_with_command(dir.path(), &stdio_server("a", "z"), "deepanvil")
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert!(error.to_string().contains("deepanvil mcp remove a"), "{error}");
+        let error = add_user_mcp_server_with_command(dir.path(), &stdio_server("B", "z"), "deepanvil")
+            .unwrap_err();
+        assert!(error.to_string().contains("clashes with 'b'"), "{error}");
+        assert!(error.to_string().contains("deepanvil mcp remove b"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+
+        remove_user_mcp_server_in(dir.path(), "a").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("[[mcp_servers]]"), "{content}");
+        assert!(!content.contains("name = \"a\""), "{content}");
+        assert_eq!(listed_names(dir.path()), ["b"]);
+        let error = remove_user_mcp_server_in(dir.path(), "a").unwrap_err();
+        assert!(
+            error.to_string().contains("no MCP server named 'a'"),
+            "{error}"
+        );
+
+        for kept in [
+            "# keep this comment\n",
+            "model = \"deepseek-flash\"\n",
+            "# the servers\n",
+            "# inline\n",
+            "# and this one\n",
+            "theme = \"auto\"\n",
+        ] {
+            assert!(content.contains(kept), "lost {kept:?}: {content}");
+        }
+    }
+
+    #[test]
+    fn inline_mcp_servers_keep_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(USER_CONFIG_FILE),
+            concat!(
+                "mcp_servers = [\n",
+                "  { name = \"docs\", command = \"npx\", args = [\"-y\", \"docs-mcp\"], env = { API_KEY = \"k\" }, startup_timeout_ms = 5000, disabled = true },\n",
+                "  { name = \"remote\", transport = \"http\", url = \"https://mcp.example/mcp\", headers = { \"X-Team\" = \"a\" }, bearer_token_env_var = \"TOKEN\", enabled_tools = [\"search\"] },\n",
+                "]\n",
+            ),
+        )
+        .unwrap();
+
+        let servers = list_user_mcp_servers_in(dir.path()).unwrap().servers;
+
+        assert_eq!(servers.len(), 2);
+        let docs = &servers[0];
+        assert_eq!(docs.command.as_deref(), Some("npx"));
+        assert_eq!(docs.args, ["-y", "docs-mcp"]);
+        assert_eq!(docs.env.get("API_KEY").map(String::as_str), Some("k"));
+        assert_eq!(docs.startup_timeout_ms, Some(5000));
+        assert!(docs.disabled);
+        let remote = &servers[1];
+        assert_eq!(remote.transport, McpTransportKind::Http);
+        assert_eq!(remote.url.as_deref(), Some("https://mcp.example/mcp"));
+        assert_eq!(remote.headers.get("X-Team").map(String::as_str), Some("a"));
+        assert_eq!(remote.bearer_token_env_var.as_deref(), Some("TOKEN"));
+        assert_eq!(
+            remote.enabled_tools.as_deref(),
+            Some(&["search".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn a_new_inline_entry_is_laid_out_like_the_array_it_joins() {
+        const B: &str = r#"{ name = "b", transport = "stdio", command = "y" }"#;
+        // The file before, and after `b` is added. Removing `b` again must
+        // give back the file as it was.
+        let cases = [
+            (
+                "mcp_servers = [{ name = \"a\", command = \"x\" }]\n",
+                "mcp_servers = [{ name = \"a\", command = \"x\" }, <b>]\n",
+            ),
+            ("mcp_servers = []\n", "mcp_servers = [<b>]\n"),
+            (
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" },\n]\n",
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" },\n  <b>,\n]\n",
+            ),
+            (
+                "mcp_servers = [\n    { name = \"a\", command = \"x\" }\n]\n",
+                "mcp_servers = [\n    { name = \"a\", command = \"x\" },\n    <b>\n]\n",
+            ),
+            // Comments inside the array stay.
+            (
+                "mcp_servers = [\n  # the servers\n  { name = \"a\", command = \"x\" },\n  # { name = \"old\", command = \"z\" },\n]\n",
+                "mcp_servers = [\n  # the servers\n  { name = \"a\", command = \"x\" },\n  <b>,\n  # { name = \"old\", command = \"z\" },\n]\n",
+            ),
+        ];
+        for (before, after) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(USER_CONFIG_FILE);
+            std::fs::write(&path, before).unwrap();
+
+            add_user_mcp_server_in(dir.path(), &stdio_server("b", "y")).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                after.replace("<b>", B)
+            );
+
+            remove_user_mcp_server_in(dir.path(), "b").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn removing_an_inline_entry_keeps_the_array_as_written() {
+        // The file before, the name removed, and the file after.
+        let cases = [
+            (
+                "mcp_servers = [{ name = \"a\", command = \"x\" }, { name = \"c\", command = \"z\" }]\n",
+                "a",
+                "mcp_servers = [{ name = \"c\", command = \"z\" }]\n",
+            ),
+            (
+                "mcp_servers = [{ name = \"a\", command = \"x\" }, { name = \"c\", command = \"z\" }]\n",
+                "c",
+                "mcp_servers = [{ name = \"a\", command = \"x\" }]\n",
+            ),
+            (
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" },\n  { name = \"c\", command = \"z\" },\n]\n",
+                "a",
+                "mcp_servers = [\n  { name = \"c\", command = \"z\" },\n]\n",
+            ),
+            (
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" },\n  { name = \"c\", command = \"z\" }\n]\n",
+                "c",
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" }\n]\n",
+            ),
+            (
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" },\n  { name = \"c\", command = \"z\" },\n  { name = \"d\", command = \"w\" },\n]\n",
+                "c",
+                "mcp_servers = [\n  { name = \"a\", command = \"x\" },\n  { name = \"d\", command = \"w\" },\n]\n",
+            ),
+            // Every entry with the name goes.
+            (
+                "mcp_servers = [{ name = \"a\", command = \"x\" }, { name = \"a\", command = \"z\" }]\n",
+                "a",
+                "mcp_servers = []\n",
+            ),
+        ];
+        for (before, name, after) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(USER_CONFIG_FILE);
+            std::fs::write(&path, before).unwrap();
+
+            remove_user_mcp_server_in(dir.path(), name).unwrap();
+
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before}");
+        }
+    }
+
+    /// A config directory holding `content`.
+    fn config_dir_with(content: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USER_CONFIG_FILE), content).unwrap();
+        dir
+    }
+
+    fn config_text(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(USER_CONFIG_FILE)).unwrap()
+    }
+
+    /// The index of the one line of `text` that holds `needle`. The tests on
+    /// comments say where a comment is relative to an entry, without pinning
+    /// how the entry is written, so they find the entry by its name.
+    fn line_with(text: &str, needle: &str) -> usize {
+        let found: Vec<usize> = text
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| line.contains(needle).then_some(index))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "{needle:?} is not on exactly one line of:\n{text}"
+        );
+        found[0]
+    }
+
+    /// The index of the line that closes the array.
+    fn closing_bracket_line(text: &str) -> usize {
+        text.lines().position(|line| line.trim() == "]").unwrap()
+    }
+
+    /// Whether `line` holds one entry and nothing else: no comment, and no
+    /// other entry.
+    fn is_an_entry_alone(line: &str) -> bool {
+        let line = line.trim();
+        line.starts_with('{')
+            && line.trim_end_matches(',').ends_with('}')
+            && !line.contains('#')
+            && line.matches("name =").count() == 1
+    }
+
+    /// Two servers, each with a comment above it and one at the end of its
+    /// line, and a comment before the `]` that belongs to neither.
+    const COMMENTED_SERVERS: &str = concat!(
+        "mcp_servers = [\n",
+        "  # docs server\n",
+        "  { name = \"docs\", command = \"docs-mcp\" }, # stable\n",
+        "  # tracker server\n",
+        "  { name = \"tracker\", command = \"tracker-mcp\" }, # beta\n",
+        "  # end of servers\n",
+        "]\n",
+    );
+
+    /// Adding servers and a rule to a config, and reading it back with the
+    /// TOML library of the release before this one (toml 0.8), as an older
+    /// DeepAnvil on the same machine does. Fields with escapes in them, in every
+    /// shape a server holds them: an array, inline tables, and strings.
+    #[test]
+    fn an_edited_config_reads_back_with_toml_0_8() {
+        use crate::approval_rules::PermissionRule;
+        use crate::approval_types::Decision;
+
+        let stdio = McpServerConfig {
+            command: Some("search-mcp".to_string()),
+            args: vec![
+                "--root".to_string(),
+                "C:\\Users\\dev\\项目 \"x\"".to_string(),
+                "tab\there".to_string(),
+            ],
+            env: HashMap::from([("API_KEY".to_string(), "k'\"\\\u{1b}[0m中".to_string())]),
+            ..stdio_server("search", "search-mcp")
+        };
+        let http = McpServerConfig {
+            name: "tracker2".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some("https://t.example/mcp?q=\"x\"&p=a\\b".to_string()),
+            headers: HashMap::from([("X-Team".to_string(), "a\nb".to_string())]),
+            bearer_token_env_var: Some("TOKEN".to_string()),
+            oauth_client_id: Some("deepanvil-cli".to_string()),
+            oauth_callback_port: Some(51_000),
+            ..McpServerConfig::default()
+        };
+        // The config of the comment tests, which has its servers in an inline
+        // array; a config with them in tables; and no config at all.
+        let table_servers = concat!(
+            "# my config\n",
+            "model = \"deepseek-flash\"\n",
+            "\n",
+            "[[mcp_servers]]\n",
+            "name = \"docs\"\n",
+            "command = \"docs-mcp\"\n",
+        );
+        for (before, mut names) in [
+            (COMMENTED_SERVERS, vec!["docs", "tracker"]),
+            (table_servers, vec!["docs"]),
+            ("", vec![]),
+        ] {
+            let dir = config_dir_with(before);
+
+            add_user_mcp_server_in(dir.path(), &stdio).unwrap();
+            add_user_mcp_server_in(dir.path(), &http).unwrap();
+            assert!(add_user_allow_rule_in(dir.path(), "mcp__search__query").unwrap());
+
+            names.extend(["search", "tracker2"]);
+            let text = config_text(dir.path());
+            // The release before this one parses the file, and reads the
+            // servers and the rule in it as this one does.
+            toml_v08::from_str::<toml_v08::Table>(&text)
+                .unwrap_or_else(|error| panic!("{error}\n{text}"));
+            let by_toml_0_8: crate::config::file::FileConfig = toml_v08::from_str(&text).unwrap();
+            let listed = list_user_mcp_servers_in(dir.path()).unwrap();
+            assert_eq!(listed.invalid, [], "{text}");
+            assert_eq!(listed_names(dir.path()), names, "{text}");
+            assert_eq!(
+                serde_json::to_value(&by_toml_0_8.mcp_servers).unwrap(),
+                serde_json::to_value(&listed.servers).unwrap(),
+                "{text}"
+            );
+            let rule = PermissionRule::whole_tool("mcp__search__query", Decision::Allow);
+            assert_eq!(
+                by_toml_0_8.permissions.rules,
+                std::slice::from_ref(&rule),
+                "{text}"
+            );
+            assert_eq!(
+                user_permission_rules_in(dir.path()).unwrap().rules,
+                std::slice::from_ref(&rule),
+                "{text}"
+            );
+
+            // What the escapes say is what was added.
+            let [.., search, tracker] = listed.servers.as_slice() else {
+                panic!("{text}");
+            };
+            assert_eq!(search.args, stdio.args, "{text}");
+            assert_eq!(search.env, stdio.env, "{text}");
+            assert_eq!(tracker.url, http.url, "{text}");
+            assert_eq!(tracker.headers, http.headers, "{text}");
+            assert_eq!(tracker.oauth_callback_port, Some(51_000), "{text}");
+        }
+    }
+
+    #[test]
+    fn removing_an_inline_entry_takes_its_own_comments() {
+        let dir = config_dir_with(COMMENTED_SERVERS);
+
+        remove_user_mcp_server_in(dir.path(), "docs").unwrap();
+
+        let text = config_text(dir.path());
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!text.contains("# docs server"), "{text}");
+        assert!(!text.contains("# stable"), "{text}");
+        // What is left keeps its place around the entry that stays.
+        let tracker = line_with(&text, "name = \"tracker\"");
+        assert_eq!(lines[tracker - 1].trim(), "# tracker server", "{text}");
+        assert!(lines[tracker].ends_with("# beta"), "{text}");
+        let closing = closing_bracket_line(&text);
+        assert_eq!(lines[closing - 1].trim(), "# end of servers", "{text}");
+        assert_eq!(listed_names(dir.path()), ["tracker"], "{text}");
+    }
+
+    #[test]
+    fn removing_the_last_inline_entry_keeps_the_closing_comment() {
+        let dir = config_dir_with(COMMENTED_SERVERS);
+
+        remove_user_mcp_server_in(dir.path(), "tracker").unwrap();
+
+        let text = config_text(dir.path());
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!text.contains("# beta"), "{text}");
+        assert!(!text.contains("# tracker server"), "{text}");
+        let docs = line_with(&text, "name = \"docs\"");
+        assert_eq!(lines[docs - 1].trim(), "# docs server", "{text}");
+        assert!(lines[docs].ends_with("# stable"), "{text}");
+        let closing = closing_bracket_line(&text);
+        assert_eq!(lines[closing - 1].trim(), "# end of servers", "{text}");
+        assert_eq!(listed_names(dir.path()), ["docs"], "{text}");
+    }
+
+    #[test]
+    fn an_added_inline_entry_goes_after_the_last_entrys_comment() {
+        let dir = config_dir_with(COMMENTED_SERVERS);
+
+        add_user_mcp_server_in(dir.path(), &stdio_server("search", "search-mcp")).unwrap();
+
+        let text = config_text(dir.path());
+        let lines: Vec<&str> = text.lines().collect();
+        let tracker = line_with(&text, "name = \"tracker\"");
+        let search = line_with(&text, "name = \"search\"");
+        let end = line_with(&text, "# end of servers");
+        assert!(lines[tracker].ends_with("# beta"), "{text}");
+        assert!(is_an_entry_alone(lines[search]), "{text}");
+        assert!(tracker < search && search < end, "{text}");
+        assert_eq!(
+            listed_names(dir.path()),
+            ["docs", "tracker", "search"],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn adding_after_an_entry_without_a_trailing_comma_keeps_its_comment() {
+        let dir = config_dir_with(concat!(
+            "mcp_servers = [\n",
+            "  { name = \"docs\", command = \"docs-mcp\" },\n",
+            "  { name = \"tracker\", command = \"tracker-mcp\" } # beta\n",
+            "]\n",
+        ));
+
+        add_user_mcp_server_in(dir.path(), &stdio_server("search", "search-mcp")).unwrap();
+
+        let text = config_text(dir.path());
+        let lines: Vec<&str> = text.lines().collect();
+        let tracker = line_with(&text, "name = \"tracker\"");
+        let search = line_with(&text, "name = \"search\"");
+        // The comma comes before the comment, which stays on its entry's line.
+        assert!(lines[tracker].ends_with(", # beta"), "{text}");
+        assert!(is_an_entry_alone(lines[search]), "{text}");
+        assert!(tracker < search, "{text}");
+        assert_eq!(
+            listed_names(dir.path()),
+            ["docs", "tracker", "search"],
+            "{text}"
+        );
+    }
+
+    /// `text` with `<a>`, `<b>` and `<c>` written out as the entries of the
+    /// servers of those names.
+    fn with_entries(text: &str) -> String {
+        text.replace("<a>", r#"{ name = "a", command = "x" }"#)
+            .replace("<b>", r#"{ name = "b", command = "y" }"#)
+            .replace("<c>", r#"{ name = "c", command = "z" }"#)
+    }
+
+    #[test]
+    fn removing_an_inline_entry_leaves_every_comment_that_is_not_its_own() {
+        // The file before, the name removed, and the file after.
+        let cases = [
+            // A middle entry with a comment above it and one at the end of its
+            // line. The comment at the end of the line before, and a note a
+            // blank line away from the entry, stay.
+            (
+                concat!(
+                    "mcp_servers = [\n",
+                    "  <a>, # about a\n",
+                    "\n",
+                    "  # a note, set off by blank lines\n",
+                    "\n",
+                    "  # about b\n",
+                    "  <b>, # b\n",
+                    "  <c>,\n",
+                    "  # end\n",
+                    "]\n",
+                ),
+                "b",
+                concat!(
+                    "mcp_servers = [\n",
+                    "  <a>, # about a\n",
+                    "\n",
+                    "  # a note, set off by blank lines\n",
+                    "\n",
+                    "  <c>,\n",
+                    "  # end\n",
+                    "]\n",
+                ),
+            ),
+            // The first entry, with only a comment above it. The comment on
+            // the line of the `[` is the array's.
+            (
+                concat!(
+                    "mcp_servers = [ # my servers\n",
+                    "  # about a\n",
+                    "  <a>,\n",
+                    "  <b>, # b\n",
+                    "]\n",
+                ),
+                "a",
+                concat!("mcp_servers = [ # my servers\n", "  <b>, # b\n", "]\n"),
+            ),
+            // A middle entry with only a comment at the end of its line.
+            (
+                concat!(
+                    "mcp_servers = [\n",
+                    "  <a>, # a\n",
+                    "  <b>, # b\n",
+                    "  # about c\n",
+                    "  <c>,\n",
+                    "]\n",
+                ),
+                "b",
+                concat!(
+                    "mcp_servers = [\n",
+                    "  <a>, # a\n",
+                    "  # about c\n",
+                    "  <c>,\n",
+                    "]\n",
+                ),
+            ),
+            // A middle entry with no comment of its own, between two that
+            // have.
+            (
+                concat!(
+                    "mcp_servers = [\n",
+                    "  # about a\n",
+                    "  <a>, # a\n",
+                    "  <b>,\n",
+                    "  # about c\n",
+                    "  <c>, # c\n",
+                    "]\n",
+                ),
+                "b",
+                concat!(
+                    "mcp_servers = [\n",
+                    "  # about a\n",
+                    "  <a>, # a\n",
+                    "  # about c\n",
+                    "  <c>, # c\n",
+                    "]\n",
+                ),
+            ),
+            // The last entry of an array with no trailing comma: the one
+            // before it ends the array, with its comment, and keeps the
+            // comment that closes it.
+            (
+                concat!(
+                    "mcp_servers = [\n",
+                    "  <a>, # a\n",
+                    "  # about b\n",
+                    "  <b> # b\n",
+                    "  # end\n",
+                    "]\n",
+                ),
+                "b",
+                concat!("mcp_servers = [\n", "  <a> # a\n", "  # end\n", "]\n"),
+            ),
+            // The only entry: the comment that belongs to no entry stays.
+            (
+                concat!(
+                    "mcp_servers = [\n",
