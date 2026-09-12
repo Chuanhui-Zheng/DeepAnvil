@@ -1,0 +1,27 @@
+/target/
+/.DS_Store
+Thumbs.db
+*.tmp
+.vscode/
+.idea/
+*.log
+.env
+credentials.json
+dist/
+.superpowers/
+.deepanvil/
+.playwright-cli/
+node_modules/
+*.tsbuildinfo
+
+# Python and Terminal-Bench generated artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+/jobs/
+
+# git worktrees
+.worktrees/
+
+# Superpowers local execution reports
+.superpowers/sdd/
