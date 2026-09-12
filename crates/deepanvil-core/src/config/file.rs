@@ -1,0 +1,858 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use clap::ValueEnum;
+use serde::Deserialize;
+use toml::Value;
+
+use crate::approval_rules::PermissionRules;
+use crate::approval_types::ApprovalMode;
+use crate::config::{
+    BudgetConfig, ComputerUseConfig, DEFAULT_MAX_WORKFLOW_AGENTS_PER_RUN,
+    DEFAULT_MAX_WORKFLOW_CONCURRENT_AGENTS, MAX_WORKFLOW_AGENT_RETRIES, ModelRuntimeConfig,
+    PermissionProfileConfig, ReasoningEffort, ThemeName, ToolConfig, WorkflowConfig,
+    WorkflowTeamConfig,
+};
+use crate::model::ModelDefinition;
+use crate::subagent_config::SubagentConfig;
+
+pub use crate::home::DEEPANVIL_HOME_ENV;
+pub const USER_CONFIG_FILE: &str = "config.toml";
+pub const AUTH_FILE: &str = "auth.json";
+
+/// `[pricing]`: whether DeepAnvil refreshes DeepSeek's prices from models.dev.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct PricingFileConfig {
+    #[serde(default = "default_true")]
+    pub refresh: bool,
+}
+
+impl Default for PricingFileConfig {
+    fn default() -> Self {
+        Self { refresh: true }
+    }
+}
+
+/// `[rewind]`: per-turn file checkpoint capture (`/rewind`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct RewindFileConfig {
+    /// Capture a file checkpoint for every turn; `false` also makes the
+    /// checkpoint list empty.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Compare the turn-start and turn-end workspace observation to report
+    /// changes made outside tracked tool writes.
+    #[serde(default = "default_true")]
+    pub observe_untracked: bool,
+    /// Snapshots retained per session; older ones are evicted (at least 1).
+    #[serde(default = "default_rewind_max_checkpoints")]
+    pub max_checkpoints: u32,
+}
+
+impl Default for RewindFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            observe_untracked: true,
+            max_checkpoints: default_rewind_max_checkpoints(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "RawFileConfig")]
+pub struct FileConfig {
+    pub model: Option<String>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelDefinition>,
+    pub mode: Option<ApprovalMode>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub reasoning_effort: ReasoningEffort,
+    #[serde(default)]
+    pub model_runtime: ModelRuntimeConfig,
+    #[serde(default)]
+    pub budget: BudgetConfig,
+    #[serde(default)]
+    pub mcp_servers: Vec<crate::mcp_types::McpServerConfig>,
+    #[serde(default)]
+    pub hooks: Vec<crate::hook_types::HookConfig>,
+    #[serde(default)]
+    pub permissions: PermissionRules,
+    #[serde(default)]
+    pub permission_profiles: HashMap<String, PermissionProfileConfig>,
+    #[serde(default)]
+    pub subagents: SubagentConfig,
+    #[serde(default)]
+    pub tools: ToolConfig,
+    #[serde(default)]
+    pub computer_use: ComputerUseConfig,
+    #[serde(default)]
+    pub workflows: WorkflowFileConfig,
+    #[serde(default)]
+    pub theme: ThemeName,
+    #[serde(default)]
+    pub vim_mode: bool,
+    #[serde(default)]
+    pub vim_insert_escape: Option<crate::config::VimInsertEscapeSequence>,
+    #[serde(default = "default_true")]
+    pub update_check: bool,
+    #[serde(default)]
+    pub pricing: PricingFileConfig,
+    #[serde(default)]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub terminal_notifications: bool,
+    #[serde(default = "default_true")]
+    pub auto_memory: bool,
+    #[serde(default = "default_true")]
+    pub agent_memory: bool,
+    #[serde(default)]
+    pub rewind: RewindFileConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawFileConfig {
+    pub model: Option<String>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelDefinition>,
+    pub mode: Option<ApprovalMode>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
+    #[serde(default, alias = "disableWorkflows")]
+    legacy_disable_workflows: Option<bool>,
+    #[serde(default, alias = "enableWorkflows")]
+    legacy_enable_workflows: Option<bool>,
+    #[serde(default, alias = "workflowKeywordTriggerEnabled")]
+    legacy_workflow_keyword_trigger_enabled: Option<bool>,
+    #[serde(default)]
+    pub model_runtime: ModelRuntimeConfig,
+    #[serde(default)]
+    pub budget: BudgetConfig,
+    #[serde(default)]
+    pub mcp_servers: Vec<crate::mcp_types::McpServerConfig>,
+    #[serde(default)]
+    pub hooks: Vec<crate::hook_types::HookConfig>,
+    #[serde(default)]
+    pub permissions: PermissionRules,
+    #[serde(default)]
+    pub permission_profiles: HashMap<String, PermissionProfileConfig>,
+    #[serde(default)]
+    pub subagents: SubagentConfig,
+    #[serde(default)]
+    pub tools: ToolConfig,
+    #[serde(default)]
+    pub computer_use: ComputerUseConfig,
+    #[serde(default)]
+    pub workflows: WorkflowFileConfig,
+    #[serde(default)]
+    pub theme: ThemeName,
+    #[serde(default)]
+    pub vim_mode: bool,
+    #[serde(default)]
+    pub vim_insert_escape: Option<crate::config::VimInsertEscapeSequence>,
+    #[serde(default = "default_true")]
+    pub update_check: bool,
+    #[serde(default)]
+    pub pricing: PricingFileConfig,
+    #[serde(default)]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub terminal_notifications: bool,
+    #[serde(default = "default_true")]
+    pub auto_memory: bool,
+    #[serde(default = "default_true")]
+    pub agent_memory: bool,
+    #[serde(default)]
+    pub rewind: RewindFileConfig,
+}
+
+impl Default for FileConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            models: BTreeMap::new(),
+            mode: None,
+            api_key: None,
+            base_url: None,
+            reasoning_effort: ReasoningEffort::default(),
+            model_runtime: ModelRuntimeConfig::default(),
+            budget: BudgetConfig::default(),
+            mcp_servers: Vec::new(),
+            hooks: Vec::new(),
+            permissions: PermissionRules::default(),
+            permission_profiles: HashMap::new(),
+            subagents: SubagentConfig::default(),
+            tools: ToolConfig::default(),
+            computer_use: ComputerUseConfig::default(),
+            workflows: WorkflowFileConfig::default(),
+            theme: ThemeName::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: true,
+            pricing: PricingFileConfig::default(),
+            desktop_notifications: false,
+            terminal_notifications: true,
+            auto_memory: true,
+            agent_memory: true,
+            rewind: RewindFileConfig::default(),
+        }
+    }
+}
+
+impl From<RawFileConfig> for FileConfig {
+    fn from(raw: RawFileConfig) -> Self {
+        let mut workflows = raw.workflows;
+        workflows.apply_legacy_top_level_aliases(
+            raw.legacy_disable_workflows,
+            raw.legacy_enable_workflows,
+            raw.legacy_workflow_keyword_trigger_enabled,
+        );
+
+        Self {
+            model: raw.model,
+            models: raw.models,
+            mode: raw.mode,
+            api_key: raw.api_key,
+            base_url: raw.base_url,
+            reasoning_effort: raw.reasoning_effort,
+            model_runtime: raw.model_runtime.normalized(),
+            budget: raw.budget,
+            mcp_servers: raw.mcp_servers,
+            hooks: raw.hooks,
+            permissions: raw.permissions,
+            permission_profiles: raw.permission_profiles,
+            subagents: raw.subagents,
+            tools: raw.tools,
+            computer_use: raw.computer_use,
+            workflows,
+            theme: raw.theme,
+            vim_mode: raw.vim_mode,
+            vim_insert_escape: raw.vim_insert_escape,
+            update_check: raw.update_check,
+            pricing: raw.pricing,
+            desktop_notifications: raw.desktop_notifications,
+            terminal_notifications: raw.terminal_notifications,
+            auto_memory: raw.auto_memory,
+            agent_memory: raw.agent_memory,
+            rewind: raw.rewind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConfigOverrides {
+    pub model: Option<String>,
+    pub mode: Option<ApprovalMode>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct WorkflowFileConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    #[serde(alias = "disableWorkflows")]
+    pub disable_workflows: Option<bool>,
+    #[serde(default)]
+    #[serde(alias = "enableWorkflows")]
+    pub enable_workflows: Option<bool>,
+    #[serde(default)]
+    pub max_concurrent_agents: Option<usize>,
+    #[serde(default)]
+    pub max_agents_per_run: Option<u32>,
+    #[serde(default)]
+    pub max_agent_retries: Option<u32>,
+    #[serde(default)]
+    pub max_agent_tokens: Option<u64>,
+    #[serde(default)]
+    #[serde(alias = "workflowKeywordTriggerEnabled")]
+    pub workflow_keyword_trigger_enabled: Option<bool>,
+    #[serde(default)]
+    pub teams: HashMap<String, WorkflowTeamConfig>,
+    #[serde(default)]
+    pub capabilities: Option<crate::capability::CapabilitySet>,
+}
+
+impl WorkflowFileConfig {
+    pub fn resolved(&self) -> WorkflowConfig {
+        let mut config = WorkflowConfig::default();
+
+        if let Some(enabled) = self.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(enable_workflows) = self.enable_workflows {
+            config.enabled = enable_workflows;
+        }
+        if self.disable_workflows.unwrap_or(false) {
+            config.enabled = false;
+        }
+        if let Some(max_concurrent_agents) = self.max_concurrent_agents {
+            config.max_concurrent_agents =
+                max_concurrent_agents.min(DEFAULT_MAX_WORKFLOW_CONCURRENT_AGENTS);
+        }
+        if let Some(max_agents_per_run) = self.max_agents_per_run {
+            config.max_agents_per_run = max_agents_per_run.min(DEFAULT_MAX_WORKFLOW_AGENTS_PER_RUN);
+        }
+        if let Some(max_agent_retries) = self.max_agent_retries {
+            config.max_agent_retries = max_agent_retries.min(MAX_WORKFLOW_AGENT_RETRIES);
+        }
+        if let Some(max_agent_tokens) = self.max_agent_tokens {
+            config.max_agent_tokens = Some(max_agent_tokens.max(1));
+        }
+        if let Some(keyword_trigger_enabled) = self.workflow_keyword_trigger_enabled {
+            config.keyword_trigger_enabled = keyword_trigger_enabled;
+        }
+        config.teams = self
+            .teams
+            .iter()
+            .map(|(name, policy)| (name.clone(), policy.clone().normalized()))
+            .collect();
+        if let Some(capabilities) = &self.capabilities {
+            config.capabilities = capabilities.clone();
+        }
+
+        config
+    }
+
+    fn apply_legacy_top_level_aliases(
+        &mut self,
+        disable_workflows: Option<bool>,
+        enable_workflows: Option<bool>,
+        workflow_keyword_trigger_enabled: Option<bool>,
+    ) {
+        let nested_enabled_present = self.enabled.is_some()
+            || self.enable_workflows.is_some()
+            || self.disable_workflows.is_some();
+        if !nested_enabled_present {
+            if disable_workflows.unwrap_or(false) {
+                self.enabled = Some(false);
+            } else if let Some(enable_workflows) = enable_workflows {
+                self.enabled = Some(enable_workflows);
+            }
+        }
+        if self.workflow_keyword_trigger_enabled.is_none() {
+            self.workflow_keyword_trigger_enabled = workflow_keyword_trigger_enabled;
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Snapshots retained per session unless `[rewind] max_checkpoints` says
+/// otherwise.
+pub const DEFAULT_REWIND_MAX_CHECKPOINTS: u32 = 100;
+
+fn default_rewind_max_checkpoints() -> u32 {
+    DEFAULT_REWIND_MAX_CHECKPOINTS
+}
+
+/// Resolve the user-owned DeepAnvil configuration directory without creating it.
+/// This resolver is shared by runtime configuration, trust, diagnostics, and
+/// first-run setup.
+pub fn config_dir() -> Option<PathBuf> {
+    crate::home::deepanvil_home()
+}
+
+/// Return the user-owned TOML configuration path, if a home directory can be
+/// resolved without creating it.
+pub fn user_config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(USER_CONFIG_FILE))
+}
+
+/// Return the credential file path used by the local auth-file provider.
+pub fn auth_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(AUTH_FILE))
+}
+
+/// Return the project-local configuration path for a workspace. The existing
+/// folder-trust gate remains responsible for deciding whether it is loaded.
+pub fn project_config_path(cwd: &Path) -> PathBuf {
+    crate::project_dirs::project_state_dirs_for_read(cwd)
+        .into_iter()
+        .map(|dir| dir.join(USER_CONFIG_FILE))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            cwd.join(crate::brand::PROJECT_DIR_NAME)
+                .join(USER_CONFIG_FILE)
+        })
+}
+
+pub fn load_layered_config(cwd: &Path) -> FileConfig {
+    let Some(dir) = config_dir() else {
+        return load_layered_config_from_optional_paths(None, cwd);
+    };
+    load_layered_config_from_optional_paths(Some(&dir.join(USER_CONFIG_FILE)), cwd)
+}
+
+pub fn load_effective_config(cwd: &Path, cli: ConfigOverrides) -> Result<FileConfig, String> {
+    let file = load_layered_config(cwd);
+    let env = environment_overrides()?;
+    Ok(apply_override_layers(file, env, cli))
+}
+
+pub fn environment_overrides() -> Result<ConfigOverrides, String> {
+    Ok(ConfigOverrides {
+        model: product_or_deepseek_env("MODEL"),
+        mode: crate::brand::env_var("MODE")
+            .map(|mode| parse_approval_mode_value(&mode))
+            .transpose()?,
+        api_key: environment_api_key(),
+        base_url: product_or_deepseek_env("BASE_URL")
+            .and_then(|value| normalize_base_url_override(&value)),
+        reasoning_effort: product_or_deepseek_env("REASONING_EFFORT")
+            .map(|effort| parse_reasoning_effort(&effort))
+            .transpose()?,
+    })
+}
+
+/// Resolve the provider API key by environment precedence, including empty values.
+pub fn environment_api_key() -> Option<String> {
+    product_or_deepseek_env("API_KEY")
+}
+
+fn product_or_deepseek_env(suffix: &str) -> Option<String> {
+    crate::brand::env_var(suffix).or_else(|| std::env::var(format!("DEEPSEEK_{suffix}")).ok())
+}
+
+pub fn parse_approval_mode_value(mode: &str) -> Result<ApprovalMode, String> {
+    ApprovalMode::from_str(mode, true).map_err(|_| {
+        format!("unsupported mode '{mode}'. Use suggest, auto-edit, full-auto, or plan")
+    })
+}
+
+/// An endpoint override without a trailing slash. An empty value means no
+/// override, so an exported-but-empty `DEEPANVIL_BASE_URL` falls back to the
+/// default endpoint instead of producing requests to `/chat/completions`.
+fn normalize_base_url_override(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches('/');
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn parse_reasoning_effort(value: &str) -> Result<ReasoningEffort, String> {
+    match value {
+        "low" => Ok(ReasoningEffort::Low),
+        "high" => Ok(ReasoningEffort::High),
+        "max" => Ok(ReasoningEffort::Max),
+        other => Err(format!(
+            "unsupported reasoning_effort '{other}'. Use low, high, or max"
+        )),
+    }
+}
+
+#[cfg(test)]
+fn load_layered_config_from_paths(user_path: &Path, project_root: &Path) -> FileConfig {
+    load_layered_config_from_optional_paths(Some(user_path), project_root)
+}
+
+fn load_layered_config_from_optional_paths(
+    user_path: Option<&Path>,
+    project_root: &Path,
+) -> FileConfig {
+    let mut merged = Value::Table(Default::default());
+    if let Some(path) = user_path {
+        if let Some(user) = load_toml_value(path) {
+            merge_toml_values(&mut merged, user);
+        }
+    }
+
+    let project_is_trusted = user_path.and_then(Path::parent).is_some_and(|config_dir| {
+        super::folder_trust::is_trusted_with_config_dir(project_root, config_dir)
+    });
+    let project_path = project_config_path(project_root);
+    let mut user_layer = None;
+    if project_is_trusted && let Some(mut project) = load_toml_value(&project_path) {
+        remove_project_denied_fields(&mut project);
+        user_layer = Some(merged.clone());
+        merge_toml_values(&mut merged, project);
+    }
+
+    let mut config = match file_config_from_value(merged) {
+        Ok(config) => config,
+        Err(error) => match user_layer.and_then(|user| file_config_from_value(user).ok()) {
+            Some(config) => {
+                eprintln!(
+                    "deepanvil: warning: project config parse error in {}, ignoring it: {error}",
+                    project_path.display()
+                );
+                config
+            }
+            None => {
+                eprintln!("deepanvil: warning: config parse error, using defaults: {error}");
+                FileConfig::default()
+            }
+        },
+    };
+    if config.api_key.is_none() {
+        if let Some(path) = user_path.and_then(Path::parent) {
+            config.api_key = load_auth_key(&path.join(AUTH_FILE));
+        }
+    }
+    config
+}
+
+/// The config `value` holds, or what is wrong with it: where, and what was
+/// expected, never a value from the config. The text is printed when DeepAnvil
+/// starts, so it lands in logs and bug reports, and a value can be a secret.
+fn file_config_from_value(value: Value) -> Result<FileConfig, String> {
+    value
+        .try_into()
+        .map_err(|error| super::error_text::data_error_text(&error))
+}
+
+/// The config file at `path` as a TOML value, if it is one. A file that
+/// cannot be read, or is not TOML, is left out, with a warning.
+fn load_toml_value(path: &Path) -> Option<Value> {
+    read_toml_value(path).unwrap_or_else(|warning| {
+        eprintln!("deepanvil: warning: {warning}");
+        None
+    })
+}
+
+/// The config file at `path` as a TOML value: `None` when there is none,
+/// and a warning when it cannot be read or is not TOML, which says where it
+/// is wrong and never quotes it. The warning is printed when DeepAnvil starts, so
+/// it lands in logs and bug reports, and the line the parser stopped at can
+/// be a secret.
+fn read_toml_value(path: &Path) -> Result<Option<Value>, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(config_read_warning(path, &error)),
+    };
+    // The parser and the warning get the same text (see `toml_text`).
+    let content = super::toml_text::crlf_to_lf(&content);
+    let mut value = toml::from_str(&content).map_err(|error| {
+        format!(
+            "config parse error in {}, ignoring it: {}",
+            path.display(),
+            super::error_text::syntax_error_text(error.message(), error.span(), &content)
+        )
+    })?;
+    fold_legacy_workflow_settings_into_value(&mut value);
+    Ok(Some(value))
+}
+
+/// Why the config file at `path` was left out, when reading it failed with
+/// `error`: an I/O error names no part of the file. Text that is not UTF-8,
+/// as PowerShell 5.1's `>` writes UTF-16, is named as such.
+fn config_read_warning(path: &Path, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::InvalidData {
+        format!(
+            "config file {} is not UTF-8 text, ignoring it; save it as UTF-8",
+            path.display()
+        )
+    } else {
+        format!(
+            "cannot read config file {}, ignoring it: {error}",
+            path.display()
+        )
+    }
+}
+
+fn merge_toml_values(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Table(base), Value::Table(overlay)) => {
+            for (key, value) in overlay {
+                match base.get_mut(&key) {
+                    Some(existing) => merge_toml_values(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (Value::Array(base), Value::Array(overlay)) => {
+            base.extend(overlay);
+        }
+        (base, overlay) => *base = overlay,
+    }
+}
+
+fn remove_project_denied_fields(value: &mut Value) {
+    if let Some(table) = value.as_table_mut() {
+        // Project files may tune presentation and model selection, but the
+        // user-owned config remains authoritative for every capability or
+        // process-launching surface.
+        for key in [
+            "api_key",
+            "base_url",
+            "mode",
+            "permissions",
+            "permission_profiles",
+            "mcp_servers",
+            "hooks",
+            "external_tools",
+            "subagents",
+            "workflows",
+            "tools",
+            "computer_use",
+            "budget",
+            "pricing",
+        ] {
+            table.remove(key);
+        }
+        // Prices decide when a cost budget stops a run, so like `budget` they
+        // stay user-owned.
+        if let Some(models) = table.get_mut("models").and_then(Value::as_table_mut) {
+            models.retain(|_, value| {
+                let Some(definition) = value.as_table_mut() else {
+                    return false;
+                };
+                // A denied price alone must not leave an empty alias that
+                // conflicts with the user's canonical model definition.
+                let had_pricing = definition.remove("pricing").is_some();
+                !had_pricing || !definition.is_empty()
+            });
+        }
+    }
+}
+
+fn fold_legacy_workflow_settings_into_value(value: &mut Value) {
+    let Some(root) = value.as_table_mut() else {
+        return;
+    };
+
+    let legacy_enabled = root
+        .get("disableWorkflows")
+        .and_then(Value::as_bool)
+        .filter(|disabled| *disabled)
+        .map(|_| false)
+        .or_else(|| root.get("enableWorkflows").and_then(Value::as_bool));
+    let legacy_keyword = root
+        .get("workflowKeywordTriggerEnabled")
+        .and_then(Value::as_bool);
+
+    let workflows = root
+        .entry("workflows")
+        .or_insert_with(|| Value::Table(Default::default()));
+    let Some(workflows_table) = workflows.as_table_mut() else {
+        return;
+    };
+
+    let nested_enabled_present = workflows_table.contains_key("enabled")
+        || workflows_table.contains_key("enableWorkflows")
+        || workflows_table.contains_key("disableWorkflows");
+    if !nested_enabled_present {
+        if let Some(enabled) = legacy_enabled {
+            workflows_table.insert("enabled".to_string(), Value::Boolean(enabled));
+        }
+    }
+
+    if !workflows_table.contains_key("workflowKeywordTriggerEnabled") {
+        if let Some(keyword_enabled) = legacy_keyword {
+            workflows_table.insert(
+                "workflowKeywordTriggerEnabled".to_string(),
+                Value::Boolean(keyword_enabled),
+            );
+        }
+    }
+
+    root.remove("disableWorkflows");
+    root.remove("enableWorkflows");
+    root.remove("workflowKeywordTriggerEnabled");
+}
+
+pub fn apply_override_layers(
+    mut config: FileConfig,
+    env: ConfigOverrides,
+    cli: ConfigOverrides,
+) -> FileConfig {
+    apply_overrides(&mut config, env);
+    apply_overrides(&mut config, cli);
+    config
+}
+
+fn apply_overrides(config: &mut FileConfig, overrides: ConfigOverrides) {
+    if overrides.model.is_some() {
+        config.model = overrides.model;
+    }
+    if overrides.mode.is_some() {
+        config.mode = overrides.mode;
+    }
+    if overrides.api_key.is_some() {
+        config.api_key = overrides.api_key;
+    }
+    if overrides.base_url.is_some() {
+        config.base_url = overrides.base_url;
+    }
+    if let Some(reasoning_effort) = overrides.reasoning_effort {
+        config.reasoning_effort = reasoning_effort;
+    }
+}
+
+fn load_auth_key(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let map: HashMap<String, String> = serde_json::from_str(&content).ok()?;
+    map.get("DEEPSEEK_API_KEY").cloned()
+}
+
+pub fn save_api_key(api_key: &str) {
+    let _ = save_api_key_checked(api_key);
+}
+
+pub fn save_api_key_checked(api_key: &str) -> io::Result<PathBuf> {
+    let dir = config_dir()
+        .ok_or_else(|| io::Error::other("could not resolve the DeepAnvil configuration directory"))?;
+    save_api_key_checked_to_dir(&dir, api_key)
+}
+
+fn save_api_key_checked_to_dir(dir: &Path, api_key: &str) -> io::Result<PathBuf> {
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(AUTH_FILE);
+
+    let mut map: HashMap<String, String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_default();
+
+    map.insert("DEEPSEEK_API_KEY".to_string(), api_key.to_string());
+
+    let content = serde_json::to_string_pretty(&map).map_err(io::Error::other)?;
+    // The key must not be readable by other users of the machine.
+    deepanvil_platform::fs::atomic_write_private(
+        &path,
+        content.as_bytes(),
+        deepanvil_platform::fs::AtomicWritePolicy::NoFollow,
+    )
+    .map_err(|error| io::Error::other(format!("writing {}: {error}", path.display())))?;
+    Ok(path)
+}
+
+/// Persist the user's model and reasoning-effort choices to the user-owned
+/// config file, preserving every other key plus comments and formatting.
+/// `None` fields leave the existing value untouched. Model values must already
+/// be canonical. An existing file that cannot be parsed is rejected instead of
+/// being overwritten, so a broken hand-written config is never silently
+/// destroyed.
+pub fn persist_user_model_settings(
+    model: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> io::Result<PathBuf> {
+    let dir = config_dir()
+        .ok_or_else(|| io::Error::other("could not resolve the DeepAnvil configuration directory"))?;
+    persist_user_model_settings_to_dir(&dir, model, reasoning_effort)
+}
+
+fn persist_user_model_settings_to_dir(
+    dir: &Path,
+    model: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> io::Result<PathBuf> {
+    let path = dir.join(USER_CONFIG_FILE);
+    if model.is_none() && reasoning_effort.is_none() {
+        return Ok(path);
+    }
+    super::user_edit::edit_user_config_in(dir, |document| {
+        if let Some(model) = model {
+            document["model"] = toml_edit::value(model);
+        }
+        if let Some(effort) = reasoning_effort {
+            document["reasoning_effort"] = toml_edit::value(effort.as_str());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Shared with the `home` tests: both change the process-wide `DEEPANVIL_HOME`.
+    use crate::home::ENV_LOCK as EFFECTIVE_CONFIG_ENV_LOCK;
+
+    struct EffectiveConfigEnvGuard {
+        // Fields drop in declaration order, so restore DEEPANVIL_HOME before releasing the lock.
+        _deepanvil_home: crate::home::TestDeepAnvilHomeGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn lock_effective_config_env() -> EffectiveConfigEnvGuard {
+        // Take the lock before clearing DEEPANVIL_HOME and release it after restoring DEEPANVIL_HOME.
+        let lock = EFFECTIVE_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deepanvil_home = crate::home::TestDeepAnvilHomeGuard::clear();
+        EffectiveConfigEnvGuard {
+            _deepanvil_home: deepanvil_home,
+            _lock: lock,
+        }
+    }
+
+    #[test]
+    fn effective_config_env_lock_recovers_from_poison() {
+        const CHILD: &str = "DEEPANVIL_TEST_POISON_CONFIG_ENV_LOCK";
+        if std::env::var_os(CHILD).is_some() {
+            let panic = std::panic::catch_unwind(|| {
+                let _lock = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+                panic!("poison the config environment mutex");
+            });
+            assert!(panic.is_err());
+            assert!(EFFECTIVE_CONFIG_ENV_LOCK.is_poisoned());
+            let _guard = lock_effective_config_env();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::file::tests::effective_config_env_lock_recovers_from_poison",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    /// Runs `test` with `DEEPANVIL_BASE_URL` set to `value` and the legacy
+    /// `DEEPSEEK_BASE_URL` cleared, restoring both afterwards.
+    fn with_base_url_env<T>(value: &str, test: impl FnOnce() -> T) -> T {
+        struct Restore {
+            deepanvil: Option<String>,
+            deepseek: Option<String>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.deepanvil {
+                        Some(value) => std::env::set_var("DEEPANVIL_BASE_URL", value),
+                        None => std::env::remove_var("DEEPANVIL_BASE_URL"),
+                    }
+                    match &self.deepseek {
+                        Some(value) => std::env::set_var("DEEPSEEK_BASE_URL", value),
+                        None => std::env::remove_var("DEEPSEEK_BASE_URL"),
+                    }
+                }
+            }
+        }
+        let _guard = lock_effective_config_env();
+        let _restore = Restore {
+            deepanvil: std::env::var("DEEPANVIL_BASE_URL").ok(),
+            deepseek: std::env::var("DEEPSEEK_BASE_URL").ok(),
+        };
+        unsafe {
+            std::env::set_var("DEEPANVIL_BASE_URL", value);
+            std::env::remove_var("DEEPSEEK_BASE_URL");
+        }
+        test()
+    }
+
+    fn load_toml(path: &Path) -> FileConfig {
+        let Ok(content) = fs::read_to_string(path) else {
+            return FileConfig::default();
+        };
+        toml::from_str(&content).unwrap_or_default()
+    }
