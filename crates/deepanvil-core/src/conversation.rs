@@ -2386,3 +2386,799 @@ mod tests {
         }
         conv.add_assistant(Some("found it".into()), None, vec![]);
         assert_eq!(
+            conv.backtrack_last_user().as_deref(),
+            Some("inspect this window")
+        );
+        assert_eq!(
+            conv.messages.len(),
+            1,
+            "backtrack removes the human turn and all derived observations"
+        );
+    }
+
+    #[test]
+    fn retry_review_last_user_skips_internal_records_and_keeps_human_text() {
+        let key = "a".repeat(64);
+        let mut conv = Conversation::new();
+        conv.add_user("human prompt".into());
+        conv.add_user(format!(
+            "[Image analysis:{key}]\n{}",
+            serde_json::json!({
+                "trust": "untrusted_observation_data", "description": "saved image",
+                "query": "human prompt", "image_count": 1, "provenance": null,
+            })
+        ));
+        assert_eq!(conv.last_user_message(), Some("human prompt"));
+        conv.add_user(format!(
+            "[Image analysis:{key}]\nsaved legacy image\n[/Image analysis:{key}]"
+        ));
+        assert_eq!(conv.last_user_message(), Some("human prompt"));
+        conv.add_user("[Image analysis:ordinary human question".into());
+        assert_eq!(
+            conv.last_user_message(),
+            Some("[Image analysis:ordinary human question")
+        );
+    }
+
+    /// Taking a prompt back gives the composer what the person typed of it;
+    /// one they typed none of, and one without a record that fits, come back
+    /// whole, as saved.
+    #[test]
+    fn a_prompt_taken_back_gives_back_what_was_typed() {
+        let typed = "check @memo and $deploy:staging";
+        let sent = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
+        let record = TypedParts::one(0..typed.len());
+        for (record, restored, untyped) in [
+            (Some(record.clone()), typed.to_owned(), false),
+            // Typed none of it, such as an MCP prompt: it is their message,
+            // so all of it comes back, marked as not typed.
+            (Some(TypedParts::none()), sent.clone(), true),
+            (None, sent.clone(), false),
+            // Ranges past the end, or not on a character boundary, do not
+            // fit: the prompt comes back whole.
+            (
+                Some(TypedParts::one(0..sent.len() + 1)),
+                sent.clone(),
+                false,
+            ),
+        ] {
+            let mut conv = Conversation::new();
+            conv.messages
+                .push(Message::user(sent.clone()).with_typed_parts(record.clone()));
+            assert_eq!(
+                conv.take_back_persons_last_message(|_| false),
+                Some(RestoredPrompt {
+                    text: restored.clone(),
+                    untyped,
+                }),
+                "{record:?}"
+            );
+            let mut conv = Conversation::new();
+            conv.messages
+                .push(Message::pinned_user(sent.clone()).with_typed_parts(record.clone()));
+            assert_eq!(
+                conv.truncate_before_user_ordinal(0),
+                Some(restored),
+                "{record:?}"
+            );
+        }
+        assert_eq!(prompt_to_restore("é", Some(&TypedParts::one(0..1))), "é");
+        // Parts apart are joined by a line break.
+        assert_eq!(
+            prompt_to_restore(
+                "look at\n<doc>\nand this",
+                Some(&TypedParts::new([0..7, 14..22]))
+            ),
+            "look at\nand this"
+        );
+    }
+
+    /// Reads noted at once are left as noting each in turn leaves them:
+    /// each once, where it was last noted, after the reads before.
+    #[test]
+    fn reads_noted_at_once_are_left_as_noted_one_by_one() {
+        use crate::external_content::ExternalSource;
+        let [a, b, c] = ["a", "b", "c"].map(|label| ExternalSource::new(label, None));
+        let noted = [a.clone(), b.clone(), a.clone()];
+        let mut one_by_one = Conversation::new();
+        let mut at_once = Conversation::new();
+        for conversation in [&mut one_by_one, &mut at_once] {
+            conversation.note_external_read(&b);
+            conversation.note_external_read(&c);
+            conversation.note_external_read_for_next_turn(&b);
+            conversation.note_external_read_for_next_turn(&c);
+        }
+        for source in &noted {
+            one_by_one.note_external_read(source);
+            one_by_one.note_external_read_for_next_turn(source);
+        }
+        at_once.note_external_reads(&noted);
+        at_once.note_external_reads_for_next_turn(&noted);
+        assert_eq!(at_once.external_reads(), [c.clone(), b.clone(), a.clone()]);
+        assert_eq!(at_once.external_reads(), one_by_one.external_reads());
+        one_by_one.start_turn_external_reads();
+        at_once.start_turn_external_reads();
+        assert_eq!(at_once.external_reads(), [c, b, a]);
+        assert_eq!(at_once.external_reads(), one_by_one.external_reads());
+    }
+
+    #[test]
+    fn typed_parts_join_what_touches_and_drop_what_is_empty() {
+        let parts = TypedParts::new([0..0, 0..3, 3..5, 7..7, 8..9]);
+        assert_eq!(parts.ranges().collect::<Vec<_>>(), [0..5, 8..9]);
+        assert_eq!(serde_json::to_string(&parts).unwrap(), "[[0,5],[8,9]]");
+        assert_eq!(
+            serde_json::from_str::<TypedParts>("[[0,5],[8,9]]").unwrap(),
+            parts
+        );
+        assert_eq!(
+            parts.shifted(2).ranges().collect::<Vec<_>>(),
+            [2..7, 10..11]
+        );
+        assert_eq!(parts.parts("abcdefghij"), Some(vec!["abcde", "i"]));
+        assert_eq!(TypedParts(vec![(4, 5), (0, 2)]).parts("abcdef"), None);
+    }
+
+    #[test]
+    fn retry_review_backtrack_skips_complete_legacy_analysis_only() {
+        let key = "a".repeat(64);
+        let record =
+            format!("[Image analysis:{key}]\nImage #1: saved description\n[/Image analysis:{key}]");
+        let mut conv = Conversation::new();
+        conv.add_user("human prompt".into());
+        conv.add_user(record.clone());
+        assert_eq!(conv.backtrack_last_user().as_deref(), Some("human prompt"));
+        for malformed in [
+            format!("[Image analysis:{key}]\nImage #1: saved description"),
+            record.replace(
+                &format!("[/Image analysis:{key}]"),
+                &format!("[/Image analysis:{}]", "b".repeat(64)),
+            ),
+            format!("{record}\nhuman follow-up"),
+            format!("[Image analysis:{key}]\n\n[/Image analysis:{key}]"),
+        ] {
+            let mut conv = Conversation::new();
+            conv.add_user("human prompt".into());
+            conv.add_user(malformed.clone());
+            assert_eq!(conv.backtrack_last_user(), Some(malformed));
+        }
+    }
+
+    #[test]
+    fn retry_review_backtrack_preserves_ordinary_or_malformed_analysis_text() {
+        let header = format!("[Image analysis:{}]", "a".repeat(64));
+        let record = r#"{"trust":"untrusted_observation_data","description":"Save button","query":"inspect","image_count":1,"provenance":null}"#;
+        for text in [
+            "[Image analysis:please explain this syntax".to_string(),
+            format!("{header}\nnot JSON"),
+            format!("{header}\n[]"),
+            format!("{header}\n{{\"trust\":\"untrusted_observation_data\"}}"),
+            format!(
+                "{header}\n{}",
+                record.replace("\"image_count\":1", "\"image_count\":\"1\"")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("\"description\":\"Save button\"", "\"description\":false")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("untrusted_observation_data", "ordinary_user_text")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("\"query\":\"inspect\"", "\"query\":null")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("\"image_count\":1", "\"image_count\":0")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("\"provenance\":null", "\"provenance\":\"tool_snapshot\"")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("\"provenance\":null", "\"provenance\":{}")
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace(
+                    "\"provenance\":null",
+                    "\"provenance\":{\"kind\":\"tool_snapshot\"}"
+                )
+            ),
+            format!(
+                "{header}\n{}",
+                record.replace("\"provenance\":null", "\"human\":true")
+            ),
+            format!("{header} extra text\n{record}"),
+            format!("[Image analysis:short]\n{record}"),
+            format!("[Image analysis:{}]\n{record}", "z".repeat(64)),
+            format!("{header}\n{record}\nhuman follow-up"),
+        ] {
+            let mut conv = Conversation::new();
+            conv.add_user("earlier human prompt".into());
+            conv.add_user(text.clone());
+            assert_eq!(conv.backtrack_last_user(), Some(text));
+            assert_eq!(conv.messages.len(), 1);
+        }
+    }
+
+    #[test]
+    fn retry_review_backtrack_keeps_analysis_formatted_user_with_attachments() {
+        let prompt = format!(
+            "[Image analysis:{}]\n{}",
+            "a".repeat(64),
+            serde_json::json!({
+                "trust": "untrusted_observation_data", "description": "Save button",
+                "query": "inspect", "image_count": 1, "provenance": null,
+            })
+        );
+        let mut conv = Conversation::new();
+        conv.add_user("earlier human prompt".into());
+        conv.add_user_with_images(
+            prompt.clone(),
+            vec![ImageInput {
+                source: ImageSource::Url {
+                    url: "https://example.com/image.png".into(),
+                },
+                detail: ImageDetail::Auto,
+            }],
+        );
+        assert_eq!(conv.last_user_message(), Some(prompt.as_str()));
+        assert_eq!(conv.backtrack_last_user(), Some(prompt));
+        assert_eq!(conv.messages.len(), 1);
+    }
+
+    /// DeepSeek prefix cache requires that a normal turn only *appends* to the
+    /// conversation: the existing prefix (every earlier message) must stay
+    /// byte-identical so the server-side cache keeps hitting. This locks that
+    /// `add_*` never rewrites or reorders prior messages.
+    #[test]
+    fn turn_appends_never_mutate_the_existing_prefix() {
+        let mut conv = Conversation::new();
+        conv.add_system("system prompt".to_string());
+        conv.add_user("first request".to_string());
+        conv.add_assistant(
+            Some("calling a tool".to_string()),
+            None,
+            vec![RawToolCall {
+                id: "tc1".to_string(),
+                function_name: "read_file".to_string(),
+                arguments: r#"{"path":"x.rs"}"#.to_string(),
+            }],
+        );
+        conv.add_tool_result("tc1".to_string(), "file contents".to_string());
+
+        let prefix_snapshot = render_prefix(&conv);
+
+        // A second turn: append a new user message, assistant reply, and tool result.
+        conv.add_user("second request".to_string());
+        conv.add_assistant(Some("answer".to_string()), None, vec![]);
+
+        // The first four messages must be byte-identical to the snapshot.
+        let prefix_after = render_prefix(&conv);
+        assert_eq!(&prefix_after[..prefix_snapshot.len()], &prefix_snapshot[..]);
+        assert_eq!(prefix_snapshot.len(), 4);
+        assert_eq!(prefix_after.len(), 6);
+    }
+
+    /// Renders each message into a stable string so prefix equality can be
+    /// asserted across mutations.
+    fn render_prefix(conv: &Conversation) -> Vec<String> {
+        conv.messages
+            .iter()
+            .map(|message| match message {
+                Message::System {
+                    content, pinned, ..
+                } => format!("sys|{pinned}|{content}"),
+                Message::User {
+                    content, pinned, ..
+                } => format!("usr|{pinned}|{content}"),
+                Message::Assistant {
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                    pinned,
+                    ..
+                } => format!(
+                    "ast|{pinned}|{content:?}|{reasoning_content:?}|{}",
+                    tool_calls
+                        .iter()
+                        .map(|tc| format!("{}:{}:{}", tc.id, tc.function_name, tc.arguments))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Message::Tool {
+                    tool_call_id,
+                    content,
+                    images,
+                    terminal,
+                    pinned,
+                } => format!("tool|{pinned}|{tool_call_id}|{content}|{images:?}|{terminal:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn internal_context_updates_never_touch_messages() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        conv.add_user("hello".to_string());
+        conv.add_assistant(Some("reply".to_string()), None, vec![]);
+
+        let snapshot = render_prefix(&conv);
+
+        conv.replace_plan_state("step 1: do X".to_string());
+        conv.replace_goal_state(Some("build a widget".to_string()));
+        conv.replace_skill_context(Some("rust expertise".to_string()));
+
+        assert_eq!(render_prefix(&conv), snapshot);
+        assert_eq!(conv.messages.len(), 3);
+        assert!(
+            conv.internal_context
+                .get(PLAN_CONTEXT_FRAGMENT_ID)
+                .is_some()
+        );
+        assert!(
+            conv.internal_context
+                .get(GOAL_CONTEXT_FRAGMENT_ID)
+                .is_some()
+        );
+        assert!(
+            conv.internal_context
+                .get(SKILL_CONTEXT_FRAGMENT_ID)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn multiple_plan_updates_only_change_internal_context_not_messages() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("do work".to_string());
+
+        let snapshot = render_prefix(&conv);
+
+        conv.replace_plan_state("plan v1".to_string());
+        conv.replace_plan_state("plan v2".to_string());
+        conv.replace_plan_state("plan v3".to_string());
+
+        assert_eq!(render_prefix(&conv), snapshot);
+        assert_eq!(
+            conv.internal_context
+                .get(PLAN_CONTEXT_FRAGMENT_ID)
+                .map(|fragment| fragment.content.as_str()),
+            Some("plan v3")
+        );
+    }
+
+    #[test]
+    fn stale_plan_with_open_steps_gets_reminder_in_render() {
+        let mut conv = Conversation::new();
+        conv.replace_plan_state(
+            "[Pinned plan state]\n[completed] a\n[in_progress] b\n[pending] c".to_string(),
+        );
+
+        for _ in 0..PLAN_REMINDER_AFTER_TURNS - 1 {
+            conv.add_assistant(Some("working".to_string()), None, vec![]);
+        }
+        assert!(
+            !conv.internal_context.render().contains("[Plan reminder]"),
+            "reminder must not fire before the threshold"
+        );
+
+        conv.add_assistant(Some("working".to_string()), None, vec![]);
+        assert!(
+            conv.internal_context.render().contains("[Plan reminder]"),
+            "reminder must fire once the plan has gone stale"
+        );
+    }
+
+    #[test]
+    fn plan_update_resets_staleness_reminder() {
+        let mut conv = Conversation::new();
+        conv.replace_plan_state("[Pinned plan state]\n[pending] a".to_string());
+        for _ in 0..PLAN_REMINDER_AFTER_TURNS {
+            conv.add_assistant(None, None, vec![]);
+        }
+        assert!(conv.internal_context.render().contains("[Plan reminder]"));
+
+        conv.replace_plan_state("[Pinned plan state]\n[in_progress] a".to_string());
+        assert!(
+            !conv.internal_context.render().contains("[Plan reminder]"),
+            "a successful update must clear the reminder"
+        );
+    }
+
+    #[test]
+    fn fully_completed_plan_never_reminds() {
+        let mut conv = Conversation::new();
+        conv.replace_plan_state("[Pinned plan state]\n[completed] a\n[completed] b".to_string());
+        for _ in 0..PLAN_REMINDER_AFTER_TURNS * 2 {
+            conv.add_assistant(None, None, vec![]);
+        }
+        assert!(!conv.internal_context.render().contains("[Plan reminder]"));
+    }
+
+    #[test]
+    fn assistant_turns_without_plan_do_not_accumulate_age() {
+        let mut conv = Conversation::new();
+        for _ in 0..PLAN_REMINDER_AFTER_TURNS * 2 {
+            conv.add_assistant(None, None, vec![]);
+        }
+        assert_eq!(conv.internal_context.plan_age_turns, 0);
+
+        conv.replace_plan_state("[Pinned plan state]\n[pending] a".to_string());
+        assert!(!conv.internal_context.render().contains("[Plan reminder]"));
+    }
+
+    #[test]
+    fn resumed_notices_lose_their_pin_but_user_pins_stay() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user_pinned("keep this constraint".to_string());
+        conv.messages.push(Message::pinned_system(
+            "<task-notification>Terminal session done</task-notification>".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Parent guidance id=7] look at the tests".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Task wait result id=3] build finished".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Budget soft landing]\nwrap up soon".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "<alarm id=\"a1\">check CI</alarm>".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Plan mode on]\nPlan mode applies".to_string(),
+        ));
+
+        conv.unpin_delivered_notices();
+
+        let pinned = conv
+            .messages
+            .iter()
+            .filter(|message| message.is_pinned())
+            .filter_map(Message::content_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pinned,
+            vec!["keep this constraint", "[Plan mode on]\nPlan mode applies"]
+        );
+        // Unpinned, not dropped: the model still has to see each notice.
+        let notices = conv
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::System {
+                    content,
+                    pinned: false,
+                    ..
+                } if is_delivered_notice(content) => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            vec![
+                "<task-notification>Terminal session done</task-notification>",
+                "[Parent guidance id=7] look at the tests",
+                "[Task wait result id=3] build finished",
+                "[Budget soft landing]\nwrap up soon",
+                "<alarm id=\"a1\">check CI</alarm>",
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_legacy_pinned_volatile_removes_old_format_messages() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("hello".to_string());
+        conv.messages.push(Message::pinned_system(
+            "[Pinned plan state]\nold plan".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Pinned goal state]\nold goal".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Pinned skill context]\nold skill".to_string(),
+        ));
+        conv.add_assistant(Some("reply".to_string()), None, vec![]);
+
+        assert_eq!(conv.messages.len(), 6);
+        conv.strip_legacy_pinned_volatile();
+        assert_eq!(conv.messages.len(), 3);
+        assert!(
+            matches!(&conv.messages[0], Message::System { content, pinned: false, .. } if content == "sys")
+        );
+        assert!(matches!(&conv.messages[1], Message::User { content, .. } if content == "hello"));
+        assert!(matches!(&conv.messages[2], Message::Assistant { .. }));
+    }
+
+    #[test]
+    fn strip_legacy_preserves_non_volatile_pinned() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user_pinned("important constraint".to_string());
+        conv.messages.push(Message::pinned_system(
+            "[Pinned plan state]\nold".to_string(),
+        ));
+        conv.messages.push(Message::pinned_system(
+            "[Hook context]\nkeep this".to_string(),
+        ));
+
+        conv.strip_legacy_pinned_volatile();
+        assert_eq!(conv.messages.len(), 3);
+        assert!(conv.messages[1].is_pinned());
+        assert!(
+            matches!(&conv.messages[2], Message::System { content, pinned: true, .. } if content.contains("Hook context"))
+        );
+    }
+
+    #[test]
+    fn normalize_tool_boundaries_repairs_missing_results() {
+        let mut messages = vec![
+            Message::user("before".to_string()),
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "call_1".to_string(),
+                    function_name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                pinned: false,
+            },
+            Message::user("after".to_string()),
+        ];
+
+        normalize_tool_boundaries(&mut messages);
+
+        assert_eq!(messages.len(), 4);
+        assert!(matches!(&messages[0], Message::User { content, .. } if content == "before"));
+        assert!(
+            matches!(&messages[1], Message::Assistant { tool_calls, .. } if tool_calls.len() == 1)
+        );
+        assert!(matches!(
+            &messages[2],
+            Message::Tool {
+                tool_call_id,
+                terminal: Some(terminal),
+                ..
+            } if tool_call_id == "call_1"
+                && terminal.status == crate::tool_types::ToolStatus::Indeterminate
+                && terminal.source == crate::tool_types::ToolTerminalSource::CompatibilityRepair
+        ));
+        assert!(matches!(&messages[3], Message::User { content, .. } if content == "after"));
+    }
+
+    #[test]
+    fn normalize_tool_boundaries_drops_reasoning_only_assistant() {
+        let mut messages = vec![
+            Message::user("before".to_string()),
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: Some("private reasoning".to_string()),
+                tool_calls: vec![],
+                pinned: false,
+            },
+            Message::user("after".to_string()),
+        ];
+
+        normalize_tool_boundaries(&mut messages);
+
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(&messages[0], Message::User { content, .. } if content == "before"));
+        assert!(matches!(&messages[1], Message::User { content, .. } if content == "after"));
+    }
+
+    #[test]
+    fn assistant_message_payload_requires_content_or_tool_calls() {
+        assert!(!assistant_message_has_payload(None, &[]));
+        assert!(!assistant_message_has_payload(Some("  \n"), &[]));
+        assert!(assistant_message_has_payload(Some("answer"), &[]));
+        assert!(assistant_message_has_payload(
+            None,
+            &[RawToolCall {
+                id: "call_1".to_string(),
+                function_name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        ));
+    }
+
+    #[test]
+    fn normalize_tool_boundaries_keeps_complete_assistant_tool_call() {
+        let mut messages = vec![
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "call_1".to_string(),
+                    function_name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: "ok".to_string(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+
+        normalize_tool_boundaries(&mut messages);
+
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            Message::Assistant { tool_calls, .. } if tool_calls.len() == 1
+        ));
+        assert!(
+            matches!(&messages[1], Message::Tool { tool_call_id, .. } if tool_call_id == "call_1")
+        );
+    }
+
+    #[test]
+    fn normalize_tool_boundaries_orders_results_and_discards_duplicate_orphans() {
+        let mut messages = vec![
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    RawToolCall {
+                        id: "call_1".to_string(),
+                        function_name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                    RawToolCall {
+                        id: "call_2".to_string(),
+                        function_name: "grep".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                ],
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "orphan".to_string(),
+                content: "discard me".to_string(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "call_2".to_string(),
+                content: "existing second".to_string(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "call_2".to_string(),
+                content: "duplicate second".to_string(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+            Message::user("after".to_string()),
+        ];
+
+        normalize_tool_boundaries(&mut messages);
+
+        assert_eq!(messages.len(), 4);
+        assert!(
+            matches!(&messages[1], Message::Tool { tool_call_id, terminal: Some(_), .. } if tool_call_id == "call_1")
+        );
+        assert!(
+            matches!(&messages[2], Message::Tool { tool_call_id, content, terminal: None, .. }
+            if tool_call_id == "call_2" && content == "existing second")
+        );
+        assert!(matches!(&messages[3], Message::User { content, .. } if content == "after"));
+
+        let once = format!("{messages:?}");
+        normalize_tool_boundaries(&mut messages);
+        assert_eq!(format!("{messages:?}"), once);
+    }
+
+    #[test]
+    fn normalize_tool_boundaries_keeps_first_duplicate_assistant_call_id() {
+        let mut messages = vec![
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    RawToolCall {
+                        id: "call_1".to_string(),
+                        function_name: "read_file".to_string(),
+                        arguments: r#"{"path":"first"}"#.to_string(),
+                    },
+                    RawToolCall {
+                        id: "call_1".to_string(),
+                        function_name: "write_file".to_string(),
+                        arguments: r#"{"path":"second"}"#.to_string(),
+                    },
+                ],
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: "first result".to_string(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+
+        normalize_tool_boundaries(&mut messages);
+
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            Message::Assistant { tool_calls, .. }
+                if tool_calls.len() == 1
+                    && tool_calls[0].function_name == "read_file"
+                    && tool_calls[0].arguments == r#"{"path":"first"}"#
+        ));
+        assert!(matches!(
+            &messages[1],
+            Message::Tool { tool_call_id, content, .. }
+                if tool_call_id == "call_1" && content == "first result"
+        ));
+    }
+
+    #[test]
+    fn usage_anchor_holds_until_the_measured_messages_change() {
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("first".to_string());
+        conv.record_usage_anchor(1_000, 900, 2);
+        conv.add_assistant(Some("reply".to_string()), None, vec![]);
+        assert_eq!(
+            conv.valid_usage_anchor()
+                .map(|anchor| (anchor.prompt_tokens, anchor.estimated_tokens)),
+            Some((1_000, 900))
+        );
+
+        // Editing a measured message invalidates the anchor.
+        conv.messages[1] = Message::user("edited".to_string());
+        assert!(conv.valid_usage_anchor().is_none());
+
+        // So does rewinding past it.
+        conv.record_usage_anchor(1_000, 900, 2);
+        conv.messages.truncate(1);
+        assert!(conv.valid_usage_anchor().is_none());
+
+        // An anchor over no messages measures nothing.
+        conv.record_usage_anchor(1_000, 900, 0);
+        assert!(conv.valid_usage_anchor().is_none());
+    }
+
+    #[test]
+    fn rewind_skips_generated_skill_invocations_but_keeps_pinned_prompts() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("$review:permissions".to_string());
+        conversation.messages.push(Message::pinned_user(format!(
+            "{SKILL_INVOCATION_PREFIX}{} null]\nexpanded skill",
+            "a".repeat(64),
+        )));
+        conversation.add_user_pinned("Continue".to_string());
+
+        assert_eq!(
+            conversation.truncate_before_user_ordinal(1).as_deref(),
+            Some("Continue")
+        );
+    }
+}
