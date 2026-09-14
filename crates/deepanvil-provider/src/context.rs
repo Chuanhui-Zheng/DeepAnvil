@@ -3959,3 +3959,795 @@ mod tests {
         assert_eq!(
             default_reply_budget(ReasoningEffort::Max, 1_000_000),
             131_072
+        );
+        assert_eq!(default_reply_budget(ReasoningEffort::Max, 200_000), 30_000);
+        assert_eq!(default_reply_budget(ReasoningEffort::Low, 40_000), 6_000);
+    }
+
+    #[test]
+    fn for_model_derives_soft_line_from_window_fraction() {
+        let config = ContextConfig::for_model(Some(deepanvil_core::model::PRO_MODEL));
+        assert_eq!(config.max_tokens, 1_000_000);
+        // The default reasoning effort (max) reserves 131,072 reply tokens.
+        assert_eq!(config.reserved_for_response, 131_072);
+        // Hard ceiling = 1_000_000 * 0.90 - 131_072 = 768_928.
+        assert_eq!(config.effective_limit(), 768_928);
+        // The soft line may not sit above the hard ceiling.
+        assert_eq!(config.soft_limit(), 768_928);
+    }
+
+    #[test]
+    fn soft_line_scales_down_with_a_smaller_window() {
+        // A 200k window reserves at most 15% (30,000) for the reply and
+        // compacts at 0.9 x 200_000 - 30_000.
+        let runtime = ModelRuntimeConfig {
+            context_window: Some(200_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let config = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::PRO_MODEL),
+            &runtime,
+            ReasoningEffort::default(),
+        );
+        assert_eq!(config.soft_limit(), 150_000);
+    }
+
+    #[test]
+    fn deep_compaction_target_is_a_fixed_budget_not_a_window_fraction() {
+        // A fixed retention floor: compaction lands near ~48k regardless of how
+        // big the window is (never balloons to a fraction of a 1M window).
+        let big = ContextConfig::for_model(Some(deepanvil_core::model::PRO_MODEL));
+        assert_eq!(big.target_compaction_limit(), 48_000);
+        assert!(big.target_compaction_limit() < big.soft_limit());
+
+        // Same fixed floor on a smaller window (still well under its soft line).
+        let runtime = ModelRuntimeConfig {
+            context_window: Some(200_000),
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+            max_output_tokens: None,
+        };
+        let small = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::PRO_MODEL),
+            &runtime,
+            ReasoningEffort::default(),
+        );
+        assert_eq!(small.target_compaction_limit(), 48_000);
+        assert!(small.target_compaction_limit() < small.soft_limit());
+    }
+
+    #[test]
+    fn deep_compaction_target_preserves_headroom_for_tiny_windows() {
+        let runtime = ModelRuntimeConfig {
+            context_window: Some(40_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let config = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::PRO_MODEL),
+            &runtime,
+            ReasoningEffort::default(),
+        );
+
+        // 0.9 x 40_000 - 6_000 (15% of the window) = 30_000, below the 80%
+        // soft line (32,000), so it becomes the effective line.
+        assert_eq!(config.soft_limit(), 30_000);
+        assert_eq!(config.target_compaction_limit(), 18_000);
+        assert!(config.target_compaction_limit() < config.soft_limit());
+    }
+
+    #[test]
+    fn soft_compact_token_limit_overrides_the_derived_line() {
+        // Users who want the old tight window opt in with an absolute value.
+        let runtime = ModelRuntimeConfig {
+            context_window: None,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: Some(96_000),
+            max_output_tokens: None,
+        };
+        let config = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::PRO_MODEL),
+            &runtime,
+            ReasoningEffort::default(),
+        );
+        assert_eq!(config.soft_limit(), 96_000);
+    }
+
+    #[test]
+    fn pressure_triggers_soft_limit_before_model_limit() {
+        let config = ContextConfig {
+            max_tokens: 1_000_000,
+            compaction_threshold: 0.80,
+            reserved_for_response: 4096,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: Some(96_000),
+        };
+
+        let pressure = context_pressure_for_tokens(120_000, &config);
+
+        assert_eq!(pressure.wire_tokens, 120_000);
+        assert_eq!(pressure.soft_limit, 96_000);
+        assert!(pressure.should_soft_compact);
+        assert!(!pressure.should_hard_compact);
+    }
+
+    fn bare_provider_config() -> ProviderConfig {
+        ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::default(),
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: None,
+        }
+    }
+
+    #[test]
+    fn measured_prompt_anchors_on_the_reported_count() {
+        let provider_config = bare_provider_config();
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("read the file".to_string());
+        let first = wire_equivalent_tokens(&conv, &provider_config);
+        conv.record_usage_anchor(first as u64 + 5, first, conv.messages.len());
+        conv.add_assistant(Some("reading it now".to_string()), None, vec![]);
+
+        let measurement = measure_prompt(&conv, &provider_config);
+
+        let estimated = wire_equivalent_tokens(&conv, &provider_config);
+        assert_eq!(measurement.estimated, estimated);
+        // The provider counted 5 more than DeepAnvil did; only the change since is estimated.
+        assert_eq!(measurement.tokens, estimated + 5);
+    }
+
+    #[test]
+    fn measured_prompt_ignores_an_implausible_anchor() {
+        let provider_config = bare_provider_config();
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("read the file".to_string());
+        let first = wire_equivalent_tokens(&conv, &provider_config);
+        // Three times DeepAnvil's own estimate: usage merged across retries.
+        conv.record_usage_anchor(first as u64 * 3, first, conv.messages.len());
+
+        let measurement = measure_prompt(&conv, &provider_config);
+
+        assert_eq!(measurement.tokens, measurement.estimated);
+    }
+
+    #[test]
+    fn conversation_tokens_can_use_custom_counter() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        conv.add_user("hello world".to_string());
+
+        assert_eq!(conversation_tokens_with_counter(&conv, &FixedCounter), 10);
+    }
+
+    #[test]
+    fn conversation_tokens_include_internal_context() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        conv.add_user("hello world".to_string());
+        conv.replace_plan_state("plan".to_string());
+        conv.replace_goal_state(Some("goal".to_string()));
+
+        let estimated = conversation_tokens_with_counter(&conv, &FixedCounter);
+        assert_eq!(estimated, 16);
+        conv.messages
+            .extend(pending_context_message_with_counter(&conv, &FixedCounter));
+        assert_eq!(
+            conversation_tokens_with_counter(&conv, &FixedCounter),
+            estimated
+        );
+    }
+
+    #[test]
+    fn compaction_counts_only_the_images_the_conversation_still_holds() {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::tool_types::{ToolName, ToolRequest, ToolResult};
+
+        let png = deepanvil_core::tool_images::tool_image("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string()).unwrap();
+        let mut conversation = Conversation::new();
+        for index in 0..10 {
+            let request = ToolRequest {
+                id: format!("call_{index}"),
+                name: ToolName::ReadFile,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: None,
+            };
+            let result = ToolResult::completed(&request, format!("screenshot {index}"), false)
+                .with_images(vec![png.clone()]);
+            conversation.add_tool_result_with_terminal(&result, result.output.clone().unwrap());
+        }
+        let mut without_images = conversation.clone();
+        for message in &mut without_images.messages {
+            if let Message::Tool { images, .. } = message {
+                images.clear();
+            }
+        }
+        assert_eq!(
+            conversation_tokens(&conversation) - conversation_tokens(&without_images),
+            3 * image_tokens(&png)
+        );
+    }
+
+    #[test]
+    fn tool_images_count_toward_message_tokens() {
+        let without_image = Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: "took a screenshot".to_string(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let with_image = Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: "took a screenshot".to_string(),
+            images: vec![ImageInput {
+                source: ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+                },
+                detail: ImageDetail::High,
+            }],
+            terminal: None,
+            pinned: false,
+        };
+
+        assert_eq!(
+            message_tokens_with_counter(&with_image, &FixedCounter),
+            message_tokens_with_counter(&without_image, &FixedCounter) + 2048
+        );
+    }
+
+    #[test]
+    fn stale_reasoning_does_not_count_toward_context_budget() {
+        let mut with_reasoning = Conversation::new();
+        with_reasoning.add_user("question".to_string());
+        with_reasoning.add_assistant(
+            Some("answer".to_string()),
+            Some("private reasoning".to_string()),
+            vec![],
+        );
+        with_reasoning.add_user("follow up".to_string());
+
+        let mut without_reasoning = Conversation::new();
+        without_reasoning.add_user("question".to_string());
+        without_reasoning.add_assistant(Some("answer".to_string()), None, vec![]);
+        without_reasoning.add_user("follow up".to_string());
+
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+
+        assert_eq!(
+            conversation_tokens_with_counter(&with_reasoning, &FixedCounter),
+            conversation_tokens_with_counter(&without_reasoning, &FixedCounter)
+        );
+        assert_eq!(
+            wire_equivalent_tokens_with_counter(&with_reasoning, &provider_config, &FixedCounter),
+            wire_equivalent_tokens_with_counter(
+                &without_reasoning,
+                &provider_config,
+                &FixedCounter
+            )
+        );
+    }
+
+    #[test]
+    fn no_message_is_annotated_with_a_context_budget_hint() {
+        // Budget/remaining context is local observability only; it must never be
+        // injected into upstream messages, which would break DeepSeek prefix cache.
+        let config = ContextConfig {
+            max_tokens: 1_000,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: Some(42),
+            soft_compact_token_limit: None,
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("system prompt".to_string());
+        conv.add_user("active request".to_string());
+        conv.add_assistant(Some("answer".to_string()), None, vec![]);
+        conv.add_tool_result("tc1".to_string(), "tool output".to_string());
+
+        // Exercise compaction paths that rebuild the conversation; none should add a hint.
+        let compacted = compact(&conv, &config);
+
+        for conversation in [&conv, &compacted] {
+            for message in &conversation.messages {
+                if let Some(text) = message.content_str() {
+                    assert!(
+                        !text.contains("[context: ~"),
+                        "no message may carry a context budget hint, found: {text:?}"
+                    );
+                    assert!(
+                        !text.contains("tokens remaining"),
+                        "no message may carry a context budget hint, found: {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_preserves_system_and_recent_messages() {
+        let config = ContextConfig {
+            max_tokens: 60,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        // budget = 60 tokens
+
+        let mut conv = Conversation::new();
+        conv.add_system("s".to_string());
+        conv.add_user("aaaa".repeat(20));
+        conv.add_assistant(Some("bbbb".repeat(20)), None, vec![]);
+        conv.add_user("cccc".repeat(5));
+        conv.add_assistant(Some("dddd".repeat(5)), None, vec![]);
+        conv.add_user("end".to_string());
+
+        let compacted = compact(&conv, &config);
+
+        // system should be first
+        assert!(
+            matches!(&compacted.messages[0], Message::System { content, .. } if content == "s")
+        );
+        // should have dropped some messages
+        assert!(compacted.messages.len() < conv.messages.len());
+        // last message should be "end"
+        let last = compacted.messages.last().unwrap();
+        assert!(matches!(last, Message::User { content, .. } if content == "end"));
+    }
+
+    #[test]
+    fn compact_preserves_pinned_messages_outside_recent_window() {
+        let config = ContextConfig {
+            max_tokens: 42,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("s".to_string());
+        conv.add_user_pinned("core constraint".to_string());
+        conv.add_user("old filler".repeat(40));
+        conv.add_assistant(Some("old answer".repeat(40)), None, vec![]);
+        conv.add_user("newest request".to_string());
+
+        let compacted = compact_with_counter(&conv, &config, &FixedCounter);
+
+        assert!(compacted.messages.iter().any(|message| {
+            matches!(message, Message::User { content, .. } if content == "core constraint")
+                && message.is_pinned()
+        }));
+        assert!(
+            matches!(compacted.messages.last(), Some(Message::User { content, .. }) if content == "newest request")
+        );
+    }
+
+    #[test]
+    fn repeated_compaction_keeps_a_background_reply_and_its_note_together() {
+        let config = ContextConfig {
+            max_tokens: 16,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_system("Instructions.".into());
+        conversation.add_assistant(Some("Earlier assistant response.".into()), None, vec![]);
+        let note = Message::background_reply_context(Some("Earlier question."));
+        conversation.add_system(note.clone());
+        conversation.add_assistant(Some("Background answer.".into()), None, vec![]);
+
+        let mut compacted = compact_with_counter(&conversation, &config, &FixedCounter);
+        assert!(compacted.messages[2..].windows(2).any(|pair| {
+            pair[0].content_str() == Some(note.as_str())
+                && pair[1].content_str() == Some("Background answer.")
+        }));
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.content_str() == Some("Earlier assistant response."))
+        );
+        compacted.add_user("Next question.".into());
+        let compacted = compact_with_counter(&compacted, &config, &FixedCounter);
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.content_str() == Some("Background answer."))
+        );
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.background_reply_prompt().is_some()),
+            "the second compaction kept the background note after collapsing its reply"
+        );
+    }
+
+    #[test]
+    fn compact_micro_compacts_stale_tool_output_before_dropping_messages() {
+        let config = ContextConfig {
+            max_tokens: 500,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("s".to_string());
+        conv.add_user("inspect".to_string());
+        conv.add_assistant(
+            Some("calling read_file".to_string()),
+            None,
+            vec![RawToolCall {
+                id: "tc1".to_string(),
+                function_name: "read_file".to_string(),
+                arguments: r#"{"path":"large.log"}"#.to_string(),
+            }],
+        );
+        conv.add_tool_result("tc1".to_string(), "line\n".repeat(500));
+        conv.add_user("newest request".to_string());
+
+        let compacted = compact(&conv, &config);
+
+        let tool_output = compacted.messages.iter().find_map(|message| match message {
+            Message::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        });
+        assert!(matches!(
+            tool_output,
+            Some(content)
+                if content.contains("[tool output micro-compact]")
+                    && !content.contains(&"line\n".repeat(100))
+        ));
+    }
+
+    #[test]
+    fn micro_compaction_keeps_the_first_fragment_batch() {
+        let config = ContextConfig {
+            max_tokens: 500,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_system("stable prompt".into());
+        conversation.add_user("inspect the logs".into());
+        conversation.replace_runtime_context(Some("stable date and runtime notes".into()));
+        conversation.replace_skill_catalog(Some("stable skills".into()));
+        conversation
+            .messages
+            .extend(pending_context_message(&conversation));
+        conversation.add_assistant(
+            None,
+            Some("read the output".into()),
+            vec![RawToolCall {
+                id: "read-1".into(),
+                function_name: "read_file".into(),
+                arguments: r#"{"path":"large.log"}"#.into(),
+            }],
+        );
+        conversation.add_tool_result("read-1".into(), "line\n".repeat(500));
+        conversation.add_user("continue the review".into());
+
+        let mut compacted = compact(&conversation, &config);
+        compacted
+            .messages
+            .extend(pending_context_message(&compacted));
+        let before = crate::deepseek_http::conversation_to_api_messages(&conversation);
+        let after = crate::deepseek_http::conversation_to_api_messages(&compacted);
+        let first_difference = before
+            .iter()
+            .zip(&after)
+            .find(|(before, after)| {
+                serde_json::to_vec(before).unwrap() != serde_json::to_vec(after).unwrap()
+            })
+            .expect("the compacted request must differ");
+        assert_eq!(first_difference.1.tool_call_id.as_deref(), Some("read-1"));
+        assert!(
+            first_difference
+                .1
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("[tool output micro-compact]")
+        );
+        assert_eq!(
+            compacted
+                .messages
+                .iter()
+                .filter(|message| message.is_context_fragment_batch())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn micro_compaction_keeps_small_tool_results_even_under_pressure() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        conv.add_user("inspect files".to_string());
+        for index in 0..10 {
+            let tool_call_id = format!("call_{index}");
+            conv.add_assistant(
+                None,
+                None,
+                vec![RawToolCall {
+                    id: tool_call_id.clone(),
+                    function_name: "read_file".to_string(),
+                    arguments: format!(r#"{{"path":"file_{index}.rs"}}"#),
+                }],
+            );
+            conv.add_tool_result(tool_call_id, format!("small tool result {index}"));
+        }
+        conv.add_user("continue".to_string());
+
+        let compacted = cache_aware_micro_compaction(&conv, 0, 100, 1.0, conversation_tokens);
+        let tool_outputs = compacted
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(tool_outputs.len(), 10);
+        for (index, output) in tool_outputs.iter().enumerate() {
+            assert_eq!(*output, format!("small tool result {index}"));
+        }
+    }
+
+    #[test]
+    fn micro_compaction_preserves_tool_terminal_metadata() {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::tool_types::{ToolName, ToolRequest, ToolResult, ToolTerminalSource};
+
+        let request = ToolRequest {
+            id: "tc1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"path":"large.log"}"#.to_string()),
+        };
+        let result = ToolResult::indeterminate(&request, "missing terminal")
+            .with_terminal_source(ToolTerminalSource::CompatibilityRepair);
+        let mut conv = Conversation::new();
+        conv.add_user("inspect".to_string());
+        conv.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: request.id.clone(),
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.clone().unwrap_or_default(),
+            }],
+        );
+        conv.add_tool_result_with_terminal(&result, "word ".repeat(STALE_TOOL_OUTPUT_BYTES));
+        conv.add_user("continue".to_string());
+
+        let compacted = cache_aware_micro_compaction(&conv, 0, 100, 1.0, conversation_tokens);
+
+        assert!(matches!(
+            &compacted.messages[2],
+            Message::Tool { terminal: Some(terminal), content, .. }
+                if terminal == result.terminal()
+                    && content.contains("[tool output micro-compact]")
+        ));
+    }
+
+    #[test]
+    fn effective_limit_does_not_underflow_when_reserved_exceeds_threshold() {
+        let config = ContextConfig {
+            max_tokens: 100,
+            compaction_threshold: 0.5,
+            reserved_for_response: 9999,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        // 100 * 0.5 = 50, saturating_sub(9999) = 0 (not panic)
+        assert_eq!(config.effective_limit(), 0);
+    }
+
+    #[test]
+    fn effective_limit_clamps_invalid_threshold() {
+        let below = ContextConfig {
+            max_tokens: 1000,
+            compaction_threshold: 0.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        // 0.0 clamped to 0.1 → 1000 * 0.1 = 100
+        assert_eq!(below.effective_limit(), 100);
+
+        let above = ContextConfig {
+            max_tokens: 1000,
+            compaction_threshold: 2.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        // 2.0 clamped to 1.0 → 1000 * 1.0 = 1000
+        assert_eq!(above.effective_limit(), 1000);
+    }
+
+    #[test]
+    fn compact_trims_orphaned_tool_messages_at_front() {
+        let config = ContextConfig {
+            max_tokens: 200,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("s".to_string());
+        // Old assistant with tool_call (will be dropped due to budget)
+        conv.add_user("filler".repeat(50));
+        conv.add_assistant(
+            Some("calling tool".to_string()),
+            None,
+            vec![RawToolCall {
+                id: "tc1".to_string(),
+                function_name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        );
+        conv.add_tool_result("tc1".to_string(), "file content".to_string());
+        // Recent messages that fit in budget
+        conv.add_user("recent question".to_string());
+        conv.add_assistant(Some("recent answer".to_string()), None, vec![]);
+
+        let compacted = compact_with_counter(&conv, &config, &FixedCounter);
+
+        // Should not start with an orphaned Tool message
+        for msg in &compacted.messages {
+            if matches!(msg, Message::Tool { .. }) {
+                panic!("orphaned Tool message should have been trimmed");
+            }
+            if matches!(msg, Message::User { .. } | Message::Assistant { .. }) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn compact_keeps_pending_current_turn_even_when_it_exceeds_budget() {
+        let config = ContextConfig {
+            max_tokens: 22,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("s".to_string());
+        conv.add_user("question".to_string());
+        conv.add_assistant(
+            Some("let me call a tool".to_string()),
+            None,
+            vec![RawToolCall {
+                id: "tc1".to_string(),
+                function_name: "bash".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        );
+
+        let compacted = compact_with_counter(&conv, &config, &FixedCounter);
+
+        assert_eq!(compacted.messages.len(), 4);
+        assert_eq!(compacted.messages[1].content_str(), Some("question"));
+        assert!(
+            conversation_tokens_with_counter(&compacted, &FixedCounter) > config.effective_limit()
+        );
+        for (index, message) in compacted.messages.iter().enumerate() {
+            match message {
+                Message::Assistant { tool_calls, .. } if !tool_calls.is_empty() => assert!(
+                    matches!(
+                        compacted.messages.get(index + 1),
+                        Some(Message::Tool { tool_call_id, terminal: Some(_), .. })
+                            if tool_call_id == &tool_calls[0].id
+                    ),
+                    "compaction must retain or collapse the repaired invocation atomically"
+                ),
+                Message::Tool { .. } => assert!(
+                    index > 0
+                        && matches!(
+                            &compacted.messages[index - 1],
+                            Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                        ),
+                    "compaction must not leave an orphan tool result"
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn compact_with_summary_falls_back_to_local_when_provider_errors() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        for index in 0..6 {
+            conv.add_user(format!("old {index} {}", "x ".repeat(1_200)));
+            conv.add_assistant(
+                Some(format!("older answer {index} {}", "y ".repeat(1_200))),
+                None,
+                vec![],
+            );
+        }
+        conv.add_user("newest request".to_string());
+
+        let config = ContextConfig {
+            max_tokens: 500,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+
+        let result = compact_with_summary(ProviderKind::DeepSeek, &conv, &config, &provider_config);
+
+        assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+        assert!(result.conversation.messages.iter().any(|message| {
+            matches!(message, Message::System { content, .. } if content.contains("truncated to fit context window"))
+        }));
+    }
+
+    #[test]
+    fn compaction_drops_the_usage_anchor() {
+        let provider_config = bare_provider_config();
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        for index in 0..6 {
+            conv.add_user(format!("inspect file {index}"));
+            conv.add_assistant(
+                None,
+                None,
+                vec![RawToolCall {
+                    id: format!("call-{index}"),
+                    function_name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            );
+            conv.add_tool_result(format!("call-{index}"), "evidence ".repeat(1_000));
+        }
+        conv.add_user("current request".to_string());
+        let estimated = wire_equivalent_tokens(&conv, &provider_config);
+        conv.record_usage_anchor(estimated as u64, estimated, conv.messages.len());
+        let config = ContextConfig {
