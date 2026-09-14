@@ -3534,3 +3534,886 @@ done
             let _ = read_http_request_body(&mut stream);
             stream
                 .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still working\"},\"finish_reason\":null}]}\n\n",
+                )
+                .expect("write response prefix");
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        let mut conversation = Conversation::new();
+        conversation.add_user("summarize evidence".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: Some("deepseek-flash".to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let response = call_streaming_async_bounded(
+            &conversation,
+            &config,
+            &cancel,
+            256,
+            Duration::from_millis(40),
+            |step| emitted.push(step.clone()),
+        )
+        .await;
+
+        assert!(response.tool_calls.is_empty());
+        assert!(
+            response
+                .assistant_content
+                .as_deref()
+                .is_some_and(|content| content.contains("Status: partial"))
+        );
+        assert!(emitted
+            .iter()
+            .any(|step| matches!(step, ProviderStep::MessageDelta(text) if text.contains("final-report deadline"))));
+        assert!(
+            !emitted
+                .iter()
+                .any(|step| matches!(step, ProviderStep::Error(_)))
+        );
+    }
+
+    // Replies DeepSeek sent as text instead of a tool call (goal verifier
+    // fixtures, 2026-12-10).
+    const DSML_TEXT_TOOL_CALL: &str = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">cargo test</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+    const BASH_TEXT_TOOL_CALL: &str = "\n\n<bash>\ncargo test\n</bash>";
+    const TAGGED_TEXT_TOOL_CALL: &str = "\n\n<tool_call>\n<function=bash>\n<parameter=command>\ncargo test\n</parameter>\n</function>\n</tool_call>";
+
+    fn text_tool_call_config(base_url: String) -> ProviderConfig {
+        let tool = |name: &str| crate::tool_schema::ProviderToolDefinition {
+            name: name.into(),
+            description: name.into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            strict_capable: false,
+        };
+        ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: Some("deepseek-flash".to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            tools_override: Some(vec![tool("bash"), tool("read_file")]),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        }
+    }
+
+    fn sse_reply(deltas: &[Value], finish_reason: &str) -> String {
+        let mut body = String::new();
+        for delta in deltas {
+            body.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]})
+            ));
+        }
+        body.push_str(&format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
+        ));
+        body.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":5}}\n\n");
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn content_deltas(content: &str, chars_per_delta: usize) -> Vec<Value> {
+        let chars = content.chars().collect::<Vec<_>>();
+        chars
+            .chunks(chars_per_delta)
+            .map(|piece| serde_json::json!({"content": piece.iter().collect::<String>()}))
+            .collect()
+    }
+
+    fn text_reply(content: &str) -> String {
+        let mut deltas = vec![serde_json::json!({"reasoning_content": "first attempt thinking"})];
+        deltas.extend(content_deltas(content, 3));
+        sse_reply(&deltas, "stop")
+    }
+
+    fn real_bash_call_reply() -> String {
+        sse_reply(
+            &[serde_json::json!({
+                "reasoning_content": "retry thinking",
+                "tool_calls": [{"index": 0, "id": "call_bash", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"cargo test\"}"}}]
+            })],
+            "tool_calls",
+        )
+    }
+
+    fn streamed_text(emitted: &[ProviderStep]) -> String {
+        emitted
+            .iter()
+            .filter_map(|step| match step {
+                ProviderStep::MessageDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_tool_call_detection_matches_only_whole_replies_of_tool_markup() {
+        let offered = ["bash", "read_file"];
+        for reply in [
+            DSML_TEXT_TOOL_CALL,
+            BASH_TEXT_TOOL_CALL,
+            TAGGED_TEXT_TOOL_CALL,
+            "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>",
+            "<tool_call>\n<function=bash>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>a</parameter>\n</function>\n</tool_call>",
+            "<read_file>\n<path>src/main.rs</path>\n</read_file>",
+            "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+            "<bash>ls</bash>\n<bash>pwd</bash>",
+            "<bash>ls</bash>\n\n<read_file>\n<path>a</path>\n</read_file>",
+            &format!("{DSML_TEXT_TOOL_CALL}\n{DSML_TEXT_TOOL_CALL}"),
+            &format!("{TAGGED_TEXT_TOOL_CALL}{BASH_TEXT_TOOL_CALL}"),
+        ] {
+            assert!(is_text_tool_call(reply, &offered), "{reply}");
+        }
+        for reply in [
+            "Use `<tool_call>` tags only when the model has no tool API.",
+            "DeepSeek sometimes writes <｜｜DSML｜｜ calls> blocks as text.",
+            "<tool_call> tags appear when a model writes a tool call as text.",
+            "I will run the tests.\n\n<bash>\ncargo test\n</bash>",
+            "<bash>\ncargo test\n</bash>\n\nThat command runs the tests.",
+            "```xml\n<tool_call>\n<function=bash>\n</function>\n</tool_call>\n```",
+            "<bash>\ncargo test\n",
+            "<tool_call>plain words inside the tags</tool_call>",
+            "<write_file>\n<path>a</path>\n</write_file>",
+            "<｜｜DSML｜｜ calls>\nno invocation here\n</｜｜DSML｜｜ calls>",
+            "<b>bold</b>",
+            "",
+            "<bash>ls</bash>\nThe next example prints the directory.\n<bash>pwd</bash>",
+            "<tool_call>\n{\"name\": \"bash\"}\n</tool_call>\nThen this one:\n<tool_call>\n{\"name\": \"read_file\"}\n</tool_call>",
+            &format!("{DSML_TEXT_TOOL_CALL}\nAnd a second one:\n{DSML_TEXT_TOOL_CALL}"),
+        ] {
+            assert!(!is_text_tool_call(reply, &offered), "{reply}");
+        }
+    }
+
+    #[test]
+    fn text_tool_call_detection_stays_linear_in_unmatched_closing_tags() {
+        let reply = format!("<｜DSML｜function_calls>{}>", "</｜DSML｜x".repeat(200_000));
+        let started = std::time::Instant::now();
+
+        assert!(!is_text_tool_call(&reply, &["bash"]));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_text_tool_call_is_retried_once_with_a_recovery_instruction() {
+        let (base_url, bodies) = spawn_raw_response_sequence_server(vec![
+            text_reply(DSML_TEXT_TOOL_CALL),
+            real_bash_call_reply(),
+        ]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("run the tests".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect("the retried request makes a real tool call");
+
+        assert_eq!(response.assistant_content, None);
+        assert!(matches!(
+            response.tool_calls.as_slice(),
+            [call] if call.function_name == "bash"
+        ));
+        assert_eq!(streamed_text(&emitted), "", "{emitted:?}");
+        assert!(emitted.iter().any(|step| matches!(
+            step,
+            ProviderStep::Retry(Some(retry))
+                if retry.kind == ProviderErrorKind::MalformedResponse
+                    && retry.reason.contains(TEXT_TOOL_CALL_ERROR)
+        )));
+        let bodies = bodies.lock().expect("lock captured bodies");
+        assert_eq!(bodies.len(), 2);
+        let first: Value = serde_json::from_str(&bodies[0]).expect("first request json");
+        let retry: Value = serde_json::from_str(&bodies[1]).expect("retry request json");
+        let last_message = |request: &Value| {
+            request["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(!last_message(&first).contains(TEXT_TOOL_CALL_RECOVERY_PROMPT));
+        assert!(last_message(&retry).ends_with(TEXT_TOOL_CALL_RECOVERY_PROMPT));
+        assert!(!bodies[1].contains("DSML"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_text_tool_call_after_the_recovery_instruction_fails() {
+        let (base_url, bodies) = spawn_raw_response_sequence_server(vec![
+            text_reply(DSML_TEXT_TOOL_CALL),
+            text_reply(TAGGED_TEXT_TOOL_CALL),
+        ]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("run the tests".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let error = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect_err("a second text tool call fails the request");
+
+        assert_eq!(error.message, TEXT_TOOL_CALL_ERROR);
+        let (error, usage) = error.into_provider_error();
+        assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
+        assert!(!error.is_retryable());
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 22,
+                output_tokens: 6,
+                cache_tokens: 10,
+            })
+        );
+        assert_eq!(streamed_text(&emitted), "", "{emitted:?}");
+        assert_eq!(bodies.lock().expect("lock captured bodies").len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_text_tool_call_without_offered_tools_is_returned_as_text() {
+        let (base_url, bodies) =
+            spawn_raw_response_sequence_server(vec![text_reply(BASH_TEXT_TOOL_CALL)]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("judge the evidence".to_string());
+        let mut config = text_tool_call_config(base_url);
+        config.tools_override = Some(Vec::new());
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect("without tools there is no call to ask for");
+
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some(BASH_TEXT_TOOL_CALL)
+        );
+        assert_eq!(streamed_text(&emitted), BASH_TEXT_TOOL_CALL);
+        assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_answers_that_mention_tool_markup_are_kept_and_streamed() {
+        for (content, chars_per_delta) in [
+            (
+                "<tool_call> tags appear when a model writes a tool call as text.",
+                4,
+            ),
+            ("<b>Bold</b> answer that starts with markup.", 2),
+            ("\n\nI will run `<bash>` next.", 3),
+            ("Plain answer streamed as it arrives.", 5),
+        ] {
+            let mut deltas = vec![serde_json::json!({"reasoning_content": "thinking"})];
+            deltas.extend(content_deltas(content, chars_per_delta));
+            let (base_url, bodies) =
+                spawn_raw_response_sequence_server(vec![sse_reply(&deltas, "stop")]);
+            let mut conversation = Conversation::new();
+            conversation.add_user("explain".to_string());
+            let config = text_tool_call_config(base_url);
+            let cancel = CancelToken::new();
+            let mut emitted = Vec::new();
+
+            let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+                emitted.push(step.clone())
+            })
+            .await
+            .expect("an answer about markup is a normal answer");
+
+            assert_eq!(response.assistant_content.as_deref(), Some(content));
+            assert_eq!(streamed_text(&emitted), content, "{emitted:?}");
+            assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_answer_held_back_is_streamed_before_a_broken_stream_fails() {
+        let content = "<tool_call> tags describe textual calls.";
+        let mut deltas = vec![serde_json::json!({"reasoning_content": "thinking"})];
+        deltas.extend(content_deltas(content, 4));
+        let mut body = String::new();
+        for delta in &deltas {
+            body.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]})
+            ));
+        }
+        body.push_str("data: {not json\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base_url, bodies) = spawn_raw_response_sequence_server(vec![response]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("explain".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect_err("a broken stream after streamed reasoning fails");
+
+        assert_eq!(streamed_text(&emitted), content, "{emitted:?}");
+        assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_answer_held_back_is_dropped_when_the_request_is_cancelled() {
+        let mut deltas = content_deltas("<tool_call> tags describe textual calls.", 4);
+        deltas.push(serde_json::json!({"reasoning_content": "late thinking"}));
+        deltas.extend(content_deltas(" More text.", 4));
+        let (base_url, _) = spawn_raw_response_sequence_server(vec![sse_reply(&deltas, "stop")]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("explain".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            if matches!(step, ProviderStep::ReasoningDelta(_)) {
+                cancel.cancel();
+            }
+            emitted.push(step.clone())
+        })
+        .await
+        .expect_err("a cancelled request fails");
+
+        assert!(cancel.is_cancelled());
+        assert_eq!(streamed_text(&emitted), "", "{emitted:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_plain_answers_are_not_held_back() {
+        let content = "Plain answer streamed as it arrives.";
+        let deltas = content_deltas(content, 5);
+        let (base_url, _) = spawn_raw_response_sequence_server(vec![sse_reply(&deltas, "stop")]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("explain".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect("plain answer");
+
+        let pieces = emitted
+            .iter()
+            .filter(|step| matches!(step, ProviderStep::MessageDelta(_)))
+            .count();
+        assert_eq!(pieces, deltas.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_reasoned_tool_call_streams_its_replay_state_once() {
+        let reasoned_call = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"},\"finish_reason\":null}]}\n\n\
+                             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_reasoned\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":null}]}\n\n\
+                             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                             data: [DONE]\n\n";
+        let (base_url, _bodies) = spawn_streaming_response_sequence_server(vec![reasoned_call]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("read the file".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut streamed = Vec::new();
+
+        let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            streamed.push(step.clone());
+        })
+        .await
+        .expect("a reasoned tool call completes");
+
+        // The runtime reports only streamed steps, so the replay state has to
+        // stream for clients to see it; once, as the response has one.
+        let replays: Vec<&ProviderReplayState> = streamed
+            .iter()
+            .filter_map(|step| match step {
+                ProviderStep::ReplayState(replay) => Some(replay),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replays.len(), 1, "streamed steps: {streamed:?}");
+        assert_eq!(replays[0].provider, "deepseek");
+        assert_eq!(replays[0].reasoning_content, "why");
+        assert_eq!(replays[0].tool_call_ids, ["call_reasoned"]);
+        assert!(
+            response
+                .steps
+                .iter()
+                .any(|step| matches!(step, ProviderStep::ReplayState(_))),
+            "the response keeps its replay state: {:?}",
+            response.steps
+        );
+    }
+
+    #[test]
+    fn synchronous_facade_cancellation_does_not_deliver_prefetched_deltas() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind facade stream server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept facade stream request");
+            let _ = read_http_request_body(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":null}]}\n\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"second\"},\"finish_reason\":null}]}\n\n",
+                )
+                .expect("write facade stream response");
+            stream.flush().expect("flush facade stream response");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .expect("set facade peer close timeout");
+            let mut byte = [0_u8; 1];
+            let closed = match stream.read(&mut byte) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    true
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => panic!("read facade client close: {error}"),
+            };
+            closed_tx.send(closed).expect("report facade close");
+        });
+        let mut conversation = Conversation::new();
+        conversation.add_user("hello".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: Some("deepseek-flash".to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let cancel_from_callback = cancel.clone();
+        let mut deltas = Vec::new();
+        let started = Instant::now();
+
+        let _response = crate::call_streaming(
+            deepanvil_core::config::ProviderKind::DeepSeek,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                if let ProviderStep::MessageDelta(text) = step {
+                    deltas.push(text.clone());
+                    if deltas.len() == 1 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        cancel_from_callback.cancel();
+                    }
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+        let connection_closed = closed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("wait for facade peer close result");
+
+        server.join().expect("facade stream server");
+        assert_eq!(deltas, vec!["first"]);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled facade returned after {elapsed:?}"
+        );
+        assert!(connection_closed, "facade cancellation must close the peer");
+    }
+
+    #[test]
+    fn synchronous_facade_cancellation_stops_remaining_same_frame_callbacks() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind facade stream server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept facade stream request");
+            let _ = read_http_request_body(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+                      data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\",\"content\":\"second\"},\"finish_reason\":null}]}\n\n",
+                )
+                .expect("write facade stream response");
+            stream.flush().expect("flush facade stream response");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .expect("set facade peer close timeout");
+            let mut byte = [0_u8; 1];
+            let closed = match stream.read(&mut byte) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    true
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => panic!("read facade client close: {error}"),
+            };
+            closed_tx.send(closed).expect("report facade close");
+        });
+        let mut conversation = Conversation::new();
+        conversation.add_user("hello".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: Some("deepseek-flash".to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let cancel_from_callback = cancel.clone();
+        let mut deltas = Vec::new();
+        let started = Instant::now();
+
+        let _response = crate::call_streaming(
+            deepanvil_core::config::ProviderKind::DeepSeek,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                let text = match step {
+                    ProviderStep::ReasoningDelta(text) | ProviderStep::MessageDelta(text) => text,
+                    _ => return,
+                };
+                deltas.push(text.clone());
+                if deltas.len() == 1 {
+                    cancel_from_callback.cancel();
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+        let connection_closed = closed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("wait for facade peer close result");
+
+        server.join().expect("facade stream server");
+        assert_eq!(deltas, vec!["first"]);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled facade returned after {elapsed:?}"
+        );
+        assert!(connection_closed, "facade cancellation must close the peer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_streaming_body_closes_in_flight_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled stream server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let (headers_tx, headers_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept stalled stream request");
+            let _ = read_http_request_body(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                )
+                .expect("write stream headers");
+            stream.flush().expect("flush stream headers");
+            headers_tx.send(()).expect("announce stream headers");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .expect("set peer close timeout");
+            let mut byte = [0_u8; 1];
+            let closed = match stream.read(&mut byte) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    true
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => panic!("read stalled stream close: {error}"),
+            };
+            closed_tx.send(closed).expect("report stream close");
+        });
+        let mut conversation = Conversation::new();
+        conversation.add_user("hello".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: Some("deepseek-flash".to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let cancel_after_headers = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            headers_rx.recv().expect("wait for stream headers");
+            std::thread::sleep(Duration::from_millis(100));
+            cancel_after_headers.cancel();
+        });
+
+        let started = Instant::now();
+        let result = request_chat_streaming(&conversation, &config, &cancel, &mut |_| {}).await;
+        let elapsed = started.elapsed();
+        let connection_closed = closed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("wait for stalled stream close result");
+
+        canceller.join().expect("stalled stream canceller");
+        server.join().expect("stalled stream server");
+        let error = result.unwrap_err();
+        assert_eq!(error.message, "cancelled");
+        assert_eq!(error.usage, None);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled stream returned after {elapsed:?}"
+        );
+        assert!(
+            connection_closed,
+            "cancelled stream left the response body owned by a detached reader"
+        );
+    }
+
+    #[test]
+    fn deepseek_tool_cap_keeps_deepanvil_tools_before_mcp_tools() {
+        let builtins = [
+            "apply_patch",
+            "computer",
+            "edit",
+            "find",
+            "git_status",
+            "glob",
+            "grep",
+            "list_files",
+            "read_file",
+            "run_script",
+            "shell",
+            "skill",
+            "subagent",
+            "task_create",
+            "task_list",
+            "task_wait",
+            "update_plan",
+            "web_fetch",
+            "web_search",
+            "write_file",
+        ];
+        let mut names = builtins.map(str::to_owned).to_vec();
+        names.extend((0..120).map(|i| format!("mcp__x__t{i:03}")));
+        names.sort();
+        let tools = names
+            .iter()
+            .map(|name| serde_json::json!({"function": {"name": name}}))
+            .collect();
+        let capped = cap_tools_for_deepseek(tools);
+        let kept = capped
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(kept.len(), 128);
+        assert!(builtins.iter().all(|name| kept.contains(name)));
+        assert!(kept.is_sorted());
+    }
+
+    #[test]
+    fn deepseek_tools_are_capped_at_api_limit() {
+        let tools = (0..(DEEPSEEK_MAX_TOOLS + 5))
+            .map(|index| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{index:03}"),
+                        "description": "test",
+                        "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let capped = cap_tools_for_deepseek(tools);
+
+        assert_eq!(capped.len(), DEEPSEEK_MAX_TOOLS);
+        assert_eq!(
+            capped[DEEPSEEK_MAX_TOOLS - 1]["function"]["name"],
+            "tool_127"
+        );
+    }
+
+    #[test]
+    fn primary_tool_payload_sorts_before_capping_for_plain_and_strict_requests() {
+        let definitions = (0..(DEEPSEEK_MAX_TOOLS + 5))
+            .rev()
+            .map(|index| crate::tool_schema::ProviderToolDefinition {
+                name: format!("tool_{index:03}"),
+                description: "test".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+                strict_capable: true,
+            })
+            .collect::<Vec<_>>();
+        let mut permuted = definitions.clone();
+        permuted.reverse();
+
+        let plain = ProviderConfig {
+            api_key: None,
+            base_url: Some("https://api.deepseek.com".to_string()),
+            model: None,
+            reasoning_effort: Default::default(),
+            tools_override: Some(definitions.clone()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let permuted_plain = ProviderConfig {
+            tools_override: Some(permuted.clone()),
+            ..plain.clone()
+        };
+        let plain_tools = deepseek_primary_request_tools(&plain);
+        assert_eq!(plain_tools, deepseek_primary_request_tools(&permuted_plain));
+        assert_eq!(plain_tools.len(), DEEPSEEK_MAX_TOOLS);
+        assert_eq!(plain_tools[0]["function"]["name"], "tool_000");
+        assert_eq!(plain_tools[127]["function"]["name"], "tool_127");
+
+        let strict = ProviderConfig {
+            base_url: Some("https://api.deepseek.com/beta".to_string()),
+            ..plain
+        };
+        let permuted_strict = ProviderConfig {
+            tools_override: Some(permuted),
+            ..strict.clone()
+        };
+        let strict_tools = deepseek_primary_request_tools(&strict);
+        assert_eq!(
+            strict_tools,
+            deepseek_primary_request_tools(&permuted_strict)
+        );
+        assert_eq!(strict_tools.len(), DEEPSEEK_MAX_TOOLS);
+        assert_eq!(strict_tools[0]["function"]["name"], "tool_000");
+        assert_eq!(strict_tools[127]["function"]["name"], "tool_127");
+        assert_eq!(strict_tools[0]["function"]["strict"], true);
+    }
+
+    fn non_streaming_usage(body: &str) -> Usage {
+        let response: ChatResponse = serde_json::from_str(body).expect("chat response");
+        response.usage.map(Usage::from).expect("usage")
+    }
+
+    #[test]
+    fn non_streaming_usage_reads_openai_cached_tokens() {
+        let usage = non_streaming_usage(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":64}}}"#,
+        );
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.cache_tokens, 64);
+    }
+
+    #[test]
+    fn non_streaming_usage_prefers_deepseek_cache_hit_tokens() {
+        let deepseek = non_streaming_usage(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":40}}"#,
+        );
+        assert_eq!(deepseek.cache_tokens, 40);
+        let both = non_streaming_usage(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":40,"prompt_tokens_details":{"cached_tokens":64}}}"#,
+        );
+        assert_eq!(both.cache_tokens, 40);
+    }
+
+    #[test]
+    fn non_streaming_usage_without_cache_fields_reports_zero_cache_tokens() {
+        for body in [
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":null}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{}}}"#,
+        ] {
+            let usage = non_streaming_usage(body);
+            assert_eq!(usage.input_tokens, 100, "{body}");
+            assert_eq!(usage.cache_tokens, 0, "{body}");
+        }
+    }
+}
