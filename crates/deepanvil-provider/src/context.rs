@@ -3167,3 +3167,795 @@ mod tests {
             assert_eq!(result.observation.summary_requests[0].usage, Some(usage));
             assert_eq!(
                 result.observation.summary_requests[0].outcome,
+                "budget_stopped"
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_spill_remains_readable_after_summary_and_rebuild() {
+        use deepanvil_core::tool_types::{ToolOutputSpill, ToolTerminal};
+
+        for rebuild in [false, true] {
+            let mut conv = Conversation::new();
+            conv.add_system("system".into());
+            conv.add_user("old request".into());
+            conv.add_assistant(
+                None,
+                None,
+                vec![RawToolCall {
+                    id: "saved-call".into(),
+                    function_name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            );
+            let spill = ToolOutputSpill::new(
+                std::env::current_dir().unwrap().join("spill-fixture"),
+                "saved-call".into(),
+                10_000,
+            )
+            .unwrap();
+            let preview = if rebuild {
+                "word ".repeat(900)
+            } else {
+                "preview".into()
+            };
+            let mut terminal = ToolTerminal::try_from_parts(
+                deepanvil_core::tool_types::ToolStatus::Completed,
+                None,
+                None,
+                true,
+                None,
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+            terminal.spill = Some(Box::new(spill.clone()));
+            conv.messages.push(Message::Tool {
+                tool_call_id: "saved-call".into(),
+                content: spill.render(&preview),
+                images: Vec::new(),
+                terminal: Some(terminal),
+                pinned: false,
+            });
+            conv.add_user("latest request".into());
+            if rebuild {
+                conv.summary.baseline = Some("older facts".into());
+                conv.summary.deltas = vec!["previous update".into(); MAX_SUMMARY_DELTAS];
+            }
+            let config = ContextConfig {
+                max_tokens: 10_000,
+                compaction_threshold: 1.0,
+                reserved_for_response: 0,
+                auto_compact_token_limit: Some(100),
+                soft_compact_token_limit: None,
+            };
+            let bodies = if rebuild {
+                vec![
+                    observation_sse("remote delta", None),
+                    observation_sse("rebuilt baseline", None),
+                ]
+            } else {
+                vec![]
+            };
+            let (provider, server) = observation_summary_server(bodies);
+            let (compacted, _) = summarize_collapsed_messages(
+                ProviderKind::DeepSeek,
+                &conv,
+                &config,
+                &provider,
+                &mut ReplayAdoption {
+                    measured: measure_prompt(&conv, &provider),
+                    emergency: false,
+                    max_tokens: config.max_tokens,
+                    settle_usage: &mut |_, _| true,
+                    stopped: false,
+                },
+                None,
+                &mut CompactionObservation::new(),
+            )
+            .expect("compaction should succeed");
+            server.join().unwrap();
+            assert!(
+                !compacted
+                    .messages
+                    .iter()
+                    .any(|msg| matches!(msg, Message::Tool { .. }))
+            );
+            let path = spill.path();
+            let payload = serde_json::to_string(
+                &crate::deepseek_http::conversation_to_api_messages(&compacted),
+            )
+            .unwrap();
+            assert!(payload.contains(path.file_name().unwrap().to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn compaction_observation_preserves_hierarchical_usage_and_summary_cache_hits() {
+        let first = Usage {
+            input_tokens: 100,
+            output_tokens: 3,
+            cache_tokens: 40,
+        };
+        let second = Usage {
+            input_tokens: 200,
+            output_tokens: 5,
+            cache_tokens: 100,
+        };
+        let rebuild = Usage {
+            input_tokens: 80,
+            output_tokens: 2,
+            cache_tokens: 0,
+        };
+        let (config, server) = observation_summary_server(vec![
+            observation_sse("first facts", Some(first)),
+            observation_sse("second facts", Some(second)),
+            observation_sse("merged facts", Some(rebuild)),
+        ]);
+        let text = "evidence ".repeat(5000);
+        assert_eq!(
+            summary_chunks(&text).len(),
+            2,
+            "fixture requires two chunks and rebuild"
+        );
+        let mut observation = CompactionObservation::new();
+        let mut budget = MAX_SUMMARY_REQUESTS;
+        let mut settled = Vec::new();
+        let mut settle = |_: &str, usage| {
+            settled.push(usage);
+            true
+        };
+        let summary = hierarchical_summary_observed(
+            ProviderKind::DeepSeek,
+            &config,
+            SUMMARY_PURPOSE_DELTA,
+            &text,
+            64,
+            None,
+            &mut SummaryRequests {
+                left: &mut budget,
+                observation: &mut observation,
+                settle_usage: &mut settle,
+            },
+        )
+        .expect("summary");
+        server.join().expect("summary fixture");
+        assert_eq!(summary, "merged facts");
+        assert_eq!(observation.summary_requests.len(), 3);
+        assert_eq!(
+            observation
+                .summary_requests
+                .iter()
+                .map(|r| r.usage)
+                .collect::<Vec<_>>(),
+            vec![Some(first), Some(second), Some(rebuild)]
+        );
+        assert_eq!(
+            observation.summary_requests[2].purpose,
+            SUMMARY_PURPOSE_REBUILD
+        );
+        assert!(
+            observation
+                .summary_requests
+                .iter()
+                .all(|r| r.outcome == "succeeded"
+                    && r.model == deepanvil_core::model::auxiliary_model()
+                    && !r.summary_cache_hit)
+        );
+        let mut cached = CompactionObservation::new();
+        let mut budget = MAX_SUMMARY_REQUESTS;
+        assert_eq!(
+            hierarchical_summary_observed(
+                ProviderKind::DeepSeek,
+                &config,
+                SUMMARY_PURPOSE_DELTA,
+                &text,
+                64,
+                None,
+                &mut SummaryRequests {
+                    left: &mut budget,
+                    observation: &mut cached,
+                    settle_usage: &mut settle,
+                },
+            )
+            .as_deref(),
+            Some("merged facts")
+        );
+        assert_eq!(cached.summary_requests.len(), 3);
+        assert_eq!(settled, [Some(first), Some(second), Some(rebuild)]);
+        assert!(
+            cached
+                .summary_requests
+                .iter()
+                .all(|r| r.summary_cache_hit && r.usage.is_none() && r.outcome == "cache_hit")
+        );
+    }
+
+    #[test]
+    fn compaction_observation_keeps_earlier_usage_when_later_remote_summary_fails() {
+        let usage = Usage {
+            input_tokens: 40,
+            output_tokens: 2,
+            cache_tokens: 10,
+        };
+        let failure_usage = Usage {
+            input_tokens: 70,
+            output_tokens: 1,
+            cache_tokens: 20,
+        };
+        let (config, server) = observation_summary_server(vec![
+            observation_sse("first facts", Some(usage)),
+            format!(
+                "data: {}\n\ndata: invalid-json\n\n",
+                serde_json::json!({"choices": [],
+                "usage": {"prompt_tokens": 70, "completion_tokens": 1, "prompt_cache_hit_tokens": 20}})
+            ),
+        ]);
+        let text = "failure ".repeat(5000);
+        assert_eq!(summary_chunks(&text).len(), 2);
+        let mut observation = CompactionObservation::new();
+        let mut budget = MAX_SUMMARY_REQUESTS;
+        assert!(
+            hierarchical_summary_observed(
+                ProviderKind::DeepSeek,
+                &config,
+                SUMMARY_PURPOSE_DELTA,
+                &text,
+                64,
+                None,
+                &mut SummaryRequests {
+                    left: &mut budget,
+                    observation: &mut observation,
+                    settle_usage: &mut |_, _| true,
+                },
+            )
+            .is_none()
+        );
+        server.join().unwrap();
+        assert_eq!(observation.summary_requests.len(), 2);
+        assert_eq!(observation.summary_requests[0].usage, Some(usage));
+        assert_eq!(observation.summary_requests[1].usage, Some(failure_usage));
+        assert_eq!(observation.summary_requests[1].outcome, "failed");
+    }
+
+    #[test]
+    fn pr160_cancelled_summary_outcome_after_usage_telemetry() {
+        const CHILD_ENV: &str = "DEEPANVIL_PR160_CANCEL_SUMMARY_CHILD";
+        const CANCELLED_ACK: &str = "pr160-summary-cancelled";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let usage = Usage {
+                input_tokens: 110,
+                output_tokens: 7,
+                cache_tokens: 55,
+            };
+            let response = ProviderResponse {
+                steps: vec![],
+                assistant_content: Some("usable summary".to_string()),
+                assistant_reasoning: None,
+                tool_calls: vec![],
+                usage: Some(usage),
+            };
+            let cancel = CancelToken::new();
+            let cancel_from_stdin = cancel.clone();
+            let canceller = std::thread::spawn(move || {
+                let mut signal = [0];
+                std::io::stdin().read_exact(&mut signal).unwrap();
+                cancel_from_stdin.cancel();
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{CANCELLED_ACK}").unwrap();
+                stdout.flush().unwrap();
+            });
+            // Keep telemetry blocked until the parent observes cancellation.
+            let purpose = "delta".repeat(1_000_000);
+            let mut observation = CompactionObservation::new();
+            assert!(
+                observed_summary_response(
+                    ProviderKind::DeepSeek,
+                    &purpose,
+                    deepanvil_core::model::auxiliary_model(),
+                    &response,
+                    Some(&cancel),
+                    &mut observation,
+                )
+                .is_none()
+            );
+            canceller.join().unwrap();
+            assert_eq!(observation.summary_requests.len(), 1);
+            assert_eq!(observation.summary_requests[0].usage, Some(usage));
+            assert_eq!(observation.summary_requests[0].outcome, "cancelled");
+            return;
+        }
+
+        use std::io::BufRead;
+        use std::process::{Child, Command, Stdio};
+        struct KillChildOnDrop(Child);
+        impl Drop for KillChildOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut child = KillChildOnDrop(
+            Command::new(std::env::current_exe().unwrap())
+                .env(CHILD_ENV, "1")
+                .env(SUMMARY_DEBUG_ENV, "1")
+                .args([
+                    "--exact",
+                    "context::tests::pr160_cancelled_summary_outcome_after_usage_telemetry",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (prefix_tx, prefix_rx) = mpsc::channel();
+        let (drain_tx, drain_rx) = mpsc::channel();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        let mut stderr = child.0.stderr.take().unwrap();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut prefix = [0; 64];
+            stderr.read_exact(&mut prefix).unwrap();
+            prefix_tx.send(prefix).unwrap();
+            drain_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            let mut output = Vec::new();
+            stderr.read_to_end(&mut output).unwrap();
+            let _ = stderr_tx.send(output);
+        });
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
+        let stdout_reader = std::thread::spawn(move || {
+            let mut output = String::new();
+            let mut ack = Some(ack_tx);
+            loop {
+                let mut line = String::new();
+                if stdout.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                // libtest's unterminated "test ... " prefix shares this line.
+                if line.trim_end().ends_with(CANCELLED_ACK)
+                    && let Some(sender) = ack.take()
+                {
+                    let _ = sender.send(());
+                }
+                output.push_str(&line);
+            }
+            let _ = stdout_tx.send(output);
+        });
+        let prefix = prefix_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("summary telemetry prefix before deadline");
+        assert!(String::from_utf8_lossy(&prefix).starts_with("deepanvil.remote_summary_usage"));
+        child.0.stdin.take().unwrap().write_all(b"x").unwrap();
+        ack_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("cancellation acknowledgement before draining telemetry");
+        drain_tx.send(()).unwrap();
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "summary child failed to exit after cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let stderr = stderr_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        let stdout = stdout_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        stderr_reader.join().unwrap();
+        stdout_reader.join().unwrap();
+        assert!(
+            status.success(),
+            "cancelled summary observation regression: {stdout}\n{}",
+            String::from_utf8_lossy(&stderr[stderr.len().saturating_sub(2_000)..]),
+        );
+    }
+
+    #[test]
+    fn compaction_observation_preserves_usage_on_cancelled_and_rejected_responses() {
+        let usage = Usage {
+            input_tokens: 110,
+            output_tokens: 7,
+            cache_tokens: 55,
+        };
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        for (steps, content, cancel, expected) in [
+            (
+                vec![],
+                Some("usable summary".to_string()),
+                Some(&cancelled),
+                "cancelled",
+            ),
+            (
+                vec![ProviderStep::Error(
+                    deepanvil_core::provider_types::ProviderError::new(
+                        ProviderErrorKind::Cancelled,
+                        "cancelled while streaming",
+                    ),
+                )],
+                None,
+                None,
+                "cancelled",
+            ),
+            (
+                vec![ProviderStep::Error(
+                    deepanvil_core::provider_types::ProviderError::other("failed"),
+                )],
+                None,
+                None,
+                "failed",
+            ),
+            (vec![], Some("  ".to_string()), None, "failed"),
+        ] {
+            let response = ProviderResponse {
+                steps,
+                assistant_content: content,
+                assistant_reasoning: None,
+                tool_calls: vec![],
+                usage: Some(usage),
+            };
+            let mut observation = CompactionObservation::new();
+            assert!(
+                observed_summary_response(
+                    ProviderKind::DeepSeek,
+                    "delta",
+                    deepanvil_core::model::auxiliary_model(),
+                    &response,
+                    cancel,
+                    &mut observation
+                )
+                .is_none()
+            );
+            assert_eq!(observation.summary_requests.len(), 1);
+            assert_eq!(observation.summary_requests[0].usage, Some(usage));
+            assert_eq!(observation.summary_requests[0].outcome, expected);
+        }
+    }
+
+    #[test]
+    fn compaction_observation_records_missing_service_usage_as_unknown() {
+        let (config, server) = observation_summary_server(vec![observation_sse("facts", None)]);
+        let mut observation = CompactionObservation::new();
+        let mut budget = MAX_SUMMARY_REQUESTS;
+        assert_eq!(
+            request_summary(
+                ProviderKind::DeepSeek,
+                &config,
+                "delta",
+                &RenderedSummaryDelta::from_plain("missing usage fixture".to_string()),
+                64,
+                None,
+                &mut SummaryRequests {
+                    left: &mut budget,
+                    observation: &mut observation,
+                    settle_usage: &mut |_, _| true,
+                },
+            )
+            .as_deref(),
+            Some("facts")
+        );
+        server.join().unwrap();
+        assert_eq!(observation.summary_requests.len(), 1);
+        assert!(observation.summary_requests[0].usage.is_none());
+        assert!(!observation.summary_requests[0].summary_cache_hit);
+    }
+    struct FixedCounter;
+
+    impl TokenCounter for FixedCounter {
+        fn count_text(&self, text: &str) -> usize {
+            if text.is_empty() { 0 } else { 1 }
+        }
+    }
+
+    #[test]
+    fn oversized_instructions_are_cut_before_token_counting() {
+        struct BoundedInputCounter;
+        impl TokenCounter for BoundedInputCounter {
+            fn count_text(&self, text: &str) -> usize {
+                assert!(text.len() <= 64 * 1024, "counted {} bytes", text.len());
+                FixedCounter.count_text(text)
+            }
+        }
+        let mut conversation = Conversation::new();
+        let large = "漢".repeat(5 * 1024 * 1024);
+        conversation.mcp_instructions =
+            vec![("catalog".into(), large.clone()), ("second".into(), large)];
+        let message =
+            render_mcp_instructions_with_counter(&conversation, &BoundedInputCounter).unwrap();
+        assert!(message.len() <= 64 * 1024);
+        let mut blocks = message.split("</mcp_server_instructions>");
+        let (_, first) = blocks
+            .next()
+            .unwrap()
+            .split_once("server=\"catalog\">\n")
+            .unwrap();
+        let (body, note) = first.trim_end().rsplit_once('\n').unwrap();
+        assert_eq!(body.len(), (32 * 1024 / 3) * 3);
+        assert_eq!(note, "[instructions cut at 32 KiB]");
+        assert!(blocks.next().unwrap().contains("server=\"second\">"));
+        assert_eq!(blocks.next(), Some(""));
+    }
+
+    #[test]
+    fn default_token_counter_counts_text_without_chars_div_four_api() {
+        let counter = DefaultTokenCounter;
+        assert_eq!(counter.count_text("hello world"), 2);
+        assert_eq!(counter.count_text(""), 0);
+        assert_eq!(counter.count_text("hello, world!"), 4);
+    }
+
+    #[test]
+    fn default_token_counter_uses_bpe_token_boundaries() {
+        let counter = DefaultTokenCounter;
+
+        assert_eq!(counter.count_text("hellohellohello"), 3);
+    }
+
+    #[test]
+    fn default_token_counter_reuses_long_text_counts() {
+        TOKEN_CACHE_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let counter = DefaultTokenCounter;
+        let text = "cached context fragment ".repeat(64);
+        let first = counter.count_text(&text);
+        let second = counter.count_text(&text);
+
+        assert_eq!(first, second);
+        assert!(
+            TOKEN_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "second count should hit the bounded token cache"
+        );
+    }
+
+    #[test]
+    fn needs_compaction_false_for_small_conversation() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        conv.add_user("hello".to_string());
+
+        let config = ContextConfig::default();
+        assert!(!needs_compaction(&conv, &config));
+    }
+
+    #[test]
+    fn needs_compaction_wire_includes_tool_schema_tokens() {
+        let mut conv = Conversation::new();
+        conv.add_system("system".to_string());
+        conv.add_user("hello".to_string());
+
+        let config = ContextConfig {
+            max_tokens: 100,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: Some(100),
+            soft_compact_token_limit: None,
+        };
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(vec![crate::tool_schema::ProviderToolDefinition {
+                name: "large_tool".to_string(),
+                description: "schema ".repeat(300),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+                strict_capable: false,
+            }]),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+
+        assert!(!needs_compaction(&conv, &config));
+        assert!(needs_compaction_wire(&conv, &config, &provider_config));
+    }
+
+    #[test]
+    fn context_config_uses_model_specific_token_limit() {
+        assert_eq!(
+            ContextConfig::for_model(Some(deepanvil_core::model::FLASH_MODEL)).max_tokens,
+            1_000_000
+        );
+        assert_eq!(
+            ContextConfig::for_model(Some(deepanvil_core::model::PRO_MODEL)).max_tokens,
+            1_000_000
+        );
+        assert_eq!(ContextConfig::default().max_tokens, 1_000_000);
+    }
+
+    #[test]
+    fn context_config_uses_model_runtime_overrides() {
+        let runtime = ModelRuntimeConfig {
+            context_window: Some(128_000),
+            auto_compact_token_limit: Some(96_000),
+            soft_compact_token_limit: Some(64_000),
+            max_output_tokens: None,
+        };
+
+        let config = ContextConfig::for_model_with_runtime(
+            Some("deepseek-v4-pro"),
+            &runtime,
+            ReasoningEffort::default(),
+        );
+
+        assert_eq!(config.max_tokens, 128_000);
+        assert_eq!(config.effective_limit(), 96_000);
+        assert_eq!(config.soft_limit(), 64_000);
+    }
+
+    #[test]
+    fn context_config_follows_the_model_the_selection_routes_to() {
+        use deepanvil_core::model::{ModelDefinition, ModelSelection};
+        let models = std::collections::BTreeMap::from([
+            (
+                "small-model".to_string(),
+                ModelDefinition {
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(20_000),
+                    ..ModelDefinition::default()
+                },
+            ),
+            (
+                deepanvil_core::model::FLASH_MODEL.to_string(),
+                ModelDefinition {
+                    context_window: Some(500_000),
+                    ..ModelDefinition::default()
+                },
+            ),
+        ]);
+        let small = ModelSelection::parse_with_models(Some("small-model".to_string()), models)
+            .expect("selection");
+        let global = ModelRuntimeConfig {
+            context_window: Some(200_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let config = |selection: &ModelSelection, runtime: &ModelRuntimeConfig| {
+            ContextConfig::for_selection(selection, runtime, ReasoningEffort::Max)
+        };
+
+        let on_small = config(&small, &global);
+        assert_eq!(on_small.max_tokens, 128_000);
+        assert_eq!(on_small.reserved_for_response, 20_000);
+        // 0.9 x 128_000 - 20_000.
+        assert_eq!(on_small.effective_limit(), 95_200);
+
+        // Switching models moves the window: a model without its own value
+        // takes the global one, then the built-in default.
+        let other = small
+            .with_value(Some("vendor/other".to_string()))
+            .expect("other model");
+        assert_eq!(config(&other, &global).max_tokens, 200_000);
+        assert_eq!(
+            config(&other, &ModelRuntimeConfig::default()).max_tokens,
+            1_000_000
+        );
+        // `auto` runs on deepseek-flash, so it takes flash's window.
+        for auto in [None, Some(deepanvil_core::model::AUTO_MODEL.to_string())] {
+            let auto = small.with_value(auto).expect("auto");
+            assert_eq!(config(&auto, &global).max_tokens, 500_000);
+        }
+    }
+
+    #[test]
+    fn reply_budget_follows_reasoning_effort_and_override() {
+        let runtime = ModelRuntimeConfig::default();
+        let budget = |effort| {
+            ContextConfig::for_model_with_runtime(
+                Some(deepanvil_core::model::FLASH_MODEL),
+                &runtime,
+                effort,
+            )
+            .reserved_for_response
+        };
+        assert_eq!(budget(ReasoningEffort::Low), 32_768);
+        assert_eq!(budget(ReasoningEffort::High), 65_536);
+        assert_eq!(budget(ReasoningEffort::Max), 131_072);
+
+        let runtime = ModelRuntimeConfig {
+            max_output_tokens: Some(200_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let config = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &runtime,
+            ReasoningEffort::Low,
+        );
+        assert_eq!(config.reserved_for_response, 200_000);
+    }
+
+    #[test]
+    fn compaction_line_leaves_room_for_the_reply() {
+        let runtime = ModelRuntimeConfig::default();
+        // 0.9 x 1_000_000 - 131_072: the reply comes off the input budget.
+        let max = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &runtime,
+            ReasoningEffort::Max,
+        );
+        assert_eq!(max.effective_limit(), 768_928);
+        assert_eq!(max.soft_limit(), 768_928);
+        let high = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &runtime,
+            ReasoningEffort::High,
+        );
+        assert_eq!(high.soft_limit(), 800_000);
+        // A 384K reservation pulls the line down to 516K instead of letting
+        // prompts between 616K and 800K fail at the provider.
+        let wide = ModelRuntimeConfig {
+            max_output_tokens: Some(384_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let wide = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &wide,
+            ReasoningEffort::Max,
+        );
+        assert_eq!(wide.soft_limit(), 516_000);
+    }
+
+    #[test]
+    fn request_reply_budget_trims_to_the_room_left() {
+        let config = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            ReasoningEffort::Max,
+        );
+        // The 2026-09-29 request: 664,935 prompt tokens now go out with the
+        // full reservation, 796,007 in all.
+        assert_eq!(config.request_reply_budget(664_935), Some(131_072));
+        // 1_000_000 - 900_000 - 8_192 = 91_808.
+        assert_eq!(config.request_reply_budget(900_000), Some(91_808));
+        // 11,808 left is below the 16,384 minimum reply.
+        assert_eq!(config.request_reply_budget(980_000), None);
+    }
+
+    #[test]
+    fn request_config_carries_the_trimmed_reply_budget() {
+        let context_config = ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            ReasoningEffort::Max,
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: None,
+        };
+
+        let roomy = with_request_reply_budget(&provider_config, &context_config, 664_935);
+        let tight = with_request_reply_budget(&provider_config, &context_config, 900_000);
+        let full = with_request_reply_budget(&provider_config, &context_config, 995_000);
+
+        assert_eq!(roomy.max_output_tokens, Some(131_072));
+        assert_eq!(tight.max_output_tokens, Some(91_808));
+        // No room left: the request still goes out with the minimum, and the
+        // provider's rejection drives emergency compaction.
+        assert_eq!(full.max_output_tokens, Some(16_384));
+    }
+
+    #[test]
+    fn default_reply_budget_stays_small_in_a_small_window() {
+        assert_eq!(
+            default_reply_budget(ReasoningEffort::Max, 1_000_000),
+            131_072
