@@ -1480,3 +1480,743 @@ mod tests {
             usage
         );
         let idle = f.subagent_progress("a", "d", "working", Some(1), None);
+        assert!(idle.payload["usage"].is_null());
+    }
+
+    #[test]
+    fn factory_preserves_run_id() {
+        let mut f = EventFactory::new("run-abc".to_string());
+        let e = f.error("x");
+        assert_eq!(e.run_id, "run-abc");
+    }
+
+    #[test]
+    fn event_type_serializes_correctly() {
+        let s = serde_json::to_string(&EventType::SessionStarted).unwrap();
+        assert_eq!(s, "\"session.started\"");
+
+        let s = serde_json::to_string(&EventType::ToolCallCompleted).unwrap();
+        assert_eq!(s, "\"tool.call.completed\"");
+
+        let s = serde_json::to_string(&EventType::PlanUpdated).unwrap();
+        assert_eq!(s, "\"plan.updated\"");
+    }
+
+    #[test]
+    fn run_status_exit_codes() {
+        assert_eq!(RunStatus::Success.exit_code(), 0);
+        assert_eq!(RunStatus::Failed.exit_code(), 1);
+        assert_eq!(RunStatus::VerificationFailed.exit_code(), 2);
+        assert_eq!(RunStatus::ApprovalRequired.exit_code(), 3);
+        assert_eq!(RunStatus::Cancelled.exit_code(), 130);
+        // Budget stops carry exit code 4 through the typed terminal.
+        assert_eq!(
+            crate::budget::OperationTerminal::Stopped {
+                reason: crate::budget::StopReason::TurnBudget { max_turns: 3 },
+                usage: crate::budget::BudgetUsage::default(),
+                checkpoint_id: String::new(),
+                resumable: false,
+            }
+            .exit_code(),
+            4
+        );
+    }
+
+    #[test]
+    fn tool_terminal_event_serializes_cancelled_status_and_kind() {
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::Bash,
+            action: crate::approval_types::ActionKind::Shell,
+            target: Some("sleep 30".to_string()),
+            raw_arguments: None,
+        };
+        let cancelled = ToolResult::cancelled(&request, "turn interrupted", Some(130));
+        let mut events = EventFactory::new("run-1".to_string());
+
+        let value = events.tool_call_completed(&cancelled).payload;
+
+        assert_eq!(value["status"], "cancelled");
+        assert_eq!(value["kind"], "cancelled");
+        assert!(value.get("terminal_source").is_none());
+        assert_eq!(value["error"], "turn interrupted");
+        assert_eq!(value["exit_code"], 130);
+
+        let repaired = ToolResult::indeterminate(&request, "missing terminal result")
+            .with_terminal_source(ToolTerminalSource::CompatibilityRepair);
+        let value = events.tool_call_completed(&repaired).payload;
+        assert_eq!(value["status"], "indeterminate");
+        assert_eq!(value["terminal_source"], "compatibility_repair");
+    }
+
+    #[test]
+    fn observed_tool_terminal_keeps_legacy_event_payload_shape() {
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::ReadFile,
+            action: crate::approval_types::ActionKind::Read,
+            target: Some("README.md".to_string()),
+            raw_arguments: None,
+        };
+        let completed = ToolResult::completed(&request, "hello".to_string(), false);
+        let mut events = EventFactory::new("run-1".to_string());
+
+        let event = events.tool_call_completed(&completed);
+
+        assert_eq!(
+            event.payload,
+            json!({
+                "id": "call-1",
+                "name": "read_file",
+                "status": "completed",
+                "output": "hello",
+                "error": null,
+                "exit_code": 0,
+                "truncated": false,
+                "kind": "success"
+            })
+        );
+    }
+
+    #[test]
+    fn session_started_payload_structure() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let e = f.session_started("/tmp", "read-only", "mock", None, &[]);
+        assert_eq!(e.event_type, EventType::SessionStarted);
+        assert_eq!(e.payload["cwd"], "/tmp");
+        assert_eq!(e.payload["approval_mode"], "read-only");
+        assert_eq!(e.payload["provider"], "mock");
+        assert!(e.payload["verifier"].is_null());
+    }
+
+    #[test]
+    fn completion_without_history_explicitly_reports_nonresumable() {
+        let mut factory = EventFactory::new("recovery".into());
+        let event = factory.session_completed(RunStatus::Success, None, false);
+        assert_eq!(event.payload["resumable"], false);
+        assert_eq!(
+            event.payload["resume_unavailable_reason"],
+            "history_disabled"
+        );
+    }
+
+    #[test]
+    fn session_completed_payload_carries_durable_session_id_when_present() {
+        let mut f = EventFactory::new("run-1".to_string());
+
+        let with_session = f.session_completed(RunStatus::Failed, Some("session-9"), false);
+        assert_eq!(with_session.payload["status"], "failed");
+        assert_eq!(with_session.payload["session_id"], "session-9");
+        assert_eq!(with_session.payload["writes_applied"], false);
+
+        let without_session = f.session_completed(RunStatus::Success, None, false);
+        assert_eq!(without_session.payload["status"], "success");
+        assert!(without_session.payload["session_id"].is_null());
+    }
+
+    #[test]
+    fn session_completed_terminal_includes_writes_applied() {
+        use crate::budget::{BudgetUsage, OperationTerminal};
+
+        let terminal = OperationTerminal::Completed {
+            usage: BudgetUsage::default(),
+        };
+        let mut factory = EventFactory::new("run-1".to_string());
+
+        let applied =
+            factory.session_completed_terminal_with_verification(&terminal, None, None, true);
+        assert_eq!(applied.payload["writes_applied"], true);
+
+        let not_applied =
+            factory.session_completed_terminal_with_verification(&terminal, None, None, false);
+        assert_eq!(not_applied.payload["writes_applied"], false);
+    }
+
+    #[test]
+    fn session_rewind_payload_reports_the_applied_outcome() {
+        use crate::rewind::{
+            ConversationRewindReport, RewindFilesReport, RewindReport, RewindSkip, RewindStats,
+        };
+
+        let report = RewindReport {
+            target_message_id: "item_42".to_string(),
+            ordinal: 12,
+            mode: "both".to_string(),
+            dry_run: false,
+            files: RewindFilesReport {
+                changed: 3,
+                deleted: 1,
+                unchanged: 5,
+                skipped: vec![RewindSkip {
+                    path: "a.bin".to_string(),
+                    reason: "blob_unreadable: No such file or directory (os error 2)".to_string(),
+                }],
+            },
+            stats: RewindStats {
+                insertions: 41,
+                deletions: 7,
+                omitted: false,
+            },
+            conversation: Some(ConversationRewindReport {
+                kind: "truncate".to_string(),
+                kept_messages: 12,
+            }),
+            rewind_id: Some("rw_1".to_string()),
+            ..RewindReport::default()
+        };
+        let mut factory = EventFactory::new("thread-rewind".to_string());
+
+        let event = factory.session_rewind(Some("session-1"), &report, 37);
+
+        assert_eq!(event.event_type, EventType::SessionRewind);
+        assert_eq!(
+            serde_json::to_string(&event.event_type).unwrap(),
+            "\"session.rewind\""
+        );
+        assert_eq!(
+            event.payload,
+            json!({
+                "session_id": "session-1",
+                "target_message_id": "item_42",
+                "ordinal": 12,
+                "mode": "both",
+                "dry_run": false,
+                "files": {
+                    "changed": 3,
+                    "deleted": 1,
+                    "unchanged": 5,
+                    "skipped": [{"path": "a.bin", "reason": "blob_unreadable: No such file or directory (os error 2)"}]
+                },
+                "conversation": {"kind": "truncate", "kept_messages": 12},
+                "rewind_id": "rw_1",
+                "duration_ms": 37
+            })
+        );
+    }
+
+    #[test]
+    fn session_rewind_omits_conversation_and_session_when_absent() {
+        use crate::rewind::RewindReport;
+
+        let report = RewindReport {
+            target_message_id: "item_7".to_string(),
+            ordinal: 3,
+            mode: "code".to_string(),
+            dry_run: false,
+            ..RewindReport::default()
+        };
+        let mut factory = EventFactory::new("thread-rewind".to_string());
+
+        let event = factory.session_rewind(None, &report, 0);
+
+        assert_eq!(event.event_type, EventType::SessionRewind);
+        assert!(event.payload["session_id"].is_null());
+        assert!(event.payload["conversation"].is_null());
+        assert!(event.payload["rewind_id"].is_null());
+        assert_eq!(event.payload["files"]["changed"], 0);
+        assert_eq!(event.payload["files"]["skipped"], json!([]));
+    }
+
+    #[test]
+    fn session_rewind_is_a_stream_event_and_never_becomes_a_message() {
+        use crate::rewind::RewindReport;
+
+        let report = RewindReport {
+            target_message_id: "item_1".to_string(),
+            mode: "conversation".to_string(),
+            ..RewindReport::default()
+        };
+        let mut factory = EventFactory::new("thread-rewind".to_string());
+
+        let event = factory.session_rewind(Some("session-1"), &report, 1);
+
+        // The durable `session.rewind` record carries the audit trail; the
+        // runtime event stays a live stream event and must not be replayed as
+        // a semantic transcript message on resume.
+        assert!(!event.event_type.is_semantic());
+    }
+
+    #[test]
+    fn turn_started_with_and_without_prompt() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let turn_id = TurnId::new();
+
+        let e = f.turn_started(&turn_id, 1, Some("hello"));
+        assert_eq!(e.payload["turn_id"], turn_id.as_str());
+        assert_eq!(e.payload["turn"], 1);
+        assert_eq!(e.payload["prompt"], "hello");
+
+        let e = f.turn_started(&turn_id, 2, None);
+        assert_eq!(e.payload["turn_id"], turn_id.as_str());
+        assert_eq!(e.payload["turn"], 2);
+        assert!(e.payload.get("prompt").is_none());
+    }
+
+    #[test]
+    fn approval_requested_payload_includes_display_metadata() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let request = ApprovalRequest {
+            id: "approval-1".to_string(),
+            action: crate::approval_types::ActionKind::Shell,
+            description: "bash requested shell".to_string(),
+            tool: Some("bash".to_string()),
+            target: Some("echo hi".to_string()),
+            preview: Some("$ echo hi".to_string()),
+        };
+
+        let event = f.approval_requested(&request);
+
+        assert_eq!(event.event_type, EventType::ApprovalRequested);
+        assert_eq!(event.payload["id"], "approval-1");
+        assert_eq!(event.payload["action"], "shell");
+        assert_eq!(event.payload["description"], "bash requested shell");
+        assert_eq!(event.payload["tool"], "bash");
+        assert_eq!(event.payload["target"], "echo hi");
+        assert_eq!(event.payload["preview"], "$ echo hi");
+    }
+
+    #[test]
+    fn workflow_result_payload_includes_tui_notification_metadata() {
+        let mut f = EventFactory::new("run-1".to_string());
+
+        let event = f.workflow_result_available(
+            "task-1",
+            "workflow-run-1",
+            "mock-workflow",
+            Some("tool-use-1"),
+            "completed",
+            "all phases passed",
+        );
+
+        assert_eq!(event.event_type, EventType::WorkflowResultAvailable);
+        assert_eq!(event.payload["taskId"], "task-1");
+        assert_eq!(event.payload["runId"], "workflow-run-1");
+        assert_eq!(event.payload["workflowName"], "mock-workflow");
+        assert_eq!(event.payload["toolUseId"], "tool-use-1");
+        assert_eq!(event.payload["status"], "completed");
+        assert_eq!(event.payload["result"], "all phases passed");
+    }
+
+    #[test]
+    fn workflow_lifecycle_payloads_cover_declared_event_types() {
+        let mut f = EventFactory::new("run-1".to_string());
+
+        let resumed = f.workflow_resumed("task-1", "workflow-run-1", "audit");
+        assert_eq!(resumed.event_type, EventType::WorkflowResumed);
+        assert_eq!(resumed.payload["taskId"], "task-1");
+        assert_eq!(resumed.payload["runId"], "workflow-run-1");
+        assert_eq!(resumed.payload["workflowName"], "audit");
+
+        let phase_started = f.workflow_phase_started("task-1", "workflow-run-1", "scan");
+        assert_eq!(phase_started.event_type, EventType::WorkflowPhaseStarted);
+        assert_eq!(phase_started.payload["phase"], "scan");
+
+        let phase_completed = f.workflow_phase_completed(
+            "task-1",
+            "workflow-run-1",
+            "scan",
+            RunStatus::Success,
+            Some("scan ok"),
+        );
+        assert_eq!(
+            phase_completed.event_type,
+            EventType::WorkflowPhaseCompleted
+        );
+        assert_eq!(phase_completed.payload["status"], "success");
+        assert_eq!(phase_completed.payload["summary"], "scan ok");
+
+        let agent_started = f.workflow_agent_started("task-1", "workflow-run-1", "scan", "agent-1");
+        assert_eq!(agent_started.event_type, EventType::WorkflowAgentStarted);
+        assert_eq!(agent_started.payload["agentId"], "agent-1");
+
+        let agent_cached =
+            f.workflow_agent_cached("task-1", "workflow-run-1", "scan", "agent-1", "cached ok");
+        assert_eq!(agent_cached.event_type, EventType::WorkflowAgentCached);
+        assert_eq!(agent_cached.payload["output"], "cached ok");
+
+        let agent_failed =
+            f.workflow_agent_failed("task-1", "workflow-run-1", "scan", "agent-1", "boom");
+        assert_eq!(agent_failed.event_type, EventType::WorkflowAgentFailed);
+        assert_eq!(agent_failed.payload["error"], "boom");
+
+        let paused = f.workflow_paused("task-1", "workflow-run-1", "audit", "user pause");
+        assert_eq!(paused.event_type, EventType::WorkflowPaused);
+        assert_eq!(paused.payload["reason"], "user pause");
+
+        let stopped = f.workflow_stopped("task-1", "workflow-run-1", "audit", "stop requested");
+        assert_eq!(stopped.event_type, EventType::WorkflowStopped);
+        assert_eq!(stopped.payload["reason"], "stop requested");
+    }
+
+    #[test]
+    fn workflow_tasks_updated_payload_includes_task_summaries() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let task = BackgroundTaskSummary {
+            id: "task-1".to_string(),
+            parent_task_id: None,
+            task_type: TaskType::Workflow,
+            status: TaskStatus::Running,
+            is_backgrounded: false,
+            lifetime: TaskLifetime::Task,
+            description: "demo workflow".to_string(),
+            created_at_ms: 10,
+            sequence: 0,
+            started_at_ms: Some(20),
+            completed_at_ms: None,
+            command: None,
+            agent_type: None,
+            server: None,
+            tool: Some("workflow".to_string()),
+            pending_tool_call: None,
+            name: Some("demo".to_string()),
+            workflow_run_id: Some("workflow-run-1".to_string()),
+            phase_count: Some(2),
+            workflow_progress: Some(WorkflowTaskProgress {
+                total_agents: 3,
+                running_agents: 1,
+                completed_agents: 2,
+                failed_agents: 0,
+                completed_phases: 1,
+                running_phases: 1,
+                failed_phases: 0,
+            }),
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: Some("workflow.md".to_string()),
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: None,
+        };
+
+        let event = f.workflow_tasks_updated(&[task]);
+
+        assert_eq!(event.event_type, EventType::WorkflowTasksUpdated);
+        assert_eq!(event.payload["tasks"][0]["id"], "task-1");
+        assert_eq!(event.payload["tasks"][0]["type"], "workflow");
+        assert_eq!(event.payload["tasks"][0]["status"], "running");
+        assert_eq!(event.payload["tasks"][0]["workflowRunId"], "workflow-run-1");
+        assert_eq!(
+            event.payload["tasks"][0]["workflowProgress"]["completedAgents"],
+            2
+        );
+    }
+
+    #[test]
+    fn task_status_updated_payload_includes_single_task_summary() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let task = BackgroundTaskSummary {
+            id: "main-session-1".to_string(),
+            parent_task_id: None,
+            task_type: TaskType::MainSession,
+            status: TaskStatus::ApprovalRequired,
+            is_backgrounded: true,
+            lifetime: TaskLifetime::Task,
+            description: "background turn".to_string(),
+            created_at_ms: 10,
+            sequence: 0,
+            started_at_ms: Some(20),
+            completed_at_ms: None,
+            command: None,
+            agent_type: None,
+            server: None,
+            tool: Some("shell".to_string()),
+            pending_tool_call: None,
+            name: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: Some(30),
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: None,
+        };
+
+        let event = f.task_status_updated(&task);
+
+        assert_eq!(event.event_type, EventType::TaskStatusUpdated);
+        assert_eq!(event.payload["task"]["id"], "main-session-1");
+        assert_eq!(event.payload["task"]["type"], "main_session");
+        assert_eq!(event.payload["task"]["status"], "approval_required");
+        assert_eq!(event.payload["task"]["isBackgrounded"], true);
+        assert_eq!(event.payload["task"]["tool"], "shell");
+    }
+
+    #[test]
+    fn context_compacted_payload_includes_projection_details() {
+        let mut f = EventFactory::new("run-1".to_string());
+
+        let event = f.context_compacted(
+            "prompt_too_long_recovery",
+            "remote_summary",
+            12,
+            5,
+            7,
+            "compacted context after prompt-too-long",
+        );
+
+        assert_eq!(event.event_type, EventType::ContextCompacted);
+        assert_eq!(event.payload["reason"], "prompt_too_long_recovery");
+        assert_eq!(event.payload["strategy"], "remote_summary");
+        assert_eq!(event.payload["before_messages"], 12);
+        assert_eq!(event.payload["after_messages"], 5);
+        assert_eq!(event.payload["collapsed_messages"], 7);
+        assert_eq!(
+            event.payload["status_text"],
+            "compacted context after prompt-too-long"
+        );
+    }
+
+    #[test]
+    fn context_compaction_started_payload_includes_trigger_and_message_count() {
+        let mut f = EventFactory::new("run-1".to_string());
+
+        let event = f.context_compaction_started("prompt_too_long_recovery", 12);
+
+        assert_eq!(event.event_type, EventType::ContextCompactionStarted);
+        assert_eq!(event.payload["reason"], "prompt_too_long_recovery");
+        assert_eq!(event.payload["before_messages"], 12);
+    }
+
+    #[test]
+    fn context_updated_payload_carries_wire_budget() {
+        let mut events = EventFactory::new("context-budget-test".to_string());
+
+        let event = events.context_updated(12_345, 96_000);
+
+        assert_eq!(event.event_type, EventType::ContextUpdated);
+        assert_eq!(event.payload["used_tokens"], 12_345);
+        assert_eq!(event.payload["limit_tokens"], 96_000);
+    }
+
+    #[test]
+    fn tool_output_delta_payload_carries_call_identity_and_chunk() {
+        let mut events = EventFactory::new("tool-output-test".to_string());
+
+        let event = events.tool_output_delta("call-1", "before\n");
+
+        assert_eq!(event.event_type, EventType::ToolOutputDelta);
+        assert_eq!(event.payload["id"], "call-1");
+        assert_eq!(event.payload["chunk"], "before\n");
+    }
+
+    #[test]
+    fn tool_completed_payload_carries_committed_file_preview() {
+        let request = ToolRequest {
+            id: "edit-1".to_string(),
+            name: crate::tool_types::ToolName::Edit,
+            action: crate::approval_types::ActionKind::Write,
+            target: Some("notes.txt".to_string()),
+            raw_arguments: None,
+        };
+        let result = ToolResult::completed(&request, "edited notes.txt".to_string(), false)
+            .with_file_change_preview(crate::tool_types::FileChangePreview::UnifiedDiff {
+                text: "--- a/notes.txt\n+++ b/notes.txt\n-old\n+new\n".to_string(),
+                truncated: false,
+            });
+        let mut events = EventFactory::new("tool-preview-test".to_string());
+
+        let event = events.tool_call_completed(&result);
+
+        assert_eq!(
+            event.payload["diff"],
+            "--- a/notes.txt\n+++ b/notes.txt\n-old\n+new\n"
+        );
+    }
+
+    #[test]
+    fn goal_events_are_typed_semantic_records() {
+        let mut events = EventFactory::new("goal-events".to_string());
+        let goal_id = GoalId::new();
+        let run_id = GoalRunId::new();
+        let turn_id = GoalOuterTurnId::new();
+        let intent = GoalUpdateIntent {
+            intent_id: crate::goal_runtime::IntentId::new(),
+            requested_state: crate::goal_runtime::GoalRequestedState::Complete,
+            reason: "tests passed".to_string(),
+            evidence: vec![crate::goal_runtime::EvidenceItem::observation(
+                "focused tests passed",
+            )],
+            blocker: None,
+        };
+
+        let started =
+            events.goal_turn_started(&goal_id, &run_id, &turn_id, GoalTurnOrigin::Continuation);
+        let requested = events.goal_intent_requested(&turn_id, &intent);
+        let admission = events.goal_continuation_admission(
+            &goal_id,
+            Some(&run_id),
+            Some(&turn_id),
+            false,
+            "budget_limited",
+            &GoalState::BudgetLimited,
+            3,
+        );
+        let recovered = events.goal_recovered(
+            &goal_id,
+            &run_id,
+            Some(&turn_id),
+            &GoalState::Paused {
+                reason: GoalPauseReason::Recovery,
+                message: "recovered stale owner".to_string(),
+            },
+        );
+        let completed = events.goal_completed(
+            &goal_id,
+            Some(&run_id),
+            &intent.evidence,
+            &GoalUsage {
+                charged_input_tokens: 10,
+                output_tokens: 2,
+                ..GoalUsage::default()
+            },
+        );
+
+        assert_eq!(started.event_type, EventType::GoalTurnStarted);
+        assert_eq!(started.payload["outer_turn_id"], turn_id.as_str());
+        assert_eq!(started.payload["origin"], "continuation");
+        assert!(started.event_type.is_semantic());
+        assert_eq!(requested.event_type, EventType::GoalIntentRequested);
+        assert_eq!(requested.payload["intent_id"], intent.intent_id.as_str());
+        assert_eq!(requested.payload["requested_state"], "complete");
+        assert_eq!(admission.event_type, EventType::GoalContinuationRejected);
+        assert_eq!(admission.payload["rejection_code"], "budget_limited");
+        assert_eq!(admission.payload["goal_run_id"], run_id.as_str());
+        assert_eq!(admission.payload["outer_turn_id"], turn_id.as_str());
+        assert_eq!(
+            admission.payload["current_state"]["status"],
+            "budget_limited"
+        );
+        assert_eq!(admission.payload["counters"]["continuation_count"], 3);
+        assert!(admission.event_type.is_semantic());
+        assert_eq!(recovered.event_type, EventType::GoalRecovered);
+        assert_eq!(recovered.payload["stale_goal_run_id"], run_id.as_str());
+        assert_eq!(recovered.payload["outer_turn_id"], turn_id.as_str());
+        assert!(recovered.event_type.is_semantic());
+        assert_eq!(completed.event_type, EventType::GoalCompleted);
+        assert_eq!(
+            completed.payload["evidence"][0]["summary"],
+            "focused tests passed"
+        );
+        assert_eq!(completed.payload["usage"]["charged_input_tokens"], 10);
+        assert!(completed.event_type.is_semantic());
+    }
+
+    #[test]
+    fn event_envelope_serializes_to_valid_json() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let identity = ModelResponseIdentity::new(TurnId::new());
+        let mut output = Vec::new();
+        EventSink::new(&mut output, OutputFormat::Jsonl)
+            .emit(f.assistant_message_delta(&identity, "test text"))
+            .unwrap();
+        let json = String::from_utf8(output).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["type"], "assistant.message.delta");
+        assert_eq!(parsed["payload"]["text"], "test text");
+        assert_eq!(parsed["seq"], 0);
+        assert_eq!(parsed["version"], "1");
+    }
+
+    #[test]
+    fn forked_event_factories_share_one_sequence() {
+        let mut foreground = EventFactory::new("thread-1".to_string());
+        let mut background = foreground.fork();
+
+        let events = publish([
+            foreground.error("foreground"),
+            background.error("background"),
+            foreground.error("foreground again"),
+        ]);
+
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(events[0].run_id, events[1].run_id);
+        assert_eq!(events[1].run_id, events[2].run_id);
+    }
+
+    #[test]
+    fn blocked_run_status_has_correct_string_and_exit_code() {
+        use crate::goal_runtime::{BlockerKind, BlockerSummary};
+        let blocker = BlockerSummary {
+            question: None,
+            kind: BlockerKind::EnvironmentContradiction,
+            summary: "workspace is read-only".to_string(),
+            fingerprint: "fp-1".to_string(),
+            evidence: vec![],
+        };
+        let status = RunStatus::Blocked { blocker };
+        assert_eq!(status.as_str(), "blocked");
+        assert_eq!(status.exit_code(), 5);
+    }
+
+    #[test]
+    fn blocked_operation_terminal_has_correct_exit_code() {
+        use crate::budget::{BudgetUsage, OperationTerminal};
+        use crate::goal_runtime::{BlockerKind, BlockerSummary};
+        let terminal = OperationTerminal::Blocked {
+            blocker: BlockerSummary {
+                question: None,
+                kind: BlockerKind::EnvironmentContradiction,
+                summary: "workspace is read-only".to_string(),
+                fingerprint: "fp-1".to_string(),
+                evidence: vec![],
+            },
+            usage: BudgetUsage::default(),
+        };
+        assert_eq!(terminal.exit_code(), 5);
+        assert_eq!(terminal.as_str(), "blocked");
+        assert!(terminal.usage().is_some());
+    }
+
+    #[test]
+    fn session_completed_terminal_emits_blocked_status() {
+        use crate::budget::{BudgetUsage, OperationTerminal};
+        use crate::goal_runtime::{BlockerKind, BlockerSummary};
+        let terminal = OperationTerminal::Blocked {
+            blocker: BlockerSummary {
+                question: None,
+                kind: BlockerKind::EnvironmentContradiction,
+                summary: "workspace is read-only".to_string(),
+                fingerprint: "fp-1".to_string(),
+                evidence: vec![],
+            },
+            usage: BudgetUsage::default(),
+        };
+        let mut factory = EventFactory::new("run-1".to_string());
+        let draft = factory.session_completed_terminal(&terminal, None, false);
+        let payload = &draft.payload;
+        assert_eq!(payload["status"], "blocked");
+    }
+}
