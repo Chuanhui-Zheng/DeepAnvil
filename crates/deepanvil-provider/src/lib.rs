@@ -2625,3 +2625,878 @@ mod tests {
             "mock-repeat-read-1-2".to_string(),
             "README contents".to_string(),
         );
+
+        let completed = mock_call(&conversation);
+        assert!(completed.tool_calls.is_empty());
+        assert_eq!(
+            completed.assistant_content.as_deref(),
+            Some("Mock completed after tool execution.")
+        );
+    }
+
+    #[test]
+    fn mock_repeat_read_scopes_progress_and_ids_to_each_user_request() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_repeat_read 1".to_string());
+        let first = mock_call(&conversation);
+        assert_eq!(first.tool_calls[0].id, "mock-repeat-read-1-1");
+        conversation.add_tool_result(
+            "mock-repeat-read-1-1".to_string(),
+            "README contents".to_string(),
+        );
+        conversation.add_user("mock_repeat_read 1".to_string());
+
+        let second = mock_call(&conversation);
+
+        assert_eq!(second.tool_calls[0].id, "mock-repeat-read-2-1");
+    }
+
+    #[test]
+    fn mock_proposed_plan_returns_tagged_plan_block() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_proposed_plan".to_string());
+
+        let response = mock_call(&conversation);
+
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some(
+                "Preface\n<proposed_plan>\n# Final plan\n- first\n- second\n</proposed_plan>\nPostscript"
+            )
+        );
+        assert!(matches!(
+            response.steps.first(),
+            Some(ProviderStep::MessageDelta(text)) if text.contains("<proposed_plan>")
+        ));
+    }
+
+    #[test]
+    fn mock_provider_can_request_permissions_then_bash() {
+        let mut conversation = Conversation::new();
+        conversation.add_user(
+            "request_permissions_then_bash /tmp/deepanvil-extra :: printf hi > /tmp/deepanvil-extra/out"
+                .to_string(),
+        );
+
+        let response = mock_call(&conversation);
+
+        assert_eq!(response.tool_calls.len(), 2);
+        assert!(matches!(
+            response.steps.as_slice(),
+            [
+                ProviderStep::ToolCall(first),
+                ProviderStep::ToolCall(second)
+            ] if first.name == ToolName::RequestPermissions && second.name == ToolName::Bash
+        ));
+    }
+
+    #[test]
+    fn mock_force_bash_uses_fresh_tool_ids_across_turns_and_stops_after_result() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("force_bash printf first".to_string());
+        let first = mock_call(&conversation);
+        let first_call = first.tool_calls.first().unwrap().clone();
+        assert_eq!(first_call.id, "mock-tool-1");
+        conversation.add_assistant(None, None, vec![first_call.clone()]);
+        conversation.add_tool_result(first_call.id, "first".to_string());
+        conversation.add_assistant(Some("first done".to_string()), None, Vec::new());
+        conversation.add_user("force_bash printf second".to_string());
+
+        let second = mock_call(&conversation);
+        let second_call = second.tool_calls.first().unwrap().clone();
+        assert_eq!(second_call.id, "mock-tool-2");
+        conversation.add_assistant(None, None, vec![second_call.clone()]);
+        conversation.add_tool_result(second_call.id, "second".to_string());
+
+        let completed = mock_call(&conversation);
+        assert!(completed.tool_calls.is_empty());
+        assert_eq!(
+            completed.assistant_content.as_deref(),
+            Some("Mock completed after tool execution.")
+        );
+    }
+
+    #[test]
+    fn mock_provider_can_request_network_permissions() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("request_network_permissions_then_done api.example.com".to_string());
+
+        let response = mock_call(&conversation);
+
+        assert_eq!(response.tool_calls.len(), 1);
+        let Some(ProviderStep::ToolCall(request)) = response.steps.first() else {
+            panic!("expected request_permissions tool call");
+        };
+        assert_eq!(request.name, ToolName::RequestPermissions);
+        let arguments: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            arguments["permissions"]["network"]["domains"]["api.example.com"],
+            "allow"
+        );
+    }
+
+    #[test]
+    fn mock_prompt_parses_task_stop() {
+        let request = parse_mock_prompt("task_stop task-shell-1").expect("tool request");
+
+        assert_eq!(request.name, ToolName::TaskStop);
+        assert_eq!(request.action, ActionKind::Write);
+        assert_eq!(request.target.as_deref(), Some("task-shell-1"));
+        let arguments: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(arguments["task_id"], "task-shell-1");
+    }
+
+    #[test]
+    fn mock_prompt_parses_task_list() {
+        let request = parse_mock_prompt("task_list").expect("tool request");
+
+        assert_eq!(request.name, ToolName::TaskList);
+        assert_eq!(request.action, ActionKind::Read);
+        let arguments: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn mock_provider_can_stop_main_session_from_task_list_output() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("task_stop_main_session".to_string());
+
+        let response = mock_call(&conversation);
+        let Some(ProviderStep::ToolCall(request)) = response
+            .steps
+            .iter()
+            .find(|step| matches!(step, ProviderStep::ToolCall(_)))
+        else {
+            panic!("expected task_list tool call");
+        };
+        assert_eq!(request.name, ToolName::TaskList);
+
+        conversation.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: request.id.clone(),
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.clone().unwrap_or_default(),
+            }],
+        );
+        conversation.add_tool_result(
+            request.id.clone(),
+            serde_json::json!({
+                "tasks": [
+                    {
+                        "id": "task-main-1",
+                        "task_type": "main_session",
+                        "status": "running",
+                        "subject": "task_stop_main_session"
+                    }
+                ]
+            })
+            .to_string(),
+        );
+
+        let response = mock_call(&conversation);
+        let Some(ProviderStep::ToolCall(request)) = response
+            .steps
+            .iter()
+            .find(|step| matches!(step, ProviderStep::ToolCall(_)))
+        else {
+            panic!("expected task_stop tool call");
+        };
+        assert_eq!(request.name, ToolName::TaskStop);
+        assert_eq!(request.target.as_deref(), Some("task-main-1"));
+        let arguments: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(arguments["task_id"], "task-main-1");
+    }
+
+    #[test]
+    fn mock_flaky_once_fails_once_then_succeeds() {
+        let mut conversation = Conversation::new();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        conversation.add_user(format!("mock_flaky_once {unique}"));
+
+        let first = mock_call(&conversation);
+        assert!(matches!(first.steps.first(), Some(ProviderStep::Error(_))));
+
+        let second = mock_call(&conversation);
+        assert!(
+            second
+                .assistant_content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Mock runtime completed after transient failure")
+        );
+    }
+
+    #[test]
+    fn mock_stream_delay_ms_emits_streaming_deltas_with_delay() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_delay_ms 25".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let started = std::time::Instant::now();
+        let mut deltas = Vec::new();
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                if let ProviderStep::MessageDelta(text) = step {
+                    deltas.push(text.clone());
+                }
+            },
+        );
+
+        assert_eq!(
+            deltas,
+            vec![
+                "Mock slow stream started.".to_string(),
+                "Mock slow stream completed.".to_string(),
+            ]
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(20),
+            "mock stream should delay long enough for TUI concurrency tests"
+        );
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some("Mock slow stream started.Mock slow stream completed.")
+        );
+    }
+
+    #[test]
+    fn mock_stream_slow_cancel_ms_ends_that_long_after_it_is_cancelled() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_slow_cancel_ms 300".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        let cancelled_at = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            canceller.cancel();
+            std::time::Instant::now()
+        });
+        let mut deltas = Vec::new();
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                if let ProviderStep::MessageDelta(text) = step {
+                    deltas.push(text.clone());
+                }
+            },
+        );
+        let ended_after_cancel = cancelled_at.join().expect("canceller").elapsed();
+
+        assert_eq!(deltas, vec!["Mock slow-cancel stream started.".to_string()]);
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some("Mock slow-cancel stream started.")
+        );
+        assert!(
+            ended_after_cancel >= Duration::from_millis(250),
+            "the stream ended {ended_after_cancel:?} after its cancel"
+        );
+    }
+
+    #[test]
+    fn mock_stream_usage_after_cancel_marker_ends_with_usage_once_cancelled_and_marked() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("usage");
+        let mut conversation = Conversation::new();
+        conversation.add_user(format!(
+            "mock_stream_usage_after_cancel_marker {}",
+            marker.display()
+        ));
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        let writer_marker = marker.clone();
+        let marked_at = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            canceller.cancel();
+            std::thread::sleep(Duration::from_millis(300));
+            let marked_at = std::time::Instant::now();
+            std::fs::write(&writer_marker, b"").expect("write marker");
+            marked_at
+        });
+        let mut deltas = Vec::new();
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                if let ProviderStep::MessageDelta(text) = step {
+                    deltas.push(text.clone());
+                }
+            },
+        );
+        let ended_at = std::time::Instant::now();
+        let marked_at = marked_at.join().expect("marker writer");
+
+        assert_eq!(
+            deltas,
+            vec!["Mock usage-after-cancel stream started.".to_string()]
+        );
+        assert!(ended_at >= marked_at, "the stream ended before its marker");
+        assert_eq!(
+            response.usage,
+            Some(Usage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_tokens: 10,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_stream_release_marker_reports_timeout_when_the_marker_is_never_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("missing");
+        let cancel = CancelToken::new();
+        let mut streamed_error = None;
+        let response = tokio::time::timeout(
+            Duration::from_secs(30),
+            mock_release_marker_response(&marker, &cancel, Duration::from_millis(30), |step| {
+                if let ProviderStep::Error(error) = step {
+                    streamed_error = Some(error.clone());
+                }
+            }),
+        )
+        .await
+        .expect("mock stream did not stop waiting for a missing release marker");
+        let error = response
+            .error()
+            .expect("an expired mock release-marker wait must return a timeout error");
+        assert_eq!(error.kind, ProviderErrorKind::Other);
+        assert!(
+            !error.is_retryable(),
+            "an expired mock release-marker wait must not retry the lost marker"
+        );
+        assert!(error.message.contains("timed out after 30ms"), "{error}");
+        assert_eq!(streamed_error.as_ref(), Some(error));
+    }
+
+    #[test]
+    fn mock_stream_release_marker_waits_for_marker_before_completing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let release_marker = temp.path().join("release");
+        let mut conversation = Conversation::new();
+        conversation.add_user(format!(
+            "mock_stream_release_marker {}",
+            release_marker.display()
+        ));
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
+
+        let started = stream
+            .recv_timeout(Duration::from_secs(30))
+            .expect("release-marker stream start");
+        assert!(matches!(
+            started,
+            ProviderStreamEvent::Step(ref delivery)
+                if matches!(delivery.step(), ProviderStep::MessageDelta(text)
+                    if text == "Mock release-marker stream started.")
+        ));
+        drop(started);
+
+        assert!(matches!(
+            stream.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::write(&release_marker, "release").expect("create release marker");
+
+        let completed_delta = stream
+            .recv_timeout(Duration::from_secs(30))
+            .expect("release-marker completion delta");
+        assert!(matches!(
+            completed_delta,
+            ProviderStreamEvent::Step(ref delivery)
+                if matches!(delivery.step(), ProviderStep::MessageDelta(text)
+                    if text == "Mock release-marker stream completed.")
+        ));
+    }
+
+    #[test]
+    fn mock_stream_tool_release_marker_waits_before_returning_tool_call() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let release_marker = temp.path().join("release marker");
+        let mut conversation = Conversation::new();
+        conversation.add_user(format!(
+            "mock_stream_tool_release_marker {}",
+            serde_json::json!({
+                "marker": release_marker,
+                "toolPrompt": "task_list",
+            })
+        ));
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
+
+        let started = stream
+            .recv_timeout(Duration::from_secs(30))
+            .expect("release-marker tool stream start");
+        assert!(matches!(
+            started,
+            ProviderStreamEvent::Step(ref delivery)
+                if matches!(delivery.step(), ProviderStep::MessageDelta(text)
+                    if text == "Mock slow tool stream started.")
+        ));
+        drop(started);
+
+        assert!(matches!(
+            stream.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::write(&release_marker, "release").expect("create release marker");
+
+        let completed = stream
+            .recv_timeout(Duration::from_secs(30))
+            .expect("release-marker tool completion");
+        assert!(matches!(
+            completed,
+            ProviderStreamEvent::Completed(ref response)
+                if response.tool_calls.len() == 1
+                    && response.tool_calls[0].function_name == "task_list"
+        ));
+    }
+
+    #[test]
+    fn dropping_transferable_stream_call_cancels_and_joins_worker() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_delay_ms 1000".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let cancel_probe = cancel.clone();
+        let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
+        let first = stream
+            .recv_timeout(Duration::from_secs(30))
+            .expect("first provider stream event");
+        assert!(matches!(first, ProviderStreamEvent::Step(_)));
+        drop(first);
+
+        let started = std::time::Instant::now();
+        drop(stream);
+
+        assert!(cancel_probe.is_cancelled());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "dropping a transferable call must cancel and join without waiting for the full provider delay"
+        );
+    }
+
+    #[test]
+    fn transferable_stream_cancel_and_join_is_idempotent() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_delay_ms 1000".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let cancel_probe = cancel.clone();
+        let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
+
+        stream.cancel_and_join();
+        stream.cancel_and_join();
+
+        assert!(cancel_probe.is_cancelled());
+    }
+
+    #[test]
+    fn synchronous_streaming_facade_callback_panic_cancels_and_joins_worker() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut conversation = Conversation::new();
+            conversation.add_user("inspect the repository".to_string());
+            let config = ProviderConfig {
+                api_key: None,
+                base_url: None,
+                model: None,
+                reasoning_effort: ReasoningEffort::Max,
+                tools_override: None,
+                mcp_registry: None,
+                external_tools: Vec::new(),
+                max_output_tokens: None,
+            };
+            let cancel = CancelToken::new();
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                call_streaming(
+                    ProviderKind::DeepSeekFixture,
+                    &conversation,
+                    &config,
+                    &cancel,
+                    &mut |_| panic!("callback panic"),
+                )
+            }));
+            let _ = done_tx.send(result.is_err());
+        });
+
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(5000)),
+            Ok(true),
+            "callback panic must close the step receiver and join the provider worker"
+        );
+    }
+
+    #[test]
+    fn synchronous_streaming_facade_joins_after_mock_cancellation() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_delay_ms 1000".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let cancel_from_callback = cancel.clone();
+        let started = std::time::Instant::now();
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |_| cancel_from_callback.cancel(),
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "cancelled mock stream must not wait for the full delay"
+        );
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some("Mock slow stream started.")
+        );
+    }
+
+    #[test]
+    fn mock_stream_tool_delay_ms_returns_tool_call_after_streaming_delta() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_tool_delay_ms 25 task_list".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut deltas = Vec::new();
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                if let ProviderStep::MessageDelta(text) = step {
+                    deltas.push(text.clone());
+                }
+            },
+        );
+
+        assert_eq!(deltas, vec!["Mock slow tool stream started.".to_string()]);
+        assert_eq!(response.tool_calls.len(), 1);
+        assert!(matches!(
+            response.steps.iter().find(|step| matches!(step, ProviderStep::ToolCall(_))),
+            Some(ProviderStep::ToolCall(request)) if request.name == ToolName::TaskList
+        ));
+        assert!(response.assistant_content.is_none());
+    }
+
+    #[test]
+    fn mock_stream_tool_delay_ms_completes_after_tool_result() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_stream_tool_delay_ms 25 task_list".to_string());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: "mock-tool-1".to_string(),
+                function_name: "task_list".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        );
+        conversation.add_tool_result("mock-tool-1".to_string(), "{\"tasks\":[]}".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut deltas = Vec::new();
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &cancel,
+            &mut |step| {
+                if let ProviderStep::MessageDelta(text) = step {
+                    deltas.push(text.clone());
+                }
+            },
+        );
+
+        assert_eq!(deltas, vec!["Mock completed after tool execution."]);
+        assert!(response.tool_calls.is_empty());
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some("Mock completed after tool execution.")
+        );
+    }
+
+    #[test]
+    fn mock_streaming_ignores_tool_results_from_previous_turns() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("bash true".to_string());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: "mock-tool-1".to_string(),
+                function_name: "bash".to_string(),
+                arguments: serde_json::json!({ "command": "true" }).to_string(),
+            }],
+        );
+        conversation.add_tool_result("mock-tool-1".to_string(), "".to_string());
+        conversation.add_assistant(Some("first turn completed".to_string()), None, Vec::new());
+        conversation.add_user("bash true".to_string());
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+
+        let response = call_streaming(
+            ProviderKind::Mock,
+            &conversation,
+            &config,
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+
+        assert!(matches!(
+            response.steps.iter().find(|step| matches!(step, ProviderStep::ToolCall(_))),
+            Some(ProviderStep::ToolCall(request)) if request.name == ToolName::Bash
+        ));
+        assert!(response.assistant_content.is_none());
+    }
+
+    #[test]
+    fn shared_retry_bounded_final_report_keeps_supplied_send_budget() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let sends = Arc::new(AtomicUsize::new(0));
+        let count = sends.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let server = std::thread::spawn(move || {
+            while !server_done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        // Windows accepts inherit the listener's non-blocking
+                        // mode, and a read before the request arrives would
+                        // fail with WouldBlock; read the request blocking.
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut bytes = Vec::new();
+                        let mut chunk = [0; 4096];
+                        while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let n = match socket.read(&mut chunk) {
+                                Ok(n) => n,
+                                Err(e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(e) => panic!("{e}"),
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk[..n]);
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        let config = ProviderConfig {
+            api_key: Some("bounded-test-quota".into()),
+            base_url: Some(base),
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: Some(128),
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_user("final report".into());
+        let budget = http_client::RetryBudget::new(2, Duration::from_secs(2), None);
+        for _ in 0..3 {
+            let mut stream = start_streaming_with_output_budget(
+                ProviderKind::DeepSeek,
+                &conversation,
+                &config,
+                CancelToken::new(),
+                Some(128),
+                Some(Duration::from_secs(2)),
+                Some(budget.clone()),
+            );
+            loop {
+                if matches!(
+                    stream.recv_timeout(Duration::from_secs(3)).unwrap(),
+                    ProviderStreamEvent::Completed(_)
+                ) {
+                    break;
+                }
+            }
+        }
+        let expired = http_client::RetryBudget::new(
+            5,
+            Duration::from_secs(120),
+            Some(std::time::Instant::now()),
+        );
+        let mut stream = start_streaming_bounded_with_retry_budget(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &config,
+            CancelToken::new(),
+            128,
+            Duration::from_secs(2),
+            expired.clone(),
+        );
+        let response = loop {
+            match stream.recv_timeout(Duration::from_secs(3)).unwrap() {
+                ProviderStreamEvent::Completed(response) => break response,
+                ProviderStreamEvent::Step(_) => {}
+            }
+        };
+        assert!(response.error().unwrap().message.contains("deadline"));
+        assert_eq!(
+            expired.attempts(),
+            0,
+            "expired operation must not send a final report"
+        );
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            2,
+            "final-report retries must share the supplied send budget"
+        );
+        assert_eq!(budget.attempts(), 2);
+    }
+}
