@@ -1,0 +1,977 @@
+use super::*;
+use crate::prompt_cache::measure_deepseek_prefix_reuse;
+use deepanvil_core::conversation::{ImageSource, RawToolCall};
+use serde::Deserialize;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn provider() -> ProviderConfig {
+    ProviderConfig {
+        api_key: None,
+        base_url: None,
+        model: None,
+        reasoning_effort: Default::default(),
+        tools_override: Some(vec![]),
+        mcp_registry: None,
+        external_tools: vec![],
+        max_output_tokens: None,
+    }
+}
+
+fn config(soft: usize, hard: usize) -> ContextConfig {
+    ContextConfig {
+        max_tokens: hard,
+        compaction_threshold: 1.0,
+        reserved_for_response: 0,
+        auto_compact_token_limit: Some(hard),
+        soft_compact_token_limit: Some(soft),
+    }
+}
+
+fn tool_turn(conversation: &mut Conversation, index: usize, words: usize) {
+    conversation.add_user(format!("inspect file {index}"));
+    conversation.add_assistant(
+        None,
+        Some("inspect the evidence".to_string()),
+        vec![RawToolCall {
+            id: format!("call-{index}"),
+            function_name: "read_file".to_string(),
+            arguments: format!(r#"{{"path":"file-{index}.rs"}}"#),
+        }],
+    );
+    conversation.add_tool_result(format!("call-{index}"), "evidence ".repeat(words));
+}
+
+fn tool_fixture() -> Conversation {
+    let mut conversation = Conversation::new();
+    conversation.add_system("immutable instructions".to_string());
+    conversation.add_system("immutable repository constraints".to_string());
+    for index in 0..6 {
+        tool_turn(&mut conversation, index, 1_000);
+    }
+    conversation.add_user("current request".to_string());
+    conversation
+}
+
+#[test]
+fn deep_compaction_keeps_a_fork_childs_section_updates() {
+    use deepanvil_core::conversation::{
+        ProviderForkPrefix, SYSTEM_PROMPT_RECORD_VERSION, SystemPromptRecord, SystemPromptSection,
+    };
+
+    let update = |name: &str, text: Option<&str>| {
+        Message::system_with_prompt_record(
+            format!("{name}: {}", text.unwrap_or("removed")),
+            SystemPromptRecord {
+                version: SYSTEM_PROMPT_RECORD_VERSION,
+                sections: vec![SystemPromptSection {
+                    name: name.into(),
+                    text: text.map(str::to_owned),
+                    instruction_scope: None,
+                }],
+                update: true,
+                resume_boundary: None,
+                redacted: false,
+            },
+        )
+    };
+    let mut child = Conversation::new();
+    child.fork_prefix = Some(Arc::new(ProviderForkPrefix {
+        model: deepanvil_core::model::PRO_MODEL.into(),
+        endpoint: deepseek_http::DEFAULT_BASE_URL.into(),
+        reasoning_effort: Default::default(),
+        messages: vec![r#"{"role":"system","content":"parent instructions"}"#.into()],
+        tools: vec![],
+        estimated_tokens: 8,
+        system_messages: vec![],
+        redacted: false,
+    }));
+    child.add_user("old request ".repeat(10));
+    child.messages.extend([
+        update("environment", Some("earlier shell")),
+        update("environment", Some("current shell")),
+        update("project instructions", None),
+        update("cwd", Some("earlier workspace")),
+    ]);
+    child.add_user("latest request ".repeat(50));
+    child
+        .messages
+        .push(update("cwd", Some("current workspace")));
+
+    let config = config(110, 256);
+    let summarized = compact_with_summary(ProviderKind::DeepSeek, &child, &config, &provider());
+    assert!(matches!(summarized.kind, CompactionKind::RemoteSummary(_)));
+    for compacted in [compact(&child, &config), summarized.conversation] {
+        assert_eq!(compacted.fork_prefix, child.fork_prefix);
+        let updates = compacted
+            .messages
+            .iter()
+            .filter(|message| message.is_system_prompt_update())
+            .filter_map(Message::content_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            updates,
+            [
+                "environment: current shell",
+                "project instructions: removed",
+                "cwd: current workspace"
+            ]
+        );
+        let summary = compacted.summary.baseline.unwrap();
+        assert!(!compacted.messages.iter().any(|message| {
+            message
+                .content_str()
+                .is_some_and(|text| text.starts_with("old request"))
+        }));
+        assert!(!summary.contains("environment:") && !summary.contains("project instructions:"));
+    }
+
+    child.fork_prefix = None;
+    child
+        .messages
+        .insert(0, Message::system("old instructions".into()));
+    child.compaction_system_prompt = Some(Message::system("current instructions".into()));
+    let compacted = compact(&child, &config);
+    assert_eq!(
+        compacted.messages[0].content_str(),
+        Some("current instructions")
+    );
+    assert!(
+        !compacted
+            .messages
+            .iter()
+            .any(Message::is_system_prompt_update)
+    );
+}
+
+#[test]
+fn cache_aware_reduction_preserves_more_prefix_than_eager_micro_ab() {
+    let before = tool_fixture();
+    let provider = provider();
+    let tokens = wire_equivalent_tokens(&before, &provider);
+    let config = config(tokens - 50, tokens + 100);
+    assert!(context_pressure(&before, &config, &provider).should_soft_compact);
+    assert!(!context_pressure(&before, &config, &provider).should_hard_compact);
+    let mut eager = before.clone();
+    for message in &mut eager.messages {
+        if let Message::Tool { content, .. } = message {
+            *content = micro_compact_tool_output(content, None);
+        }
+    }
+    let result = compact_with_summary(ProviderKind::DeepSeek, &before, &config, &provider);
+    assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+    let a = measure_deepseek_prefix_reuse(&before, &provider, &eager, &provider).unwrap();
+    let b =
+        measure_deepseek_prefix_reuse(&before, &provider, &result.conversation, &provider).unwrap();
+    assert!(b.unchanged_prefix_messages > a.unchanged_prefix_messages);
+    assert!(b.unchanged_prefix_tokens_est > a.unchanged_prefix_tokens_est);
+    assert!(b.after_tokens_est <= config.soft_limit() * 9 / 10);
+    assert_eq!(result.conversation.messages.len(), before.messages.len());
+    println!(
+        "prefix_ab A={} B={}",
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&b).unwrap()
+    );
+
+    let again = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &result.conversation,
+        &config,
+        &provider,
+    );
+    let metrics = measure_deepseek_prefix_reuse(
+        &result.conversation,
+        &provider,
+        &again.conversation,
+        &provider,
+    )
+    .unwrap();
+    assert_eq!(metrics.before_tokens_est, metrics.after_tokens_est);
+    assert_eq!(
+        metrics.unchanged_prefix_messages,
+        crate::deepseek_http::conversation_to_api_messages(&again.conversation).len()
+    );
+}
+
+#[test]
+fn below_pressure_keeps_exact_prefix_and_dynamic_overlay_trails_history() {
+    let mut conversation = tool_fixture();
+    conversation.summary.baseline = Some("stable summary".to_string());
+    conversation.replace_plan_state("first plan".to_string());
+    let provider = provider();
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &ContextConfig::default(),
+        &provider,
+    );
+    let metrics =
+        measure_deepseek_prefix_reuse(&conversation, &provider, &result.conversation, &provider)
+            .unwrap();
+    assert_eq!(metrics.before_tokens_est, metrics.after_tokens_est);
+    let mut changed = result.conversation.clone();
+    changed.replace_plan_state("second plan".to_string());
+    let metrics =
+        measure_deepseek_prefix_reuse(&conversation, &provider, &changed, &provider).unwrap();
+    assert_eq!(
+        metrics.unchanged_prefix_messages,
+        crate::deepseek_http::conversation_to_api_messages(&changed).len() - 1
+    );
+    let changed_provider = ProviderConfig {
+        model: Some("another-model".to_string()),
+        ..provider.clone()
+    };
+    assert_eq!(
+        measure_deepseek_prefix_reuse(&conversation, &provider, &conversation, &changed_provider)
+            .unwrap()
+            .unchanged_prefix_messages,
+        0
+    );
+}
+
+#[test]
+fn hard_pressure_keeps_pinned_units_and_the_current_turn_tail() {
+    let mut conversation = tool_fixture();
+    if let Message::Tool { pinned, .. } = &mut conversation.messages[4] {
+        *pinned = true;
+    }
+    tool_turn(&mut conversation, 99, 600);
+    conversation.add_assistant(
+        None,
+        None,
+        vec![
+            RawToolCall {
+                id: "pending-a".to_string(),
+                function_name: "bash".to_string(),
+                arguments: "{}".to_string(),
+            },
+            RawToolCall {
+                id: "pending-b".to_string(),
+                function_name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        ],
+    );
+    conversation.add_tool_result("pending-b".to_string(), "completed b".to_string());
+    let config = config(500, 700);
+    let result = compact_with_summary(ProviderKind::DeepSeek, &conversation, &config, &provider());
+    let messages = &result.conversation.messages;
+    // The message that opened the current turn stays, and so does its newest unit.
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content_str() == Some("inspect file 99"))
+    );
+    assert!(messages.iter().any(|message| matches!(message,
+        Message::Tool { tool_call_id, terminal: Some(_), .. } if tool_call_id == "pending-a")));
+    // The pinned tool result keeps the call that produced it.
+    assert!(messages.iter().any(|message| matches!(message,
+        Message::Assistant { tool_calls, .. } if tool_calls.iter().any(|call| call.id == "call-0"))));
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message.content_str() == Some("inspect file 2"))
+    );
+}
+
+#[test]
+fn pinned_notices_in_every_turn_do_not_block_compaction() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("immutable instructions".to_string());
+    for index in 0..6 {
+        tool_turn(&mut conversation, index, 1_000);
+        conversation.add_system_pinned(format!(
+            "<task-notification>task {index} finished</task-notification>"
+        ));
+    }
+    conversation.add_user("current request".to_string());
+    let before = conversation.messages.len();
+
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(500, 700),
+        &provider(),
+    );
+    let messages = &result.conversation.messages;
+
+    assert!(messages.len() < before, "nothing was compacted");
+    for index in 0..6 {
+        let notice = format!("<task-notification>task {index} finished</task-notification>");
+        assert!(
+            messages.iter().any(
+                |message| message.is_pinned() && message.content_str() == Some(notice.as_str())
+            )
+        );
+    }
+    assert!(!messages.iter().any(|message| matches!(message,
+        Message::Tool { tool_call_id, .. } if tool_call_id == "call-0")));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content_str() == Some("current request"))
+    );
+
+    // Pinned messages are kept conversation content, not instructions: they
+    // must sort after the summary the compaction injects, not before it.
+    let api_messages = crate::deepseek_http::conversation_to_api_messages(&result.conversation);
+    let summary_index = api_messages
+        .iter()
+        .position(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("\n\n[Summary baseline]\n"))
+        })
+        .expect("compaction must produce a summary baseline");
+    let first_notice_index = api_messages
+        .iter()
+        .position(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("<task-notification>"))
+        })
+        .expect("pinned notices must survive compaction");
+    assert!(
+        summary_index < first_notice_index,
+        "pinned messages must sort after the summary, not before it"
+    );
+}
+
+#[test]
+fn compaction_cuts_into_a_long_current_turn() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("immutable instructions".to_string());
+    conversation.add_user("refactor the whole module".to_string());
+    for index in 0..30 {
+        conversation.add_assistant(
+            None,
+            Some("next step".to_string()),
+            vec![RawToolCall {
+                id: format!("call-{index}"),
+                function_name: "read_file".to_string(),
+                arguments: format!(r#"{{"path":"file-{index}.rs"}}"#),
+            }],
+        );
+        conversation.add_tool_result(format!("call-{index}"), "evidence ".repeat(200));
+    }
+
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(2_000, 3_000),
+        &provider(),
+    );
+    let messages = &result.conversation.messages;
+
+    assert!(
+        messages.len() < conversation.messages.len(),
+        "nothing was compacted"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content_str() == Some("refactor the whole module"))
+    );
+    assert!(messages.iter().any(|message| matches!(message,
+        Message::Tool { tool_call_id, .. } if tool_call_id == "call-29")));
+    assert!(!messages.iter().any(|message| matches!(message,
+        Message::Tool { tool_call_id, .. } if tool_call_id == "call-0")));
+    // Every kept tool result still follows the call that asked for it.
+    for (index, message) in messages.iter().enumerate() {
+        if let Message::Tool { tool_call_id, .. } = message {
+            assert!(messages[..index].iter().any(|earlier| matches!(earlier,
+                Message::Assistant { tool_calls, .. }
+                    if tool_calls.iter().any(|call| &call.id == tool_call_id))));
+        }
+    }
+}
+
+#[test]
+fn micro_compaction_shortens_output_beside_a_pinned_notice() {
+    let mut conversation = tool_fixture();
+    // Right after the first turn's tool result.
+    conversation.messages.insert(
+        5,
+        Message::pinned_system("<task-notification>done</task-notification>".to_string()),
+    );
+
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(1_500, 20_000),
+        &provider(),
+    );
+    let messages = &result.conversation.messages;
+
+    assert!(matches!(&messages[4],
+        Message::Tool { content, .. } if content.starts_with("[tool output micro-compact]")));
+    assert!(matches!(&messages[5],
+        Message::System { content, pinned: true, .. } if content.contains("done")));
+}
+
+#[test]
+fn micro_compaction_exempts_the_current_turn_openers_images() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("instructions".to_string());
+    // Earlier history with a large, shrinkable tool output: pressure to
+    // relieve without ever touching the current turn's images.
+    tool_turn(&mut conversation, 0, 5_000);
+    let image = ImageInput {
+        source: ImageSource::File {
+            file_id: "evidence".to_string(),
+        },
+        detail: ImageDetail::Auto,
+    };
+    conversation.add_user_with_images("describe these".to_string(), vec![image; 5]);
+    conversation.add_assistant(
+        None,
+        Some("looking".to_string()),
+        vec![RawToolCall {
+            id: "call-1".to_string(),
+            function_name: "read_file".to_string(),
+            arguments: r#"{"path":"a.rs"}"#.to_string(),
+        }],
+    );
+    conversation.add_tool_result("call-1".to_string(), "small result".to_string());
+
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(13_000, 30_000),
+        &provider(),
+    );
+    let messages = &result.conversation.messages;
+
+    // The micro path (not the deep/local-truncation fallback) must have run
+    // and been accepted: the early tool turn is still a live message, only
+    // shortened in place, not collapsed away by a partition.
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content_str() == Some("inspect file 0"))
+    );
+    // The current turn's opener keeps its images and its text untouched.
+    assert!(
+        messages.iter().any(|message| matches!(message,
+        Message::User { content, images, .. } if content == "describe these" && images.len() == 5))
+    );
+}
+
+fn tool_output<'a>(conversation: &'a Conversation, id: &str) -> &'a str {
+    conversation
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == id => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{id} has no tool result"))
+}
+
+fn shortened_outputs(conversation: &Conversation) -> usize {
+    conversation
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message,
+            Message::Tool { content, .. } if content.starts_with("[tool output micro-compact]"))
+        })
+        .count()
+}
+
+#[test]
+fn micro_compaction_keeps_the_current_turns_recent_tool_output() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("immutable instructions".to_string());
+    conversation.add_user("refactor the whole module".to_string());
+    for index in 0..8 {
+        conversation.add_assistant(
+            None,
+            Some("next step".to_string()),
+            vec![RawToolCall {
+                id: format!("call-{index}"),
+                function_name: "read_file".to_string(),
+                arguments: format!(r#"{{"path":"file-{index}.rs"}}"#),
+            }],
+        );
+        conversation.add_tool_result(format!("call-{index}"), "evidence ".repeat(1_000));
+    }
+    let messages = &conversation.messages;
+    let unit = message_tokens(&messages[messages.len() - 2])
+        + message_tokens(&messages[messages.len() - 1]);
+    // The retention budget, 6/10 of the soft line, holds three and a half of
+    // these units: the three newest are the turn's recent tail.
+    let soft = unit * 35 / 6;
+
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(soft, soft * 2),
+        &provider(),
+    );
+
+    assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+    assert_eq!(
+        result.conversation.messages.len(),
+        conversation.messages.len()
+    );
+    let full = "evidence ".repeat(1_000);
+    for id in ["call-5", "call-6", "call-7"] {
+        assert!(
+            tool_output(&result.conversation, id) == full,
+            "{id} is in the recent tail"
+        );
+    }
+    // Older units of the same turn are shortened, newest first.
+    assert!(tool_output(&result.conversation, "call-4").starts_with("[tool output micro-compact]"));
+}
+
+#[test]
+fn calibrated_micro_compaction_stops_once_the_scaled_estimate_is_under_target() {
+    let mut conversation = tool_fixture();
+    let provider = provider();
+    let estimated = wire_equivalent_tokens(&conversation, &provider);
+    // The provider counted half again the estimate, a ratio the anchor accepts.
+    conversation.record_usage_anchor(
+        (estimated * 3 / 2) as u64,
+        estimated,
+        conversation.messages.len(),
+    );
+    let ratio = measure_prompt(&conversation, &provider).tokens as f64 / estimated as f64;
+    // Every tool output is the same size, so each shortening saves the same.
+    let mut shortened = conversation.clone();
+    let last_output = shortened
+        .messages
+        .iter_mut()
+        .rev()
+        .find_map(|message| match message {
+            Message::Tool { content, .. } => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    *last_output = micro_compact_tool_output(last_output, None);
+    let saving = estimated - wire_equivalent_tokens(&shortened, &provider);
+    // The micro target (9/10 of the soft line) sits halfway between two and
+    // three shortened outputs on the provider's scale.
+    let target = ((estimated as f64 - 2.5 * saving as f64) * ratio) as usize;
+    let soft = target * 10 / 9 + 1;
+
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(soft, soft * 2),
+        &provider,
+    );
+
+    assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+    assert_eq!(shortened_outputs(&result.conversation), 3);
+}
+
+#[test]
+fn pressure_keeps_the_anchor_when_normalization_repairs_earlier_history() {
+    let mut conversation = tool_fixture();
+    // An early call whose result never arrived: normalization repairs it with
+    // an inserted result, which moves every later message up by one.
+    conversation.messages.insert(
+        3,
+        Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "lost".to_string(),
+                function_name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            }],
+            pinned: false,
+        },
+    );
+    let provider = provider();
+    let estimated = wire_equivalent_tokens(&conversation, &provider);
+    // The provider counted half again the estimate, a ratio the anchor accepts.
+    conversation.record_usage_anchor(
+        (estimated * 3 / 2) as u64,
+        estimated,
+        conversation.messages.len(),
+    );
+    assert_eq!(
+        measure_prompt(&conversation, &provider).tokens,
+        estimated * 3 / 2
+    );
+
+    // Past the line only on the provider's count.
+    let soft = estimated * 5 / 4;
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(soft, soft * 2),
+        &provider,
+    );
+
+    assert!(shortened_outputs(&result.conversation) > 0);
+}
+
+#[test]
+fn image_detail_budgets_apply_without_tokenizing_payload_and_keep_current_images() {
+    let mut image = ImageInput {
+        source: ImageSource::Base64 {
+            media_type: "image/png".to_string(),
+            data: "A".repeat(100_000),
+        },
+        detail: ImageDetail::Low,
+    };
+    for (detail, expected) in [
+        (ImageDetail::Low, 384),
+        (ImageDetail::High, 2_048),
+        (ImageDetail::Auto, 2_048),
+        (ImageDetail::Original, 4_096),
+    ] {
+        image.detail = detail;
+        assert_eq!(image_tokens(&image), expected);
+    }
+    let mut conversation = Conversation::new();
+    conversation.add_system("system".to_string());
+    conversation.add_user_with_images("old image".to_string(), vec![image.clone(); 4]);
+    conversation.add_assistant(Some("old image was red".to_string()), None, vec![]);
+    conversation.add_user_with_images("compare current".to_string(), vec![image.clone()]);
+    let result = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config(6_000, 8_000),
+        &provider(),
+    );
+    assert!(wire_equivalent_tokens(&result.conversation, &provider()) < 6_000);
+    assert!(
+        matches!(result.conversation.messages.last(), Some(Message::User { images, .. }) if images == &vec![image])
+    );
+    assert!(result.conversation.messages.iter().any(|message| {
+        message
+            .content_str()
+            .is_some_and(|text| text.contains("historical image input(s) omitted"))
+    }));
+}
+
+#[test]
+fn historical_image_budget_prefers_recent_evidence_and_replayed_reasoning_is_counted() {
+    let image = ImageInput {
+        source: ImageSource::File {
+            file_id: "image-evidence".to_string(),
+        },
+        detail: ImageDetail::Low,
+    };
+    let mut conversation = Conversation::new();
+    conversation.add_user_with_images("older image".to_string(), vec![image.clone()]);
+    conversation.add_user_with_images("recent image".to_string(), vec![image]);
+    conversation.add_user("current".to_string());
+    let reduced = cache_aware_micro_compaction(&conversation, 0, 1_536, 1.0, conversation_tokens);
+    assert!(matches!(&reduced.messages[0], Message::User { images, .. } if images.is_empty()));
+    assert!(matches!(&reduced.messages[1], Message::User { images, .. } if images.len() == 1));
+    let mut tool = Conversation::new();
+    tool_turn(&mut tool, 0, 1);
+    let without = conversation_tokens(&tool);
+    if let Message::Assistant {
+        reasoning_content, ..
+    } = &mut tool.messages[1]
+    {
+        *reasoning_content = Some("reasoning ".repeat(1_000));
+    }
+    assert!(conversation_tokens(&tool) > without + 900);
+}
+
+#[test]
+fn no_system_and_huge_current_request_are_not_mistaken_for_discardable_history() {
+    let mut conversation = Conversation::new();
+    conversation.add_user("old goal".to_string());
+    conversation.add_assistant(Some("old answer".to_string()), None, vec![]);
+    let current = "current constraint ".repeat(5_000);
+    conversation.add_user(current.clone());
+    let result = compact_with_summary(
+        ProviderKind::Mock,
+        &conversation,
+        &config(100, 200),
+        &provider(),
+    );
+    assert_eq!(
+        result.conversation.messages.last().unwrap().content_str(),
+        Some(current.as_str())
+    );
+    assert!(
+        result
+            .conversation
+            .summary
+            .baseline
+            .as_deref()
+            .unwrap()
+            .contains("old goal")
+    );
+    let api = crate::deepseek_http::conversation_to_api_messages(&result.conversation);
+    assert_eq!(api[0].role, "system");
+    assert_eq!(
+        api.last().unwrap().content.as_deref(),
+        Some(current.as_str())
+    );
+}
+
+#[test]
+fn summary_chunks_are_bounded_lossless_and_marker_text_cannot_bypass_bounds() {
+    let text = format!(
+        "{}\n\nMIDDLE_REQUIRED_FACT\n\n{}",
+        "first evidence ".repeat(3_000),
+        "last evidence ".repeat(3_000)
+    );
+    let chunks = summary_chunks(&text);
+    assert!(chunks.len() > 1);
+    assert_eq!(chunks.concat(), text);
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| DefaultTokenCounter.count_text(chunk) <= SUMMARY_INPUT_TOKENS)
+    );
+    let huge = format!("[extractive-compact] {}", "long tool data ".repeat(8_000));
+    assert!(render_tool_output(&huge).0.len() <= SUMMARY_HUGE_MAX_BYTES);
+    let rendered = render_summary_evidence(&[Message::user(text)]);
+    assert!(rendered.contains("MIDDLE_REQUIRED_FACT"));
+}
+
+#[derive(Debug, Deserialize)]
+struct SummaryRequest {
+    messages: Vec<SummaryMessage>,
+    max_tokens: u32,
+    thinking: SummaryThinking,
+    model: String,
+    reasoning_effort: Option<String>,
+    tools: Vec<serde_json::Value>,
+    #[serde(skip)]
+    wire_messages: Vec<Box<serde_json::value::RawValue>>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct SummaryMessage {
+    role: String,
+    #[serde(default)]
+    content: serde_json::Value,
+    reasoning_content: Option<String>,
+    tool_calls: Option<serde_json::Value>,
+    tool_call_id: Option<String>,
+}
+
+impl SummaryMessage {
+    fn text(&self) -> &str {
+        self.content.as_str().expect("expected text content")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SummaryThinking {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+struct SummaryServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<SummaryRequest>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SummaryServer {
+    fn new(status: u16, finish_reason: &'static str) -> Self {
+        Self::with_reply(status, move |_| {
+            serde_json::json!({
+                "choices": [{"delta": {"content": "Preserve MIDDLE_REQUIRED_FACT and pending work."}, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 12, "prompt_cache_hit_tokens": 64}
+            })
+        })
+    }
+
+    fn with_reply(
+        status: u16,
+        reply: impl Fn(&SummaryRequest) -> serde_json::Value + Send + 'static,
+    ) -> Self {
+        Self::with_status_and_reply(move |request| (status, reply(request)))
+    }
+
+    fn with_status_and_reply(
+        reply: impl Fn(&SummaryRequest) -> (u16, serde_json::Value) + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(vec![]));
+        let captured = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(100)))
+                            .unwrap();
+                        let body = read_request(&mut stream);
+                        #[derive(Deserialize)]
+                        struct WireMessages {
+                            messages: Vec<Box<serde_json::value::RawValue>>,
+                        }
+                        let mut request: SummaryRequest = serde_json::from_str(&body).unwrap();
+                        request.wire_messages = serde_json::from_str::<WireMessages>(&body)
+                            .unwrap()
+                            .messages;
+                        let (status, delta) = reply(&request);
+                        let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
+                        captured.lock().unwrap().push(request);
+                        write!(stream, "HTTP/1.1 {status} Response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("summary test server: {error}"),
+                }
+            }
+        });
+        Self {
+            base_url,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn config(&self) -> ProviderConfig {
+        ProviderConfig {
+            api_key: Some("test-only".to_string()),
+            base_url: Some(self.base_url.clone()),
+            ..provider()
+        }
+    }
+}
+
+impl Drop for SummaryServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Err(error) = self.worker.take().unwrap().join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(error);
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut bytes = vec![];
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut buffer = [0; 4096];
+        let read = match stream.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "summary fixture request timed out"
+                );
+                continue;
+            }
+            Err(error) => panic!("summary fixture request failed: {error}"),
+        };
+        assert!(read > 0);
+        bytes.extend_from_slice(&buffer[..read]);
+        assert!(
+            bytes.len() <= 2 * 1024 * 1024,
+            "summary fixture request exceeds bound"
+        );
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+            assert!(
+                headers.starts_with("POST /chat/completions ")
+                    || headers.starts_with("POST /beta/chat/completions ")
+            );
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            if bytes.len() >= end + 4 + length {
+                return String::from_utf8(bytes[end + 4..end + 4 + length].to_vec()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn hierarchy_bounds_requests_preserves_middle_evidence_and_reuses_cached_results() {
+    let server = SummaryServer::new(200, "stop");
+    let mut conversation = Conversation::new();
+    conversation.add_system("instructions".to_string());
+    conversation.add_user(format!(
+        "{}\n\nMIDDLE_REQUIRED_FACT\n\n{}",
+        "first evidence ".repeat(3_000),
+        "last evidence ".repeat(3_000)
+    ));
+    conversation.add_assistant(Some("acknowledged".to_string()), None, vec![]);
+    conversation.add_user("current request".to_string());
+    let config = config(2_500, 3_000);
+    let first = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config,
+        &server.config(),
+    );
+    assert!(matches!(first.kind, CompactionKind::RemoteSummary(_)));
+    assert!(
+        first
+            .conversation
+            .summary
+            .baseline
+            .as_deref()
+            .unwrap()
+            .contains("MIDDLE_REQUIRED_FACT")
+    );
+    assert!(wire_equivalent_tokens(&first.conversation, &server.config()) < config.soft_limit());
+    let requests = server.requests.lock().unwrap();
+    let count = requests.len();
+    assert!((3..=MAX_SUMMARY_REQUESTS).contains(&count));
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.max_tokens == 1_500 && request.thinking.kind == "disabled")
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.messages[0].role == "system"
+                && DefaultTokenCounter.count_text(request.messages[1].text())
+                    <= SUMMARY_INPUT_TOKENS + 100)
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.messages[1].text().contains("MIDDLE_REQUIRED_FACT"))
+    );
+    drop(requests);
+    let again = compact_with_summary(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config,
+        &server.config(),
+    );
+    assert_eq!(
