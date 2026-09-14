@@ -1,0 +1,640 @@
+//! DeepSeek's Search, Fetch and OCR APIs, which `web_search`, `web_fetch`
+//! and `read_document` use when DeepAnvil talks to the official DeepSeek endpoint.
+
+use std::fmt;
+use std::future::Future;
+use std::io::Read;
+use std::ops::Range;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use deepanvil_core::config::ProviderKind;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// The only origin the web tools ever send the DeepSeek API key to.
+const DEEPSEEK_ORIGIN: &str = "https://api.deepseek.com";
+const DEEPSEEK_HOST: &str = "api.deepseek.com";
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// DeepSeek gives a recognition 180 s from the start of the upload.
+const OCR_TIMEOUT: Duration = Duration::from_secs(180);
+/// Word and PowerPoint text is extracted directly; everything else is
+/// recognized page by page. The OCR disk cache keys entries by it too.
+pub(crate) const OCR_PURPOSE: &str = "text_recognition";
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+/// How much of DeepSeek's own error message an error carries.
+const ERROR_MESSAGE_CHARS: usize = 200;
+
+/// Permission for the web tools and `read_document` to call DeepSeek's web
+/// and OCR APIs with the session's API key.
+#[derive(Clone)]
+pub struct DeepSeekWebAccess {
+    origin: String,
+    api_key: String,
+}
+
+impl DeepSeekWebAccess {
+    /// The access a session gets, or `None` when its tools must not call
+    /// DeepSeek: the switch is off, the provider is not DeepSeek, there is no
+    /// key, or the endpoint is anything other than the official one over
+    /// https on the default port. A custom endpoint usually carries another
+    /// provider's key, and that key must never reach DeepSeek.
+    pub fn for_provider(
+        provider: ProviderKind,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        enabled: bool,
+    ) -> Option<Self> {
+        if !enabled || provider != ProviderKind::DeepSeek {
+            return None;
+        }
+        let api_key = api_key.map(str::trim).filter(|key| !key.is_empty())?;
+        if base_url.is_some_and(|base_url| !is_official_endpoint(base_url)) {
+            return None;
+        }
+        Some(Self {
+            origin: DEEPSEEK_ORIGIN.to_string(),
+            api_key: api_key.to_string(),
+        })
+    }
+
+    /// Access that points at a local test server instead of DeepSeek.
+    #[cfg(test)]
+    pub(crate) fn for_test(origin: &str, api_key: &str) -> Self {
+        Self {
+            origin: origin.trim_end_matches('/').to_string(),
+            api_key: api_key.to_string(),
+        }
+    }
+}
+
+fn is_official_endpoint(base_url: &str) -> bool {
+    url::Url::parse(base_url.trim()).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(DEEPSEEK_HOST))
+            && url.port().is_none()
+    })
+}
+
+impl fmt::Debug for DeepSeekWebAccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeepSeekWebAccess")
+            .field("origin", &self.origin)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Why a DeepSeek web call returned nothing usable.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeepSeekWebError {
+    Cancelled,
+    /// A message fit to show the model; it never contains the API key.
+    Failed(String),
+}
+
+/// One result of the Search API.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeepSeekSearchHit {
+    pub(crate) title: String,
+    pub(crate) url: String,
+    /// The long summary written for models, or the snippet when it is empty.
+    pub(crate) summary: String,
+    /// The publication day as `YYYY-MM-DD`, when DeepSeek knows it.
+    pub(crate) date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    results: Vec<RawSearchHit>,
+}
+
+#[derive(Deserialize)]
+struct RawSearchHit {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    snippet: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+/// What one Search API request found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeepSeekSearch {
+    pub(crate) hits: Vec<DeepSeekSearchHit>,
+    /// DeepSeek bills a search that returned results, counted before DeepAnvil
+    /// drops the ones it cannot show; an empty search is free.
+    pub(crate) billed: bool,
+}
+
+/// Runs one Search API request. `query` must already fit DeepSeek's
+/// 128-character limit, operators included.
+pub(crate) async fn search(
+    access: &DeepSeekWebAccess,
+    query: &str,
+    count: usize,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<DeepSeekSearch, DeepSeekWebError> {
+    let body = json!({ "query": query, "count": count.clamp(1, 10) });
+    let text = post_json(
+        access,
+        "/v1/tools/search",
+        &body,
+        SEARCH_TIMEOUT,
+        should_cancel,
+    )
+    .await?;
+    let response: SearchResponse = serde_json::from_str(&text).map_err(|error| {
+        DeepSeekWebError::Failed(format!("invalid DeepSeek search response: {error}"))
+    })?;
+    let billed = !response.results.is_empty();
+    let hits = response
+        .results
+        .into_iter()
+        .filter_map(|hit| {
+            let url = hit.url.filter(|url| !url.trim().is_empty())?;
+            let summary = hit
+                .summary
+                .filter(|summary| !summary.trim().is_empty())
+                .or(hit.snippet)
+                .unwrap_or_default();
+            Some(DeepSeekSearchHit {
+                title: hit.title.unwrap_or_default(),
+                url,
+                summary,
+                date: hit.date.as_deref().and_then(publication_day),
+            })
+        })
+        .collect();
+    Ok(DeepSeekSearch { hits, billed })
+}
+
+/// `YYYY-MM-DD` from the front of an RFC 3339 timestamp.
+fn publication_day(date: &str) -> Option<String> {
+    let day = date.get(..10)?;
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .map(|_| day.to_string())
+}
+
+/// A page the Fetch API read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeepSeekPage {
+    /// Empty when DeepSeek found no title.
+    pub(crate) title: String,
+    /// The page as Markdown; never blank.
+    pub(crate) content: String,
+}
+
+#[derive(Deserialize)]
+struct FetchResponse {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Reads one page through the Fetch API. A page with no content counts as a
+/// failure.
+pub(crate) async fn fetch(
+    access: &DeepSeekWebAccess,
+    url: &str,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<DeepSeekPage, DeepSeekWebError> {
+    let body = json!({ "url": url });
+    let text = post_json(
+        access,
+        "/v1/tools/fetch",
+        &body,
+        FETCH_TIMEOUT,
+        should_cancel,
+    )
+    .await?;
+    let response: FetchResponse = serde_json::from_str(&text).map_err(|error| {
+        DeepSeekWebError::Failed(format!("invalid DeepSeek Fetch response: {error}"))
+    })?;
+    let content = response.content.unwrap_or_default();
+    if content.trim().is_empty() {
+        return Err(DeepSeekWebError::Failed(
+            "DeepSeek Fetch returned no content".to_string(),
+        ));
+    }
+    Ok(DeepSeekPage {
+        title: response.title.unwrap_or_default(),
+        content,
+    })
+}
+
+/// One page DeepSeek OCR recognized.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OcrPage {
+    /// The page's number in the document, from 1.
+    pub(crate) number: usize,
+    /// The page text without layout tokens.
+    pub(crate) text: String,
+    /// False when the page reached DeepSeek's output limit, so its text is
+    /// cut short.
+    pub(crate) complete: bool,
+}
+
+/// What DeepSeek OCR recognized in one file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OcrResult {
+    /// The pages that came back, in page order.
+    pub(crate) pages: Vec<OcrPage>,
+    /// How many pages DeepSeek counted, when it said. More than `pages`
+    /// holds means some pages came back without text.
+    pub(crate) page_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct OcrResponse {
+    #[serde(default)]
+    pages: Vec<RawOcrPage>,
+    #[serde(default)]
+    page_count: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RawOcrPage {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+/// Recognizes the text of one document or image, page by page, in page
+/// order. DeepSeek bills each page, and does so even when the request is
+/// cancelled once the upload is done.
+pub(crate) async fn ocr(
+    access: &DeepSeekWebAccess,
+    upload: OcrUpload,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<OcrResult, DeepSeekWebError> {
+    let OcrUpload { form, boundary, .. } = upload;
+    let text = post(
+        access,
+        "/v1/tools/ocr",
+        OCR_TIMEOUT,
+        should_cancel,
+        |request| {
+            request
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(form)
+        },
+    )
+    .await?;
+    // DeepSeek sends newlines until the result is ready; nothing after them
+    // means the connection closed first.
+    if text.trim().is_empty() {
+        return Err(DeepSeekWebError::Failed(
+            "DeepSeek OCR closed the connection without a result".to_string(),
+        ));
+    }
+    // The keep-alive newlines before the result are JSON whitespace.
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        DeepSeekWebError::Failed(format!("invalid DeepSeek OCR response: {error}"))
+    })?;
+    // A recognition that fails after it started still answers HTTP 200,
+    // with DeepSeek's reason, such as an unsupported format, in the body.
+    if value
+        .get("error")
+        .is_some_and(deepanvil_core::provider_types::error_field_reports_error)
+    {
+        let message = deepseek_message(&text, &access.api_key);
+        return Err(DeepSeekWebError::Failed(if message.is_empty() {
+            "the recognition failed without a reason".to_string()
+        } else {
+            message
+        }));
+    }
+    let response: OcrResponse = serde_json::from_value(value).map_err(|error| {
+        DeepSeekWebError::Failed(format!("invalid DeepSeek OCR response: {error}"))
+    })?;
+    let mut pages = response.pages;
+    pages.sort_by_key(|page| page.index);
+    // DeepSeek counts pages from 0. Indices that repeat, as when they are
+    // missing, say nothing about the page, so then the position does.
+    let numbered_by_index = pages.windows(2).all(|pair| pair[0].index < pair[1].index);
+    Ok(OcrResult {
+        pages: pages
+            .into_iter()
+            .enumerate()
+            .map(|(position, page)| OcrPage {
+                number: if numbered_by_index {
+                    page.index.saturating_add(1)
+                } else {
+                    position + 1
+                },
+                text: ocr_text(page.text.as_deref().unwrap_or_default()),
+                complete: page.finish_reason.as_deref() != Some("length"),
+            })
+            .collect(),
+        page_count: response.page_count,
+    })
+}
+
+/// A region's coordinates, which mean nothing to a model: the opening tag,
+/// the coordinate list, whole or cut short at the end of a page, and the
+/// closing tag when there is one. The list is matched by its shape, a list of
+/// `[x1, y1, x2, y2]` regions, so after an unclosed box the numbers and
+/// brackets of the text that follows stay.
+static LAYOUT_SPAN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    let region = r"\[[\d\s,.]*\]";
+    let whole = format!(r"\[\s*{region}(?:\s*,\s*{region})*\s*\]");
+    let cut = format!(r"\[(?:\s*{region}\s*,)*\s*(?:\[[\d\s,.]*\]?)?\s*\z");
+    regex::Regex::new(&format!(
+        r"<[|｜](?:box|det)[|｜]>(?:[ \t]*(?:{whole}|{cut}))?(?:\s*<[|｜]/(?:box|det)[|｜]>)?"
+    ))
+    .expect("layout span pattern")
+});
+/// A closing tag left without its opening tag.
+static STRAY_LAYOUT_CLOSE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"<[|｜]/(?:box|det)[|｜]>").expect("stray closing tag pattern")
+});
+/// The tags around a region's text, whose text stays.
+static REFERENCE_TAG: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"<[|｜]/?ref[|｜]>").expect("reference tag pattern"));
+/// The start of a token that a page cut short ended inside. Only the
+/// fullwidth bar counts: an ASCII `<|` can be code.
+static TRAILING_PARTIAL_TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"<｜/?[a-z]*｜?\z").expect("trailing partial token pattern")
+});
+
+/// A page's text without DeepSeek OCR's layout tokens: each
+/// `<｜box｜>[[x1, y1, x2, y2]]<｜/box｜>` span goes, whole or cut short, and
+/// the `<｜ref｜>` tags around the text it locates are unwrapped.
+pub(crate) fn ocr_text(raw: &str) -> String {
+    let text = LAYOUT_SPAN.replace_all(raw, "");
+    let text = STRAY_LAYOUT_CLOSE.replace_all(&text, "");
+    let text = REFERENCE_TAG.replace_all(&text, "");
+    TRAILING_PARTIAL_TOKEN.replace(&text, "").into_owned()
+}
+
+/// The OCR request body: the `purpose` field and the `file` field, which
+/// are the only two DeepSeek accepts. The file is read straight into it, so
+/// an upload holds the file in memory once.
+pub(crate) struct OcrUpload {
+    form: Vec<u8>,
+    boundary: String,
+    /// Where the file's bytes sit in `form`.
+    file: Range<usize>,
+}
+
+/// Why a file could not become an upload.
+#[derive(Debug)]
+pub(crate) enum OcrUploadError {
+    Io(std::io::Error),
+    /// The file holds more than the limit allows: this many bytes, or more.
+    TooLarge(u64),
+}
+
+impl OcrUpload {
+    /// Reads at most `max_len` bytes of `reader`, expected to hold
+    /// `expected_len`, into an upload named `file_name`.
+    pub(crate) fn read(
+        file_name: &str,
+        reader: impl Read,
+        expected_len: u64,
+        max_len: u64,
+    ) -> Result<Self, OcrUploadError> {
+        Self::read_with_boundaries(file_name, reader, expected_len, max_len, || {
+            format!("deepanvil-ocr-{}", uuid::Uuid::new_v4().simple())
+        })
+    }
+
+    /// `read`, taking boundaries from `next_boundary` until one does not
+    /// occur in the file.
+    fn read_with_boundaries(
+        file_name: &str,
+        reader: impl Read,
+        expected_len: u64,
+        max_len: u64,
+        mut next_boundary: impl FnMut() -> String,
+    ) -> Result<Self, OcrUploadError> {
+        // A quote or a line break would end the header early, so they are
+        // percent-encoded the way browsers send them.
+        let file_name = file_name
+            .replace('"', "%22")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A");
+        let headers = |boundary: &str| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n{OCR_PURPOSE}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+        };
+        let mut boundary = next_boundary();
+        let mut head = headers(&boundary);
+        // The headers, the file, and the closing delimiter
+        // "\r\n--{boundary}--\r\n", with room for read_to_end's probe.
+        let expected = usize::try_from(expected_len.min(max_len)).unwrap_or(0);
+        let mut form = Vec::with_capacity(head.len() + expected + boundary.len() + 8 + 32);
+        form.extend_from_slice(head.as_bytes());
+        let read = reader
+            .take(max_len.saturating_add(1))
+            .read_to_end(&mut form)
+            .map_err(OcrUploadError::Io)?;
+        if read as u64 > max_len {
+            return Err(OcrUploadError::TooLarge(read as u64));
+        }
+        while holds(&form[head.len()..], &boundary) {
+            boundary = next_boundary();
+            let next_head = headers(&boundary);
+            if next_head.len() == head.len() {
+                form[..head.len()].copy_from_slice(next_head.as_bytes());
+            } else {
+                form.splice(..head.len(), next_head.bytes());
+            }
+            head = next_head;
+        }
+        let file = head.len()..form.len();
+        form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Ok(Self {
+            form,
+            boundary,
+            file,
+        })
+    }
+
+    /// The file's bytes, as they will be uploaded.
+    pub(crate) fn file_bytes(&self) -> &[u8] {
+        &self.form[self.file.clone()]
+    }
+}
+
+/// Whether `needle` occurs in `haystack`.
+fn holds(haystack: &[u8], needle: &str) -> bool {
+    regex::bytes::Regex::new(&regex::escape(needle)).is_ok_and(|pattern| pattern.is_match(haystack))
+}
+
+/// POSTs `body` as JSON to `path` on the access's origin and returns the
+/// response body of a successful request.
+async fn post_json(
+    access: &DeepSeekWebAccess,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<String, DeepSeekWebError> {
+    post(access, path, timeout, should_cancel, |request| {
+        request.json(body)
+    })
+    .await
+}
+
+/// POSTs to `path` on the access's origin, with the body `with_body` adds,
+/// and returns the response body of a successful request.
+async fn post(
+    access: &DeepSeekWebAccess,
+    path: &str,
+    timeout: Duration,
+    should_cancel: &dyn Fn() -> bool,
+    with_body: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<String, DeepSeekWebError> {
+    // A redirect would carry the request, and with it the key, somewhere
+    // other than the fixed origin; it is reported as an error instead.
+    let builder = deepanvil_mcp::http::client_builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    let client = builder.build().map_err(|error| {
+        DeepSeekWebError::Failed(format!(
+            "failed to build the DeepSeek client: {}",
+            deepanvil_mcp::http::build_error(&error)
+        ))
+    })?;
+    let response = await_or_cancel(
+        with_body(
+            client
+                .post(format!("{}{path}", access.origin))
+                .bearer_auth(&access.api_key),
+        )
+        .send(),
+        should_cancel,
+    )
+    .await?
+    .map_err(|error| DeepSeekWebError::Failed(describe_request_error(&error)))?;
+    let status = response.status().as_u16();
+    let text = await_or_cancel(response.text(), should_cancel)
+        .await?
+        .map_err(|error| {
+            if error.is_timeout() {
+                DeepSeekWebError::Failed("DeepSeek request timed out".to_string())
+            } else {
+                DeepSeekWebError::Failed(format!(
+                    "failed to read the DeepSeek response: {}",
+                    with_causes(&error)
+                ))
+            }
+        })?;
+    if !(200..300).contains(&status) {
+        return Err(DeepSeekWebError::Failed(http_error_message(
+            status,
+            &text,
+            &access.api_key,
+        )));
+    }
+    Ok(text)
+}
+
+/// A readable message for a failed status. DeepSeek's own message is shown
+/// with the key masked, since an error can echo what the request sent.
+fn http_error_message(status: u16, body: &str, api_key: &str) -> String {
+    match status {
+        401 => "DeepSeek rejected the API key (HTTP 401)".to_string(),
+        402 => "the DeepSeek account balance is too low (HTTP 402)".to_string(),
+        429 => "DeepSeek rate limit reached (HTTP 429)".to_string(),
+        _ => {
+            let message = deepseek_message(body, api_key);
+            if message.is_empty() {
+                format!("DeepSeek returned HTTP {status}")
+            } else {
+                format!("DeepSeek returned HTTP {status}: {message}")
+            }
+        }
+    }
+}
+
+/// DeepSeek's own message in `body` — `error.message`, or `error` itself
+/// when it is a string — with the key masked and cut to a readable length;
+/// empty when there is none.
+fn deepseek_message(body: &str, api_key: &str) -> String {
+    let value = serde_json::from_str::<Value>(body).ok();
+    let raw = value
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(|error| {
+            error
+                .as_str()
+                .or_else(|| error.get("message").and_then(Value::as_str))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let masked = if api_key.is_empty() {
+        raw
+    } else {
+        raw.replace(api_key, "<redacted>")
+    };
+    masked.chars().take(ERROR_MESSAGE_CHARS).collect()
+}
+
+/// What went wrong with a request that got no response: a timeout, a failed
+/// connection, or something else, with the underlying causes. reqwest's own
+/// message names only the URL.
+fn describe_request_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "DeepSeek request timed out".to_string()
+    } else if error.is_connect() {
+        format!("could not connect to DeepSeek: {}", with_causes(error))
+    } else {
+        format!("DeepSeek request failed: {}", with_causes(error))
+    }
+}
+
+/// `error` followed by each of its sources.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+async fn await_or_cancel<T>(
+    future: impl Future<Output = T>,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<T, DeepSeekWebError> {
+    tokio::pin!(future);
+    loop {
+        if should_cancel() {
+            return Err(DeepSeekWebError::Cancelled);
+        }
+        tokio::select! {
+            output = &mut future => return Ok(output),
+            _ = tokio::time::sleep(CANCEL_POLL) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
