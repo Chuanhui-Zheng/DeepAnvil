@@ -964,3 +964,968 @@ pub struct ToolServiceUsage {
 }
 
 impl ToolServiceUsage {
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "path", rename_all = "snake_case")]
+pub enum FileEffect {
+    Written(String),
+    Deleted(String),
+    CreatedDirectory(String),
+}
+
+impl FileEffect {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Written(path) | Self::Deleted(path) | Self::CreatedDirectory(path) => path,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ToolResult {
+    pub id: String,
+    pub name: ToolName,
+    pub output: Option<String>,
+    #[serde(flatten)]
+    terminal: ToolTerminal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
+    #[serde(skip)]
+    pub file_change_preview: Option<Arc<FileChangePreview>>,
+    #[serde(skip)]
+    pub touched_files: Vec<PathBuf>,
+    #[serde(skip)]
+    pub file_effects: Vec<FileEffect>,
+    /// What the tool wrote for the person watching while it ran, when that
+    /// is to be kept with the conversation. It is never sent to the model.
+    /// Only `run_script` sets it, to the lines that say what its calls did.
+    #[serde(skip)]
+    pub streamed_output: Option<Arc<str>>,
+    /// What this call was billed for apart from tokens. It is charged once,
+    /// when the call returns, so it never enters a transcript.
+    #[serde(skip)]
+    pub service_usage: ToolServiceUsage,
+    /// Shell notices this result makes redundant after it joins the conversation.
+    #[serde(skip)]
+    pub observed_shell_completions: Vec<String>,
+    /// Where the result's text came from, when it came from outside the
+    /// workspace. The text the model reads is marked as such; what people and
+    /// clients see is not.
+    #[serde(skip)]
+    pub external: Option<crate::external_content::ExternalSource>,
+    /// The bytes of the output, or of the error, that came from outside
+    /// when DeepAnvil wrote the rest (a warning before them, a note after them).
+    /// Without it, all of the text is marked.
+    #[serde(skip)]
+    pub external_span: Option<std::ops::Range<usize>>,
+}
+
+impl Deref for ToolResult {
+    type Target = ToolTerminal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.terminal
+    }
+}
+
+impl ToolResult {
+    pub fn terminal(&self) -> &ToolTerminal {
+        &self.terminal
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a terminal tool result whose owner has already committed the
+    ///   authoritative invocation-start receipt.
+    /// - Output: the same result with `invocation_started=Yes`.
+    /// - Errors: none.
+    /// - State changes and external calls: mutates only the monotonic terminal
+    ///   started fact; it performs no I/O and cannot downgrade a started result.
+    pub fn record_invocation_started(&mut self) {
+        self.terminal.started = ToolInvocationStarted::Yes;
+    }
+
+    pub fn append_error(&mut self, suffix: &str) {
+        match self.terminal.error.as_mut() {
+            Some(error) if !error.trim_end().is_empty() => error.push_str(suffix),
+            _ => self.terminal.error = Some(suffix.trim_start().to_string()),
+        }
+    }
+
+    pub fn set_truncated(&mut self, truncated: bool) {
+        self.terminal.truncated = truncated;
+    }
+
+    /// A preview for event and display records. Saved-result locations are
+    /// rendered from the reference on the model-facing conversation item.
+    pub fn output_preview(&self) -> Option<&str> {
+        self.output.as_deref().map(|output| {
+            self.spill
+                .as_ref()
+                .filter(|spill| spill.matches_call(&self.id))
+                .map_or(output, |spill| spill.preview(output))
+        })
+    }
+
+    pub fn set_spill(&mut self, spill: ToolOutputSpill) {
+        debug_assert!(spill.matches_call(&self.id));
+        self.terminal.spill = Some(Box::new(spill));
+        self.set_truncated(true);
+    }
+
+    /// A tool call that started work which is still running.
+    ///
+    /// This is deliberately not `completed`: the side effect has not
+    /// terminated, so there is no exit code and no success claim. The caller
+    /// observes the work through its task identity.
+    pub fn running(request: &ToolRequest, output: String, truncated: bool) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: Some(output),
+            terminal: ToolTerminal::new(
+                ToolStatus::Running,
+                None,
+                None,
+                truncated,
+                ToolResultKind::Running,
+                ToolTerminalSource::Observed,
+                ToolInvocationStarted::Yes,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn completed(request: &ToolRequest, output: String, truncated: bool) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: Some(output),
+            terminal: ToolTerminal::new(
+                ToolStatus::Completed,
+                None,
+                Some(0),
+                truncated,
+                ToolResultKind::Success,
+                ToolTerminalSource::Observed,
+                ToolInvocationStarted::Yes,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn completed_kind(
+        request: &ToolRequest,
+        output: String,
+        truncated: bool,
+        kind: ToolResultKind,
+    ) -> Self {
+        assert!(
+            matches!(
+                kind,
+                ToolResultKind::Success
+                    | ToolResultKind::Empty
+                    | ToolResultKind::NoMatches
+                    | ToolResultKind::Truncated
+            ),
+            "completed_kind requires a completed result kind"
+        );
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: Some(output),
+            terminal: ToolTerminal::new(
+                kind.status(),
+                None,
+                Some(0),
+                truncated,
+                kind,
+                ToolTerminalSource::Observed,
+                ToolInvocationStarted::Yes,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    /// Adds a line to a failed result's error; other results are unchanged.
+    pub fn append_error_note(&mut self, note: &str) {
+        if let Some(error) = self.terminal.error.as_mut() {
+            error.push('\n');
+            error.push_str(note);
+        }
+    }
+
+    pub fn failed(request: &ToolRequest, error: impl Into<String>, exit_code: Option<i32>) -> Self {
+        Self::failed_with_started(request, error, exit_code, ToolInvocationStarted::Unknown)
+    }
+
+    pub fn failed_after_start(
+        request: &ToolRequest,
+        error: impl Into<String>,
+        exit_code: Option<i32>,
+    ) -> Self {
+        Self::failed_with_started(request, error, exit_code, ToolInvocationStarted::Yes)
+    }
+
+    pub fn failed_before_start(
+        request: &ToolRequest,
+        error: impl Into<String>,
+        exit_code: Option<i32>,
+    ) -> Self {
+        Self::failed_with_started(request, error, exit_code, ToolInvocationStarted::No)
+    }
+
+    fn failed_with_started(
+        request: &ToolRequest,
+        error: impl Into<String>,
+        exit_code: Option<i32>,
+        started: ToolInvocationStarted,
+    ) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: None,
+            terminal: ToolTerminal::new(
+                ToolStatus::Failed,
+                Some(error.into()),
+                exit_code,
+                false,
+                ToolResultKind::RuntimeError,
+                ToolTerminalSource::Observed,
+                started,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn invalid_input(request: &ToolRequest, error: impl Into<String>) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: None,
+            terminal: ToolTerminal::new(
+                ToolStatus::Failed,
+                Some(error.into()),
+                None,
+                false,
+                ToolResultKind::InvalidInput,
+                ToolTerminalSource::Observed,
+                ToolInvocationStarted::No,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn denied(request: &ToolRequest, reason: impl Into<String>) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: None,
+            terminal: ToolTerminal::new(
+                ToolStatus::Denied,
+                Some(reason.into()),
+                None,
+                false,
+                ToolResultKind::PermissionDenied,
+                ToolTerminalSource::Observed,
+                ToolInvocationStarted::No,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn cancelled(
+        request: &ToolRequest,
+        reason: impl Into<String>,
+        exit_code: Option<i32>,
+    ) -> Self {
+        Self::cancelled_with_started(request, reason, exit_code, ToolInvocationStarted::Yes)
+    }
+
+    fn cancelled_with_started(
+        request: &ToolRequest,
+        reason: impl Into<String>,
+        exit_code: Option<i32>,
+        started: ToolInvocationStarted,
+    ) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: None,
+            terminal: ToolTerminal::new(
+                ToolStatus::Cancelled,
+                Some(reason.into()),
+                exit_code,
+                false,
+                ToolResultKind::Cancelled,
+                ToolTerminalSource::Observed,
+                started,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn cancelled_before_start(request: &ToolRequest, reason: impl AsRef<str>) -> Self {
+        Self::cancelled_with_started(
+            request,
+            format!(
+                "Tool invocation was not started because {}",
+                reason.as_ref()
+            ),
+            None,
+            ToolInvocationStarted::No,
+        )
+    }
+
+    pub fn indeterminate(request: &ToolRequest, reason: impl Into<String>) -> Self {
+        Self::indeterminate_with_started(request, reason, ToolInvocationStarted::Unknown)
+    }
+
+    pub fn indeterminate_after_start(request: &ToolRequest, reason: impl Into<String>) -> Self {
+        Self::indeterminate_with_started(request, reason, ToolInvocationStarted::Yes)
+    }
+
+    fn indeterminate_with_started(
+        request: &ToolRequest,
+        reason: impl Into<String>,
+        started: ToolInvocationStarted,
+    ) -> Self {
+        Self {
+            id: request.id.clone(),
+            name: request.name.clone(),
+            output: None,
+            terminal: ToolTerminal::new(
+                ToolStatus::Indeterminate,
+                Some(reason.into()),
+                None,
+                false,
+                ToolResultKind::Indeterminate,
+                ToolTerminalSource::Observed,
+                started,
+            ),
+            images: Vec::new(),
+            file_change_preview: None,
+            touched_files: Vec::new(),
+            file_effects: Vec::new(),
+            streamed_output: None,
+            service_usage: ToolServiceUsage::default(),
+            observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
+        }
+    }
+
+    pub fn with_touched_file(mut self, path: PathBuf) -> Self {
+        self.touched_files.push(path);
+        self
+    }
+
+    pub fn with_file_change_preview(mut self, preview: FileChangePreview) -> Self {
+        self.file_change_preview = Some(Arc::new(preview));
+        self
+    }
+
+    pub fn with_service_usage(mut self, usage: ToolServiceUsage) -> Self {
+        self.service_usage = usage;
+        self
+    }
+
+    pub fn with_external(mut self, source: crate::external_content::ExternalSource) -> Self {
+        self.external = Some(source);
+        self
+    }
+
+    /// Only `span` of the output, or of the error, came from `source`;
+    /// DeepAnvil wrote the text around it, which stays outside the mark.
+    pub fn with_external_span(
+        mut self,
+        source: crate::external_content::ExternalSource,
+        span: std::ops::Range<usize>,
+    ) -> Self {
+        self.external = Some(source);
+        self.external_span = Some(span);
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
+        self.images = images;
+        self
+    }
+
+    pub fn with_mcp_tool_load(mut self, load: Option<McpToolLoad>) -> Self {
+        self.terminal.mcp_tool_load = load;
+        self
+    }
+
+    pub fn with_terminal_source(mut self, source: ToolTerminalSource) -> Self {
+        self.terminal.source = source;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ToolOutputTruncation {
+    Bytes { limit: usize },
+    Tokens { limit: usize },
+}
+
+impl ToolOutputTruncation {
+    pub fn bytes(limit: usize) -> Self {
+        Self::Bytes { limit }
+    }
+
+    pub fn tokens(limit: usize) -> Self {
+        Self::Tokens { limit }
+    }
+
+    pub fn limit(self) -> usize {
+        match self {
+            Self::Bytes { limit } | Self::Tokens { limit } => limit,
+        }
+    }
+
+    /// Byte budget for retaining the output text, before any truncation notice.
+    pub fn retained_byte_budget(self) -> usize {
+        match self.normalized() {
+            Self::Bytes { limit } => limit,
+            Self::Tokens { limit } => approx_bytes_for_tokens(limit),
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Bytes { limit } => Self::Bytes {
+                limit: limit.max(1),
+            },
+            Self::Tokens { limit } => Self::Tokens {
+                limit: limit.max(1),
+            },
+        }
+    }
+}
+
+impl Default for ToolOutputTruncation {
+    fn default() -> Self {
+        Self::Bytes {
+            limit: MAX_TOOL_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl fmt::Display for ToolOutputTruncation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes { limit } => write!(f, "bytes:{limit}"),
+            Self::Tokens { limit } => write!(f, "tokens:{limit}"),
+        }
+    }
+}
+
+pub fn truncate_output(output: String, max_bytes: usize) -> (String, bool) {
+    truncate_output_with_policy(output, ToolOutputTruncation::bytes(max_bytes))
+}
+
+pub fn truncate_output_with_policy(output: String, policy: ToolOutputTruncation) -> (String, bool) {
+    match policy.normalized() {
+        ToolOutputTruncation::Bytes { limit } => truncate_output_bytes(output, limit),
+        ToolOutputTruncation::Tokens { limit } => truncate_output_tokens(output, limit),
+    }
+}
+
+fn truncate_output_bytes(output: String, max_bytes: usize) -> (String, bool) {
+    if output.len() <= max_bytes {
+        return (output, false);
+    }
+
+    let marker = "\n[... tool output micro-compacted ...]\n";
+    if max_bytes <= marker.len() + 2 {
+        let mut end = max_bytes;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (output[..end].to_string(), true);
+    }
+
+    let side_budget = (max_bytes - marker.len()) / 2;
+    let mut head_end = side_budget;
+    while !output.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+
+    let mut tail_start = output.len().saturating_sub(side_budget);
+    while !output.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    (
+        format!("{}{}{}", &output[..head_end], marker, &output[tail_start..]),
+        true,
+    )
+}
+
+fn truncate_output_tokens(output: String, max_tokens: usize) -> (String, bool) {
+    let original_tokens = approx_tool_tokens(&output);
+    if original_tokens <= max_tokens {
+        return (output, false);
+    }
+
+    let line_count = output.lines().count();
+    let byte_budget = ToolOutputTruncation::tokens(max_tokens).retained_byte_budget();
+    let (snippet, _) = truncate_output_bytes(output, byte_budget);
+    (
+        format!(
+            "Warning: truncated tool output\nOriginal token count: {original_tokens}\nOriginal line count: {line_count}\n\n{snippet}"
+        ),
+        true,
+    )
+}
+
+fn approx_tool_tokens(text: &str) -> usize {
+    text.split_whitespace().count().max(text.len().div_ceil(4))
+}
+
+fn approx_bytes_for_tokens(tokens: usize) -> usize {
+    tokens.saturating_mul(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_note_is_appended_only_to_failed_results() {
+        let request = ToolRequest {
+            id: "t".into(),
+            name: ToolName::Computer,
+            action: ActionKind::Computer,
+            target: None,
+            raw_arguments: None,
+        };
+        let mut failed = ToolResult::failed(&request, "AXRaise failed", None);
+        failed.append_error_note("stop now");
+        assert_eq!(failed.error.as_deref(), Some("AXRaise failed\nstop now"));
+        let mut done = ToolResult::completed(&request, "ok".into(), false);
+        done.append_error_note("stop now");
+        assert_eq!(done.error, None);
+    }
+
+    #[test]
+    fn service_usage_never_enters_a_transcript() {
+        // The runtime charges a call's fee once, when the call returns; a
+        // result read back from a transcript must not carry it again.
+        let request = ToolRequest {
+            id: "search-1".into(),
+            name: ToolName::WebSearch,
+            action: ActionKind::Network,
+            target: None,
+            raw_arguments: None,
+        };
+        let billed = ToolResult::completed(&request, "1. T".into(), false).with_service_usage(
+            ToolServiceUsage {
+                deepseek_searches: 1,
+                ..ToolServiceUsage::default()
+            },
+        );
+        assert_eq!(billed.service_usage.deepseek_searches, 1);
+
+        let json = serde_json::to_value(&billed).expect("a serialized result");
+        assert!(json.get("service_usage").is_none(), "{json}");
+        let read_back: ToolResult = serde_json::from_value(json).expect("a result");
+        assert!(read_back.service_usage.is_empty());
+    }
+
+    #[test]
+    fn computer_actions_have_a_builtin_name_and_take_capability_precedence() {
+        let name = ToolName::Computer;
+        assert_eq!(ToolName::plain("computer"), name);
+        assert_eq!(ToolName::from_str("computer"), Some(name.clone()));
+        assert_eq!(name.as_str(), "computer");
+        assert_eq!(name.local_name(), "computer");
+        assert_eq!(serde_json::to_string(&name).unwrap(), "\"computer\"");
+        assert_eq!(
+            serde_json::from_str::<ToolName>("\"computer\"").unwrap(),
+            name
+        );
+        assert_eq!(ActionKind::Computer.as_str(), "computer");
+        let capabilities = CapabilitySet::new(vec![
+            ToolCapability::ComputerUse,
+            ToolCapability::ShellExecute,
+        ]);
+        assert_eq!(capabilities.action_kind(), ActionKind::Computer);
+        assert!(!CapabilitySet::new(vec![ToolCapability::ComputerUse]).is_read_only());
+    }
+
+    #[test]
+    fn tool_name_round_trips_plain_names() {
+        let name = ToolName::from_str("read_file").expect("known tool");
+        assert_eq!(name, ToolName::ReadFile);
+        assert_eq!(name.as_str(), "read_file");
+        assert_eq!(serde_json::to_string(&name).unwrap(), "\"read_file\"");
+        assert_eq!(
+            serde_json::from_str::<ToolName>("\"read_file\"").unwrap(),
+            name
+        );
+    }
+
+    #[test]
+    fn history_search_is_a_read_only_builtin_name() {
+        for name in [
+            ToolName::plain("history_search"),
+            ToolName::from_str("history_search").expect("known tool"),
+        ] {
+            assert_eq!(name.as_str(), "history_search");
+            assert_eq!(name.local_name(), "history_search");
+            assert!(!matches!(name, ToolName::Mcp(_) | ToolName::External(_)));
+            assert!(name.is_read_only());
+        }
+    }
+
+    #[test]
+    fn file_change_preview_is_internal_and_not_serialized() {
+        let request = ToolRequest {
+            id: "edit-1".to_string(),
+            name: ToolName::Edit,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: None,
+        };
+        let result = ToolResult::completed(&request, "edited file.txt".to_string(), false)
+            .with_file_change_preview(FileChangePreview::UnifiedDiff {
+                text: "--- a/file.txt\n+++ b/file.txt".to_string(),
+                truncated: false,
+            });
+
+        let value = serde_json::to_value(&result).expect("serialize tool result");
+        assert!(value.get("file_change_preview").is_none());
+        let restored: ToolResult = serde_json::from_value(value).expect("deserialize tool result");
+        assert!(restored.file_change_preview.is_none());
+    }
+
+    #[test]
+    fn a_tool_result_without_images_serializes_as_before() {
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let result = ToolResult::completed(&request, "file contents".to_string(), false);
+
+        let value = serde_json::to_value(&result).expect("serialize tool result");
+        assert!(value.get("images").is_none());
+
+        let legacy = serde_json::json!({
+            "id": "call-legacy",
+            "name": "read_file",
+            "output": "file contents",
+            "status": "completed",
+            "error": null,
+            "exit_code": 0,
+            "truncated": false
+        });
+        let decoded: ToolResult =
+            serde_json::from_value(legacy).expect("deserialize a pre-images tool result");
+        assert!(decoded.images.is_empty());
+    }
+
+    #[test]
+    fn tool_name_preserves_mcp_namespace() {
+        let name = ToolName::from_str("mcp__foo__exec_command").expect("mcp tool");
+        assert_eq!(name, ToolName::Mcp("mcp__foo__exec_command".to_string()));
+        assert_eq!(name.namespace(), Some("mcp__foo"));
+        assert_eq!(name.local_name(), "exec_command");
+        assert_eq!(name.as_str(), "mcp__foo__exec_command");
+    }
+
+    #[test]
+    fn tool_name_helpers_support_non_legacy_namespaced_tools() {
+        let name = ToolName::namespaced("vendor", "inspect");
+        assert_eq!(name, ToolName::namespaced("vendor", "inspect"));
+        assert_eq!(name.namespace(), Some("vendor"));
+        assert_eq!(name.local_name(), "inspect");
+        assert_eq!(name.as_str(), "vendor__inspect");
+    }
+
+    #[test]
+    fn capability_set_derives_action_kind() {
+        assert_eq!(
+            CapabilitySet::read_only_fs().action_kind(),
+            ActionKind::Read
+        );
+        assert_eq!(
+            CapabilitySet::filesystem_write().action_kind(),
+            ActionKind::Write
+        );
+        assert_eq!(
+            CapabilitySet::shell_execute().action_kind(),
+            ActionKind::Shell
+        );
+        assert_eq!(
+            CapabilitySet::network_search().action_kind(),
+            ActionKind::Network
+        );
+        assert_eq!(
+            CapabilitySet::agent_delegate().action_kind(),
+            ActionKind::Agent
+        );
+    }
+
+    #[test]
+    fn empty_capability_set_is_not_read_only() {
+        assert!(!CapabilitySet::new(Vec::new()).is_read_only());
+    }
+
+    #[test]
+    fn completed_result_kinds_remain_completed_status() {
+        assert_eq!(ToolResultKind::Success.status(), ToolStatus::Completed);
+        assert_eq!(ToolResultKind::Empty.status(), ToolStatus::Completed);
+        assert_eq!(ToolResultKind::NoMatches.status(), ToolStatus::Completed);
+        assert_eq!(ToolResultKind::Truncated.status(), ToolStatus::Completed);
+        assert_eq!(ToolResultKind::InvalidInput.status(), ToolStatus::Failed);
+        assert_eq!(ToolResultKind::RuntimeError.status(), ToolStatus::Failed);
+    }
+
+    #[test]
+    fn tool_terminal_constructors_distinguish_cancelled_and_indeterminate() {
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("sleep 30".to_string()),
+            raw_arguments: Some(r#"{"command":"sleep 30"}"#.to_string()),
+        };
+
+        let cancelled = ToolResult::cancelled(&request, "turn interrupted", Some(130));
+        assert_eq!(cancelled.status, ToolStatus::Cancelled);
+        assert_eq!(cancelled.kind, ToolResultKind::Cancelled);
+        assert_eq!(cancelled.error.as_deref(), Some("turn interrupted"));
+        assert_eq!(cancelled.exit_code, Some(130));
+
+        let not_started = ToolResult::cancelled_before_start(&request, "turn interrupted");
+        assert_eq!(not_started.status, ToolStatus::Cancelled);
+        assert_eq!(not_started.kind, ToolResultKind::Cancelled);
+        assert_eq!(not_started.exit_code, None);
+        assert_eq!(not_started.terminal().started, ToolInvocationStarted::No);
+        assert!(
+            not_started
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("not started"))
+        );
+
+        let indeterminate = ToolResult::indeterminate(&request, "missing terminal result");
+        assert_eq!(indeterminate.status, ToolStatus::Indeterminate);
+        assert_eq!(indeterminate.kind, ToolResultKind::Indeterminate);
+        assert_eq!(
+            indeterminate.error.as_deref(),
+            Some("missing terminal result")
+        );
+        assert_eq!(ToolStatus::Cancelled.as_str(), "cancelled");
+        assert_eq!(ToolStatus::Indeterminate.as_str(), "indeterminate");
+
+        let failed_after_start = ToolResult::failed_after_start(&request, "cleanup failed", None);
+        assert_eq!(failed_after_start.status, ToolStatus::Failed);
+        assert_eq!(
+            failed_after_start.terminal().started,
+            ToolInvocationStarted::Yes
+        );
+    }
+
+    #[test]
+    fn tool_terminal_metadata_serializes_with_stable_snake_case_names() {
+        let terminal = ToolTerminal {
+            status: ToolStatus::Indeterminate,
+            error: Some("missing terminal result".to_string()),
+            exit_code: None,
+            truncated: false,
+            kind: ToolResultKind::Indeterminate,
+            source: ToolTerminalSource::CompatibilityRepair,
+            started: ToolInvocationStarted::Unknown,
+            spill: None,
+            mcp_tool_load: None,
+        };
+
+        let value = serde_json::to_value(terminal).unwrap();
+        assert_eq!(value["status"], "indeterminate");
+        assert_eq!(value["kind"], "indeterminate");
+        assert_eq!(value["terminal_source"], "compatibility_repair");
+        assert!(value.get("started").is_none());
+        assert!(value.get("mcp_tool_load").is_none());
+        assert_eq!(
+            serde_json::to_value(InterruptSemantics::CooperativeCancel).unwrap(),
+            "cooperative_cancel"
+        );
+        assert_eq!(
+            serde_json::to_value(ReplaySemantics::IndeterminateAfterStart).unwrap(),
+            "indeterminate_after_start"
+        );
+
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: None,
+            raw_arguments: None,
+        };
+        let result = ToolResult::cancelled(&request, "turn interrupted", Some(130));
+        assert_eq!(
+            result.terminal().clone(),
+            ToolTerminal {
+                status: ToolStatus::Cancelled,
+                error: Some("turn interrupted".to_string()),
+                exit_code: Some(130),
+                truncated: false,
+                kind: ToolResultKind::Cancelled,
+                source: ToolTerminalSource::Observed,
+                started: ToolInvocationStarted::Yes,
+                spill: None,
+                mcp_tool_load: None,
+            }
+        );
+
+        let legacy = serde_json::json!({
+            "id": "call-legacy",
+            "name": "bash",
+            "status": "failed",
+            "output": null,
+            "error": "boom",
+            "exit_code": 1,
+            "truncated": false,
+            "kind": "runtime_error"
+        });
+        let decoded: ToolResult = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(decoded.terminal().source, ToolTerminalSource::Observed);
+        assert_eq!(decoded.terminal().started, ToolInvocationStarted::Unknown);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+        let before_start = ToolResult::cancelled_before_start(&request, "turn interrupted");
+        let value = serde_json::to_value(&before_start).unwrap();
+        assert_eq!(value["invocation_started"], "no");
+        let decoded: ToolResult = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.terminal().started, ToolInvocationStarted::No);
+
+        let contradictory = serde_json::json!({
+            "id": "call-invalid",
+            "name": "bash",
+            "status": "cancelled",
+            "output": null,
+            "error": "cancelled",
+            "exit_code": null,
+            "truncated": false,
+            "kind": "runtime_error"
+        });
+        assert!(serde_json::from_value::<ToolResult>(contradictory).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "completed_kind requires a completed result kind")]
+    fn completed_kind_rejects_non_completion_kinds() {
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let _ = ToolResult::completed_kind(
+            &request,
+            "not actually complete".to_string(),
+            false,
+            ToolResultKind::Cancelled,
+        );
+    }
+
+    #[test]
+    fn truncation_policy_bytes_keeps_existing_middle_compaction_marker() {
+        let policy = ToolOutputTruncation::bytes(64);
+        let text = "abcdefghijklmnopqrstuvwxyz".repeat(8);
+
+        let (output, truncated) = truncate_output_with_policy(text, policy);
+
+        assert!(truncated);
+        assert!(output.contains("tool output micro-compacted"));
+        assert!(output.starts_with("a"));
+        assert!(output.ends_with("z"));
+    }
+
+    #[test]
+    fn truncation_policy_tokens_reports_original_size_and_line_count() {
+        let policy = ToolOutputTruncation::tokens(16);
+        let text = format!(
+            "{}\n{}",
+            "alpha beta gamma delta epsilon zeta ".repeat(4),
+            "eta theta iota kappa lambda zeta ".repeat(4)
+        );
+
+        let (output, truncated) = truncate_output_with_policy(text, policy);
+
+        assert!(truncated);
+        assert!(output.starts_with("Warning: truncated tool output"));
+        assert!(output.contains("Original token count:"));
+        assert!(output.contains("Original line count: 2"));
+        assert!(output.contains("alpha"));
+        assert!(output.contains("zeta"));
+    }
+}
