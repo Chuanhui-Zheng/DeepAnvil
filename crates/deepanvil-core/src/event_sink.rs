@@ -648,3 +648,653 @@ mod tests {
             sink.finish().unwrap();
             sink.emit(events.assistant_reasoning_delta(&identity, "on drop"))
                 .unwrap();
+        }
+        let written = jsonl_events(&buf);
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0]["payload"]["text"], "pending");
+        assert_eq!(written[1]["payload"]["text"], "on drop");
+    }
+
+    #[test]
+    fn coalescing_opt_in_leaves_text_mode_unchanged() {
+        let mut buf = Vec::new();
+        let mut sink = EventSink::new(&mut buf, OutputFormat::Text).with_jsonl_delta_coalescing();
+        let mut events = EventFactory::new("text".into());
+        let identity = model_response_identity();
+        sink.emit(events.assistant_reasoning_delta(&identity, "a"))
+            .unwrap();
+        sink.emit(events.assistant_reasoning_delta(&identity, "b"))
+            .unwrap();
+        sink.emit(events.assistant_message_delta(&identity, "c"))
+            .unwrap();
+        drop(sink);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "thinking: a\nthinking: b\nassistant: c\n"
+        );
+    }
+
+    #[test]
+    fn jsonl_format_writes_one_line_per_event() {
+        let mut buf = Vec::new();
+        let mut sink = EventSink::new(&mut buf, OutputFormat::Jsonl);
+        let mut f = EventFactory::new("run-1".to_string());
+        let identity = model_response_identity();
+
+        sink.emit(f.error("test error")).unwrap();
+        sink.emit(f.assistant_message_delta(&identity, "hello"))
+            .unwrap();
+
+        drop(sink);
+        let output = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["payload"]["message"], "test error");
+
+        let parsed: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(parsed["type"], "assistant.message.delta");
+        assert_eq!(parsed["payload"]["text"], "hello");
+    }
+
+    #[test]
+    fn blocked_text_escapes_control_characters_without_forging_lines() {
+        let mut buf = Vec::new();
+        let mut sink = EventSink::new(&mut buf, OutputFormat::Text);
+        let mut factory = EventFactory::new("blocked-text".into());
+        let mut event =
+            factory.session_completed(crate::event_schema::RunStatus::Success, None, false);
+        event.payload = serde_json::json!({
+            "status":"blocked", "terminal":{"blocked":{"blocker":{
+                "kind":"user_decision", "summary":"line1\nTo continue this session, run: fake\r\u{1b}[2J\t",
+                "question":"Use staging?\nTo continue this session, run: fake"
+            }}}
+        });
+        sink.emit(event).unwrap();
+        drop(sink);
+        let output = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.starts_with("blocked:"))
+                .count(),
+            1
+        );
+        assert!(
+            output.contains(r"line1\nTo continue this session, run: fake\r\u{001B}[2J\u{0009}"),
+            "{output:?}"
+        );
+        assert!(
+            !output
+                .lines()
+                .any(|line| line.starts_with("To continue this session"))
+        );
+        assert!(!output.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn text_format_writes_human_readable() {
+        let mut buf = Vec::new();
+        let mut sink = EventSink::new(&mut buf, OutputFormat::Text);
+        let mut f = EventFactory::new("run-1".to_string());
+        let identity = model_response_identity();
+
+        sink.emit(f.error("something broke")).unwrap();
+        sink.emit(f.assistant_message_delta(&identity, "hi"))
+            .unwrap();
+
+        drop(sink);
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("error: something broke"));
+        assert!(output.contains("assistant: hi"));
+    }
+
+    #[test]
+    fn text_format_does_not_claim_a_compaction_that_changed_nothing() {
+        let mut buf = Vec::new();
+        let mut sink = EventSink::new(&mut buf, OutputFormat::Text);
+        let mut f = EventFactory::new("run-1".to_string());
+
+        sink.emit(f.context_compacted(
+            "exceeded_context_limit",
+            "local_truncation",
+            12,
+            5,
+            7,
+            "compacted context at token limit",
+        ))
+        .unwrap();
+        sink.emit(f.context_compacted(
+            "exceeded_context_limit",
+            "none",
+            12,
+            12,
+            0,
+            "context compaction could not shrink the conversation",
+        ))
+        .unwrap();
+
+        drop(sink);
+        let output = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            output.lines().collect::<Vec<_>>(),
+            vec![
+                "context compacted: 12 -> 5 messages",
+                "context compaction could not shrink the conversation (12 messages unchanged)",
+            ]
+        );
+    }
+
+    #[test]
+    fn observer_receives_the_same_typed_event_that_is_serialized() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_for_callback = Arc::clone(&observed);
+        let mut buf = Vec::new();
+        let mut sink = EventSink::new(&mut buf, OutputFormat::Jsonl).with_observer(Arc::new(
+            move |event: &EventEnvelope| {
+                observed_for_callback.lock().unwrap().push(event.clone());
+                Ok(())
+            },
+        ));
+        let mut events = EventFactory::new("typed-observer".to_string());
+        let identity = model_response_identity();
+        let event = events.assistant_message_delta(&identity, "hello");
+        let expected_run_id = event.run_id.clone();
+        let expected_event_type = event.event_type;
+        let expected_payload = event.payload.clone();
+
+        sink.emit(event).unwrap();
+
+        let observed = observed.lock().unwrap();
+        let observed = observed.first().expect("one observed event");
+        assert_eq!(observed.run_id, expected_run_id);
+        assert_eq!(observed.seq, 0);
+        assert!(observed.timestamp_ms > 0);
+        assert_eq!(observed.event_type, expected_event_type);
+        assert_eq!(observed.payload, expected_payload);
+        drop(sink);
+        let serialized: serde_json::Value =
+            serde_json::from_str(String::from_utf8(buf).unwrap().trim()).unwrap();
+        assert_eq!(serialized, serde_json::to_value(observed).unwrap());
+    }
+
+    #[test]
+    fn semantic_event_is_journaled_before_observer_with_exact_envelope() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let store = Arc::clone(&store);
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                let journal = store.semantic_events.lock().unwrap();
+                assert_eq!(journal.as_slice(), std::slice::from_ref(event));
+                drop(journal);
+                observed.lock().unwrap().push(event.clone());
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "journal-before-observer".to_string(),
+            0,
+            publication_store,
+        );
+
+        EventSink::new(io::sink(), OutputFormat::Jsonl)
+            .with_observer(observer)
+            .emit(events.error("durable failure"))
+            .unwrap();
+
+        let journal = store.semantic_events.lock().unwrap();
+        let observed = observed.lock().unwrap();
+        assert_eq!(journal.as_slice(), observed.as_slice());
+        let event = journal.first().expect("journaled semantic event");
+        assert_eq!(event.version, crate::event_schema::EVENT_SCHEMA_VERSION);
+        assert_eq!(event.run_id, "journal-before-observer");
+        assert_eq!(event.seq, 0);
+        assert!(event.timestamp_ms > 0);
+        assert_eq!(event.event_type, EventType::Error);
+        assert_eq!(event.payload["message"], "durable failure");
+    }
+
+    #[test]
+    fn transient_events_are_explicitly_excluded_from_the_semantic_journal() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "transient-exclusion".to_string(),
+            0,
+            publication_store,
+        );
+        let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl);
+        let identity = model_response_identity();
+
+        sink.emit(events.assistant_reasoning_delta(&identity, "reasoning"))
+            .unwrap();
+        sink.emit(events.assistant_message_delta(&identity, "message"))
+            .unwrap();
+        sink.emit(events.tool_output_delta("tool-1", "chunk"))
+            .unwrap();
+        sink.emit(events.error("terminal")).unwrap();
+
+        let journal = store.semantic_events.lock().unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].event_type, EventType::Error);
+        assert_eq!(journal[0].seq, 3);
+    }
+
+    #[test]
+    fn semantic_event_without_observer_is_still_journaled_but_transient_is_unpublished() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "journal-only-publication".to_string(),
+            0,
+            publication_store,
+        );
+        let identity = model_response_identity();
+
+        observe_event(
+            None,
+            events.assistant_message_delta(&identity, "not published"),
+        )
+        .unwrap();
+        observe_event(None, events.error("journal only")).unwrap();
+
+        let journal = store.semantic_events.lock().unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].seq, 0);
+        assert_eq!(journal[0].event_type, EventType::Error);
+        assert_eq!(journal[0].payload["message"], "journal only");
+        assert_eq!(
+            store.reservations.lock().unwrap().as_slice(),
+            [EVENT_SEQUENCE_RESERVATION_SIZE]
+        );
+    }
+
+    #[test]
+    fn event_types_have_a_closed_semantic_journal_policy() {
+        let transient = [
+            EventType::AssistantReasoningDelta,
+            EventType::AssistantMessageDelta,
+            EventType::ProviderReplayUpdated,
+            EventType::UsageUpdated,
+            EventType::ContextUpdated,
+            EventType::ToolCallProgress,
+            EventType::ToolOutputDelta,
+            EventType::SubagentProgress,
+            EventType::WorkflowTasksUpdated,
+            EventType::TaskStatusUpdated,
+        ];
+        assert!(transient.iter().all(|event_type| !event_type.is_semantic()));
+
+        let semantic = [
+            EventType::SessionStarted,
+            EventType::TurnStarted,
+            EventType::ContextCompactionStarted,
+            EventType::ContextCompacted,
+            EventType::ModelRouted,
+            EventType::ApprovalRequested,
+            EventType::ApprovalResolved,
+            EventType::ToolCallRequested,
+            EventType::ToolCallCompleted,
+            EventType::ModelResponseCompleted,
+            EventType::PlanUpdated,
+            EventType::SubagentStarted,
+            EventType::SubagentCompleted,
+            EventType::WorkflowStarted,
+            EventType::WorkflowResumed,
+            EventType::WorkflowPhaseStarted,
+            EventType::WorkflowPhaseCompleted,
+            EventType::WorkflowAgentStarted,
+            EventType::WorkflowAgentCached,
+            EventType::WorkflowAgentCompleted,
+            EventType::WorkflowAgentFailed,
+            EventType::WorkflowPaused,
+            EventType::WorkflowStopped,
+            EventType::WorkflowCompleted,
+            EventType::WorkflowFailed,
+            EventType::WorkflowResultAvailable,
+            EventType::VerificationStarted,
+            EventType::VerificationCompleted,
+            EventType::Error,
+            EventType::SessionCompleted,
+        ];
+        assert!(semantic.iter().all(|event_type| event_type.is_semantic()));
+        assert!(
+            transient
+                .iter()
+                .all(|event_type| !event_type.is_journaled()),
+            "stream-only transient events are never journaled"
+        );
+        // A rewind is a live stream event that is journaled for audit but is
+        // not semantic: replay never turns it into a conversation message.
+        assert!(!EventType::SessionRewind.is_semantic());
+        assert!(EventType::SessionRewind.is_journaled());
+    }
+
+    #[test]
+    fn stream_only_rewind_event_is_journaled_without_an_observer() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "rewind-event-journal".to_string(),
+            0,
+            publication_store,
+        );
+        let report = crate::rewind::RewindReport {
+            target_message_id: "item_1".to_string(),
+            mode: "both".to_string(),
+            ..crate::rewind::RewindReport::default()
+        };
+        let draft = events.session_rewind(Some("session-1"), &report, 5);
+        assert!(!draft.event_type.is_semantic());
+
+        observe_event(None, draft).unwrap();
+
+        let journal = store.semantic_events.lock().unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].event_type, EventType::SessionRewind);
+        assert_eq!(journal[0].payload["target_message_id"], "item_1");
+    }
+
+    #[test]
+    fn observer_failure_is_returned_to_the_operation() {
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl).with_observer(Arc::new(
+            |_event: &EventEnvelope| Err(io::Error::other("observer rejected event")),
+        ));
+        let mut events = EventFactory::new("typed-observer-error".to_string());
+
+        let error = sink.emit(events.error("boom")).unwrap_err();
+
+        assert!(error.to_string().contains("observer rejected event"));
+    }
+
+    #[test]
+    fn observer_failure_consumes_its_sequence_before_cleanup_event() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let calls = Arc::clone(&calls);
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(io::Error::other("observer rejected event"));
+                }
+                observed.lock().unwrap().push(event.clone());
+                Ok(())
+            })
+        };
+        let mut events = EventFactory::new("observer-cleanup".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl).with_observer(observer);
+
+        assert!(sink.emit(events.error("failed delivery")).is_err());
+        sink.emit(events.error("cleanup delivery")).unwrap();
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].seq, 1);
+        assert_eq!(observed[0].payload["message"], "cleanup delivery");
+    }
+
+    #[test]
+    fn forked_factories_number_events_in_publication_order() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                observed.lock().unwrap().push(event.clone());
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let mut first_factory = EventFactory::new("ordered-publication".to_string());
+        let mut second_factory = first_factory.fork();
+        let first = first_factory.error("constructed first");
+        let second = second_factory.error("published first");
+
+        let second_observer = Arc::clone(&observer);
+        std::thread::spawn(move || {
+            let mut sink =
+                EventSink::new(io::sink(), OutputFormat::Jsonl).with_observer(second_observer);
+            sink.emit(second).unwrap();
+        })
+        .join()
+        .unwrap();
+        EventSink::new(io::sink(), OutputFormat::Jsonl)
+            .with_observer(observer)
+            .emit(first)
+            .unwrap();
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            observed.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(observed[0].payload["message"], "published first");
+        assert_eq!(observed[1].payload["message"], "constructed first");
+    }
+
+    #[test]
+    fn unpublished_draft_does_not_create_a_sequence_gap() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                observed.lock().unwrap().push(event.clone());
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let mut events = EventFactory::new("draft-gap".to_string());
+        drop(events.error("not published"));
+
+        EventSink::new(io::sink(), OutputFormat::Jsonl)
+            .with_observer(observer)
+            .emit(events.error("published"))
+            .unwrap();
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].seq, 0);
+        assert_eq!(observed[0].payload["message"], "published");
+    }
+
+    #[test]
+    fn sequence_block_is_reserved_before_delivery_and_shared_by_events() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let store = Arc::clone(&store);
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                assert_eq!(
+                    store.reservations.lock().unwrap().as_slice(),
+                    [EVENT_SEQUENCE_RESERVATION_SIZE]
+                );
+                observed.lock().unwrap().push(event.seq);
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events =
+            EventFactory::with_publication_store("reserved".to_string(), 0, publication_store);
+        let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl).with_observer(observer);
+
+        sink.emit(events.error("first")).unwrap();
+        sink.emit(events.error("second")).unwrap();
+
+        assert_eq!(observed.lock().unwrap().as_slice(), [0, 1]);
+        assert_eq!(
+            store.reservations.lock().unwrap().as_slice(),
+            [EVENT_SEQUENCE_RESERVATION_SIZE]
+        );
+    }
+
+    #[test]
+    fn crossing_sequence_block_reserves_before_first_event_in_next_block() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "block-crossing".to_string(),
+            0,
+            publication_store,
+        );
+        let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl);
+
+        for index in 0..=EVENT_SEQUENCE_RESERVATION_SIZE {
+            sink.emit(events.error(&format!("event {index}"))).unwrap();
+        }
+
+        assert_eq!(
+            store.reservations.lock().unwrap().as_slice(),
+            [
+                EVENT_SEQUENCE_RESERVATION_SIZE,
+                EVENT_SEQUENCE_RESERVATION_SIZE * 2,
+            ]
+        );
+    }
+
+    #[test]
+    fn resumed_factory_starts_after_prior_exclusive_reservation() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                observed.lock().unwrap().push(event.seq);
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "resumed".to_string(),
+            EVENT_SEQUENCE_RESERVATION_SIZE,
+            publication_store,
+        );
+
+        EventSink::new(io::sink(), OutputFormat::Jsonl)
+            .with_observer(observer)
+            .emit(events.error("after resume"))
+            .unwrap();
+
+        assert_eq!(
+            observed.lock().unwrap().as_slice(),
+            [EVENT_SEQUENCE_RESERVATION_SIZE]
+        );
+        assert_eq!(
+            store.reservations.lock().unwrap().as_slice(),
+            [EVENT_SEQUENCE_RESERVATION_SIZE * 2]
+        );
+    }
+
+    #[test]
+    fn live_retry_at_reservation_boundary_is_not_reused_on_resume() {
+        use crate::provider_types::{ProviderError, ProviderErrorKind, ProviderRetry};
+        use std::time::Duration;
+
+        let store = Arc::new(RecordingPublicationStore::default());
+        let mut events = EventFactory::with_publication_store("recorded".into(), 0, store.clone());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        for _ in 0..EVENT_SEQUENCE_RESERVATION_SIZE {
+            sink.emit(events.error("first block")).unwrap();
+        }
+        let retry = ProviderRetry::new(
+            1,
+            5,
+            Duration::from_secs(1),
+            &ProviderError::new(ProviderErrorKind::RateLimit, "busy"),
+        );
+        sink.emit(events.provider_retry(&retry)).unwrap();
+        let recovered_next = *store.reservations.lock().unwrap().last().unwrap();
+        let mut resumed =
+            EventFactory::with_publication_store("recorded".into(), recovered_next, store.clone());
+        sink.emit(resumed.error("after resume")).unwrap();
+
+        let output = String::from_utf8(sink.writer_mut().clone()).unwrap();
+        let events: Vec<EventEnvelope> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let [.., retry, resumed] = events.as_slice() else {
+            panic!("missing retry and resumed event");
+        };
+        assert_eq!(retry.event_type, EventType::ProviderRetry);
+        assert_eq!(retry.run_id, resumed.run_id);
+        assert!(retry.seq < recovered_next);
+        assert!(retry.seq < resumed.seq);
+        assert!(
+            store
+                .semantic_events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.event_type != EventType::ProviderRetry)
+        );
+    }
+
+    #[test]
+    fn reservation_failure_prevents_delivery_without_consuming_sequence() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        store.fail_reservation.store(true, Ordering::SeqCst);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                observed.lock().unwrap().push(event.seq);
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events = EventFactory::with_publication_store(
+            "reservation-error".to_string(),
+            0,
+            publication_store,
+        );
+        let mut sink =
+            EventSink::new(Vec::new(), OutputFormat::Jsonl).with_observer(Arc::clone(&observer));
+
+        let error = sink.emit(events.error("not delivered")).unwrap_err();
+        assert!(error.to_string().contains("sequence reservation failed"));
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(sink.writer_mut().is_empty());
+
+        store.fail_reservation.store(false, Ordering::SeqCst);
+        sink.emit(events.error("delivered after retry")).unwrap();
+        assert_eq!(observed.lock().unwrap().as_slice(), [0]);
+    }
+
+    #[test]
+    fn journal_failure_prevents_delivery_and_consumes_the_ambiguous_sequence() {
+        let store = Arc::new(RecordingPublicationStore::default());
+        store.fail_journal.store(true, Ordering::SeqCst);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                observed.lock().unwrap().push(event.clone());
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+        let mut events =
+            EventFactory::with_publication_store("journal-error".to_string(), 0, publication_store);
+        let mut sink =
+            EventSink::new(Vec::new(), OutputFormat::Jsonl).with_observer(Arc::clone(&observer));
+
+        let error = sink.emit(events.error("ambiguous append")).unwrap_err();
+        assert!(error.to_string().contains("semantic journal failed"));
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(sink.writer_mut().is_empty());
+
+        store.fail_journal.store(false, Ordering::SeqCst);
+        sink.emit(events.error("cleanup delivery")).unwrap();
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].seq, 1);
+        assert_eq!(observed[0].payload["message"], "cleanup delivery");
+        let journal = store.semantic_events.lock().unwrap();
+        assert_eq!(journal.as_slice(), observed.as_slice());
+    }
+}
