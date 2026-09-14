@@ -1,0 +1,24 @@
+[package]
+name = "deepanvil-provider"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+deepanvil-core = { path = "../deepanvil-core" }
+deepanvil-mcp = { path = "../deepanvil-mcp" }
+deepanvil-platform = { path = "../deepanvil-platform" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+tiktoken-rs = { workspace = true }
+sha2 = { workspace = true }
+dirs = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+deepanvil-core = { path = "../deepanvil-core", features = ["test-utils"] }
+# A paused clock (`start_paused`) lets a test wait out the real 120 s header limit.
+tokio = { workspace = true, features = ["test-util"] }
