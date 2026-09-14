@@ -1750,3 +1750,878 @@ fn mock_call(conversation: &Conversation) -> ProviderResponse {
             assistant_reasoning: None,
             tool_calls,
             usage: None,
+        };
+    }
+
+    // An async child, then a sync child, started in one response. Each is
+    // described as "<mode> child". A second line can override the sync prompt.
+    if let Some(child_prompt) = prompt.trim().strip_prefix("subagent async_then_sync ") {
+        let (first, second) = child_prompt
+            .split_once("\nmock_second_child ")
+            .unwrap_or((child_prompt, child_prompt));
+        let requests = [
+            ("mock-tool-1", "async", first),
+            ("mock-tool-2", "sync", second),
+        ]
+        .map(|(id, mode, child_prompt)| {
+            let mut request = parse_mock_prompt(&format!("subagent {mode} {child_prompt}"))
+                .expect("subagent request");
+            let mut arguments: serde_json::Value =
+                serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
+                    .expect("subagent arguments");
+            arguments["description"] = serde_json::Value::String(format!("{mode} child"));
+            request.id = id.to_string();
+            request.target = Some(format!("{mode} child"));
+            request.raw_arguments = Some(arguments.to_string());
+            request
+        });
+        let tool_calls = requests
+            .iter()
+            .map(|request| RawToolCall {
+                id: request.id.clone(),
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.clone().unwrap_or_default(),
+            })
+            .collect();
+        return ProviderResponse {
+            steps: requests.into_iter().map(ProviderStep::ToolCall).collect(),
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls,
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "subagent batch terminal_boundary" {
+        let mut first =
+            parse_mock_prompt("subagent sync schema_fail").expect("schema fail request");
+        first.id = "mock-tool-1".to_string();
+        let mut second = parse_mock_prompt("subagent sync schema_ok").expect("schema ok request");
+        second.id = "mock-tool-2".to_string();
+        let mut third = parse_mock_prompt("subagent sync schema_ok").expect("schema ok request");
+        third.id = "mock-tool-3".to_string();
+        let requests = vec![first, second, third];
+        let tool_calls = requests
+            .iter()
+            .map(|request| RawToolCall {
+                id: request.id.clone(),
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.clone().unwrap_or_default(),
+            })
+            .collect();
+        return ProviderResponse {
+            steps: requests.into_iter().map(ProviderStep::ToolCall).collect(),
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls,
+            usage: None,
+        };
+    }
+
+    if let Some(rest) = prompt.trim().strip_prefix("request_permissions_then_bash ")
+        && let Some((root, command)) = rest.split_once(" :: ")
+    {
+        let request_permissions = ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::RequestPermissions,
+            action: ActionKind::Write,
+            target: Some(root.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "reason": "mock provider needs a temporary write root",
+                    "permissions": {
+                        "fileSystem": {
+                            "read": null,
+                            "write": [root]
+                        },
+                        "network": null
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        let bash = ToolRequest {
+            id: "mock-tool-2".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.to_string()),
+            raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        };
+        let tool_calls = vec![
+            RawToolCall {
+                id: request_permissions.id.clone(),
+                function_name: request_permissions.name.as_str().to_string(),
+                arguments: request_permissions
+                    .raw_arguments
+                    .clone()
+                    .unwrap_or_default(),
+            },
+            RawToolCall {
+                id: bash.id.clone(),
+                function_name: bash.name.as_str().to_string(),
+                arguments: bash.raw_arguments.clone().unwrap_or_default(),
+            },
+        ];
+        return ProviderResponse {
+            steps: vec![
+                ProviderStep::ToolCall(request_permissions),
+                ProviderStep::ToolCall(bash),
+            ],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls,
+            usage: None,
+        };
+    }
+
+    if let Some(domain) = prompt
+        .trim()
+        .strip_prefix("request_network_permissions_then_done ")
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+    {
+        let request_permissions = ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::RequestPermissions,
+            action: ActionKind::Network,
+            target: Some(domain.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "reason": "mock provider needs temporary network access",
+                    "permissions": {
+                        "fileSystem": null,
+                        "network": {
+                            "enabled": true,
+                            "domains": {
+                                domain: "allow"
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        return ProviderResponse {
+            steps: vec![
+                ProviderStep::ToolCall(request_permissions.clone()),
+                ProviderStep::MessageDelta("done".to_string()),
+            ],
+            assistant_content: Some("done".to_string()),
+            assistant_reasoning: None,
+            tool_calls: vec![RawToolCall {
+                id: request_permissions.id.clone(),
+                function_name: request_permissions.name.as_str().to_string(),
+                arguments: request_permissions.raw_arguments.unwrap_or_default(),
+            }],
+            usage: None,
+        };
+    }
+
+    if let Some(tool_request) = parse_mock_prompt(prompt) {
+        let raw_call = RawToolCall {
+            id: tool_request.id.clone(),
+            function_name: tool_request.name.as_str().to_string(),
+            arguments: tool_request.raw_arguments.clone().unwrap_or_default(),
+        };
+        let reasoning = "Mock runtime is preserving the DeepSeek reasoning channel.".to_string();
+        ProviderResponse {
+            steps: vec![
+                ProviderStep::ReasoningDelta(reasoning.clone()),
+                ProviderStep::ToolCall(tool_request),
+            ],
+            assistant_content: None,
+            assistant_reasoning: Some(reasoning),
+            tool_calls: vec![raw_call],
+            usage: None,
+        }
+    } else {
+        let reasoning = "Mock runtime is preserving the DeepSeek reasoning channel.";
+        let message = "Mock runtime completed the headless harness contract.";
+        ProviderResponse {
+            steps: vec![
+                ProviderStep::ReasoningDelta(reasoning.to_string()),
+                ProviderStep::MessageDelta(message.to_string()),
+            ],
+            assistant_content: Some(message.to_string()),
+            assistant_reasoning: Some(reasoning.to_string()),
+            tool_calls: Vec::new(),
+            usage: None,
+        }
+    }
+}
+
+fn mock_flaky_once_should_fail(key: &str) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .map(|mut keys| keys.insert(key.to_string()))
+        .unwrap_or(false)
+}
+
+fn parse_mock_prompt(prompt: &str) -> Option<ToolRequest> {
+    let prompt = prompt.trim();
+
+    if let Some(arguments) = prompt.strip_prefix("mock_write_file ") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WriteFile,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("report_blocker ") {
+        let (kind, summary) = rest.split_once(' ')?;
+        let (summary, question) = summary
+            .split_once(" ? ")
+            .map_or((summary, None), |(summary, question)| {
+                (summary, Some(question))
+            });
+        let mut arguments = serde_json::json!({ "kind": kind, "summary": summary });
+        if let Some(question) = question {
+            arguments["question"] = question.into();
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::ReportBlocker,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
+    if let Some(arguments) = prompt.strip_prefix("computer ") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Computer,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("read ") {
+        let path = rest.to_string();
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some(path.clone()),
+            raw_arguments: Some(serde_json::json!({ "path": path }).to_string()),
+        });
+    }
+
+    if prompt == "git status" {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::GitStatus,
+            action: ActionKind::Read,
+            target: Some(".".to_string()),
+            raw_arguments: None,
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("subagent ") {
+        let (isolation, rest) = if let Some(description) = rest.trim().strip_prefix("worktree ") {
+            (Some("worktree"), description.trim())
+        } else {
+            (None, rest.trim())
+        };
+        let (mode, description) = if let Some(description) = rest.strip_prefix("async ") {
+            (Some("async"), description.trim())
+        } else if let Some(description) = rest.strip_prefix("sync ") {
+            (Some("sync"), description.trim())
+        } else {
+            (None, rest)
+        };
+        let (blocker_description, question) = description
+            .split_once(" ? ")
+            .map_or((description, None), |(description, question)| {
+                (description, Some(question))
+            });
+        let prompt = if blocker_description == "report_blocker" {
+            let mut prompt =
+                "report_blocker environment_contradiction child cannot write".to_string();
+            if let Some(question) = question {
+                prompt.push_str(" ? ");
+                prompt.push_str(question);
+            }
+            prompt
+        } else if description == "mock_fail" {
+            "mock_fail".to_string()
+        } else if description == "schema_ok" || description == "schema_fail" {
+            "mock_usage".to_string()
+        } else {
+            description.to_string()
+        };
+        let mut arguments = serde_json::json!({
+            "description": description,
+            "prompt": prompt
+        });
+        if blocker_description == "report_blocker" {
+            arguments["subagent_type"] = serde_json::json!("explorer");
+        }
+        if description == "schema_ok" {
+            arguments["schema"] = serde_json::json!({ "type": "string" });
+        } else if description == "schema_fail" {
+            arguments["schema"] = serde_json::json!({
+                "type": "object",
+                "required": ["result"],
+                "properties": {
+                    "result": { "type": "string" }
+                }
+            });
+        }
+        if let Some(mode) = mode {
+            arguments["mode"] = serde_json::Value::String(mode.to_string());
+        }
+        if let Some(isolation) = isolation {
+            arguments["isolation"] = serde_json::Value::String(isolation.to_string());
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Subagent,
+            action: ActionKind::Read,
+            target: Some(description.to_string()),
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
+    if let Some(task_id) = prompt.strip_prefix("task_wait ") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::TaskWait,
+            action: ActionKind::Read,
+            target: Some(task_id.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({ "task_ids": [task_id], "wait_ms": 60_000 }).to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("task_read_output ") {
+        let task_id = rest.trim();
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::TaskReadOutput,
+            action: ActionKind::Read,
+            target: Some(task_id.to_string()),
+            raw_arguments: Some(serde_json::json!({ "task_id": task_id }).to_string()),
+        });
+    }
+
+    if prompt == "task_list" {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::TaskList,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(serde_json::json!({}).to_string()),
+        });
+    }
+
+    if matches!(
+        prompt,
+        "task_stop_main_session" | "task_stop_main_session_with_siblings"
+    ) {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::TaskList,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(serde_json::json!({}).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("task_stop ") {
+        let task_id = rest.trim();
+        if task_id.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::TaskStop,
+            action: ActionKind::Write,
+            target: Some(task_id.to_string()),
+            raw_arguments: Some(serde_json::json!({ "task_id": task_id }).to_string()),
+        });
+    }
+
+    if prompt == "mcp__broken__tool" {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Mcp("mcp__broken__tool".to_string()),
+            action: ActionKind::Agent,
+            target: Some("mcp__broken__tool".to_string()),
+            raw_arguments: Some(serde_json::json!({}).to_string()),
+        });
+    }
+
+    if prompt == "mcp__slow__wait" {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Mcp("mcp__slow__wait".to_string()),
+            action: ActionKind::Agent,
+            target: Some("mcp__slow__wait".to_string()),
+            raw_arguments: Some(serde_json::json!({}).to_string()),
+        });
+    }
+
+    // The `tests/mcp_cli_contract.rs` end-to-end fixtures: `fx__lookup`
+    // (read-only) and `fx__write_note` (not), served by a `/bin/sh` stdio
+    // fixture, and `web__fetch` (read-only), served by a hand-rolled
+    // streamable HTTP fixture. Read-only vs. write is decided by the MCP
+    // catalog's `readOnlyHint`, not by this request's `action`. And
+    // `docs__echo`, the tool of the OAuth test server a server named `docs`
+    // serves.
+    for mcp_tool in [
+        "mcp__fx__lookup",
+        "mcp__fx__write_note",
+        "mcp__web__fetch",
+        "mcp__docs__echo",
+    ] {
+        if prompt == mcp_tool {
+            return Some(ToolRequest {
+                id: "mock-tool-1".to_string(),
+                name: ToolName::Mcp(mcp_tool.to_string()),
+                action: ActionKind::Agent,
+                target: Some(mcp_tool.to_string()),
+                raw_arguments: Some(serde_json::json!({}).to_string()),
+            });
+        }
+    }
+
+    if prompt == "workflow draft" {
+        let script = "export const meta = { name: 'mock-workflow', description: 'Mock workflow', phases: ['main'] };\nconst result = await phase('main', async () => agent('inspect repo'));\nexport default result;";
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowDraft,
+            action: ActionKind::Write,
+            target: Some("mock-workflow".to_string()),
+            raw_arguments: Some(serde_json::json!({ "script": script }).to_string()),
+        });
+    }
+
+    if prompt == "workflow draft action save" {
+        let script = "export const meta = { name: 'mock-workflow', description: 'Mock workflow', phases: ['main'] };\nconst result = await phase('main', async () => agent('inspect repo'));\nexport default result;";
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowDraft,
+            action: ActionKind::Write,
+            target: Some("mock-workflow".to_string()),
+            raw_arguments: Some(serde_json::json!({ "script": script }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow ") {
+        let mode = rest.trim();
+        let script = if let Some(marker) = mode.strip_prefix("release_marker ") {
+            let prompt = serde_json::to_string(&format!("mock_stream_release_marker {marker}"))
+                .expect("serialize workflow release marker");
+            format!(
+                "export const meta = {{ name: 'mock-workflow', description: 'Mock workflow', phases: ['main'] }};\nconst result = await phase('main', async () => agent({prompt}));\nexport default result;"
+            )
+        } else if mode == "inline" {
+            "export const meta = { name: 'mock-workflow', description: 'Mock workflow', phases: ['main'] };\nconst until = Date.now() + 900;\nwhile (Date.now() < until) {}\nconst result = await phase('main', async () => agent('inspect repo'));\nexport default result;"
+                .to_string()
+        } else {
+            "export const meta = { name: 'mock-workflow', description: 'Mock workflow', phases: ['main'] };\nconst result = await phase('main', async () => agent('inspect repo'));\nexport default result;"
+                .to_string()
+        };
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Workflow,
+            action: ActionKind::Agent,
+            target: Some(mode.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "script": script,
+                    "args": { "mode": mode }
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_send_message ") {
+        let mut parts = rest.splitn(3, ' ');
+        let channel = parts.next()?.trim();
+        let from = parts.next()?.trim();
+        let message = parts.next()?.trim();
+        if channel.is_empty() || from.is_empty() || message.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowSendMessage,
+            action: ActionKind::Agent,
+            target: Some(channel.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "channel": channel,
+                    "from": from,
+                    "message": message
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_read_messages ") {
+        let channel = rest.trim();
+        if channel.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowReadMessages,
+            action: ActionKind::Agent,
+            target: Some(channel.to_string()),
+            raw_arguments: Some(serde_json::json!({ "channel": channel }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_clear_messages ") {
+        let channel = rest.trim();
+        if channel.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowClearMessages,
+            action: ActionKind::Agent,
+            target: Some(channel.to_string()),
+            raw_arguments: Some(serde_json::json!({ "channel": channel }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_create_task_list ") {
+        let mut parts = rest.split_whitespace();
+        let name = parts.next()?.trim();
+        let items = parts
+            .map(|item| serde_json::Value::String(item.to_string()))
+            .collect::<Vec<_>>();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowCreateTaskList,
+            action: ActionKind::Agent,
+            target: Some(name.to_string()),
+            raw_arguments: Some(serde_json::json!({ "name": name, "items": items }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_claim_task ") {
+        let mut parts = rest.splitn(2, ' ');
+        let name = parts.next()?.trim();
+        let by = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            return None;
+        }
+        let mut arguments = serde_json::json!({ "name": name });
+        if !by.is_empty() {
+            arguments["by"] = serde_json::Value::String(by.to_string());
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowClaimTask,
+            action: ActionKind::Agent,
+            target: Some(name.to_string()),
+            raw_arguments: Some(arguments.to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_complete_task ") {
+        let mut parts = rest.splitn(4, ' ');
+        let name = parts.next()?.trim();
+        let task_id = parts.next()?.trim();
+        let by = parts.next()?.trim();
+        let result = parts.next().unwrap_or("").trim();
+        if name.is_empty() || task_id.is_empty() || by.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowCompleteTask,
+            action: ActionKind::Agent,
+            target: Some(task_id.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "name": name,
+                    "task_id": task_id,
+                    "by": by,
+                    "result": result
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("workflow_list_tasks ") {
+        let name = rest.trim();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::WorkflowListTasks,
+            action: ActionKind::Agent,
+            target: Some(name.to_string()),
+            raw_arguments: Some(serde_json::json!({ "name": name }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("plan ") {
+        let explanation = if rest.trim().is_empty() {
+            None
+        } else {
+            Some(rest.trim())
+        };
+        return Some(valid_mock_plan_request(explanation));
+    }
+
+    if prompt == "bad_plan_then_fix" {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::UpdatePlan,
+            action: ActionKind::Read,
+            target: Some("1 items".to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "plan": [
+                        {
+                            "completed": "Inspect references"
+                        }
+                    ]
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("ask ") {
+        let question = rest.trim();
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::AskUserQuestion,
+            action: ActionKind::Read,
+            target: Some(question.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "questions": [{
+                        "header": "Confirm",
+                        "question": question,
+                        "options": [
+                            {"label": "yes", "description": "Continue"},
+                            {"label": "no", "description": "Stop"}
+                        ]
+                    }]
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("grep ") {
+        let pattern = rest.to_string();
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some(pattern.clone()),
+            raw_arguments: Some(serde_json::json!({ "pattern": pattern }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("bash_wait ")
+        && let Some((yield_time, command)) = rest.split_once(" :: ")
+        && let Ok(yield_time_ms) = yield_time.parse::<u64>()
+    {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "command": command,
+                    "yield_time_ms": yield_time_ms
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("bash ") {
+        let command = rest.to_string();
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.clone()),
+            raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("external ")
+        && let Some((name, args)) = rest.trim().split_once(' ')
+    {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::External(name.to_string()),
+            action: ActionKind::Write,
+            target: Some(name.to_string()),
+            raw_arguments: Some(args.to_string()),
+        });
+    }
+
+    if let Some(rest) = prompt.strip_prefix("edit ")
+        && let Some((file, replacement)) = rest.split_once(" :: ")
+    {
+        let (old, new) = replacement.split_once(" => ").unwrap_or((replacement, ""));
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Edit,
+            // Shaped as the DeepSeek parser shapes every call: a read with no
+            // target, leaving the runtime to classify the tool and find its
+            // target in the arguments.
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({
+                    "path": file,
+                    "old_text": old,
+                    "new_text": new
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    if prompt.contains("write") {
+        return Some(ToolRequest {
+            id: "mock-tool-1".to_string(),
+            name: ToolName::Edit,
+            action: ActionKind::Write,
+            target: Some("file.txt".to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "path": "file.txt",
+                    "old_text": "placeholder",
+                    "new_text": "content"
+                })
+                .to_string(),
+            ),
+        });
+    }
+
+    None
+}
+
+fn find_mock_main_session_task_id(conversation: &Conversation) -> Option<String> {
+    conversation.messages.iter().find_map(|message| {
+        let Message::Tool { content, .. } = message else {
+            return None;
+        };
+        let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        value
+            .get("tasks")?
+            .as_array()?
+            .iter()
+            .find(|task| {
+                task.get("task_type").and_then(serde_json::Value::as_str) == Some("main_session")
+                    && task.get("status").and_then(serde_json::Value::as_str) == Some("running")
+            })?
+            .get("id")?
+            .as_str()
+            .map(ToString::to_string)
+    })
+}
+
+fn valid_mock_plan_request(explanation: Option<&str>) -> ToolRequest {
+    let arguments = serde_json::json!({
+        "explanation": explanation,
+        "plan": [
+            {
+                "step": "Inspect references",
+                "status": "completed"
+            },
+            {
+                "step": "Implement task plan support",
+                "status": "in_progress"
+            },
+            {
+                "step": "Verify behavior",
+                "status": "pending"
+            }
+        ]
+    })
+    .to_string();
+    ToolRequest {
+        id: "mock-tool-1".to_string(),
+        name: ToolName::UpdatePlan,
+        action: ActionKind::Read,
+        target: Some("3 items".to_string()),
+        raw_arguments: Some(arguments),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_prompt_parses_async_subagent_mode() {
+        let request = parse_mock_prompt("subagent async inspect repo").expect("tool request");
+        assert_eq!(request.name, ToolName::Subagent);
+        assert_eq!(request.target.as_deref(), Some("inspect repo"));
+
+        let arguments: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(arguments["description"], "inspect repo");
+        assert_eq!(arguments["prompt"], "inspect repo");
+        assert_eq!(arguments["mode"], "async");
+    }
+
+    #[test]
+    fn mock_prompt_parses_subagent_schema() {
+        let request = parse_mock_prompt("subagent sync schema_fail").expect("tool request");
+        assert_eq!(request.name, ToolName::Subagent);
+
+        let arguments: serde_json::Value =
+            serde_json::from_str(request.raw_arguments.as_deref().unwrap()).unwrap();
+        assert_eq!(arguments["description"], "schema_fail");
+        assert_eq!(arguments["prompt"], "mock_usage");
+        assert_eq!(arguments["schema"]["type"], "object");
+        assert_eq!(
+            arguments["schema"]["required"],
+            serde_json::json!(["result"])
+        );
+        assert_eq!(
+            arguments["schema"]["properties"]["result"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn mock_repeat_read_requests_the_next_unsettled_tool() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_repeat_read 2".to_string());
+
+        let first = mock_call(&conversation);
+        assert_eq!(first.tool_calls[0].id, "mock-repeat-read-1-1");
+        conversation.add_tool_result(
+            "mock-repeat-read-1-1".to_string(),
+            "README contents".to_string(),
+        );
+
+        let second = mock_call(&conversation);
+        assert_eq!(second.tool_calls[0].id, "mock-repeat-read-1-2");
+        conversation.add_tool_result(
+            "mock-repeat-read-1-2".to_string(),
+            "README contents".to_string(),
+        );
