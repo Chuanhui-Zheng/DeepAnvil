@@ -5543,3 +5543,795 @@ mod tests {
     fn empty_summary_state_adds_no_api_messages() {
         let mut conv = Conversation::new();
         conv.add_system("sys".to_string());
+        conv.add_user("hello".to_string());
+
+        let messages = crate::deepseek_http::conversation_to_api_messages(&conv);
+        assert_eq!(messages.len(), 2);
+    }
+
+    #[test]
+    fn summary_baseline_persists_through_local_truncation() {
+        let config = ContextConfig {
+            max_tokens: 100,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: Some(100),
+            soft_compact_token_limit: Some(16),
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.add_user("old ".repeat(40));
+        conv.add_assistant(Some("old ".repeat(40)), None, vec![]);
+        conv.add_user("newest".to_string());
+        conv.summary.baseline = Some("stable baseline".to_string());
+        conv.summary.deltas.push("delta 1".to_string());
+
+        let compacted = compact_with_counter(&conv, &config, &FixedCounter);
+        assert_eq!(
+            compacted.summary.baseline.as_deref(),
+            Some("stable baseline")
+        );
+        assert_eq!(
+            compacted.summary.deltas.first().map(String::as_str),
+            Some("delta 1")
+        );
+        assert!(summary_text_tokens(&compacted.summary) <= summary_budget(&config));
+    }
+
+    #[test]
+    fn local_truncation_budget_counts_summary_state() {
+        let config = ContextConfig {
+            max_tokens: 25,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+
+        let mut conv = Conversation::new();
+        conv.add_system("sys".to_string());
+        conv.summary.baseline = Some("stable baseline".to_string());
+        for index in 0..5 {
+            conv.add_user(format!("message {index}"));
+        }
+
+        let compacted = compact_with_counter(&conv, &config, &FixedCounter);
+
+        assert!(
+            conversation_tokens_with_counter(&compacted, &FixedCounter) <= config.effective_limit(),
+            "local truncation must reserve budget for injected summary state"
+        );
+    }
+
+    #[test]
+    fn max_summary_deltas_is_bounded() {
+        assert!(
+            MAX_SUMMARY_DELTAS > 0 && MAX_SUMMARY_DELTAS <= 10,
+            "deltas cap should be reasonable"
+        );
+    }
+
+    #[test]
+    fn render_summary_delta_shrinks_large_tool_output_with_head_and_tail() {
+        let big_output = (0..200)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = vec![Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: big_output,
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        }];
+
+        let rendered = render_summary_delta(&messages);
+
+        assert!(rendered.text.contains("[extractive-compact]"));
+        assert!(rendered.text.contains("line 0"));
+        assert!(rendered.text.contains("line 199"));
+        assert!(rendered.text.contains("lines omitted"));
+        assert!(
+            rendered.rendered_bytes < rendered.original_bytes,
+            "extractive output must be smaller than the original"
+        );
+        assert_eq!(rendered.compacted_tool_outputs, 1);
+    }
+
+    #[test]
+    fn render_summary_delta_shrinks_large_single_line_tool_output() {
+        let big_output = format!(
+            "{{\"status\":\"ok\",\"payload\":\"{}\",\"tail\":\"final-value\"}}",
+            "x".repeat(8_000)
+        );
+        let messages = vec![Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: big_output,
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        }];
+
+        let rendered = render_summary_delta(&messages);
+
+        assert!(rendered.text.contains("[extractive-compact]"));
+        assert!(rendered.text.contains("\"status\":\"ok\""));
+        assert!(rendered.text.contains("final-value"));
+        assert!(
+            rendered.rendered_bytes < rendered.original_bytes,
+            "large single-line outputs must shrink before remote summary"
+        );
+        assert_eq!(rendered.compacted_tool_outputs, 1);
+    }
+
+    #[test]
+    fn render_summary_delta_uses_more_aggressive_tier_for_huge_outputs() {
+        // Multi-line content so both tiers take the line-based extraction path.
+        let medium: String = (0..40)
+            .map(|i| format!("medium row {i} with some payload"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let huge: String = (0..400)
+            .map(|i| format!("huge row {i} with some payload text to inflate the byte size"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(medium.len() > SUMMARY_KEEP_VERBATIM_BYTES && medium.len() <= SUMMARY_HUGE_BYTES);
+        assert!(huge.len() > SUMMARY_HUGE_BYTES);
+
+        let medium_rendered = render_tool_output(&medium).0;
+        let huge_rendered = render_tool_output(&huge).0;
+
+        assert!(medium_rendered.contains("[extractive-compact]"));
+        assert!(huge_rendered.contains("[extractive-compact]"));
+        // The huge tier keeps strictly fewer head/tail lines than the medium tier.
+        assert!(
+            medium_rendered.contains(&format!(
+                "line {} omitted",
+                40 - SUMMARY_MEDIUM_HEAD_LINES - SUMMARY_MEDIUM_TAIL_LINES
+            )) || medium_rendered.contains("lines omitted")
+        );
+        assert!(
+            SUMMARY_HUGE_HEAD_LINES + SUMMARY_HUGE_TAIL_LINES
+                < SUMMARY_MEDIUM_HEAD_LINES + SUMMARY_MEDIUM_TAIL_LINES
+        );
+        // The first head line of the huge render is line 0; the line right after
+        // the kept head must be omitted (proves the shorter huge head was used).
+        assert!(huge_rendered.contains("huge row 0 "));
+        assert!(!huge_rendered.contains(&format!("huge row {} ", SUMMARY_HUGE_HEAD_LINES)));
+    }
+
+    #[test]
+    fn render_summary_delta_leaves_small_tool_output_untouched() {
+        let small = "short output".to_string();
+        let messages = vec![Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: small.clone(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        }];
+
+        let rendered = render_summary_delta(&messages);
+        assert!(rendered.text.contains(&small));
+        assert_eq!(rendered.compacted_tool_outputs, 0);
+    }
+
+    #[test]
+    fn render_summary_delta_does_not_recompact_already_compacted_output() {
+        let already = format!(
+            "[tool output micro-compact]\noriginal_bytes: 99999\nhead:\n{}\n\ntail:\n{}",
+            "h".repeat(300),
+            "t".repeat(300)
+        );
+        let messages = vec![Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: already.clone(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        }];
+
+        let rendered = render_summary_delta(&messages);
+        assert!(rendered.text.contains("[tool output micro-compact]"));
+        assert!(
+            !rendered.text.contains("[extractive-compact]"),
+            "already-compacted output must not be compacted a second time"
+        );
+        assert_eq!(rendered.compacted_tool_outputs, 0);
+    }
+
+    #[test]
+    fn render_summary_delta_keeps_small_natural_language_turns_verbatim() {
+        // Small natural-language turns must always pass through untouched so
+        // the remote summarizer keeps full fidelity on user intent and
+        // assistant decisions.
+        let user = "decide whether to ship now or wait for review".to_string();
+        let assistant = "I recommend waiting; the soak test failed twice.".to_string();
+        let messages = vec![
+            Message::user(user.clone()),
+            Message::Assistant {
+                cut_short: None,
+                content: Some(assistant.clone()),
+                reasoning_content: None,
+                tool_calls: vec![],
+                pinned: false,
+            },
+        ];
+
+        let rendered = render_summary_delta(&messages);
+        assert!(rendered.text.contains(&user));
+        assert!(rendered.text.contains(&assistant));
+        assert_eq!(rendered.compacted_tool_outputs, 0);
+    }
+
+    #[test]
+    fn render_summary_delta_extractive_renders_huge_stdin_user_blobs() {
+        // Round 9 fix: piped/stdin user blobs that blow past the verbatim
+        // tier must go through the extractive renderer too. Otherwise huge
+        // single user messages drift the wire prompt and re-trigger the
+        // compaction storm even after micro/summary compaction.
+        let huge_stdin: String = (0..400)
+            .map(|i| format!("stdin row {i} payload chunk"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(huge_stdin.len() > SUMMARY_HUGE_BYTES);
+        let messages = vec![Message::user(huge_stdin.clone())];
+
+        let rendered = render_summary_delta(&messages);
+
+        assert!(rendered.text.contains("[extractive-compact]"));
+        assert!(rendered.rendered_bytes < rendered.original_bytes);
+        assert_eq!(rendered.compacted_tool_outputs, 1);
+    }
+
+    #[test]
+    fn render_summary_delta_extractive_renders_huge_assistant_content() {
+        let huge_assistant: String = (0..400)
+            .map(|i| format!("assistant row {i} long reasoning narrative"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(huge_assistant.len() > SUMMARY_HUGE_BYTES);
+        let messages = vec![Message::Assistant {
+            cut_short: None,
+            content: Some(huge_assistant.clone()),
+            reasoning_content: None,
+            tool_calls: vec![],
+            pinned: false,
+        }];
+
+        let rendered = render_summary_delta(&messages);
+
+        assert!(rendered.text.contains("[extractive-compact]"));
+        assert!(rendered.rendered_bytes < rendered.original_bytes);
+        assert_eq!(rendered.compacted_tool_outputs, 1);
+    }
+
+    #[test]
+    fn render_summary_delta_omits_assistant_reasoning_content() {
+        let messages = vec![Message::Assistant {
+            cut_short: None,
+            content: Some("final answer to preserve".to_string()),
+            reasoning_content: Some("private chain of thought should not persist".to_string()),
+            tool_calls: vec![],
+            pinned: false,
+        }];
+
+        let rendered = render_summary_delta(&messages);
+
+        assert!(rendered.text.contains("final answer to preserve"));
+        assert!(!rendered.text.contains("private chain of thought"));
+        assert!(!rendered.text.contains("reasoning:"));
+    }
+
+    #[test]
+    fn render_summary_delta_is_deterministic() {
+        let big_output = (0..200)
+            .map(|i| format!("row {i} value"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = vec![Message::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: big_output,
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        }];
+
+        let first = render_summary_delta(&messages);
+        let second = render_summary_delta(&messages);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn render_summary_delta_reports_metrics_for_mixed_segment() {
+        let big_output = (0..200)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = vec![
+            Message::user("inspect the log".to_string()),
+            Message::Tool {
+                tool_call_id: "call_1".to_string(),
+                content: big_output,
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "call_2".to_string(),
+                content: "tiny".to_string(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+
+        let rendered = render_summary_delta(&messages);
+        assert!(rendered.original_bytes > rendered.rendered_bytes);
+        assert!(rendered.original_tokens_est >= rendered.rendered_tokens_est);
+        assert_eq!(
+            rendered.compacted_tool_outputs, 1,
+            "only the large tool output should count as compacted"
+        );
+    }
+
+    #[test]
+    fn summary_telemetry_reports_original_and_rendered_token_estimates() {
+        let rendered = RenderedSummaryDelta {
+            text: "rendered".to_string(),
+            original_bytes: 100,
+            rendered_bytes: 40,
+            original_tokens_est: 25,
+            rendered_tokens_est: 10,
+            compacted_tool_outputs: 2,
+        };
+
+        let line = format_summary_telemetry("delta", false, &rendered);
+
+        assert!(line.contains("original_tokens_est=25"));
+        assert!(line.contains("rendered_tokens_est=10"));
+        assert!(
+            !line.contains(" input_tokens_est="),
+            "ambiguous token metric name should not be emitted"
+        );
+    }
+
+    #[test]
+    fn summary_usage_telemetry_reports_provider_cache_tokens() {
+        let usage = deepanvil_core::provider_types::Usage {
+            input_tokens: 1_000,
+            output_tokens: 25,
+            cache_tokens: 768,
+        };
+
+        let line = format_summary_usage_telemetry("delta", usage);
+
+        assert!(line.contains("deepanvil.remote_summary_usage"));
+        assert!(line.contains("purpose=delta"));
+        assert!(line.contains("input_tokens=1000"));
+        assert!(line.contains("output_tokens=25"));
+        assert!(line.contains("cache_tokens=768"));
+        assert!(line.contains("cache_hit_ratio=0.7680"));
+    }
+
+    #[test]
+    fn huge_summary_renderer_is_no_larger_than_micro_compact_baseline() {
+        // The real-API target: the renderer must never make a huge tool output
+        // *more* expensive than the old micro-compaction path that the main
+        // context already applied. We assert byte parity against the exact same
+        // baseline (`micro_compact_tool_output`) the old path produced.
+        let huge = (0..600)
+            .map(|i| format!("row {i}: data payload chunk {i} with content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let baseline = micro_compact_tool_output(&huge, None);
+        let (rendered, _) = render_tool_output(&huge);
+
+        assert!(
+            rendered.len() <= baseline.len(),
+            "huge renderer ({}) must not exceed micro-compact baseline ({})",
+            rendered.len(),
+            baseline.len()
+        );
+        assert!(rendered.len() <= SUMMARY_HUGE_MAX_BYTES);
+        // Evidence metadata must survive the hard budget.
+        assert!(rendered.contains("original_bytes="));
+    }
+
+    #[test]
+    fn medium_summary_renderer_stays_under_tool_budget() {
+        let medium = (0..120)
+            .map(|i| format!("2024-06-23 INFO worker[{i}] processed batch ok"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (rendered, compacted) = render_tool_output(&medium);
+
+        assert!(compacted);
+        assert!(
+            rendered.len() <= SUMMARY_MEDIUM_MAX_BYTES,
+            "medium renderer {} exceeds budget {}",
+            rendered.len(),
+            SUMMARY_MEDIUM_MAX_BYTES
+        );
+        assert!(rendered.contains("original_bytes="));
+        assert!(rendered.contains("original_lines="));
+    }
+
+    #[test]
+    fn single_line_huge_output_is_hard_trimmed_to_budget_with_metadata() {
+        // A huge single line cannot be split on newlines, so it must fall through
+        // to the char-level budget trim while keeping the size metadata.
+        let huge_line = format!("{{\"payload\":\"{}\"}}", "x".repeat(30_000));
+        let (rendered, compacted) = render_tool_output(&huge_line);
+
+        assert!(compacted);
+        assert!(rendered.len() <= SUMMARY_HUGE_MAX_BYTES);
+        assert!(rendered.contains("original_bytes="));
+    }
+
+    #[test]
+    fn multibyte_tool_output_reports_omitted_chars_after_byte_budget_trim() {
+        let output = "界".repeat(500);
+        assert!(output.len() > SUMMARY_KEEP_VERBATIM_BYTES);
+
+        let (rendered, compacted) = render_tool_output(&output);
+
+        assert!(compacted);
+        assert!(rendered.len() <= SUMMARY_MEDIUM_MAX_BYTES);
+        let omitted = rendered
+            .lines()
+            .next()
+            .and_then(|line| line.split("omitted_chars=").nth(1))
+            .and_then(|value| value.parse::<usize>().ok())
+            .expect("omitted_chars metadata");
+        let kept_chars = rendered.matches('界').count();
+        assert_eq!(
+            omitted,
+            500usize.saturating_sub(kept_chars),
+            "metadata must reflect chars dropped by the hard byte budget: {rendered}"
+        );
+    }
+
+    #[test]
+    fn display_summary_builds_a_tool_free_prompt_and_preserves_provider_route() {
+        let evidence = DisplaySummaryEvidence {
+            digest: "abc123".to_string(),
+            text: "user asked to keep the whale welcome screen".to_string(),
+            input_tokens: 12,
+        };
+        let mut provider_config = ProviderConfig {
+            api_key: Some("secret".to_string()),
+            base_url: Some("https://custom.example".to_string()),
+            model: Some("ignored-model".to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        provider_config.tools_override = Some(vec![crate::tool_schema::ProviderToolDefinition {
+            name: "should_not_run".to_string(),
+            description: "test tool".to_string(),
+            input_schema: serde_json::json!({"type":"object"}),
+            strict_capable: false,
+        }]);
+
+        let conversation = display_summary_conversation(&evidence);
+        let summary_config = display_summary_provider_config(&provider_config);
+
+        assert_eq!(conversation.messages.len(), 2);
+        assert!(
+            conversation.messages[0]
+                .content_str()
+                .unwrap()
+                .contains("data")
+        );
+        assert!(
+            conversation.messages[1]
+                .content_str()
+                .unwrap()
+                .contains(&evidence.text)
+        );
+        assert!(
+            summary_config
+                .tools_override
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        );
+        assert_eq!(summary_config.api_key, provider_config.api_key);
+        assert_eq!(summary_config.base_url, provider_config.base_url);
+        assert_eq!(
+            summary_config.model.as_deref(),
+            Some(deepanvil_core::model::auxiliary_model())
+        );
+        assert_eq!(evidence.text, "user asked to keep the whale welcome screen");
+    }
+
+    #[test]
+    fn display_summary_returns_mock_text_without_tool_calls() {
+        let evidence = DisplaySummaryEvidence {
+            digest: "mock-digest".to_string(),
+            text: "completed the visual cleanup".to_string(),
+            input_tokens: 4,
+        };
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+
+        let result = request_display_summary(
+            ProviderKind::Mock,
+            &config,
+            &evidence,
+            &CancelToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("mock display summary");
+
+        assert!(!result.text.is_empty());
+        // Mock provider responses may omit usage; the runtime treats usage as optional.
+    }
+
+    #[test]
+    fn display_summary_rejects_cancelled_and_expired_requests_before_provider_call() {
+        let evidence = DisplaySummaryEvidence {
+            digest: "cancelled".to_string(),
+            text: "should not be sent".to_string(),
+            input_tokens: 3,
+        };
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(
+            request_display_summary(
+                ProviderKind::Mock,
+                &config,
+                &evidence,
+                &cancel,
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Err(DisplaySummaryError::Cancelled)
+        );
+        assert_eq!(
+            request_display_summary(
+                ProviderKind::Mock,
+                &config,
+                &evidence,
+                &CancelToken::new(),
+                Instant::now() - Duration::from_millis(1),
+            ),
+            Err(DisplaySummaryError::TimedOut)
+        );
+    }
+
+    #[test]
+    fn display_summary_rejects_empty_and_tool_call_responses() {
+        let empty = ProviderResponse {
+            steps: Vec::new(),
+            assistant_content: Some("   ".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+        assert_eq!(
+            finish_display_summary_response(empty),
+            Err(DisplaySummaryError::Empty)
+        );
+        let tool = ProviderResponse {
+            steps: Vec::new(),
+            assistant_content: Some("do not execute this".to_string()),
+            assistant_reasoning: None,
+            tool_calls: vec![RawToolCall {
+                id: "tool-1".to_string(),
+                function_name: "bash".to_string(),
+                arguments: "{}".to_string(),
+            }],
+            usage: None,
+        };
+        assert_eq!(
+            finish_display_summary_response(tool),
+            Err(DisplaySummaryError::ToolCall)
+        );
+    }
+
+    #[test]
+    fn display_summary_keeps_a_response_cut_at_the_output_cap_and_marks_the_cut() {
+        let response = |content: &str| ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(content.to_string())],
+            assistant_content: Some(content.to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+
+        assert_eq!(
+            finish_display_summary_response(response(
+                "Fixed the relay drain; the settle\n\n[Partial report: runtime output limit reached.]"
+            ))
+            .map(|result| result.text),
+            Ok("Fixed the relay drain; the settle…".to_string())
+        );
+        assert_eq!(
+            finish_display_summary_response(response(
+                "\n\n[Partial report: runtime output limit reached.]"
+            )),
+            Err(DisplaySummaryError::Empty)
+        );
+    }
+
+    #[test]
+    fn display_summary_rejects_provider_deadline_partial_responses() {
+        let response = ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(
+                "Status: partial\nResult: the read-only investigation reached its deadline"
+                    .to_string(),
+            )],
+            assistant_content: Some(
+                "Status: partial\nResult: the read-only investigation reached its deadline"
+                    .to_string(),
+            ),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+
+        assert_eq!(
+            finish_display_summary_response(response),
+            Err(DisplaySummaryError::TimedOut)
+        );
+    }
+
+    #[test]
+    fn display_summary_cache_hit_avoids_provider_key_requirement() {
+        let evidence = DisplaySummaryEvidence {
+            digest: "cache-digest".to_string(),
+            text: "cached evidence".to_string(),
+            input_tokens: 2,
+        };
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: Some("https://cache.example".to_string()),
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let key = display_summary_cache_key(ProviderKind::DeepSeek, &config, &evidence);
+        crate::summary_cache::store(&key, "cached recap");
+
+        let result = request_display_summary(
+            ProviderKind::DeepSeek,
+            &config,
+            &evidence,
+            &CancelToken::new(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("cached display summary");
+        assert_eq!(result.text, "cached recap");
+        assert!(result.usage.is_none());
+    }
+
+    #[test]
+    fn display_summary_bounds_unicode_output_on_a_char_boundary() {
+        let response = ProviderResponse {
+            steps: Vec::new(),
+            assistant_content: Some("鲸鱼 ".repeat(1_000)),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+        let result = finish_display_summary_response(response).expect("bounded summary");
+        let kept = result.text.chars().count();
+        assert!(
+            (DISPLAY_SUMMARY_TEXT_CHARS - 1..=DISPLAY_SUMMARY_TEXT_CHARS + 1).contains(&kept),
+            "{kept}: {}",
+            result.text
+        );
+        assert!(result.text.ends_with("鲸鱼…"), "{}", result.text);
+    }
+
+    #[test]
+    fn display_summary_collapses_blank_runs_between_paragraphs() {
+        assert_eq!(
+            bounded_display_text("  Done: relay drain.\n\n\n\nNext: tag v0.4.33.  \n"),
+            "Done: relay drain.\n\nNext: tag v0.4.33."
+        );
+    }
+
+    #[test]
+    fn display_summary_sends_wire_output_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind display summary server");
+        let address = listener.local_addr().expect("display summary address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept display summary request");
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = stream
+                    .read(&mut chunk)
+                    .expect("read display summary request");
+                request.extend_from_slice(&chunk[..read]);
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .expect("content length");
+                if request.len() >= header_end + 4 + length {
+                    let body = String::from_utf8(
+                        request[header_end + 4..header_end + 4 + length].to_vec(),
+                    )
+                    .expect("request body");
+                    let body: serde_json::Value = serde_json::from_str(&body).expect("json body");
+                    let response = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .expect("write display summary response");
+                    return body["max_tokens"].as_u64().expect("max_tokens");
+                }
+            }
+        });
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("http://{address}")),
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let evidence = DisplaySummaryEvidence {
+            digest: "wire-cap".to_string(),
+            text: "latest fact".to_string(),
+            input_tokens: 2,
+        };
+        let result = request_display_summary(
+            ProviderKind::DeepSeek,
+            &config,
+            &evidence,
+            &CancelToken::new(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("display summary");
+        assert_eq!(result.text, "summary");
+        assert_eq!(
+            server.join().expect("display summary server"),
+            DISPLAY_SUMMARY_OUTPUT_TOKENS as u64
+        );
+    }
+}
