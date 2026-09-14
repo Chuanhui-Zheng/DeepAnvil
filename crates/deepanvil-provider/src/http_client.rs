@@ -816,3 +816,820 @@ pub(crate) async fn execute_streaming_once_with_budget(
     } = send_built_streaming_request(
         &client,
         request,
+        cancel,
+        budget,
+        Duration::ZERO,
+        response_header_timeout(),
+        |_| {},
+    )
+    .await?;
+    let response = response.map_err(|error| format!("request failed after 1 attempt: {error}"))?;
+    let status = response.status();
+    if is_retryable_status(status.as_u16()) {
+        extend_cooldown(key, response.headers());
+    }
+    if !status.is_success() {
+        if deepanvil_core::brand::env_var_os("SUMMARY_DEBUG").is_some() {
+            eprintln!(
+                "deepanvil.remote_summary_http_failure status={}",
+                status.as_u16()
+            );
+        }
+        return Err(streaming_http_failure(response, cancel, false, &credentials).await);
+    }
+    Ok(response)
+}
+
+async fn streaming_http_failure(
+    response: Response,
+    cancel: &CancelToken,
+    exhausted: bool,
+    credentials: &RequestCredentials,
+) -> RequestFailure {
+    let mut failure = HttpFailure::new(response.status(), response.headers(), credentials);
+    failure.exhausted = exhausted;
+    let timeout = if is_retryable_status(failure.status.as_u16()) {
+        TRANSIENT_ERROR_BODY_TIMEOUT
+    } else {
+        streaming_idle_read_timeout()
+    };
+    failure.body = match error_response_text(response, cancel, timeout, credentials).await {
+        Ok(body) => body,
+        Err(message) if cancel.is_cancelled() => return RequestFailure::Other(message),
+        Err(message) => message,
+    };
+    RequestFailure::Http(failure)
+}
+
+async fn error_response_text(
+    mut response: Response,
+    cancel: &CancelToken,
+    timeout: Duration,
+    credentials: &RequestCredentials,
+) -> Result<String, String> {
+    let length = response.content_length();
+    let mut body = Vec::new();
+    let mut cut_chunk = false;
+    let read = async {
+        while body.len() < ERROR_BODY_LIMIT
+            && let Some(chunk) = response.chunk().await?
+        {
+            let remaining = ERROR_BODY_LIMIT - body.len();
+            cut_chunk = chunk.len() > remaining;
+            body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+        Ok::<_, reqwest::Error>(())
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => return Err("request cancelled".into()),
+        result = tokio::time::timeout(timeout, read) => match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if body.is_empty() => return Err(format!("response body read failed: {error}")),
+            Err(_) if body.is_empty() && timeout != TRANSIENT_ERROR_BODY_TIMEOUT => {
+                return Err(format!("response body idle read timed out after {timeout:?}"));
+            }
+            _ => cut_chunk = true,
+        }
+    }
+    Ok(error_body_text(
+        &body,
+        cut_chunk || error_body_may_continue(length, body.len()),
+        credentials,
+    ))
+}
+
+fn error_body_may_continue(length: Option<u64>, read: usize) -> bool {
+    length.map_or(read == ERROR_BODY_LIMIT, |length| length > read as u64)
+}
+
+fn error_body_text(body: &[u8], truncated: bool, credentials: &RequestCredentials) -> String {
+    let body = String::from_utf8_lossy(body);
+    let mut text = deepanvil_core::redaction::redact_sensitive_text(&body);
+    for value in credentials.values() {
+        if text.contains(value) {
+            text = text.replace(value, "<redacted>");
+        }
+    }
+    let bounded = text.floor_char_boundary(ERROR_BODY_LIMIT);
+    if truncated || bounded < text.len() {
+        text.truncate(bounded);
+        text.push_str("… [truncated]");
+    }
+    text
+}
+
+// Redirects are explicit so every transport hop uses the same admission gate
+// and actual-send budget. The returned key belongs to the final destination,
+// including its remaining credentials, so Retry-After cools the correct quota.
+fn redirect_target(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    previous: &reqwest::Url,
+) -> Result<Option<reqwest::Url>, String> {
+    if !status.is_redirection() {
+        return Ok(None);
+    }
+    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Err("unsupported provider redirect status".into());
+    }
+    let location = headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("provider redirect missing valid Location")?;
+    let next = previous
+        .join(location)
+        .map_err(|_| "provider redirect has invalid Location")?;
+    if !matches!(next.scheme(), "http" | "https")
+        || !next.username().is_empty()
+        || next.password().is_some()
+    {
+        return Err("provider redirect has unsupported target".into());
+    }
+    if previous.scheme() == "https" && next.scheme() == "http" {
+        return Err("provider redirect would downgrade HTTPS to plaintext".into());
+    }
+    Ok(Some(next))
+}
+
+fn prepare_redirect(
+    status: reqwest::StatusCode,
+    next: &reqwest::Url,
+    previous: &reqwest::Url,
+    method: &mut reqwest::Method,
+    headers: &mut reqwest::header::HeaderMap,
+) -> bool {
+    let drop_body = status.as_u16() == 303
+        || (matches!(status.as_u16(), 301 | 302) && *method == reqwest::Method::POST);
+    if drop_body {
+        if *method != reqwest::Method::HEAD {
+            *method = reqwest::Method::GET;
+        }
+        for name in [
+            "content-type",
+            "content-length",
+            "content-encoding",
+            "transfer-encoding",
+        ] {
+            headers.remove(name);
+        }
+    }
+    headers.remove(reqwest::header::HOST);
+    if next.origin() != previous.origin() {
+        let sensitive: Vec<_> = headers
+            .iter()
+            .filter(|(_, value)| value.is_sensitive())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in sensitive {
+            headers.remove(name);
+        }
+        for name in [
+            "authorization",
+            "cookie",
+            "cookie2",
+            "proxy-authorization",
+            "www-authenticate",
+            "x-api-key",
+            "api-key",
+            "referer",
+        ] {
+            headers.remove(name);
+        }
+    }
+    drop_body
+}
+
+fn request_retry_budget(
+    budget: &RetryBudget,
+    timeout: Option<Duration>,
+) -> Result<RetryBudget, String> {
+    let mut scoped = budget.clone();
+    if let Some(timeout) = timeout {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("provider request timeout out of range")?;
+        scoped.deadline = Some(
+            scoped
+                .deadline
+                .map_or(deadline, |existing| existing.min(deadline)),
+        );
+    }
+    Ok(scoped)
+}
+
+struct HttpSend<T, E = reqwest::Error> {
+    response: Result<T, E>,
+    key: [u8; 32],
+    credentials: RequestCredentials,
+}
+
+/// Why a streaming send brought back no response.
+#[derive(Debug)]
+enum StreamingSendError {
+    Transport(reqwest::Error),
+    /// The server took the request but sent no response headers within this
+    /// limit.
+    NoHeaders(Duration),
+}
+
+impl StreamingSendError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(error) => is_retryable_error(error),
+            Self::NoHeaders(_) => true,
+        }
+    }
+}
+
+impl std::fmt::Display for StreamingSendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) => write!(formatter, "{error}"),
+            // `classify_deepseek_error` files a "timed out" message as a
+            // timeout, which the runtime retries.
+            Self::NoHeaders(limit) => write!(
+                formatter,
+                "timed out: the server sent no response headers within {limit:?}"
+            ),
+        }
+    }
+}
+
+fn send_built_blocking_request(
+    client: &BlockingClient,
+    mut request: reqwest::blocking::Request,
+    cancel: &CancelToken,
+    budget: &RetryBudget,
+    mut previous_key: Option<[u8; 32]>,
+) -> Result<HttpSend<BlockingResponse>, String> {
+    let scoped = request_retry_budget(
+        budget,
+        Some(
+            request
+                .timeout()
+                .copied()
+                .unwrap_or(Duration::from_secs(REQUEST_TIMEOUT_SECS)),
+        ),
+    )?;
+    let budget = &scoped;
+    loop {
+        let key = quota_key(request.url(), request.headers());
+        admit_blocking(key, previous_key.take(), budget, cancel)?;
+        *request.timeout_mut() = budget.remaining_time()?;
+        let replay = request.try_clone();
+        let credentials = RequestCredentials::from_headers(request.headers());
+        match client.execute(request) {
+            Ok(response) => {
+                let Some(next) =
+                    redirect_target(response.status(), response.headers(), response.url())?
+                else {
+                    return Ok(HttpSend {
+                        response: Ok(response),
+                        key,
+                        credentials,
+                    });
+                };
+                let mut follow = replay.ok_or("provider redirect body cannot be replayed")?;
+                let mut method = follow.method().clone();
+                let previous = follow.url().clone();
+                if prepare_redirect(
+                    response.status(),
+                    &next,
+                    &previous,
+                    &mut method,
+                    follow.headers_mut(),
+                ) {
+                    *follow.body_mut() = None;
+                }
+                *follow.method_mut() = method;
+                *follow.url_mut() = next;
+                request = follow;
+            }
+            Err(error) => {
+                return Ok(HttpSend {
+                    response: Err(error),
+                    key,
+                    credentials,
+                });
+            }
+        }
+    }
+}
+
+async fn send_built_streaming_request(
+    client: &Client,
+    mut request: reqwest::Request,
+    cancel: &CancelToken,
+    budget: &RetryBudget,
+    backoff: Duration,
+    header_timeout: Duration,
+    mut on_admission: impl FnMut(Option<Duration>),
+) -> Result<HttpSend<Response, StreamingSendError>, String> {
+    let scoped = request_retry_budget(budget, request.timeout().copied())?;
+    let budget = &scoped;
+    let mut initial_hop = true;
+    loop {
+        let key = quota_key(request.url(), request.headers());
+        let previous_key = initial_hop.then(|| budget.retry_quota_key()).flatten();
+        let hop_backoff = if initial_hop { backoff } else { Duration::ZERO };
+        admit_async(
+            key,
+            budget,
+            cancel,
+            previous_key,
+            hop_backoff,
+            &mut |wait| {
+                if initial_hop {
+                    on_admission(wait);
+                }
+            },
+        )
+        .await?;
+        budget.set_retry_quota_key(key);
+        initial_hop = false;
+        *request.timeout_mut() = budget.remaining_time()?;
+        let replay = request.try_clone();
+        let credentials = RequestCredentials::from_headers(request.headers());
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel) => return Err("request cancelled".into()),
+            result = async {
+                budget.charge_send()?;
+                // This bounds only the wait for the response headers; the body
+                // has its own idle read limit. A shorter deadline from the
+                // budget still applies through the request's own timeout.
+                let headers = tokio::time::timeout(header_timeout, client.execute(request));
+                Ok::<_, String>(match headers.await {
+                    Ok(response) => response.map_err(StreamingSendError::Transport),
+                    Err(_) => Err(StreamingSendError::NoHeaders(header_timeout)),
+                })
+            } => result?,
+        };
+        match result {
+            Ok(response) => {
+                let Some(next) =
+                    redirect_target(response.status(), response.headers(), response.url())?
+                else {
+                    return Ok(HttpSend {
+                        response: Ok(response),
+                        key,
+                        credentials,
+                    });
+                };
+                let mut follow = replay.ok_or("provider redirect body cannot be replayed")?;
+                let mut method = follow.method().clone();
+                let previous = follow.url().clone();
+                if prepare_redirect(
+                    response.status(),
+                    &next,
+                    &previous,
+                    &mut method,
+                    follow.headers_mut(),
+                ) {
+                    *follow.body_mut() = None;
+                }
+                *follow.method_mut() = method;
+                *follow.url_mut() = next;
+                request = follow;
+            }
+            Err(error) => {
+                return Ok(HttpSend {
+                    response: Err(error),
+                    key,
+                    credentials,
+                });
+            }
+        }
+    }
+}
+
+async fn sleep_with_cancel(delay: Duration, cancel: &CancelToken) -> Result<(), String> {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => Err("request cancelled".to_string()),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+pub(crate) async fn wait_for_cancel(cancel: &CancelToken) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(CANCELLATION_POLL_INTERVAL).await;
+    }
+}
+
+fn compute_backoff(attempt: u32) -> Duration {
+    let base_ms = INITIAL_BACKOFF_MS as f64 * BACKOFF_FACTOR.powi(attempt as i32);
+    let capped_ms = base_ms.min(MAX_BACKOFF_MS as f64);
+    Duration::from_millis((capped_ms * jitter_multiplier(JITTER_FACTOR)) as u64)
+}
+
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let now = chrono::Utc::now();
+    let date = chrono::DateTime::parse_from_rfc2822(value)
+        .ok()
+        .map(|date| date.with_timezone(&chrono::Utc))
+        .or_else(|| parse_rfc850_http_date(value, now))
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y")
+                .ok()
+                .map(|date| date.and_utc())
+        })?;
+    Some((date - now).to_std().unwrap_or(Duration::ZERO))
+}
+
+fn parse_rfc850_http_date(
+    value: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::Datelike;
+    use chrono::format::{Parsed, StrftimeItems, parse};
+
+    let mut parsed = Parsed::new();
+    parse(
+        &mut parsed,
+        value,
+        StrftimeItems::new("%A, %d-%b-%y %H:%M:%S GMT"),
+    )
+    .ok()?;
+    // HTTP's two-digit year has a sliding 50-year future window. Resolve
+    // the century before validating the weekday; chrono's fixed %y pivot
+    // would otherwise interpret a valid 2071 date as 1971.
+    let cutoff = now.checked_add_months(chrono::Months::new(600))?;
+    let mut year = cutoff.year().div_euclid(100) * 100 + parsed.year_mod_100()?;
+    if year > cutoff.year()
+        || (year == cutoff.year()
+            && (parsed.month()?, parsed.day()?, parsed.to_naive_time().ok()?)
+                > (cutoff.month(), cutoff.day(), cutoff.time()))
+    {
+        year -= 100;
+    }
+    parsed.set_year(i64::from(year)).ok()?;
+    parsed
+        .to_naive_datetime_with_offset(0)
+        .ok()
+        .map(|date| date.and_utc())
+}
+
+fn is_retryable_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+/// A multiplier that spreads a retry wait by up to `spread` either way, from
+/// `1 - spread` to just under `1 + spread`. The runtime's retry policy
+/// (`provider_retry.rs` in `deepanvil-runtime`) uses it too, so both retry layers
+/// spread their waits alike.
+pub fn jitter_multiplier(spread: f64) -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    spread_multiplier(jitter_from_subsec_nanos(nanos), spread)
+}
+
+/// The nanoseconds within a second, mapped onto [0, 1). They stay below one
+/// billion, so dividing by anything larger, such as `u32::MAX`, would leave
+/// the top of the range unused and the waits only ever shortened.
+fn jitter_from_subsec_nanos(nanos: u32) -> f64 {
+    f64::from(nanos) / 1_000_000_000.0
+}
+
+/// `1 - spread` for a value of 0, `1` for 0.5, and up to just under
+/// `1 + spread` as the value nears 1.
+fn spread_multiplier(value: f64, spread: f64) -> f64 {
+    1.0 + (value * 2.0 - 1.0) * spread
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::provider_types::ProviderErrorKind;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Instant;
+
+    fn retry_response_server(responses: Vec<String>) -> (String, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            use std::io::BufRead;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut sent = 0;
+            for response in responses {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return sent;
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                assert!(reader.by_ref().lines().any(|line| line.unwrap().is_empty()));
+                stream.write_all(response.as_bytes()).unwrap();
+                sent += 1;
+            }
+            sent
+        });
+        (url, server)
+    }
+
+    fn retry_response(retry_after: u32) -> String {
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nX-Request-Id: retry-429\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn retry_cancelled_by_immediate_report_is_not_charged() {
+        let (url, server) = retry_response_server(vec![retry_response(0)]);
+        let client = streaming_client().unwrap();
+        let cancel = CancelToken::new();
+        let budget = RetryBudget::default();
+        let result = execute_streaming_with_retry_details(
+            &client,
+            |c| c.get(&url),
+            &cancel,
+            &budget,
+            None,
+            response_header_timeout(),
+            |retry| {
+                assert_eq!(retry.unwrap().delay_ms, 0);
+                cancel.cancel();
+            },
+        )
+        .await;
+        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(result.unwrap_err().to_string(), "request cancelled");
+        assert_eq!(budget.attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_reports_each_wait_when_a_peer_extends_the_cooldown() {
+        let (url, server) = retry_response_server(vec![
+            retry_response(1),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let client = streaming_client().unwrap();
+        let request = client.get(&url).build().unwrap();
+        let key = quota_key(request.url(), request.headers());
+        let budget = RetryBudget::default();
+        let mut reports = Vec::new();
+        let result = execute_streaming_with_retry_details(
+            &client,
+            |c| c.get(&url),
+            &CancelToken::new(),
+            &budget,
+            None,
+            response_header_timeout(),
+            |report| {
+                if reports.is_empty() {
+                    let mut headers = reqwest::header::HeaderMap::new();
+                    headers.insert("retry-after", "2".parse().unwrap());
+                    extend_cooldown(key, &headers);
+                }
+                reports.push(report);
+            },
+        )
+        .await;
+        assert_eq!(server.join().unwrap(), 2);
+        assert!(result.unwrap().status().is_success());
+        let [Some(initial), Some(extended), None] = reports.as_slice() else {
+            panic!("expected two waits and one clear, got {reports:?}");
+        };
+        assert_eq!(initial.attempt, 1);
+        assert_eq!(extended.attempt, 1);
+        assert!(initial.delay_ms > 0 && extended.delay_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_wait_for_a_stalled_error_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (close, keep_open) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let n = stream.read(&mut buffer).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buffer[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\nX-Request-Id: stalled-body\r\n\r\nbusy").unwrap();
+            let _ = keep_open.recv_timeout(Duration::from_secs(3));
+        });
+        let client = streaming_client().unwrap();
+        let cancel = CancelToken::new();
+        let budget = RetryBudget::default();
+        let mut reported = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_streaming_with_retry_details(
+                &client,
+                |c| c.get(&url),
+                &cancel,
+                &budget,
+                None,
+                response_header_timeout(),
+                |retry| {
+                    if let Some(retry) = retry {
+                        reported = Some(retry);
+                        cancel.cancel();
+                    }
+                },
+            ),
+        )
+        .await;
+        close.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "request cancelled"
+        );
+        assert!(
+            reported
+                .unwrap()
+                .reason
+                .contains("(HTTP 503, request id stalled-body)")
+        );
+        assert_eq!(budget.attempts(), 1);
+    }
+
+    #[test]
+    fn redirect_review_rejects_https_downgrades_and_preserves_secure_targets() {
+        let secure = reqwest::Url::parse("https://provider.invalid/start").unwrap();
+        for status in [301, 302, 303, 307, 308] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::LOCATION,
+                "http://provider.invalid/next".parse().unwrap(),
+            );
+            let result = redirect_target(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &headers,
+                &secure,
+            );
+            assert!(
+                result.is_err(),
+                "HTTPS request must reject a plaintext redirect"
+            );
+            headers.insert(
+                reqwest::header::LOCATION,
+                "https://destination.invalid/next".parse().unwrap(),
+            );
+            assert!(
+                redirect_target(
+                    reqwest::StatusCode::from_u16(status).unwrap(),
+                    &headers,
+                    &secure
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+        let local = reqwest::Url::parse("http://127.0.0.1/start").unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::LOCATION, "/next".parse().unwrap());
+        assert!(
+            redirect_target(reqwest::StatusCode::TEMPORARY_REDIRECT, &headers, &local)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn redirect_server(
+        status: u16,
+        location: &str,
+        max_requests: usize,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let location = location.to_string();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut requests = Vec::new();
+            while requests.len() < max_requests && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    let mut chunk = [0; 4096];
+                    let count = stream.read(&mut chunk).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..count]);
+                    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                    let size = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= end + 4 + size {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                let final_hop =
+                    request.starts_with("POST /final ") || request.starts_with("GET /final ");
+                requests.push(request);
+                if final_hop {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .unwrap();
+                } else {
+                    write!(stream, "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+            requests
+        });
+        (url, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_review_cross_origin_drops_credentials() {
+        let (destination, target) = redirect_server(307, "/final", 1);
+        let final_url = destination.replace("/start", "/final");
+        let (url, source) = redirect_server(307, &final_url, 1);
+        let client = streaming_client().unwrap();
+        let budget = RetryBudget::new(5, Duration::from_secs(1), None);
+        let response = execute_streaming_with_retry_budget(
+            &client,
+            |c| {
+                c.post(&url)
+                    .bearer_auth("secret")
+                    .header("cookie", "secret-cookie")
+                    .header("x-api-key", "secret-key")
+                    .body("payload")
+            },
+            &CancelToken::new(),
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        source.join().unwrap();
+        let requests = target.join().unwrap();
+        let request = requests[0].to_ascii_lowercase();
+        assert!(!request.contains("secret"), "{request}");
+        assert_eq!(budget.attempts(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_review_summary_once_follows_redirect_with_shared_budget() {
+        let (url, server) = redirect_server(307, "/final", 2);
+        let client = streaming_client().unwrap();
+        let budget = RetryBudget::new(2, Duration::from_secs(1), None);
+        let response = execute_streaming_once_with_budget(
+            client.post(&url).body("payload"),
+            &CancelToken::new(),
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert_eq!(budget.attempts(), 2);
+        assert!(server.join().unwrap()[1].ends_with("payload"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_review_malformed_and_non_http_locations_fail_without_extra_send() {
+        let client = streaming_client().unwrap();
