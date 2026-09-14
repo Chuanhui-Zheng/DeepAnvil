@@ -975,3 +975,979 @@ fn hierarchy_bounds_requests_preserves_middle_evidence_and_reuses_cached_results
         &server.config(),
     );
     assert_eq!(
+        serde_json::to_value(&first.conversation.summary).unwrap(),
+        serde_json::to_value(&again.conversation.summary).unwrap()
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), count);
+    assert_eq!(
+        format_messages(&first.conversation.messages),
+        format_messages(&again.conversation.messages)
+    );
+}
+
+#[test]
+fn failed_or_truncated_remote_summary_has_one_attempt_and_bounded_local_state() {
+    for (status, finish) in [(503, "stop"), (200, "length")] {
+        let server = SummaryServer::new(status, finish);
+        let mut conversation = Conversation::new();
+        conversation.add_system("instructions".to_string());
+        conversation.add_user("old important constraint ".repeat(1_000));
+        conversation.add_user("current request".to_string());
+        conversation.summary.baseline = Some("durable baseline".to_string());
+        let config = config(500, 700);
+        let result = compact_with_summary(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &config,
+            &server.config(),
+        );
+        assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(summary_text_tokens(&result.conversation.summary) <= summary_budget(&config));
+        assert!(
+            summary_parts(&result.conversation.summary)
+                .join(" ")
+                .contains("durable baseline")
+        );
+        assert_eq!(
+            result.conversation.messages.last().unwrap().content_str(),
+            Some("current request")
+        );
+    }
+}
+
+#[test]
+fn repeated_compaction_and_cancelled_rebuild_keep_bounded_durable_facts() {
+    let server = SummaryServer::new(200, "stop");
+    let config = config(600, 900);
+    let mut conversation = Conversation::new();
+    conversation.add_system("immutable".to_string());
+    for index in 0..8 {
+        conversation.add_user(format!("historical step {index} {}", "fact ".repeat(700)));
+        conversation.add_assistant(Some("acknowledged".to_string()), None, vec![]);
+        conversation.add_user(format!("current request {index}"));
+        conversation = compact_with_summary(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &config,
+            &server.config(),
+        )
+        .conversation;
+        assert_eq!(conversation.messages[0].content_str(), Some("immutable"));
+        assert!(summary_text_tokens(&conversation.summary) <= summary_budget(&config));
+        assert!(conversation.summary.deltas.len() <= MAX_SUMMARY_DELTAS);
+        assert!(wire_equivalent_tokens(&conversation, &server.config()) < config.soft_limit());
+    }
+    let count = server.requests.lock().unwrap().len();
+    conversation.add_user("cancelled old evidence ".repeat(800));
+    conversation.add_user("keep this active".to_string());
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let result = compact_with_summary_cancellable(
+        ProviderKind::DeepSeek,
+        &conversation,
+        &config,
+        &server.config(),
+        &cancel,
+    );
+    assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+    assert_eq!(server.requests.lock().unwrap().len(), count);
+    assert!(summary_text_tokens(&result.conversation.summary) <= summary_budget(&config));
+    assert_eq!(
+        result.conversation.messages.last().unwrap().content_str(),
+        Some("keep this active")
+    );
+}
+
+#[test]
+fn hierarchical_work_limit_falls_back_without_unbounded_requests() {
+    let text = "large input ".repeat(SUMMARY_INPUT_TOKENS * MAX_SUMMARY_REQUESTS);
+    let mut left = 1;
+    assert!(
+        hierarchical_summary(
+            ProviderKind::Mock,
+            &provider(),
+            SUMMARY_PURPOSE_DELTA,
+            &text,
+            128,
+            None,
+            &mut left
+        )
+        .is_none()
+    );
+    assert_eq!(left, 1);
+}
+
+#[test]
+fn replay_messages_equal_the_next_request_up_to_the_cut() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("system prompt".to_string());
+    conversation.summary.baseline = Some("previous checkpoint".to_string());
+    conversation
+        .summary
+        .deltas
+        .push("recent summary update".to_string());
+    tool_turn(&mut conversation, 0, 10);
+    conversation.add_assistant(Some("evidence checked".to_string()), None, vec![]);
+    conversation.add_user("next request".to_string());
+    conversation.replace_plan_state("plan overlay".to_string());
+
+    let next = crate::deepseek_http::conversation_to_api_messages(&conversation);
+    let replay = replay_summary_messages(&conversation, 4);
+    assert_eq!(replay.len(), 7);
+    assert_eq!(
+        serde_json::to_vec(&replay[..6]).unwrap(),
+        serde_json::to_vec(&next[..6]).unwrap(),
+    );
+    assert_eq!(
+        serde_json::to_value(&replay[6]).unwrap(),
+        serde_json::json!({"role": "user", "content": REPLAY_SUMMARY_INSTRUCTION}),
+    );
+}
+
+#[test]
+fn replay_keeps_reasoning_content_as_the_next_request_would() {
+    let mut conversation = Conversation::new();
+    tool_turn(&mut conversation, 0, 10);
+    conversation.add_assistant(
+        Some("one finding".to_string()),
+        Some("compare evidence".to_string()),
+        vec![],
+    );
+    conversation.add_assistant(Some("another finding".to_string()), None, vec![]);
+
+    let next = crate::deepseek_http::conversation_to_api_messages(&conversation);
+    let replay = replay_summary_messages(&conversation, 4);
+    for (index, reasoning) in [(1, "inspect the evidence"), (3, "compare evidence")] {
+        assert_eq!(replay[index].reasoning_content.as_deref(), Some(reasoning));
+        assert_eq!(
+            replay[index].reasoning_content,
+            next[index].reasoning_content
+        );
+    }
+}
+
+#[test]
+fn replay_cuts_where_the_partition_cuts() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("system prompt".to_string());
+    tool_turn(&mut conversation, 0, 500);
+    tool_turn(&mut conversation, 1, 10);
+
+    let partition =
+        partition_for_compaction(&conversation, &config(180, 1_000), &DefaultTokenCounter, 0)
+            .expect("the first tool unit must be collapsed");
+    assert_eq!(partition.cut, 4);
+    let replay = replay_summary_messages(&conversation, partition.cut);
+    assert_eq!(replay.len(), 5);
+    assert_eq!(replay[3].tool_call_id.as_deref(), Some("call-0"));
+    assert_eq!(replay[4].role, "user");
+}
+
+#[test]
+fn replay_instruction_names_the_eight_sections() {
+    assert_eq!(
+        REPLAY_SUMMARY_INSTRUCTION
+            .lines()
+            .filter_map(|line| line.strip_prefix("## "))
+            .collect::<Vec<_>>(),
+        [
+            "Primary request and intent",
+            "Key technical concepts",
+            "Files and code",
+            "Errors and fixes",
+            "Pending work",
+            "Current work",
+            "Next step",
+            "Critical context",
+        ],
+    );
+}
+
+mod replay_compaction {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const CHECKPOINT: &str = "## Primary request and intent\n- Preserve the deployment decision.\n\
+## Key technical concepts\n- Use the deployment notes.\n\
+## Files and code\n(none)\n\
+## Errors and fixes\n(none)\n\
+## Pending work\n- Finish the rollout.\n\
+## Current work\n- Read the deployment notes.\n\
+## Next step\n- Verify the rollout.\n\
+## Critical context\n- MIDDLE_REQUIRED_FACT";
+    const FALLBACK: &str = "Hierarchical summary kept MIDDLE_REQUIRED_FACT.";
+
+    fn conversation() -> Conversation {
+        let mut conversation = Conversation::new();
+        conversation.add_system("session instructions".to_string());
+        conversation.add_user("deployment MIDDLE_REQUIRED_FACT ".repeat(500));
+        conversation.add_assistant(Some("deployment notes read".to_string()), None, vec![]);
+        conversation.add_user("continue rollout".to_string());
+        conversation
+    }
+
+    fn conversation_with_historical_tool_image() -> Conversation {
+        let mut conversation = conversation();
+        tool_turn(&mut conversation, 0, 10);
+        let Some(Message::Tool { images, .. }) = conversation.messages.last_mut() else {
+            panic!("expected tool result");
+        };
+        images.push(ImageInput {
+            source: ImageSource::Url {
+                url: "https://example.test/snapshot.png".to_string(),
+            },
+            detail: ImageDetail::Low,
+        });
+        conversation.add_user("current request".to_string());
+        conversation
+    }
+
+    fn server(replay_delta: Value, replay_finish: &'static str) -> SummaryServer {
+        SummaryServer::with_reply(200, move |request| {
+            let replay = request.model == deepanvil_core::model::PRO_MODEL;
+            let (delta, finish_reason) =
+                if !request.messages.last().is_some_and(|message| {
+                    message.content.as_str() == Some(REPLAY_SUMMARY_INSTRUCTION)
+                }) && replay
+                {
+                    (json!({"content": "ordinary reply"}), "stop")
+                } else if replay {
+                    (replay_delta.clone(), replay_finish)
+                } else {
+                    (json!({"content": FALLBACK}), "stop")
+                };
+            json!({
+                "choices": [{"delta": delta, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 2500, "completion_tokens": 90, "prompt_cache_hit_tokens": 2048}
+            })
+        })
+    }
+
+    fn compact(
+        server: &SummaryServer,
+        conversation: &Conversation,
+        window: usize,
+    ) -> CompactionResult {
+        let mut config = config(1_000, 1_500);
+        config.max_tokens = window;
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+        provider.reasoning_effort = ReasoningEffort::High;
+        provider.tools_override = Some(
+            ["zeta", "alpha"]
+                .map(|name| crate::tool_schema::ProviderToolDefinition {
+                    name: name.to_string(),
+                    description: format!("Read {name}"),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    strict_capable: false,
+                })
+                .to_vec(),
+        );
+        warm(server, conversation, &provider);
+        compact_with_summary(ProviderKind::DeepSeek, conversation, &config, &provider)
+    }
+
+    fn assert_fallback(delta: Value, finish_reason: &'static str) {
+        let server = server(delta, finish_reason);
+        let result = compact(&server, &conversation(), 100_000);
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].model, deepanvil_core::model::PRO_MODEL);
+        assert_eq!(requests[1].model, deepanvil_core::model::auxiliary_model());
+        assert_eq!(result.observation.summary_requests[0].outcome, "failed");
+        assert!(result.observation.summary_requests[0].usage.is_some());
+        assert_eq!(result.observation.summary_requests[1].outcome, "succeeded");
+    }
+
+    fn reply_to_ordinary_or_replay(request: &SummaryRequest) -> Value {
+        let replay = request
+            .messages
+            .last()
+            .is_some_and(|message| message.content.as_str() == Some(REPLAY_SUMMARY_INSTRUCTION));
+        let content = if replay { CHECKPOINT } else { "ordinary reply" };
+        json!({"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]})
+    }
+
+    fn ordinary_request(conversation: &Conversation, provider: &ProviderConfig) {
+        let response = crate::call_streaming(
+            ProviderKind::DeepSeek,
+            conversation,
+            provider,
+            &CancelToken::new(),
+            &mut |_| {},
+        );
+        assert!(response.error().is_none(), "{:?}", response.error());
+    }
+
+    fn warm(server: &SummaryServer, conversation: &Conversation, provider: &ProviderConfig) {
+        ordinary_request(conversation, provider);
+        server.requests.lock().unwrap().clear();
+    }
+
+    fn wide_config() -> ContextConfig {
+        let mut config = config(1_000, 1_500);
+        config.max_tokens = 100_000;
+        config
+    }
+
+    #[test]
+    fn replay_never_sends_auto_as_the_model() {
+        let server = SummaryServer::with_reply(200, reply_to_ordinary_or_replay);
+        let conversation = conversation();
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::FLASH_MODEL.to_string());
+        ordinary_request(&conversation, &provider);
+        provider.model = Some(deepanvil_core::model::AUTO_MODEL.to_string());
+        let result = compact_with_summary(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &wide_config(),
+            &provider,
+        );
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == CHECKPOINT)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].model, deepanvil_core::model::FLASH_MODEL);
+    }
+
+    #[test]
+    fn a_pro_replay_sends_image_descriptions_like_the_ordinary_request() {
+        let server = SummaryServer::with_reply(200, reply_to_ordinary_or_replay);
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+        let mut conversation = conversation();
+        let Message::User { images, .. } = &mut conversation.messages[1] else {
+            panic!("expected user image")
+        };
+        images.push(ImageInput {
+            source: ImageSource::Url {
+                url: "https://example.test/input.png".to_string(),
+            },
+            detail: ImageDetail::Low,
+        });
+        let description = "[Image analysis] The dashboard shows the rollout completed.";
+        conversation
+            .messages
+            .insert(2, Message::user(description.to_string()));
+        conversation.messages[3] = Message::Assistant {
+            content: Some("older notes ".repeat(1_000)),
+            reasoning_content: None,
+            tool_calls: vec![],
+            cut_short: None,
+            pinned: false,
+        };
+        let mut prepared = conversation.clone();
+        let Message::User { images, .. } = &mut prepared.messages[1] else {
+            panic!("expected user image")
+        };
+        images.clear();
+        deepseek_http::bind_replay_source(&mut prepared, &conversation);
+        ordinary_request(&prepared, &provider);
+
+        let result = compact_with_summary(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &wide_config(),
+            &provider,
+        );
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == CHECKPOINT)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let replay = &requests[1].messages[..requests[1].messages.len() - 1];
+        assert_eq!(replay, &requests[0].messages[..replay.len()]);
+        assert!(
+            replay
+                .iter()
+                .any(|message| message.content.as_str() == Some(description))
+        );
+        assert!(
+            replay
+                .iter()
+                .all(|message| message.content.is_string() || message.content.is_null())
+        );
+    }
+
+    #[test]
+    fn replay_uses_plain_tools_after_a_strict_fallback() {
+        let server = SummaryServer::with_status_and_reply(|request| {
+            let strict = request
+                .tools
+                .iter()
+                .any(|tool| tool["function"]["strict"] == true);
+            if strict {
+                (
+                    400,
+                    json!({"error": {"message": "invalid tools: strict schema rejected"}}),
+                )
+            } else {
+                (200, reply_to_ordinary_or_replay(request))
+            }
+        });
+        let conversation = conversation();
+        let mut provider = server.config();
+        provider.base_url = Some(format!("{}/beta", server.base_url));
+        provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+        provider.tools_override = Some(vec![crate::tool_schema::ProviderToolDefinition {
+            name: "read".to_string(),
+            description: "Read notes".to_string(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+            strict_capable: true,
+        }]);
+        ordinary_request(&conversation, &provider);
+        let result = compact_with_summary(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &wide_config(),
+            &provider,
+        );
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == CHECKPOINT)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].tools[0]["function"]["strict"], true);
+        assert_eq!(requests[1].tools, requests[2].tools);
+        assert!(requests[2].tools[0]["function"]["strict"].is_null());
+    }
+
+    #[test]
+    fn replay_matches_the_shared_prefix_in_two_captured_http_requests() {
+        let server = SummaryServer::with_reply(200, reply_to_ordinary_or_replay);
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::FLASH_MODEL.to_string());
+        let mut conversation = conversation_with_historical_tool_image();
+        conversation.replace_plan_state("plan overlay".to_string());
+        conversation.mcp_instructions =
+            vec![("notes".to_string(), "Use search before fetch.".to_string())];
+        let config = wide_config();
+        let image = conversation
+            .messages
+            .iter()
+            .find_map(|message| message.images().first())
+            .unwrap()
+            .clone();
+        let add_screenshot = |conversation: &mut Conversation, id: usize| {
+            conversation.add_assistant(
+                None,
+                Some("inspect capture".to_string()),
+                vec![RawToolCall {
+                    id: format!("snapshot-{id}"),
+                    function_name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            );
+            conversation.add_tool_result(format!("snapshot-{id}"), "captured screen".to_string());
+            let Some(Message::Tool { images, .. }) = conversation.messages.last_mut() else {
+                panic!("expected screenshot")
+            };
+            images.push(image.clone());
+        };
+        add_screenshot(&mut conversation, 1);
+        add_screenshot(&mut conversation, 2);
+        ordinary_request(&conversation, &provider);
+        add_screenshot(&mut conversation, 3);
+
+        let result =
+            compact_with_summary(ProviderKind::DeepSeek, &conversation, &config, &provider);
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == CHECKPOINT)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let ordinary = &requests[0].messages;
+        assert_eq!(ordinary[ordinary.len() - 2].text(), "plan overlay");
+        let guidance = ordinary.last().unwrap();
+        assert_eq!(guidance.role, "system");
+        assert!(guidance.text().contains(
+            "<mcp_server_instructions server=\"notes\">\nUse search before fetch.\n</mcp_server_instructions>"
+        ));
+        let replay = &requests[1].messages[..requests[1].messages.len() - 1];
+        assert!(replay.len() <= ordinary.len() - 2);
+        assert!(
+            requests[1].wire_messages[..replay.len()]
+                .iter()
+                .zip(&requests[0].wire_messages)
+                .all(|(replay, ordinary)| replay.get() == ordinary.get())
+        );
+        assert!(
+            replay
+                .iter()
+                .any(|message| message.role == "tool" && message.content.is_array())
+        );
+        assert_eq!(
+            result.conversation.mcp_instructions,
+            conversation.mcp_instructions
+        );
+    }
+
+    #[test]
+    fn replay_requires_a_successful_matching_request_covering_the_cut() {
+        for change in [
+            "unwarmed",
+            "edited history",
+            "new model",
+            "cut beyond capture",
+        ] {
+            let server = server(json!({"content": CHECKPOINT}), "stop");
+            let mut provider = server.config();
+            provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+            let mut conversation = conversation();
+            if change != "unwarmed" {
+                warm(&server, &conversation, &provider);
+            }
+            match change {
+                "edited history" => {
+                    conversation.messages[1] = Message::user("changed evidence ".repeat(1_000))
+                }
+                "new model" => provider.model = Some(deepanvil_core::model::FLASH_MODEL.to_string()),
+                "cut beyond capture" => {
+                    conversation.add_assistant(Some("new evidence ".repeat(1_000)), None, vec![]);
+                    conversation.add_user("latest request".to_string());
+                }
+                _ => {}
+            }
+            let result = compact_with_summary(
+                ProviderKind::DeepSeek,
+                &conversation,
+                &wide_config(),
+                &provider,
+            );
+            assert!(
+                matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK),
+                "{change}"
+            );
+            assert!(
+                result
+                    .observation
+                    .summary_requests
+                    .iter()
+                    .all(|request| request.purpose != REPLAY_SUMMARY_PURPOSE),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_compaction_uses_the_replay_checkpoint() {
+        let server = server(json!({"content": CHECKPOINT}), "stop");
+        let mut conversation = conversation();
+        conversation.repeat_tool_streak = Some(deepanvil_core::conversation::RepeatToolStreak {
+            tool_name: "read_file".into(),
+            arguments: "{}".into(),
+            count: 2,
+        });
+        let result = compact(&server, &conversation, 100_000);
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == CHECKPOINT)
+        );
+        assert_eq!(
+            result.conversation.summary.baseline.as_deref(),
+            Some(CHECKPOINT)
+        );
+        assert_eq!(
+            result.conversation.repeat_tool_streak,
+            conversation.repeat_tool_streak
+        );
+        let requests = server.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one checkpoint request, got {}", requests.len())
+        };
+        assert_eq!(request.model, deepanvil_core::model::PRO_MODEL);
+        assert_eq!(request.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(request.thinking.kind, "enabled");
+        assert_eq!(request.max_tokens, 32_768);
+        assert_eq!(
+            request
+                .tools
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+        assert_eq!(
+            request.messages.last().unwrap().text(),
+            REPLAY_SUMMARY_INSTRUCTION
+        );
+    }
+
+    #[test]
+    fn replay_checkpoint_keeps_existing_and_new_spill_references() {
+        use deepanvil_core::tool_types::{ToolOutputSpill, ToolStatus, ToolTerminal};
+
+        let mut conversation = conversation();
+        let current_request = conversation.messages.pop().unwrap();
+        let dir = std::env::current_dir().unwrap().join("spill-fixture");
+        let earlier = ToolOutputSpill::new(dir.clone(), "earlier".into(), 10_000).unwrap();
+        let collapsed = ToolOutputSpill::new(dir, "call-0".into(), 10_000).unwrap();
+        conversation
+            .summary
+            .tool_output_spills
+            .push(earlier.clone());
+        tool_turn(&mut conversation, 0, 1_000);
+        let Some(Message::Tool { terminal, .. }) = conversation.messages.last_mut() else {
+            panic!("expected tool result");
+        };
+        let mut receipt = ToolTerminal::try_from_parts(
+            ToolStatus::Completed,
+            None,
+            None,
+            true,
+            None,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        receipt.spill = Some(Box::new(collapsed.clone()));
+        *terminal = Some(receipt);
+        conversation.messages.push(current_request);
+
+        let server = server(json!({"content": CHECKPOINT}), "stop");
+        let result = compact(&server, &conversation, 100_000);
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == CHECKPOINT),
+            "{:?}",
+            result.observation.summary_requests
+        );
+        let requests = server.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one checkpoint request, got {}", requests.len());
+        };
+        assert_eq!(request.messages[request.messages.len() - 2].role, "tool");
+        assert_eq!(
+            result.conversation.summary.tool_output_spills,
+            [earlier, collapsed]
+        );
+    }
+
+    #[test]
+    fn a_replay_cost_receipt_stops_the_remote_chain_before_fallback() {
+        let server = server(json!({"content": "incomplete checkpoint"}), "stop");
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+        let conversation = conversation();
+        warm(&server, &conversation, &provider);
+        let mut receipt = None;
+        let result = compact_with_summary_settled(
+            ProviderKind::DeepSeek,
+            &conversation,
+            &wide_config(),
+            &provider,
+            None,
+            false,
+            &mut |model, usage| {
+                if let Some(usage) = usage {
+                    receipt = Some((model.to_string(), usage));
+                    return false;
+                }
+                true
+            },
+        );
+        assert_eq!(
+            receipt,
+            Some((
+                deepanvil_core::model::PRO_MODEL.to_string(),
+                Usage {
+                    input_tokens: 2500,
+                    output_tokens: 90,
+                    cache_tokens: 2048,
+                }
+            ))
+        );
+        assert!(matches!(result.kind, CompactionKind::LocalTruncation));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(result.observation.summary_requests.len(), 1);
+        assert_eq!(
+            result.observation.summary_requests[0].outcome,
+            "budget_stopped"
+        );
+    }
+
+    #[test]
+    fn replay_admission_uses_provider_calibration_and_the_request_margin() {
+        for (words, calibrated) in [(55_000, true), (60_000, false)] {
+            let server = server(json!({"content": CHECKPOINT}), "stop");
+            let mut conversation = Conversation::new();
+            conversation.add_system("instructions".to_string());
+            conversation.add_user("evidence ".repeat(words));
+            conversation.add_user("current request".to_string());
+            let mut provider = server.config();
+            provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+            warm(&server, &conversation, &provider);
+            if calibrated {
+                let estimated = wire_equivalent_tokens(&conversation, &provider);
+                conversation.record_usage_anchor(
+                    (estimated * 3 / 2) as u64,
+                    estimated,
+                    conversation.messages.len(),
+                );
+            }
+            let config = config(30_000, 100_000);
+            let result =
+                compact_with_summary(ProviderKind::DeepSeek, &conversation, &config, &provider);
+            assert!(
+                matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK)
+            );
+            assert!(
+                result
+                    .observation
+                    .summary_requests
+                    .iter()
+                    .all(|request| request.purpose != REPLAY_SUMMARY_PURPOSE)
+            );
+            assert!(
+                server
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|request| request.model == deepanvil_core::model::FLASH_MODEL)
+            );
+        }
+    }
+
+    #[test]
+    fn replay_is_skipped_when_it_would_not_fit() {
+        let server = server(json!({"content": CHECKPOINT}), "stop");
+        let result = compact(&server, &conversation(), 33_000);
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model, deepanvil_core::model::auxiliary_model());
+    }
+
+    #[test]
+    fn a_checkpoint_without_the_eight_headings_falls_back() {
+        for checkpoint in [
+            CHECKPOINT.replace("## Next step\n", ""),
+            CHECKPOINT
+                .replace("## Next step", "## placeholder")
+                .replace("## Critical context", "## Next step")
+                .replace("## placeholder", "## Critical context"),
+        ] {
+            assert_fallback(json!({"content": checkpoint}), "stop");
+        }
+    }
+
+    #[test]
+    fn a_reply_with_tool_calls_falls_back() {
+        assert_fallback(
+            json!({"content": CHECKPOINT, "tool_calls": [{
+                "index": 0, "id": "call-1", "type": "function",
+                "function": {"name": "alpha", "arguments": "{}"}
+            }]}),
+            "tool_calls",
+        );
+    }
+
+    #[test]
+    fn an_empty_or_reasoning_only_reply_falls_back() {
+        for delta in [json!({}), json!({"reasoning_content": "Planning only"})] {
+            assert_fallback(delta, "stop");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_not_smaller_than_the_range_falls_back() {
+        assert_fallback(
+            json!({"content": format!("{CHECKPOINT}\n{}", "checkpoint detail ".repeat(3500))}),
+            "stop",
+        );
+    }
+
+    #[test]
+    fn a_replay_checkpoint_that_fails_the_gain_rule_falls_back_to_the_hierarchy() {
+        let checkpoint = format!("{CHECKPOINT}\n{}", "fact ".repeat(15_000));
+        let server = server(json!({"content": checkpoint}), "stop");
+        let mut conversation = Conversation::new();
+        conversation.add_system("instructions".to_string());
+        conversation.add_user("evidence ".repeat(20_000));
+        conversation.add_system_pinned("keep this notice".to_string());
+        let current = "current ".repeat(138_000);
+        conversation.add_user(current.clone());
+        let config = config(140_000, 256_000);
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+
+        warm(&server, &conversation, &provider);
+        let result =
+            compact_with_summary(ProviderKind::DeepSeek, &conversation, &config, &provider);
+
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK)
+        );
+        assert!(measure_prompt(&result.conversation, &provider).tokens <= config.soft_limit());
+        assert_eq!(
+            result.conversation.last_user_message(),
+            Some(current.as_str())
+        );
+        assert!(result.conversation.messages.iter().any(|message| {
+            message.is_pinned() && message.content_str() == Some("keep this notice")
+        }));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[0].model, deepanvil_core::model::PRO_MODEL);
+        assert_eq!(result.observation.summary_requests[0].outcome, "failed");
+        assert!(requests.len() > 1);
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request.model == deepanvil_core::model::FLASH_MODEL)
+        );
+    }
+
+    #[test]
+    fn a_replay_checkpoint_replaces_the_previous_summary() {
+        let server = server(json!({"content": CHECKPOINT}), "stop");
+        let mut conversation = conversation();
+        conversation.summary.baseline = Some("prior baseline".to_string());
+        conversation.summary.deltas = vec!["prior delta".to_string()];
+        let result = compact(&server, &conversation, 100_000);
+        assert_eq!(
+            result.conversation.summary.baseline.as_deref(),
+            Some(CHECKPOINT)
+        );
+        assert!(result.conversation.summary.deltas.is_empty());
+        assert_eq!(
+            result.conversation.rolling_summary.as_deref(),
+            Some(CHECKPOINT)
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].messages[1].text(),
+            format!(
+                "{}[Summary baseline]\nprior baseline",
+                deepseek_http::SUMMARY_PREAMBLE
+            )
+        );
+        assert_eq!(
+            requests[0].messages[2].text(),
+            "[Summary update 1]\nprior delta"
+        );
+    }
+
+    #[test]
+    fn replay_usage_is_recorded_in_the_observation() {
+        let server = server(json!({"content": CHECKPOINT}), "stop");
+        let result = compact(&server, &conversation(), 100_000);
+        let [request] = result.observation.summary_requests.as_slice() else {
+            panic!("expected a single observation")
+        };
+        assert_eq!(request.purpose, "replay");
+        assert_eq!(request.model, deepanvil_core::model::PRO_MODEL);
+        assert_eq!(
+            request.usage,
+            Some(Usage {
+                input_tokens: 2500,
+                output_tokens: 90,
+                cache_tokens: 2048
+            })
+        );
+        assert_eq!(request.outcome, "succeeded");
+        assert!(!request.summary_cache_hit);
+    }
+
+    #[test]
+    fn a_checkpoint_that_leaves_no_room_for_a_reply_falls_back() {
+        let checkpoint = format!("{CHECKPOINT}\n{}", "fact ".repeat(5_000));
+        let server = server(json!({"content": checkpoint}), "stop");
+        let mut conversation = Conversation::new();
+        conversation.add_system("instructions".to_string());
+        conversation.add_user("evidence ".repeat(8_000));
+        conversation.add_user("current ".repeat(22_000));
+        let mut config = config(27_000, 60_000);
+        config.reserved_for_response = 16_384;
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::PRO_MODEL.to_string());
+        let estimated = wire_equivalent_tokens(&conversation, &provider);
+        conversation.record_usage_anchor(
+            (estimated * 3 / 2) as u64,
+            estimated,
+            conversation.messages.len(),
+        );
+
+        warm(&server, &conversation, &provider);
+        let result =
+            compact_with_summary(ProviderKind::DeepSeek, &conversation, &config, &provider);
+        let prompt_tokens = wire_equivalent_tokens(&result.conversation, &provider) * 3 / 2;
+        assert!(
+            config.request_reply_budget(prompt_tokens).is_some(),
+            "compacted prompt of {prompt_tokens} tokens left no room for a reply"
+        );
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK)
+        );
+        assert_eq!(result.observation.summary_requests[0].outcome, "failed");
+        assert!(result.observation.summary_requests[0].usage.is_some());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[0].model, deepanvil_core::model::PRO_MODEL);
+        assert!(requests.len() > 1);
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request.model == deepanvil_core::model::FLASH_MODEL)
+        );
+    }
+
+    #[test]
+    fn replay_falls_back_when_the_model_cannot_receive_historical_tool_images() {
+        let server = server(json!({"content": CHECKPOINT}), "stop");
+        let result = compact(&server, &conversation_with_historical_tool_image(), 100_000);
+        let requests = server.requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.model == deepanvil_core::model::FLASH_MODEL)
+        );
+        assert!(
+            matches!(result.kind, CompactionKind::RemoteSummary(summary) if summary == FALLBACK)
+        );
+    }
+
+    #[test]
+    fn replay_preserves_tool_images_on_a_model_that_accepts_them() {
+        let server = SummaryServer::with_reply(200, |_| {
+            json!({
+                "choices": [{"delta": {"content": CHECKPOINT}, "finish_reason": "stop"}]
+            })
+        });
+        let conversation = conversation_with_historical_tool_image();
+        let mut config = config(1_000, 1_500);
+        config.max_tokens = 100_000;
+        let mut provider = server.config();
+        provider.model = Some(deepanvil_core::model::FLASH_MODEL.to_string());
+
+        warm(&server, &conversation, &provider);
+        let result =
+            compact_with_summary(ProviderKind::DeepSeek, &conversation, &config, &provider);
+        assert!(matches!(result.kind, CompactionKind::RemoteSummary(_)));
+        let requests = server.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one checkpoint request, got {}", requests.len());
+        };
+        assert_eq!(
+            request.messages.last().unwrap().text(),
+            REPLAY_SUMMARY_INSTRUCTION
+        );
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|message| { message.role == "assistant" && message.content.is_null() })
+        );
+        assert!(request.messages.iter().any(|message| {
+            message.role == "tool"
+                && message.content[1]["image_url"]["url"] == "https://example.test/snapshot.png"
+        }));
+    }
+}
