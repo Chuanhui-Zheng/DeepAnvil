@@ -638,3 +638,642 @@ async fn await_or_cancel<T>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use deepanvil_core::config::ProviderKind;
+
+    fn for_provider(
+        provider: ProviderKind,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        enabled: bool,
+    ) -> Option<DeepSeekWebAccess> {
+        DeepSeekWebAccess::for_provider(provider, base_url, api_key, enabled)
+    }
+
+    #[test]
+    fn access_requires_official_https_endpoint_and_a_key() {
+        let key = Some("sk-x");
+        assert!(for_provider(ProviderKind::DeepSeek, None, key, true).is_some());
+        for allowed in ["https://api.deepseek.com/beta", "https://API.DeepSeek.com"] {
+            assert!(
+                for_provider(ProviderKind::DeepSeek, Some(allowed), key, true).is_some(),
+                "{allowed} should be allowed"
+            );
+        }
+        for refused in [
+            "http://api.deepseek.com",
+            "https://api.deepseek.com.evil.example",
+            "https://api.deepseek.com:8443",
+            "https://api.deepseek.com@evil.example/",
+            "https://api.siliconflow.cn/v1",
+        ] {
+            assert!(
+                for_provider(ProviderKind::DeepSeek, Some(refused), key, true).is_none(),
+                "{refused} should be refused"
+            );
+        }
+        assert!(for_provider(ProviderKind::DeepSeek, None, None, true).is_none());
+        assert!(for_provider(ProviderKind::DeepSeek, None, Some("  "), true).is_none());
+        assert!(for_provider(ProviderKind::DeepSeek, None, key, false).is_none());
+        assert!(for_provider(ProviderKind::Mock, None, key, true).is_none());
+    }
+
+    #[test]
+    fn access_debug_redacts_the_key() {
+        let access = for_provider(ProviderKind::DeepSeek, None, Some("sk-x"), true)
+            .expect("official endpoint access");
+        let debug = format!("{access:?}");
+
+        assert!(!debug.contains("sk-x"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn deepseek_http_errors_map_to_readable_messages() {
+        for (status, expected) in [
+            (401, "DeepSeek rejected the API key (HTTP 401)"),
+            (402, "the DeepSeek account balance is too low (HTTP 402)"),
+            (429, "DeepSeek rate limit reached (HTTP 429)"),
+            (500, "DeepSeek returned HTTP 500: boom"),
+        ] {
+            let fixture =
+                crate::test_http::serve(vec![(status, r#"{"error":{"message":"boom"}}"#.into())]);
+            let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+            let outcome = block_on(search(&access, "rust", 3, &|| false));
+
+            assert_eq!(
+                outcome,
+                Err(DeepSeekWebError::Failed(expected.to_string())),
+                "HTTP {status}"
+            );
+            assert_eq!(fixture.requests().len(), 1);
+        }
+
+        let fixture = crate::test_http::serve(vec![(500, r#"{"error":"boom"}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let outcome = block_on(search(&access, "rust", 3, &|| false));
+
+        assert_eq!(
+            outcome,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek returned HTTP 500: boom".to_string()
+            )),
+            "a bare-string error is its own message"
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn deepseek_fetch_posts_url_and_returns_markdown() {
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            r##"{"title":"A","content":"# A\n\nbody"}"##.into(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let page = block_on(fetch(&access, "https://example.com/a", &|| false));
+
+        assert_eq!(
+            page,
+            Ok(DeepSeekPage {
+                title: "A".to_string(),
+                content: "# A\n\nbody".to_string(),
+            })
+        );
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /v1/tools/fetch HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer sk-test\r\n"),
+            "{request}"
+        );
+        let body: Value =
+            serde_json::from_str(crate::test_http::body(request)).expect("JSON request body");
+        assert_eq!(body, json!({"url": "https://example.com/a"}));
+    }
+
+    #[test]
+    fn deepseek_fetch_without_content_is_a_failure() {
+        let fixture =
+            crate::test_http::serve(vec![(200, r#"{"title":"A","content":"  "}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let page = block_on(fetch(&access, "https://example.com/a", &|| false));
+
+        assert_eq!(
+            page,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek Fetch returned no content".to_string()
+            ))
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn deepseek_redirects_are_not_followed() {
+        let elsewhere = crate::test_http::untouched();
+        let fixture = crate::test_http::serve_replies(vec![crate::test_http::Reply::redirect(
+            302,
+            &format!("{}/collect", elsewhere.origin),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let outcome = block_on(search(&access, "rust", 3, &|| false));
+
+        assert_eq!(
+            outcome,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek returned HTTP 302".to_string()
+            ))
+        );
+        elsewhere.assert_untouched("the redirect target");
+        fixture.requests();
+    }
+
+    #[test]
+    fn deepseek_error_messages_never_echo_the_key() {
+        let fixture = crate::test_http::serve(vec![(
+            500,
+            r#"{"error":{"message":"key sk-test is not valid for this account"}}"#.into(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let outcome = block_on(search(&access, "rust", 3, &|| false));
+
+        assert_eq!(
+            outcome,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek returned HTTP 500: key <redacted> is not valid for this account"
+                    .to_string()
+            ))
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn deepseek_network_errors_say_what_went_wrong() {
+        // Nothing listens on the discard port, so connecting fails at once. A
+        // port bound and freed by the test could be held by a process another
+        // test spawns, which made the connect succeed.
+        let access = DeepSeekWebAccess::for_test("http://127.0.0.1:9", "sk-test");
+
+        let refused = block_on(search(&access, "rust", 3, &|| false));
+
+        assert!(
+            matches!(&refused, Err(DeepSeekWebError::Failed(message)) if message.starts_with("could not connect to DeepSeek: ")),
+            "{refused:?}"
+        );
+
+        let silent = crate::test_http::untouched();
+        let access = DeepSeekWebAccess::for_test(&silent.origin, "sk-test");
+
+        let stalled = block_on(post_json(
+            &access,
+            "/v1/tools/search",
+            &json!({}),
+            Duration::from_millis(200),
+            &|| false,
+        ));
+
+        assert_eq!(
+            stalled,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek request timed out".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_key_is_masked_before_the_message_is_cut() {
+        // The key starts at character 196 of DeepSeek's message, so cutting
+        // first would leave "sk-t" unmasked.
+        let message = format!("{} sk-test and more", "x".repeat(195));
+        let fixture = crate::test_http::serve(vec![(
+            500,
+            json!({"error": {"message": message}}).to_string(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let outcome = block_on(search(&access, "rust", 3, &|| false));
+
+        let Err(DeepSeekWebError::Failed(text)) = outcome else {
+            panic!("expected a failure, got {outcome:?}");
+        };
+        assert!(!text.contains("sk-t"), "{text}");
+        assert!(text.ends_with(" <red"), "{text}");
+        fixture.requests();
+    }
+
+    /// An upload of `bytes` under `file_name`, as read_document builds one.
+    fn upload(file_name: &str, bytes: &[u8]) -> OcrUpload {
+        OcrUpload::read(file_name, bytes, bytes.len() as u64, u64::MAX).expect("an upload")
+    }
+
+    /// `upload` as the request that carries it.
+    fn upload_request(upload: &OcrUpload) -> String {
+        format!(
+            "POST /v1/tools/ocr HTTP/1.1\r\ncontent-type: multipart/form-data; boundary={}\r\n\r\n{}",
+            upload.boundary,
+            String::from_utf8_lossy(&upload.form)
+        )
+    }
+
+    #[test]
+    fn ocr_upload_picks_a_boundary_the_file_does_not_contain() {
+        let mut candidates = vec!["deepanvil-ocr-A".to_string(), "deepanvil-ocr-B".to_string()].into_iter();
+
+        let upload =
+            OcrUpload::read_with_boundaries("a.pdf", &b"x deepanvil-ocr-A y"[..], 14, 100, || {
+                candidates.next().expect("a boundary candidate")
+            })
+            .expect("an upload");
+
+        assert_eq!(upload.boundary, "deepanvil-ocr-B");
+        let parts = form_parts(&upload_request(&upload));
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1].1, "x deepanvil-ocr-A y");
+    }
+
+    #[test]
+    fn ocr_upload_refuses_a_file_past_the_limit() {
+        let outcome = OcrUpload::read("a.pdf", &[0_u8; 11][..], 11, 10);
+
+        assert!(
+            matches!(outcome, Err(OcrUploadError::TooLarge(11))),
+            "{:?}",
+            outcome.err()
+        );
+    }
+
+    #[test]
+    fn ocr_upload_reads_into_one_buffer() {
+        let upload = OcrUpload::read("a.pdf", &[7_u8; 4096][..], 4096, 1 << 20).expect("an upload");
+
+        // The file went straight after the part headers: nothing grew, and
+        // no second copy was made.
+        assert!(
+            upload.form.capacity() < upload.form.len() + 64,
+            "capacity {} for {} bytes",
+            upload.form.capacity(),
+            upload.form.len()
+        );
+        let parts = form_parts(&upload_request(&upload));
+        assert_eq!(parts[1].1.len(), 4096);
+    }
+
+    /// The parts of a `multipart/form-data` request: each part's headers and
+    /// its content.
+    fn form_parts(request: &str) -> Vec<(String, String)> {
+        let boundary = request
+            .lines()
+            .find(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("content-type: multipart/form-data; boundary=")
+            })
+            .and_then(|line| line.split_once("boundary="))
+            .map(|(_, boundary)| boundary.trim().to_string())
+            .expect("a multipart/form-data content type with a boundary");
+        let delimiter = format!("--{boundary}");
+        let mut pieces = crate::test_http::body(request).split(delimiter.as_str());
+        assert_eq!(pieces.next(), Some(""), "the body starts with a delimiter");
+        let mut parts = Vec::new();
+        let mut closed = false;
+        for piece in pieces {
+            if piece == "--\r\n" {
+                closed = true;
+                break;
+            }
+            let piece = piece
+                .strip_prefix("\r\n")
+                .and_then(|piece| piece.strip_suffix("\r\n"))
+                .unwrap_or_else(|| panic!("a part framed by CRLFs: {piece:?}"));
+            let (headers, content) = piece
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("a part with headers: {piece:?}"));
+            parts.push((headers.to_string(), content.to_string()));
+        }
+        assert!(closed, "the body ends with the closing delimiter");
+        parts
+    }
+
+    #[test]
+    fn ocr_posts_multipart_file_and_purpose() {
+        let result = json!({
+            "object": "ocr.result",
+            "purpose": "text_recognition",
+            "page_count": 1,
+            "pages": [{"index": 0, "text": "Hello", "finish_reason": "stop"}],
+        });
+        // DeepSeek sends newlines to keep the connection open until the
+        // result is ready.
+        let fixture = crate::test_http::serve(vec![(200, format!("\n\n\n{result}"))]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let pages = block_on(ocr(
+            &access,
+            upload("report.pdf", b"%PDF-1.4 fixture"),
+            &|| false,
+        ));
+
+        assert_eq!(
+            pages,
+            Ok(OcrResult {
+                pages: vec![OcrPage {
+                    number: 1,
+                    text: "Hello".to_string(),
+                    complete: true,
+                }],
+                page_count: Some(1),
+            })
+        );
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /v1/tools/ocr HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer sk-test\r\n"),
+            "{request}"
+        );
+        // DeepSeek refuses a form with any other field.
+        let parts = form_parts(request);
+        assert_eq!(
+            parts,
+            [
+                (
+                    "Content-Disposition: form-data; name=\"purpose\"".to_string(),
+                    "text_recognition".to_string(),
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"report.pdf\"\r\nContent-Type: application/octet-stream".to_string(),
+                    "%PDF-1.4 fixture".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn ocr_file_names_cannot_break_out_of_their_header() {
+        let fixture = crate::test_http::serve(vec![(200, r#"{"pages":[]}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let pages = block_on(ocr(&access, upload("a\"b\r\nc.pdf", b"%PDF"), &|| false));
+
+        assert_eq!(
+            pages,
+            Ok(OcrResult {
+                pages: Vec::new(),
+                page_count: None,
+            })
+        );
+        let parts = form_parts(&fixture.requests()[0]);
+        assert!(
+            parts[1].0.contains("filename=\"a%22b%0D%0Ac.pdf\""),
+            "{parts:?}"
+        );
+    }
+
+    #[test]
+    fn ocr_pages_keep_their_order_and_say_when_one_is_cut_short() {
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            json!({"pages": [
+                {"index": 1, "text": "second", "finish_reason": "length"},
+                {"index": 0, "text": "first", "finish_reason": "stop"},
+            ]})
+            .to_string(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let pages = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false));
+
+        assert_eq!(
+            pages,
+            Ok(OcrResult {
+                pages: vec![
+                    OcrPage {
+                        number: 1,
+                        text: "first".to_string(),
+                        complete: true,
+                    },
+                    OcrPage {
+                        number: 2,
+                        text: "second".to_string(),
+                        complete: false,
+                    },
+                ],
+                page_count: None,
+            })
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn ocr_numbers_pages_by_their_index() {
+        let fixture = crate::test_http::serve(vec![
+            (
+                200,
+                json!({"page_count": 3, "pages": [
+                    {"index": 2, "text": "C", "finish_reason": "stop"},
+                    {"index": 0, "text": "A", "finish_reason": "stop"},
+                ]})
+                .to_string(),
+            ),
+            (
+                200,
+                json!({"pages": [
+                    {"text": "one", "finish_reason": "stop"},
+                    {"text": "two", "finish_reason": "stop"},
+                ]})
+                .to_string(),
+            ),
+        ]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+        let numbered = |result: &OcrResult| {
+            result
+                .pages
+                .iter()
+                .map(|page| (page.number, page.text.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let gapped = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false))
+            .expect("a result with a gap");
+        let unindexed = block_on(ocr(&access, upload("b.pdf", b"%PDF"), &|| false))
+            .expect("a result without indices");
+
+        assert_eq!(gapped.page_count, Some(3));
+        assert_eq!(
+            numbered(&gapped),
+            [(1, "A".to_string()), (3, "C".to_string())]
+        );
+        assert_eq!(
+            numbered(&unindexed),
+            [(1, "one".to_string()), (2, "two".to_string())],
+            "pages without indices are numbered by position"
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn ocr_reports_a_bare_string_error() {
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            r#"{"error":"OCR did not finish in time"}"#.into(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let outcome = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false));
+
+        assert_eq!(
+            outcome,
+            Err(DeepSeekWebError::Failed(
+                "OCR did not finish in time".to_string()
+            ))
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn ocr_reports_a_result_that_never_came() {
+        // The keep-alive newlines arrived, then the connection closed.
+        let fixture = crate::test_http::serve(vec![(200, "\n\n\n".into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let outcome = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false));
+
+        assert_eq!(
+            outcome,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek OCR closed the connection without a result".to_string()
+            ))
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn ocr_ignores_an_empty_error_field() {
+        let empty_errors = [json!(null), json!(false), json!(""), json!({})];
+        let fixture = crate::test_http::serve(
+            empty_errors
+                .iter()
+                .map(|error| {
+                    (
+                        200,
+                        json!({"error": error, "pages": [
+                            {"index": 0, "text": "ok", "finish_reason": "stop"},
+                        ]})
+                        .to_string(),
+                    )
+                })
+                .collect(),
+        );
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        for error in &empty_errors {
+            let outcome = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false));
+
+            assert!(
+                outcome.as_ref().is_ok_and(|result| result.pages.len() == 1),
+                "error {error}: {outcome:?}"
+            );
+        }
+        fixture.requests();
+    }
+
+    #[test]
+    fn ocr_reports_an_error_sent_after_the_status() {
+        // Once recognition starts the status is already 200, so a failure
+        // arrives as an error object in the body.
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            "\n\n{\"error\":{\"message\":\"OCR did not finish in time\",\"type\":\"gateway_timeout_error\"}}"
+                .into(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let pages = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false));
+
+        assert_eq!(
+            pages,
+            Err(DeepSeekWebError::Failed(
+                "OCR did not finish in time".to_string()
+            ))
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn ocr_text_drops_layout_tokens() {
+        assert_eq!(
+            ocr_text("<｜ref｜>Title<｜/ref｜><｜box｜>[[52, 40, 948, 96]]<｜/box｜>"),
+            "Title"
+        );
+        assert_eq!(
+            ocr_text("<|ref|>Figure 1<|/ref|><|det|>[[1, 2, 3, 4]]<|/det|>\nbody"),
+            "Figure 1\nbody"
+        );
+        assert_eq!(ocr_text("plain\ntext"), "plain\ntext");
+        // A page cut short inside the coordinates.
+        assert_eq!(ocr_text("Outlook<｜box｜>[[52, 120, 9"), "Outlook");
+        // An unclosed box keeps the text after it.
+        assert_eq!(
+            ocr_text(
+                "body <｜box｜>[[1, 2, 3, 4]] text <｜ref｜>X<｜/ref｜><｜box｜>[[5, 6, 7, 8]]<｜/box｜> tail"
+            ),
+            "body  text X tail"
+        );
+        // Several regions in one box.
+        assert_eq!(
+            ocr_text("<｜ref｜>A<｜/ref｜><｜box｜>[[1, 2, 3, 4], [5, 6, 7, 8]]<｜/box｜>"),
+            "A"
+        );
+        // A page cut short inside a tag.
+        assert_eq!(ocr_text("Outlook<｜bo"), "Outlook");
+        assert_eq!(ocr_text("Outlook<｜/re"), "Outlook");
+        // Real `<` and `[` next to a box stay.
+        assert_eq!(
+            ocr_text("x < y and [1, 2] <｜ref｜>A<｜/ref｜><｜box｜>[[1, 2, 3, 4]]<｜/box｜> z"),
+            "x < y and [1, 2] A z"
+        );
+        // An ASCII `<|` at the end can be code.
+        assert_eq!(ocr_text("a <|b and c<|"), "a <|b and c<|");
+        // After an unclosed box, bracketed numbers and number lines are text.
+        assert_eq!(
+            ocr_text("<｜box｜>[[1, 2, 3, 4]] [12] cites"),
+            " [12] cites"
+        );
+        assert_eq!(
+            ocr_text("Total<｜box｜>[[1, 2, 3, 4]] 12, 34 [5]\nnext line"),
+            "Total 12, 34 [5]\nnext line"
+        );
+        assert_eq!(
+            ocr_text("values <｜box｜>[[1,2,3,4]]\n[1, 2, 3]"),
+            "values \n[1, 2, 3]"
+        );
+        assert_eq!(ocr_text("a <｜box｜> [1] b"), "a  [1] b");
+        // Cut short after a whole region, or inside the second one.
+        assert_eq!(ocr_text("Fig<｜box｜>[[1, 2, 3, 4], [5, 6"), "Fig");
+        assert_eq!(ocr_text("Fig<｜box｜>[[1, 2, 3, 4],"), "Fig");
+    }
+}
