@@ -2375,3 +2375,795 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                 Message::Tool {
                     tool_call_id: tool_call_id.clone(),
                     content: rendered,
+                    images: Vec::new(),
+                    terminal: terminal.clone(),
+                    pinned: *pinned,
+                }
+            }
+            Message::User {
+                content,
+                images,
+                pinned,
+                origin,
+                typed,
+            } => {
+                let mut summary_content = content.clone();
+                if !images.is_empty() {
+                    summary_content.push_str(&format!(
+                        "\n[{} image input(s) omitted from compaction summary]",
+                        images.len()
+                    ));
+                }
+                let (rendered, compacted) = render_tool_output(&summary_content);
+                if compacted {
+                    compacted_tool_outputs += 1;
+                }
+                Message::User {
+                    content: rendered,
+                    images: Vec::new(),
+                    pinned: *pinned,
+                    origin: *origin,
+                    typed: if compacted { None } else { typed.clone() },
+                }
+            }
+            Message::Assistant {
+                content,
+                reasoning_content: _,
+                cut_short,
+                tool_calls,
+                pinned,
+            } => {
+                let new_content = content.as_ref().map(|c| {
+                    let (rendered, compacted) = render_tool_output(c);
+                    if compacted {
+                        compacted_tool_outputs += 1;
+                    }
+                    rendered
+                });
+                Message::Assistant {
+                    content: new_content,
+                    reasoning_content: None,
+                    cut_short: *cut_short,
+                    tool_calls: tool_calls
+                        .iter()
+                        .map(|call| {
+                            let mut call = call.clone();
+                            call.arguments = render_tool_output(&call.arguments).0;
+                            call
+                        })
+                        .collect(),
+                    pinned: *pinned,
+                }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    let text = format_messages(&rendered_messages);
+    let counter = DefaultTokenCounter;
+    RenderedSummaryDelta {
+        original_bytes: original_text.len(),
+        rendered_bytes: text.len(),
+        original_tokens_est: counter.count_text(&original_text),
+        rendered_tokens_est: counter.count_text(&text),
+        compacted_tool_outputs,
+        text,
+    }
+}
+
+/// Unified tool-output tier policy. Returns the rendered content and whether it
+/// was compacted (for metrics):
+///   - already contains a compaction marker: keep as-is (no double compression)
+///   - <= 1KB: keep verbatim
+///   - 1KB - 8KB: extractive head/tail (medium tier), capped at a hard budget
+///   - > 8KB: more aggressive extractive (huge tier), capped at a tighter budget
+///
+/// The hard byte budget is the key follow-up: head/tail line counts alone do not
+/// bound the rendered size (long lines blow past them), so the real-API cost
+/// could exceed the old micro-compaction baseline. After the line/char extract
+/// we always trim to the tier budget while preserving the size metadata so the
+/// summarizer still sees this is truncated evidence.
+fn render_tool_output(content: &str) -> (String, bool) {
+    if ALREADY_COMPACTED_MARKERS
+        .iter()
+        .any(|marker| content.starts_with(marker))
+        && content.len() <= SUMMARY_MEDIUM_MAX_BYTES
+    {
+        return (content.to_string(), false);
+    }
+    let bytes = content.len();
+    if bytes <= SUMMARY_KEEP_VERBATIM_BYTES {
+        return (content.to_string(), false);
+    }
+    let (head_lines, tail_lines, head_chars, tail_chars, max_bytes) = if bytes > SUMMARY_HUGE_BYTES
+    {
+        (
+            SUMMARY_HUGE_HEAD_LINES,
+            SUMMARY_HUGE_TAIL_LINES,
+            SUMMARY_HUGE_HEAD_CHARS,
+            SUMMARY_HUGE_TAIL_CHARS,
+            SUMMARY_HUGE_MAX_BYTES,
+        )
+    } else {
+        (
+            SUMMARY_MEDIUM_HEAD_LINES,
+            SUMMARY_MEDIUM_TAIL_LINES,
+            SUMMARY_MEDIUM_HEAD_CHARS,
+            SUMMARY_MEDIUM_TAIL_CHARS,
+            SUMMARY_MEDIUM_MAX_BYTES,
+        )
+    };
+    let rendered = extractive_render(
+        content, head_lines, tail_lines, head_chars, tail_chars, max_bytes,
+    );
+    // If the policy could not shrink the content (e.g. a small-span tier),
+    // report it as untouched so the metric reflects reality.
+    let compacted = rendered.len() < bytes;
+    (rendered, compacted)
+}
+
+fn extractive_render(
+    content: &str,
+    head_lines: usize,
+    tail_lines: usize,
+    head_chars: usize,
+    tail_chars: usize,
+    max_bytes: usize,
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() > head_lines + tail_lines {
+        let head = lines[..head_lines].join("\n");
+        let tail = lines[lines.len() - tail_lines..].join("\n");
+        let omitted = lines.len() - head_lines - tail_lines;
+        let header = format!(
+            "[extractive-compact] original_bytes={} original_lines={} omitted_lines={}",
+            content.len(),
+            lines.len(),
+            omitted,
+        );
+        let body = budget_trim_head_tail(
+            head.trim_end(),
+            tail.trim_start(),
+            &format!("... [{omitted} lines omitted] ..."),
+            max_bytes.saturating_sub(header.len() + 2),
+        )
+        .text;
+        return format!("{header}\n{body}");
+    }
+    let char_count = content.chars().count();
+    if char_count <= head_chars + tail_chars && content.len() <= max_bytes {
+        return content.to_string();
+    }
+    let head: String = content.chars().take(head_chars).collect();
+    let tail_vec: Vec<char> = content.chars().rev().take(tail_chars).collect();
+    let tail: String = tail_vec.into_iter().rev().collect();
+    let mut omitted = char_count.saturating_sub(head_chars + tail_chars);
+    let mut header = format!(
+        "[extractive-compact] original_bytes={} original_chars={} omitted_chars={}",
+        content.len(),
+        char_count,
+        omitted,
+    );
+    let mut trimmed = budget_trim_head_tail(
+        head.trim_end(),
+        tail.trim_start(),
+        &format!("... [{omitted} chars omitted] ..."),
+        max_bytes.saturating_sub(header.len() + 2),
+    );
+    let actual_omitted =
+        char_count.saturating_sub(trimmed.head_chars_kept + trimmed.tail_chars_kept);
+    if actual_omitted != omitted {
+        omitted = actual_omitted;
+        header = format!(
+            "[extractive-compact] original_bytes={} original_chars={} omitted_chars={}",
+            content.len(),
+            char_count,
+            omitted,
+        );
+        trimmed = budget_trim_head_tail(
+            head.trim_end(),
+            tail.trim_start(),
+            &format!("... [{omitted} chars omitted] ..."),
+            max_bytes.saturating_sub(header.len() + 2),
+        );
+    }
+    format!("{header}\n{}", trimmed.text)
+}
+
+/// Assemble `head`, a separator, and `tail` so the whole body fits in `budget`
+/// bytes. Head and tail are trimmed on char boundaries, splitting the remaining
+/// space evenly. The separator is always kept so the truncation stays visible.
+struct BudgetTrim {
+    text: String,
+    head_chars_kept: usize,
+    tail_chars_kept: usize,
+}
+
+fn budget_trim_head_tail(head: &str, tail: &str, separator: &str, budget: usize) -> BudgetTrim {
+    let current = head.len() + 1 + separator.len() + 1 + tail.len();
+    if current <= budget {
+        return BudgetTrim {
+            text: format!("{head}\n{separator}\n{tail}"),
+            head_chars_kept: head.chars().count(),
+            tail_chars_kept: tail.chars().count(),
+        };
+    }
+    let frame = separator.len() + 2; // two newlines around the separator
+    let available = budget.saturating_sub(frame);
+    let head_budget = available / 2;
+    let tail_budget = available - head_budget;
+    let head_trimmed = take_chars_within_bytes(head, head_budget);
+    let tail_trimmed = take_chars_within_bytes_rev(tail, tail_budget);
+    BudgetTrim {
+        text: format!("{head_trimmed}\n{separator}\n{tail_trimmed}"),
+        head_chars_kept: head_trimmed.chars().count(),
+        tail_chars_kept: tail_trimmed.chars().count(),
+    }
+}
+
+fn take_chars_within_bytes(text: &str, budget: usize) -> &str {
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
+}
+
+fn take_chars_within_bytes_rev(text: &str, budget: usize) -> &str {
+    let mut start = text.len();
+    for (idx, _) in text.char_indices().rev() {
+        if text.len() - idx > budget {
+            break;
+        }
+        start = idx;
+    }
+    &text[start..]
+}
+
+/// Emit cheap, structured observability for a remote summary request. Off by
+/// default; set `DEEPANVIL_SUMMARY_DEBUG` to surface the metrics for evaluation.
+fn emit_summary_telemetry(purpose: &str, cache_hit: bool, rendered: &RenderedSummaryDelta) {
+    if deepanvil_core::brand::env_var_os("SUMMARY_DEBUG").is_none() {
+        return;
+    }
+    eprintln!("{}", format_summary_telemetry(purpose, cache_hit, rendered));
+}
+
+fn emit_summary_usage_telemetry(purpose: &str, usage: deepanvil_core::provider_types::Usage) {
+    if deepanvil_core::brand::env_var_os("SUMMARY_DEBUG").is_none() {
+        return;
+    }
+    eprintln!("{}", format_summary_usage_telemetry(purpose, usage));
+}
+
+fn format_summary_telemetry(
+    purpose: &str,
+    cache_hit: bool,
+    rendered: &RenderedSummaryDelta,
+) -> String {
+    format!(
+        "deepanvil.remote_summary requested=1 purpose={} cache_hit={} cache_miss={} original_bytes={} rendered_bytes={} original_tokens_est={} rendered_tokens_est={} compacted_tool_outputs={}",
+        purpose,
+        cache_hit as u8,
+        (!cache_hit) as u8,
+        rendered.original_bytes,
+        rendered.rendered_bytes,
+        rendered.original_tokens_est,
+        rendered.rendered_tokens_est,
+        rendered.compacted_tool_outputs,
+    )
+}
+
+fn format_summary_usage_telemetry(
+    purpose: &str,
+    usage: deepanvil_core::provider_types::Usage,
+) -> String {
+    let cache_hit_ratio = if usage.input_tokens == 0 {
+        0.0
+    } else {
+        usage.cache_tokens as f64 / usage.input_tokens as f64
+    };
+    format!(
+        "deepanvil.remote_summary_usage purpose={} input_tokens={} output_tokens={} cache_tokens={} cache_hit_ratio={:.4}",
+        purpose, usage.input_tokens, usage.output_tokens, usage.cache_tokens, cache_hit_ratio,
+    )
+}
+
+fn is_summary_evidence(message: &Message) -> bool {
+    !message.is_context_fragment_batch() && !message.is_system_prompt_update()
+}
+
+fn format_messages<'a>(messages: impl IntoIterator<Item = &'a Message>) -> String {
+    let mut output = String::new();
+    for message in messages {
+        match message {
+            Message::System { content, .. } => {
+                output.push_str("[system]\n");
+                output.push_str(content.trim());
+                output.push_str("\n\n");
+            }
+            Message::User {
+                content, images, ..
+            } => {
+                output.push_str("[user]\n");
+                output.push_str(content.trim());
+                if !images.is_empty() {
+                    output.push_str(&format!(
+                        "\n[{} image input(s) omitted from text summary]",
+                        images.len()
+                    ));
+                }
+                output.push_str("\n\n");
+            }
+            Message::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                ..
+            } => {
+                output.push_str("[assistant]\n");
+                if let Some(reasoning) = reasoning_content
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    output.push_str("reasoning: ");
+                    output.push_str(reasoning.trim());
+                    output.push('\n');
+                }
+                if let Some(content) = content.as_deref().filter(|text| !text.trim().is_empty()) {
+                    output.push_str(content.trim());
+                    output.push('\n');
+                }
+                for tool_call in tool_calls {
+                    output.push_str("tool_call ");
+                    output.push_str(&tool_call.function_name);
+                    output.push(' ');
+                    output.push_str(&tool_call.arguments);
+                    output.push('\n');
+                }
+                output.push('\n');
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                output.push_str("[tool ");
+                output.push_str(tool_call_id);
+                output.push_str("]\n");
+                output.push_str(content.trim());
+                output.push_str("\n\n");
+            }
+        }
+    }
+    output
+}
+
+pub fn compact_with_counter(
+    conversation: &Conversation,
+    config: &ContextConfig,
+    counter: &impl TokenCounter,
+) -> Conversation {
+    let normalized = normalized_for_compaction(conversation);
+    if conversation_tokens_with_counter(&normalized, counter) <= config.soft_limit() {
+        return normalized;
+    }
+    let target = config.soft_limit().saturating_mul(9) / 10;
+    let micro = cache_aware_micro_compaction(
+        &normalized,
+        target,
+        config.target_compaction_limit(),
+        1.0,
+        |candidate| conversation_tokens_with_counter(candidate, counter),
+    );
+    if conversation_tokens_with_counter(&micro, counter) <= target {
+        let mut micro = micro;
+        micro.clear_usage_anchor();
+        return micro;
+    }
+    let mut result = local_compaction(&normalized, config, counter, 0);
+    result.clear_usage_anchor();
+    result
+}
+
+fn local_compaction(
+    conversation: &Conversation,
+    config: &ContextConfig,
+    counter: &impl TokenCounter,
+    tool_tokens: usize,
+) -> Conversation {
+    let mut result = conversation.clone();
+    let budget = summary_budget(config);
+    if let Some(partition) = partition_for_compaction(conversation, config, counter, tool_tokens) {
+        note_provider_compaction(&mut result, conversation, partition.cut);
+        let rendered = render_summary_delta(&partition.collapsed);
+        let delta = bounded_summary(&rendered.text, budget / 2);
+        if result.summary.is_empty() {
+            result.summary.baseline = Some(delta);
+        } else {
+            result.summary.deltas.push(delta);
+        }
+        if summary_text_tokens(&result.summary) > budget
+            || result.summary.deltas.len() > MAX_SUMMARY_DELTAS
+        {
+            result.summary = SummaryState {
+                baseline: Some(bounded_summary(
+                    &summary_parts(&result.summary).join("\n\n"),
+                    budget,
+                )),
+                deltas: vec![],
+                tool_output_spills: std::mem::take(&mut result.summary.tool_output_spills),
+            };
+        }
+        keep_spill_references(&mut result.summary, &partition.collapsed);
+        result.messages = partition.prefix;
+        const NOTICE: &str = "[Earlier conversation history was truncated to fit context window]";
+        if !result
+            .messages
+            .iter()
+            .any(|message| message.content_str() == Some(NOTICE))
+        {
+            result.messages.push(Message::system(NOTICE.to_string()));
+        }
+        result.messages.extend(partition.kept);
+    } else if summary_text_tokens(&result.summary) > budget {
+        result.summary = SummaryState {
+            baseline: Some(bounded_summary(
+                &summary_parts(&result.summary).join("\n\n"),
+                budget,
+            )),
+            deltas: vec![],
+            tool_output_spills: std::mem::take(&mut result.summary.tool_output_spills),
+        };
+    }
+    // Content limits alone are insufficient in tiny windows: each delta also
+    // adds a role/wrapper. Merge only under real pressure to retain stable
+    // baseline bytes whenever capacity permits.
+    if conversation_tokens_with_counter(&result, counter).saturating_add(tool_tokens)
+        > config.effective_limit()
+        && !result.summary.deltas.is_empty()
+    {
+        result.summary = SummaryState {
+            baseline: Some(bounded_summary(
+                &summary_parts(&result.summary).join("\n\n"),
+                budget,
+            )),
+            deltas: vec![],
+            tool_output_spills: std::mem::take(&mut result.summary.tool_output_spills),
+        };
+    }
+    if result.messages.len() < conversation.messages.len() || result.summary != conversation.summary
+    {
+        refresh_compacted_context(&mut result);
+    }
+    result
+}
+
+fn normalized_for_compaction(conversation: &Conversation) -> Conversation {
+    let mut normalized = conversation.clone();
+    normalize_tool_boundaries(&mut normalized.messages);
+    normalized
+}
+
+/// `count` measures a candidate on the scale `target` is set in; `ratio` is
+/// how far that scale runs above DeepAnvil's estimate, so a rewrite's estimated
+/// saving is scaled by it before it comes off the tracked count.
+fn cache_aware_micro_compaction(
+    conversation: &Conversation,
+    target: usize,
+    retention_budget: usize,
+    ratio: f64,
+    count: impl Fn(&Conversation) -> usize,
+) -> Conversation {
+    let mut result = conversation.clone();
+    let units = compaction_units(&result.messages);
+    // The current turn's recent units are the evidence the model is working
+    // from: its newest units that fit in the retention budget (always the
+    // newest one) stay verbatim, like the message that opened the turn. That
+    // opener may sit several units behind the newest one, but it is still
+    // the live request the reply is about.
+    let current_opener = units.iter().rposition(|unit| unit.opens_turn);
+    let turn_start = current_opener.map_or(0, |opener| opener + 1);
+    let unit_tokens = |unit: &CompactionUnit| {
+        result.messages[unit.range.clone()]
+            .iter()
+            .map(message_tokens)
+            .sum::<usize>()
+    };
+    let mut tail_start = units.len().saturating_sub(1);
+    let mut tail_tokens = units.last().map_or(0, unit_tokens);
+    while tail_start > turn_start {
+        let tokens = tail_tokens.saturating_add(unit_tokens(&units[tail_start - 1]));
+        if tokens > retention_budget {
+            break;
+        }
+        tail_tokens = tokens;
+        tail_start -= 1;
+    }
+    let exempt = |index: usize| index >= tail_start || Some(index) == current_opener;
+    let image_budget = MAX_HISTORY_IMAGE_TOKENS.min(retention_budget / 4);
+    let mut remaining_images = image_budget;
+    // Evidence recency takes priority over prefix reuse for images. The
+    // exempt units and pinned messages keep theirs; otherwise keep whole
+    // image groups within the allowance.
+    for (index, unit) in units.iter().enumerate().rev() {
+        if exempt(index) {
+            continue;
+        }
+        for message in result.messages[unit.range.clone()].iter_mut().rev() {
+            if message.is_pinned() {
+                continue;
+            }
+            if let Message::User {
+                content, images, ..
+            } = message
+            {
+                let cost = images.iter().map(image_tokens).sum::<usize>();
+                if cost <= remaining_images {
+                    remaining_images -= cost;
+                } else {
+                    content.push_str(&format!(
+                        "\n[{} historical image input(s) omitted to fit context]",
+                        images.len()
+                    ));
+                    images.clear();
+                }
+            }
+        }
+    }
+    // Work backwards only until enough capacity is recovered: the current
+    // turn's older units go before earlier turns, and everything before the
+    // first changed unit remains an exact, useful cache prefix. Track the
+    // count by the tokens each rewrite saves instead of re-counting the
+    // whole conversation per unit.
+    let mut estimate = count(&result);
+    for (index, unit) in units.iter().enumerate().rev() {
+        if estimate <= target {
+            break;
+        }
+        if exempt(index) {
+            continue;
+        }
+        for message in &mut result.messages[unit.range.clone()] {
+            if let Message::Tool {
+                content,
+                terminal,
+                tool_call_id,
+                pinned: false,
+                ..
+            } = message
+                && content.len() > STALE_TOOL_OUTPUT_BYTES
+                && !content.starts_with("[tool output micro-compact]")
+            {
+                let spill = terminal
+                    .as_ref()
+                    .and_then(|value| value.spill.as_deref())
+                    .filter(|spill| spill.matches_call(tool_call_id));
+                let reduced = micro_compact_tool_output(content, spill);
+                let before = DefaultTokenCounter.count_text(content);
+                let after = DefaultTokenCounter.count_text(&reduced);
+                if after < before {
+                    *content = reduced;
+                    estimate = estimate.saturating_sub(((before - after) as f64 * ratio) as usize);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn micro_compact_tool_output(
+    content: &str,
+    spill: Option<&deepanvil_core::tool_types::ToolOutputSpill>,
+) -> String {
+    let preview = spill.map_or(content, |spill| spill.preview(content));
+    let head: String = preview.chars().take(320).collect();
+    let tail_vec: Vec<char> = preview.chars().rev().take(320).collect();
+    let tail: String = tail_vec.into_iter().rev().collect();
+    let reduced = format!(
+        "[tool output micro-compact]\noriginal_bytes: {}\nhead:\n{}\n\ntail:\n{}",
+        content.len(),
+        head.trim_end(),
+        tail.trim_start()
+    );
+    match spill {
+        Some(spill) => spill.render(&reduced),
+        None => reduced,
+    }
+}
+
+#[cfg(test)]
+#[path = "context_tests.rs"]
+mod cache_aware_tests;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn micro_compaction_keeps_the_spill_path() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join("session/spill")
+            .join("long".repeat(75));
+        let spill =
+            deepanvil_core::tool_types::ToolOutputSpill::new(directory, "call".into(), 123).unwrap();
+        let notice = spill.notice();
+        let content = spill.render(&"output ".repeat(2000));
+        let compacted = micro_compact_tool_output(&content, Some(&spill));
+        assert!(compacted.ends_with(&notice));
+    }
+
+    #[test]
+    fn micro_compaction_treats_a_spill_like_notice_as_ordinary_text() {
+        let path = std::env::current_dir()
+            .unwrap()
+            .join("spill")
+            .join(format!("{}.txt", "long".repeat(100)));
+        let notice =
+            deepanvil_core::tool_types::tool_output_spill_notice(10, &path.display().to_string());
+        let content = format!("{}\n\n{notice}", "output ".repeat(2000));
+        let compacted = micro_compact_tool_output(&content, None);
+        assert!(!compacted.contains(&notice));
+    }
+
+    use super::*;
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::conversation::{ImageSource, RawToolCall};
+    use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    fn observation_sse(summary: &str, usage: Option<Usage>) -> String {
+        let mut body = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "choices": [{"delta": {"content": summary}, "finish_reason": "stop"}]
+            })
+        );
+        if let Some(usage) = usage {
+            body.push_str(&format!("data: {}\n\n", serde_json::json!({
+                "choices": [], "usage": {
+                    "prompt_tokens": usage.input_tokens, "completion_tokens": usage.output_tokens,
+                    "prompt_cache_hit_tokens": usage.cache_tokens
+                }
+            })));
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    fn observation_summary_server(
+        bodies: Vec<String>,
+    ) -> (ProviderConfig, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind summary fixture");
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in bodies {
+                let started = Instant::now();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                started.elapsed() < Duration::from_secs(10),
+                                "missing summary request"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept summary fixture: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let count = stream.read(&mut buffer).expect("read summary request");
+                    assert!(count > 0, "incomplete summary request");
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) =
+                        request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (
+            ProviderConfig {
+                api_key: Some("local-fixture-key".to_string()),
+                base_url: Some(format!("http://{address}")),
+                model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+                reasoning_effort: ReasoningEffort::Max,
+                tools_override: Some(vec![]),
+                mcp_registry: None,
+                external_tools: vec![],
+                max_output_tokens: None,
+            },
+            server,
+        )
+    }
+
+    #[test]
+    fn checkpoint_counts_only_headings_outside_code_fences() {
+        let checkpoint = "## Files and code\n   ````md\n## quoted\n```\n## still quoted\n   `````\n\
+                          ~~~markdown\n## quoted too\n~~~ text\n## still quoted too\n~~~~\n## Errors and fixes";
+        assert_eq!(
+            checkpoint_headings(checkpoint).collect::<Vec<_>>(),
+            ["Files and code", "Errors and fixes"]
+        );
+        let wrapped = format!("```markdown\n{REPLAY_SUMMARY_INSTRUCTION}\n```");
+        assert_eq!(checkpoint_headings(&wrapped).next(), None);
+    }
+
+    #[test]
+    fn compaction_settles_flash_usage_before_another_chunk_even_on_failure() {
+        let usage = Usage {
+            input_tokens: 100,
+            output_tokens: 3,
+            cache_tokens: 40,
+        };
+        for body in [
+            observation_sse("first facts", Some(usage)),
+            format!(
+                "data: {}\n\ndata: invalid-json\n\n",
+                serde_json::json!({"choices": [],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 3, "prompt_cache_hit_tokens": 40}})
+            ),
+        ] {
+            let (config, server) = observation_summary_server(vec![body]);
+            let mut conversation = Conversation::new();
+            conversation.add_system("instructions".to_string());
+            for i in 0..4 {
+                conversation.add_user(format!("message {i}: {}", "facts ".repeat(2_000)));
+                conversation.add_assistant(Some("acknowledged".into()), None, vec![]);
+            }
+            conversation.add_user("current request".to_string());
+            let context_config = ContextConfig {
+                soft_compact_token_limit: Some(1_000),
+                ..ContextConfig::default()
+            };
+            let mut settled = Vec::new();
+            let result = compact_with_summary_settled(
+                ProviderKind::DeepSeek,
+                &conversation,
+                &context_config,
+                &config,
+                None,
+                false,
+                &mut |model, usage| {
+                    if let Some(usage) = usage {
+                        settled.push((model.to_string(), usage));
+                    }
+                    usage.is_none()
+                },
+            );
+            assert_eq!(
+                settled,
+                [(deepanvil_core::model::auxiliary_model().to_string(), usage)]
+            );
+            server.join().unwrap();
+            assert_eq!(result.observation.summary_requests.len(), 1);
+            assert_eq!(result.observation.summary_requests[0].usage, Some(usage));
+            assert_eq!(
+                result.observation.summary_requests[0].outcome,
