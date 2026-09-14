@@ -739,3 +739,744 @@ impl EventFactory {
     ) -> EventDraft {
         self.make(
             EventType::GoalIntentRequested,
+            json!({
+                "intent_id": intent.intent_id,
+                "requested_state": intent.requested_state,
+                "outer_turn_id": outer_turn_id,
+                "reason": intent.reason,
+                "evidence": intent.evidence,
+                "blocker": intent.blocker,
+            }),
+        )
+    }
+
+    pub fn goal_turn_finished(
+        &mut self,
+        outer_turn_id: &GoalOuterTurnId,
+        status: GoalTurnStatus,
+        usage: &GoalUsage,
+        next_action: &GoalNextAction,
+    ) -> EventDraft {
+        self.make(
+            EventType::GoalTurnFinished,
+            json!({
+                "outer_turn_id": outer_turn_id,
+                "status": status,
+                "usage": usage,
+                "next_action": next_action
+            }),
+        )
+    }
+
+    pub fn goal_verification_completed(
+        &mut self,
+        outer_turn_id: &GoalOuterTurnId,
+        result: &GoalVerificationResult,
+    ) -> EventDraft {
+        self.make(
+            EventType::GoalVerificationCompleted,
+            json!({ "outer_turn_id": outer_turn_id, "result": result }),
+        )
+    }
+
+    pub fn goal_transitioned(
+        &mut self,
+        goal_id: &GoalId,
+        previous: &GoalState,
+        next: &GoalState,
+        reason_code: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::GoalTransitioned,
+            json!({
+                "goal_id": goal_id,
+                "previous_state": previous,
+                "next_state": next,
+                "reason_code": reason_code
+            }),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the field-based event API"
+    )]
+    pub fn goal_continuation_admission(
+        &mut self,
+        goal_id: &GoalId,
+        goal_run_id: Option<&GoalRunId>,
+        outer_turn_id: Option<&GoalOuterTurnId>,
+        admitted: bool,
+        reason: &str,
+        current_state: &GoalState,
+        continuation_count: u32,
+    ) -> EventDraft {
+        let event_type = if admitted {
+            EventType::GoalContinuationAdmitted
+        } else {
+            EventType::GoalContinuationRejected
+        };
+        self.make(
+            event_type,
+            json!({
+                "goal_id": goal_id,
+                "goal_run_id": goal_run_id,
+                "outer_turn_id": outer_turn_id,
+                "admitted": admitted,
+                "reason": reason,
+                "admission_reason": admitted.then_some(reason),
+                "rejection_code": (!admitted).then_some(reason),
+                "current_state": current_state,
+                "counters": {
+                    "continuation_count": continuation_count,
+                }
+            }),
+        )
+    }
+
+    pub fn goal_paused(
+        &mut self,
+        goal_id: &GoalId,
+        goal_run_id: Option<&GoalRunId>,
+        outer_turn_id: Option<&GoalOuterTurnId>,
+        reason: GoalPauseReason,
+        message: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::GoalPaused,
+            json!({
+                "goal_id": goal_id,
+                "goal_run_id": goal_run_id,
+                "outer_turn_id": outer_turn_id,
+                "reason": reason,
+                "message": message,
+            }),
+        )
+    }
+
+    pub fn goal_recovered(
+        &mut self,
+        goal_id: &GoalId,
+        stale_goal_run_id: &GoalRunId,
+        outer_turn_id: Option<&GoalOuterTurnId>,
+        recovered_state: &GoalState,
+    ) -> EventDraft {
+        self.make(
+            EventType::GoalRecovered,
+            json!({
+                "goal_id": goal_id,
+                "stale_goal_run_id": stale_goal_run_id,
+                "outer_turn_id": outer_turn_id,
+                "recovered_state": recovered_state,
+                "discarded_continuation": true,
+            }),
+        )
+    }
+
+    pub fn goal_completed(
+        &mut self,
+        goal_id: &GoalId,
+        goal_run_id: Option<&GoalRunId>,
+        evidence: &[EvidenceItem],
+        usage: &GoalUsage,
+    ) -> EventDraft {
+        self.make(
+            EventType::GoalCompleted,
+            json!({
+                "goal_id": goal_id,
+                "goal_run_id": goal_run_id,
+                "evidence": evidence,
+                "usage": usage,
+            }),
+        )
+    }
+
+    pub fn subagent_started(&mut self, id: &str, description: &str) -> EventDraft {
+        self.make(
+            EventType::SubagentStarted,
+            json!({
+                "id": id,
+                "description": description
+            }),
+        )
+    }
+
+    pub fn subagent_progress(
+        &mut self,
+        id: &str,
+        description: &str,
+        activity: &str,
+        turn: Option<u32>,
+        usage: Option<UsageTotals>,
+    ) -> EventDraft {
+        self.make(
+            EventType::SubagentProgress,
+            json!({
+                "id": id,
+                "description": description,
+                "activity": activity,
+                "turn": turn,
+                "usage": usage.map(UsageTotals::event_payload)
+            }),
+        )
+    }
+
+    pub fn subagent_completed(
+        &mut self,
+        id: &str,
+        description: &str,
+        status: RunStatus,
+        output: Option<&str>,
+        error: Option<&str>,
+    ) -> EventDraft {
+        self.make(
+            EventType::SubagentCompleted,
+            json!({
+                "id": id,
+                "description": description,
+                "status": status,
+                "output": output,
+                "error": error
+            }),
+        )
+    }
+
+    pub fn workflow_started(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+        phases: &[String],
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowStarted,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name,
+                "phases": phases
+            }),
+        )
+    }
+
+    pub fn workflow_resumed(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowResumed,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name
+            }),
+        )
+    }
+
+    pub fn workflow_phase_started(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        phase: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowPhaseStarted,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "phase": phase
+            }),
+        )
+    }
+
+    pub fn workflow_phase_completed(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        phase: &str,
+        status: RunStatus,
+        summary: Option<&str>,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowPhaseCompleted,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "phase": phase,
+                "status": status,
+                "summary": summary
+            }),
+        )
+    }
+
+    pub fn workflow_agent_started(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        phase: &str,
+        agent_id: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowAgentStarted,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "phase": phase,
+                "agentId": agent_id
+            }),
+        )
+    }
+
+    pub fn workflow_agent_cached(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        phase: &str,
+        agent_id: &str,
+        output: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowAgentCached,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "phase": phase,
+                "agentId": agent_id,
+                "output": output
+            }),
+        )
+    }
+
+    pub fn workflow_agent_completed(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        phase: &str,
+        agent_id: &str,
+        output: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowAgentCompleted,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "phase": phase,
+                "agentId": agent_id,
+                "output": output
+            }),
+        )
+    }
+
+    pub fn workflow_agent_failed(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        phase: &str,
+        agent_id: &str,
+        error: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowAgentFailed,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "phase": phase,
+                "agentId": agent_id,
+                "error": error
+            }),
+        )
+    }
+
+    pub fn workflow_paused(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+        reason: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowPaused,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name,
+                "reason": reason
+            }),
+        )
+    }
+
+    pub fn workflow_stopped(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+        reason: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowStopped,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name,
+                "reason": reason
+            }),
+        )
+    }
+
+    pub fn workflow_completed(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowCompleted,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name
+            }),
+        )
+    }
+
+    pub fn workflow_result_available(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+        tool_use_id: Option<&str>,
+        status: &str,
+        result: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowResultAvailable,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name,
+                "toolUseId": tool_use_id,
+                "status": status,
+                "result": result
+            }),
+        )
+    }
+
+    pub fn workflow_failed(
+        &mut self,
+        task_id: &str,
+        run_id: &str,
+        workflow_name: &str,
+        tool_use_id: Option<&str>,
+        error: &str,
+    ) -> EventDraft {
+        self.make(
+            EventType::WorkflowFailed,
+            json!({
+                "taskId": task_id,
+                "runId": run_id,
+                "workflowName": workflow_name,
+                "toolUseId": tool_use_id,
+                "status": "failed",
+                "error": error
+            }),
+        )
+    }
+
+    pub fn workflow_tasks_updated(&mut self, tasks: &[BackgroundTaskSummary]) -> EventDraft {
+        self.make(
+            EventType::WorkflowTasksUpdated,
+            json!({
+                "tasks": tasks
+            }),
+        )
+    }
+
+    pub fn task_status_updated(&mut self, task: &BackgroundTaskSummary) -> EventDraft {
+        self.make(
+            EventType::TaskStatusUpdated,
+            json!({
+                "task": task
+            }),
+        )
+    }
+
+    pub fn agent_continuation_updated(
+        &mut self,
+        event_type: EventType,
+        task_id: &str,
+        continuation: &crate::task_types::TaskContinuationSummary,
+    ) -> EventDraft {
+        debug_assert!(matches!(
+            event_type,
+            EventType::AgentContinuationCheckpointed
+                | EventType::AgentContinuationSuspended
+                | EventType::AgentContinuationResumed
+                | EventType::AgentContinuationOrphanReconciled
+                | EventType::AgentContinuationIndeterminate
+        ));
+        self.make(
+            event_type,
+            json!({
+                "taskId": task_id,
+                "continuation": continuation,
+            }),
+        )
+    }
+
+    pub fn verification_started(&mut self, command: &str) -> EventDraft {
+        self.make(
+            EventType::VerificationStarted,
+            json!({
+                "command": command
+            }),
+        )
+    }
+
+    pub fn verification_completed(&mut self, result: &VerificationResult) -> EventDraft {
+        self.make(
+            EventType::VerificationCompleted,
+            json!({
+                "command": result.command,
+                "success": result.success,
+                "exit_code": result.exit_code,
+                "stdout": result.stdout,
+                "stderr": result.stderr
+            }),
+        )
+    }
+
+    pub fn error(&mut self, message: &str) -> EventDraft {
+        self.make(
+            EventType::Error,
+            json!({
+                "message": message
+            }),
+        )
+    }
+
+    pub fn session_completed(
+        &mut self,
+        status: RunStatus,
+        session_id: Option<&str>,
+        writes_applied: bool,
+    ) -> EventDraft {
+        self.session_completed_with_verification(status, session_id, None, writes_applied)
+    }
+
+    pub fn session_completed_with_verification(
+        &mut self,
+        status: RunStatus,
+        session_id: Option<&str>,
+        verification: Option<&VerificationResult>,
+        writes_applied: bool,
+    ) -> EventDraft {
+        let mut payload = json!({
+            "status": status,
+            "resumable": false,
+            "resume_unavailable_reason": if session_id.is_some() { "history_not_confirmed" } else { "history_disabled" },
+            "writes_applied": writes_applied
+        });
+        insert_completion_proof(&mut payload, verification);
+        if let Some(session_id) = session_id {
+            payload["session_id"] = json!(session_id);
+        }
+        self.make(EventType::SessionCompleted, payload)
+    }
+
+    /// Terminal-complete session event carrying the typed operation terminal.
+    /// The status string is a projection of the terminal (never an invented
+    /// fact), and the typed terminal object rides along for adapters.
+    pub fn session_completed_terminal(
+        &mut self,
+        terminal: &crate::budget::OperationTerminal,
+        session_id: Option<&str>,
+        writes_applied: bool,
+    ) -> EventDraft {
+        self.session_completed_terminal_with_verification(
+            terminal,
+            session_id,
+            None,
+            writes_applied,
+        )
+    }
+
+    /// Terminal-complete session event carrying the exact verifier result used
+    /// by the runtime completion proof. Keeping this on the terminal event
+    /// lets JSONL consumers compare the evidence without reconstructing it
+    /// from status strings.
+    pub fn session_completed_terminal_with_verification(
+        &mut self,
+        terminal: &crate::budget::OperationTerminal,
+        session_id: Option<&str>,
+        verification: Option<&VerificationResult>,
+        writes_applied: bool,
+    ) -> EventDraft {
+        let status = match terminal {
+            crate::budget::OperationTerminal::Completed { .. } => "success",
+            crate::budget::OperationTerminal::Stopped { .. } => "budget_exhausted",
+            crate::budget::OperationTerminal::Failed { .. } => "failed",
+            crate::budget::OperationTerminal::Cancelled { .. } => "cancelled",
+            crate::budget::OperationTerminal::Blocked { .. } => "blocked",
+        };
+        let mut payload = json!({
+            "status": status,
+            "terminal": terminal,
+            "resumable": false,
+            "resume_unavailable_reason": if session_id.is_some() { "history_not_confirmed" } else { "history_disabled" },
+            "writes_applied": writes_applied,
+        });
+        insert_completion_proof(&mut payload, verification);
+        if let Some(session_id) = session_id {
+            payload["session_id"] = json!(session_id);
+        }
+        self.make(EventType::SessionCompleted, payload)
+    }
+
+    /// Event emitted after `/rewind` actually applied, on the live stream (and
+    /// in the recorded event journal when the session records history). It is
+    /// never replayed as a conversation message. `dry_run` rewinds never emit
+    /// it: a plan that changed nothing is not a run fact. The payload mirrors
+    /// [`crate::rewind::RewindReport`].
+    pub fn session_rewind(
+        &mut self,
+        session_id: Option<&str>,
+        report: &crate::rewind::RewindReport,
+        duration_ms: u64,
+    ) -> EventDraft {
+        let conversation = report
+            .conversation
+            .as_ref()
+            .map(|conversation| {
+                json!({
+                    "kind": conversation.kind,
+                    "kept_messages": conversation.kept_messages
+                })
+            })
+            .unwrap_or(Value::Null);
+        self.make(
+            EventType::SessionRewind,
+            json!({
+                "session_id": session_id,
+                "target_message_id": report.target_message_id,
+                "ordinal": report.ordinal,
+                "mode": report.mode,
+                "dry_run": report.dry_run,
+                "files": {
+                    "changed": report.files.changed,
+                    "deleted": report.files.deleted,
+                    "unchanged": report.files.unchanged,
+                    "skipped": report.files.skipped
+                },
+                "conversation": conversation,
+                "rewind_id": report.rewind_id,
+                "duration_ms": duration_ms
+            }),
+        )
+    }
+
+    fn make(&mut self, event_type: EventType, payload: Value) -> EventDraft {
+        EventDraft {
+            run_id: self.run_id.clone(),
+            event_type,
+            payload,
+            publication: Arc::clone(&self.publication),
+        }
+    }
+
+    fn make_serialized(&mut self, event_type: EventType, payload: impl Serialize) -> EventDraft {
+        self.make(
+            event_type,
+            serde_json::to_value(payload).expect("runtime event payload serializes"),
+        )
+    }
+}
+
+fn insert_completion_proof(payload: &mut Value, verification: Option<&VerificationResult>) {
+    let verification = verification.map_or_else(
+        || json!({ "state": "unverified" }),
+        |verification| {
+            json!({
+                "state": if verification.success { "verified" } else { "failed" },
+                "result": {
+                "command": verification.command,
+                "success": verification.success,
+                "exit_code": verification.exit_code,
+                "stdout": verification.stdout,
+                "stderr": verification.stderr,
+                }
+            })
+        },
+    );
+    payload["completion_proof"] = json!({ "verification": verification });
+}
+
+fn timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::OutputFormat;
+    use crate::event_sink::{EventObserver, EventSink};
+    use crate::task_types::{
+        BackgroundTaskSummary, TaskLifetime, TaskStatus, TaskType, WorkflowTaskProgress,
+    };
+    use crate::tool_types::{ToolName, ToolRequest};
+
+    fn publish(drafts: impl IntoIterator<Item = EventDraft>) -> Vec<EventEnvelope> {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observer = {
+            let observed = Arc::clone(&observed);
+            Arc::new(move |event: &EventEnvelope| {
+                observed.lock().unwrap().push(event.clone());
+                Ok(())
+            }) as Arc<dyn EventObserver>
+        };
+        let mut sink = EventSink::new(std::io::sink(), OutputFormat::Jsonl).with_observer(observer);
+        for draft in drafts {
+            sink.emit(draft).unwrap();
+        }
+        drop(sink);
+        Arc::try_unwrap(observed).unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn factory_increments_seq() {
+        let mut f = EventFactory::new("run-1".to_string());
+        let events = publish([f.error("a"), f.error("b"), f.error("c")]);
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn usage_events_carry_the_service_fees() {
+        let usage = UsageTotals {
+            input_tokens: 10,
+            output_tokens: 4,
+            cache_tokens: 2,
+            estimated_cost_usd: 0.5,
+            service: crate::cost_types::ServiceUsageTotals {
+                cost_usd: 0.25,
+                deepseek_searches: 3,
+                deepseek_fetches: 2,
+                deepseek_ocr_pages: 7,
+            },
+        };
+        let mut f = EventFactory::new("run-1".to_string());
+        let updated = f.usage_updated(usage);
+        assert_eq!(UsageTotals::from_event_payload(&updated.payload), usage);
+        assert_eq!(updated.payload["service_cost_usd"], 0.25);
+        let progress = f.subagent_progress("a", "d", "working", Some(1), Some(usage));
+        assert_eq!(
+            UsageTotals::from_event_payload(&progress.payload["usage"]),
+            usage
+        );
+        let idle = f.subagent_progress("a", "d", "working", Some(1), None);
