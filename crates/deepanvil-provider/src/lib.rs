@@ -874,3 +874,879 @@ async fn sleep_with_cancel(delay: Duration, cancel: &CancelToken) -> bool {
 
 fn provider_worker_error(message: String) -> ProviderResponse {
     ProviderResponse {
+        steps: vec![ProviderStep::Error(ProviderError::new(
+            ProviderErrorKind::Transport,
+            format!("provider worker error: {message}"),
+        ))],
+        assistant_content: None,
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
+    }
+}
+
+struct ProviderWorkerStep {
+    step: ProviderStep,
+    acknowledged: mpsc::SyncSender<()>,
+}
+
+fn send_worker_step(
+    sender: &mpsc::SyncSender<ProviderWorkerStep>,
+    cancel: &CancelToken,
+    step: &ProviderStep,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let (acknowledged, acknowledgement) = mpsc::sync_channel(0);
+    if sender
+        .send(ProviderWorkerStep {
+            step: step.clone(),
+            acknowledged,
+        })
+        .is_err()
+    {
+        cancel.cancel();
+        return false;
+    }
+    if acknowledgement.recv().is_err() {
+        cancel.cancel();
+        return false;
+    }
+    !cancel.is_cancelled()
+}
+
+fn send_response_steps(
+    sender: &mpsc::SyncSender<ProviderWorkerStep>,
+    cancel: &CancelToken,
+    response: &ProviderResponse,
+) {
+    for step in &response.steps {
+        if !send_worker_step(sender, cancel, step) {
+            break;
+        }
+    }
+}
+
+fn send_response_steps_to_callback(
+    response: &ProviderResponse,
+    on_step: &mut dyn FnMut(&ProviderStep),
+) {
+    for step in &response.steps {
+        on_step(step);
+    }
+}
+
+struct JoinedProviderWorker {
+    handle: Option<thread::JoinHandle<ProviderResponse>>,
+    cancel: CancelToken,
+}
+
+impl JoinedProviderWorker {
+    fn new(handle: thread::JoinHandle<ProviderResponse>, cancel: CancelToken) -> Self {
+        Self {
+            handle: Some(handle),
+            cancel,
+        }
+    }
+
+    fn join(mut self) -> thread::Result<ProviderResponse> {
+        self.handle.take().expect("provider worker handle").join()
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for JoinedProviderWorker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.cancel.cancel();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn mock_stream_tool_delay_ms(conversation: &Conversation) -> Option<(u64, String)> {
+    let rest = conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_tool_delay_ms ")?;
+    let (delay, tool_prompt) = rest.split_once(' ')?;
+    let delay = delay.trim().parse::<u64>().ok()?.min(10_000);
+    Some((delay, tool_prompt.trim().to_string()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MockToolRelease {
+    marker: std::path::PathBuf,
+    tool_prompt: String,
+    first_tool_prompt: Option<String>,
+    #[serde(default)]
+    retain_text: bool,
+}
+
+fn mock_stream_tool_release_marker(conversation: &Conversation) -> Option<MockToolRelease> {
+    let payload = conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_tool_release_marker ")?;
+    let mut fixture: MockToolRelease = serde_json::from_str(payload).ok()?;
+    fixture.marker = std::path::PathBuf::from(fixture.marker.to_str()?.trim());
+    fixture.tool_prompt = fixture.tool_prompt.trim().to_owned();
+    (!fixture.marker.as_os_str().is_empty() && !fixture.tool_prompt.trim().is_empty())
+        .then_some(fixture)
+}
+
+fn mock_stream_tool_response(
+    started: ProviderStep,
+    tool_prompt: &str,
+    id: &str,
+) -> Option<ProviderResponse> {
+    let mut tool_request = parse_mock_prompt(tool_prompt)?;
+    tool_request.id = id.to_owned();
+    let raw_call = RawToolCall {
+        id: tool_request.id.clone(),
+        function_name: tool_request.name.as_str().to_string(),
+        arguments: tool_request.raw_arguments.clone().unwrap_or_default(),
+    };
+    Some(ProviderResponse {
+        steps: vec![started, ProviderStep::ToolCall(tool_request)],
+        assistant_content: None,
+        assistant_reasoning: None,
+        tool_calls: vec![raw_call],
+        usage: None,
+    })
+}
+
+fn mock_stream_delay_ms(conversation: &Conversation) -> Option<u64> {
+    conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_delay_ms ")
+        .and_then(|delay| delay.trim().parse::<u64>().ok())
+        .map(|delay| delay.min(10_000))
+}
+
+fn mock_stream_slow_cancel_ms(conversation: &Conversation) -> Option<u64> {
+    conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_slow_cancel_ms ")
+        .and_then(|delay| delay.trim().parse::<u64>().ok())
+        .map(|delay| delay.min(10_000))
+}
+
+fn mock_stream_usage_after_cancel_marker(
+    conversation: &Conversation,
+) -> Option<std::path::PathBuf> {
+    let marker = conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_usage_after_cancel_marker ")?
+        .trim();
+    (!marker.is_empty()).then(|| std::path::PathBuf::from(marker))
+}
+
+fn mock_stream_release_marker(conversation: &Conversation) -> Option<std::path::PathBuf> {
+    let marker = conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_release_marker ")?
+        .trim();
+    (!marker.is_empty()).then(|| std::path::PathBuf::from(marker))
+}
+
+fn mock_stream_usage_delay_ms(conversation: &Conversation) -> Option<u64> {
+    conversation
+        .last_user_message()
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("mock_stream_usage_delay_ms ")
+        .and_then(|delay| delay.trim().parse::<u64>().ok())
+        .map(|delay| delay.min(10_000))
+}
+
+fn mock_stage3_textless_parent(conversation: &Conversation) -> Option<(&str, &str)> {
+    conversation
+        .last_user_message()?
+        .strip_prefix("mock_stage3_textless_parent ")?
+        .split_once(' ')
+}
+
+fn current_turn_tool_results(conversation: &Conversation) -> impl Iterator<Item = &Message> {
+    conversation
+        .messages
+        .iter()
+        .rev()
+        .take_while(|message| !matches!(message, Message::User { .. }))
+        .filter(|message| matches!(message, Message::Tool { .. }))
+}
+
+fn mock_repeat_read_state(conversation: &Conversation) -> Option<(usize, usize, usize)> {
+    let latest_user_index = conversation
+        .messages
+        .iter()
+        .rposition(|message| matches!(message, Message::User { .. }))?;
+    let prompt = match &conversation.messages[latest_user_index] {
+        Message::User { content, .. } => content,
+        _ => unreachable!("latest user index must point to a user message"),
+    };
+    let requested_tools = prompt
+        .trim()
+        .strip_prefix("mock_repeat_read ")?
+        .trim()
+        .parse::<usize>()
+        .ok()?
+        .clamp(1, 256);
+    let request_number = conversation
+        .messages
+        .iter()
+        .take(latest_user_index + 1)
+        .filter(|message| {
+            matches!(
+                message,
+                Message::User { content, .. }
+                    if content.trim().starts_with("mock_repeat_read ")
+            )
+        })
+        .count();
+    let completed_tools = conversation
+        .messages
+        .iter()
+        .skip(latest_user_index + 1)
+        .filter(|message| {
+            matches!(
+                message,
+                Message::Tool { tool_call_id, .. }
+                    if tool_call_id.starts_with("mock-repeat-read-")
+            )
+        })
+        .count();
+    Some((requested_tools, request_number, completed_tools))
+}
+
+/// `mock_offered_tools`: a reply that names the tools the request offers
+/// the model, its `tools_override`, in order, as `Mock offered tools: a, b`.
+/// Every other mock reply ignores the tools offered, so this is how a test
+/// sees which tools a request carried.
+fn mock_offered_tools(
+    conversation: &Conversation,
+    config: &ProviderConfig,
+) -> Option<ProviderResponse> {
+    if conversation.last_user_message()?.trim() != "mock_offered_tools" {
+        return None;
+    }
+    let names = config
+        .tools_override
+        .iter()
+        .flatten()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!("Mock offered tools: {names}");
+    Some(ProviderResponse {
+        steps: vec![ProviderStep::MessageDelta(message.clone())],
+        assistant_content: Some(message),
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
+    })
+}
+
+fn mock_call(conversation: &Conversation) -> ProviderResponse {
+    let has_tool_results = current_turn_tool_results(conversation).next().is_some();
+    let prompt = conversation.last_user_message().unwrap_or("");
+    if let Some(child_prompt) = prompt.strip_prefix("mock_wait_for_subagent ") {
+        if !has_tool_results
+            && let Some(response) = mock_stream_tool_response(
+                ProviderStep::ReasoningDelta("Mock launches a child.".into()),
+                &format!("subagent async {child_prompt}"),
+                "mock-tool-1",
+            )
+        {
+            return response;
+        }
+        if let Some(Message::Tool { content, .. }) = current_turn_tool_results(conversation).next()
+            && let Ok(result) = serde_json::from_str::<serde_json::Value>(content)
+            && let Some(id) = result["agent_id"].as_str()
+            && let Some(response) = mock_stream_tool_response(
+                ProviderStep::ReasoningDelta("Mock waits for its child.".into()),
+                &format!("task_wait {id}"),
+                "mock-tool-2",
+            )
+        {
+            return response;
+        }
+    }
+    if let Some((_, child)) = mock_stage3_textless_parent(conversation)
+        && let Some(response) = mock_stream_tool_response(
+            ProviderStep::ReasoningDelta("Mock launches a child.".into()),
+            &format!("subagent async {child}"),
+            "mock-tool-1",
+        )
+    {
+        return response;
+    }
+
+    if prompt == "mock_echo_task_notifications" {
+        let message = conversation
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::System { content, .. } if content.starts_with("<task-notification>") => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(message.clone())],
+            assistant_content: Some(message),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if conversation.messages.iter().any(|message| {
+        matches!(
+            message,
+            Message::System { content, .. } if content.starts_with("AUTO_MEMORY_EXTRACTOR_V3")
+        )
+    }) {
+        let msg = if prompt.contains("mock_auto_memory_malformed") {
+            "malformed automatic memory response".to_string()
+        } else {
+            "- project: Release qualification requires a clean install smoke test.".to_string()
+        };
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(msg.clone())],
+            assistant_content: Some(msg),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if let Some((requested_tools, request_number, completed_tools)) =
+        mock_repeat_read_state(conversation)
+        && completed_tools < requested_tools
+    {
+        let tool_request = ToolRequest {
+            id: format!("mock-repeat-read-{request_number}-{}", completed_tools + 1),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("README.md".to_string()),
+            raw_arguments: Some(serde_json::json!({ "path": "README.md" }).to_string()),
+        };
+        let raw_call = RawToolCall {
+            id: tool_request.id.clone(),
+            function_name: tool_request.name.as_str().to_string(),
+            arguments: tool_request.raw_arguments.clone().unwrap_or_default(),
+        };
+        return ProviderResponse {
+            steps: vec![ProviderStep::ToolCall(tool_request)],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls: vec![raw_call],
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "mock_provider_error" {
+        return ProviderResponse {
+            steps: vec![ProviderStep::Error(ProviderError::other(
+                "mock provider error: api_key=super-secret",
+            ))],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "bad_plan_then_fix" && has_tool_results {
+        let has_fixed_plan = conversation.messages.iter().any(|m| match m {
+            Message::Tool { content, .. } => content.contains("Plan updated"),
+            _ => false,
+        });
+        if has_fixed_plan {
+            let msg = "Mock completed after fixing malformed tool arguments.".to_string();
+            return ProviderResponse {
+                steps: vec![ProviderStep::MessageDelta(msg.clone())],
+                assistant_content: Some(msg),
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            };
+        }
+        let saw_schema_error = conversation.messages.iter().any(|m| match m {
+            Message::Tool { content, .. } => {
+                content.contains("tool arguments failed schema validation")
+            }
+            _ => false,
+        });
+        if saw_schema_error {
+            let mut tool_request =
+                valid_mock_plan_request(Some("Recovered from schema validation failure"));
+            tool_request.id = "mock-tool-2".to_string();
+            let raw_call = RawToolCall {
+                id: tool_request.id.clone(),
+                function_name: tool_request.name.as_str().to_string(),
+                arguments: tool_request.raw_arguments.clone().unwrap_or_default(),
+            };
+            return ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool_request)],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![raw_call],
+                usage: None,
+            };
+        }
+    }
+
+    if prompt.trim() == "unknown_tool_then_fix" {
+        let saw_unknown_tool_error = conversation.messages.iter().any(|message| match message {
+            Message::Tool { content, .. } => content.contains("unknown tool: wc -l"),
+            _ => false,
+        });
+        if saw_unknown_tool_error {
+            let message = "Mock completed after correcting unknown tool call.".to_string();
+            return ProviderResponse {
+                steps: vec![ProviderStep::MessageDelta(message.clone())],
+                assistant_content: Some(message),
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            };
+        }
+
+        if !has_tool_results {
+            let tool_request = ToolRequest {
+                id: "mock-unknown-tool-1".to_string(),
+                name: ToolName::External("wc -l".to_string()),
+                action: ActionKind::Read,
+                target: Some("wc -l".to_string()),
+                raw_arguments: Some("{}".to_string()),
+            };
+            let raw_call = RawToolCall {
+                id: tool_request.id.clone(),
+                function_name: tool_request.name.as_str().to_string(),
+                arguments: tool_request.raw_arguments.clone().unwrap_or_default(),
+            };
+            return ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool_request)],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![raw_call],
+                usage: None,
+            };
+        }
+    }
+
+    if (prompt.trim().starts_with("workflow_read_messages ")
+        || prompt.trim().starts_with("workflow_list_tasks "))
+        && has_tool_results
+    {
+        let tool_outputs = conversation
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msg = format!("Workflow IPC result: {tool_outputs}");
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(msg.clone())],
+            assistant_content: Some(msg),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt == "workflow draft action save" && has_tool_results {
+        let action_completed = conversation.messages.iter().any(|message| match message {
+            Message::Tool { content, .. } => serde_json::from_str::<serde_json::Value>(content)
+                .ok()
+                .is_some_and(|value| {
+                    value.get("status").and_then(serde_json::Value::as_str) == Some("saved")
+                        && value.get("action").and_then(serde_json::Value::as_str) == Some("save")
+                }),
+            _ => false,
+        });
+        if action_completed {
+            let msg = "Mock saved workflow draft.".to_string();
+            return ProviderResponse {
+                steps: vec![ProviderStep::MessageDelta(msg.clone())],
+                assistant_content: Some(msg),
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            };
+        }
+
+        let draft_id = conversation
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::Tool { content, .. } => serde_json::from_str::<serde_json::Value>(content)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("draftId")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string)
+                    }),
+                _ => None,
+            });
+        if let Some(draft_id) = draft_id {
+            let tool_request = ToolRequest {
+                id: "mock-tool-2".to_string(),
+                name: ToolName::WorkflowDraftAction,
+                action: ActionKind::Write,
+                target: Some(draft_id.clone()),
+                raw_arguments: Some(
+                    serde_json::json!({
+                        "draftId": draft_id,
+                        "action": "save",
+                        "scope": "project"
+                    })
+                    .to_string(),
+                ),
+            };
+            let raw_call = RawToolCall {
+                id: tool_request.id.clone(),
+                function_name: tool_request.name.as_str().to_string(),
+                arguments: tool_request.raw_arguments.clone().unwrap_or_default(),
+            };
+            return ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool_request)],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![raw_call],
+                usage: None,
+            };
+        }
+    }
+
+    if prompt == "mcp__broken__tool" && has_tool_results {
+        return ProviderResponse {
+            steps: vec![ProviderStep::Error(ProviderError::other(
+                "mcp__broken__tool failed in mock provider",
+            ))],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if !has_tool_results && let Some(command) = prompt.trim().strip_prefix("force_bash ") {
+        let tool_id = (1_u64..)
+            .map(|index| format!("mock-tool-{index}"))
+            .find(|candidate| {
+                !conversation.messages.iter().any(|message| match message {
+                    Message::Assistant { tool_calls, .. } => tool_calls
+                        .iter()
+                        .any(|tool_call| tool_call.id == *candidate),
+                    Message::Tool { tool_call_id, .. } => tool_call_id == candidate,
+                    Message::System { .. } | Message::User { .. } => false,
+                })
+            })
+            .expect("mock tool id space is not exhausted");
+        let bash = ToolRequest {
+            id: tool_id,
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.to_string()),
+            raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        };
+        let raw_call = RawToolCall {
+            id: bash.id.clone(),
+            function_name: bash.name.as_str().to_string(),
+            arguments: bash.raw_arguments.clone().unwrap_or_default(),
+        };
+        return ProviderResponse {
+            steps: vec![ProviderStep::ToolCall(bash)],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls: vec![raw_call],
+            usage: None,
+        };
+    }
+
+    if matches!(
+        prompt,
+        "task_stop_main_session" | "task_stop_main_session_with_siblings"
+    ) && let Some(task_id) = find_mock_main_session_task_id(conversation)
+    {
+        let task_stop = ToolRequest {
+            id: "mock-tool-2".to_string(),
+            name: ToolName::TaskStop,
+            action: ActionKind::Write,
+            target: Some(task_id.clone()),
+            raw_arguments: Some(serde_json::json!({ "task_id": task_id }).to_string()),
+        };
+        let mut requests = vec![task_stop];
+        if prompt == "task_stop_main_session_with_siblings" {
+            requests.extend(
+                ["first", "second"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| ToolRequest {
+                        id: format!("mock-tool-{}", index + 3),
+                        name: ToolName::Bash,
+                        action: ActionKind::Shell,
+                        target: Some(format!("printf {label}")),
+                        raw_arguments: Some(
+                            serde_json::json!({ "command": format!("printf {label}") }).to_string(),
+                        ),
+                    }),
+            );
+        }
+        let tool_calls = requests
+            .iter()
+            .map(|request| RawToolCall {
+                id: request.id.clone(),
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.clone().unwrap_or_default(),
+            })
+            .collect();
+        return ProviderResponse {
+            steps: requests.into_iter().map(ProviderStep::ToolCall).collect(),
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls,
+            usage: None,
+        };
+    }
+
+    if prompt
+        .trim()
+        .split_once(" ? ")
+        .map_or(prompt.trim(), |(base, _)| base)
+        == "subagent sync report_blocker"
+        && has_tool_results
+        && !conversation.messages.iter().any(|message| {
+            matches!(message,
+            Message::Tool { tool_call_id, .. } if tool_call_id == "mock-tool-2")
+        })
+    {
+        let mut request = parse_mock_prompt("task_list").expect("task list request");
+        request.id = "mock-tool-2".to_string();
+        return ProviderResponse {
+            steps: vec![ProviderStep::ToolCall(request.clone())],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls: vec![RawToolCall {
+                id: request.id,
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.unwrap_or_default(),
+            }],
+            usage: None,
+        };
+    }
+
+    if has_tool_results {
+        let msg = "Mock completed after tool execution.".to_string();
+        return ProviderResponse {
+            steps: vec![
+                ProviderStep::ReasoningDelta("Mock reasoning.".to_string()),
+                ProviderStep::MessageDelta(msg.clone()),
+            ],
+            assistant_content: Some(msg),
+            assistant_reasoning: Some("Mock reasoning.".to_string()),
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "mock_fail" {
+        return ProviderResponse {
+            steps: vec![ProviderStep::Error(ProviderError::other(
+                "mock child failure requested",
+            ))],
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if let Some(key) = prompt.trim().strip_prefix("mock_flaky_once ") {
+        if mock_flaky_once_should_fail(key) {
+            return ProviderResponse {
+                steps: vec![ProviderStep::Error(ProviderError::new(
+                    ProviderErrorKind::Transport,
+                    format!("mock transient failure requested for {key}"),
+                ))],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            };
+        }
+        let message = format!("Mock runtime completed after transient failure for {key}.");
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(message.clone())],
+            assistant_content: Some(message),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if matches!(prompt.trim(), "mock_usage" | "mock_usage_then_cancel") {
+        let reasoning = "Mock runtime is preserving the DeepSeek reasoning channel.";
+        let message = "Mock runtime completed with usage accounting.";
+        return ProviderResponse {
+            steps: vec![
+                ProviderStep::ReasoningDelta(reasoning.to_string()),
+                ProviderStep::MessageDelta(message.to_string()),
+            ],
+            assistant_content: Some(message.to_string()),
+            assistant_reasoning: Some(reasoning.to_string()),
+            tool_calls: Vec::new(),
+            usage: Some(Usage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_tokens: 10,
+            }),
+        };
+    }
+
+    if prompt.trim() == "mock_proposed_plan" {
+        let message = "Preface\n<proposed_plan>\n# Final plan\n- first\n- second\n</proposed_plan>\nPostscript";
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(message.to_string())],
+            assistant_content: Some(message.to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt
+        .lines()
+        .any(|line| line.trim() == "mock_history_echo")
+    {
+        let users = conversation
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let message = format!("Mock history users: {users}");
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(message.clone())],
+            assistant_content: Some(message),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "mock_system_echo" {
+        let systems = conversation
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::System { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let message = format!("Mock system messages: {systems}");
+        return ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta(message.clone())],
+            assistant_content: Some(message),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "mock_silent_final" {
+        return ProviderResponse {
+            steps: Vec::new(),
+            assistant_content: Some("Mock silent final response.".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+    }
+
+    if prompt.trim() == "subagent batch schema_fail" {
+        let mut first = parse_mock_prompt("subagent sync schema_ok").expect("schema ok request");
+        first.id = "mock-tool-1".to_string();
+        let mut second =
+            parse_mock_prompt("subagent sync schema_fail").expect("schema fail request");
+        second.id = "mock-tool-2".to_string();
+        let steps = vec![
+            ProviderStep::ToolCall(first.clone()),
+            ProviderStep::ToolCall(second.clone()),
+        ];
+        let tool_calls = vec![
+            RawToolCall {
+                id: first.id,
+                function_name: first.name.as_str().to_string(),
+                arguments: first.raw_arguments.unwrap_or_default(),
+            },
+            RawToolCall {
+                id: second.id,
+                function_name: second.name.as_str().to_string(),
+                arguments: second.raw_arguments.unwrap_or_default(),
+            },
+        ];
+        return ProviderResponse {
+            steps,
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls,
+            usage: None,
+        };
+    }
+
+    // Two async children started in one response. A second line can give
+    // the second child its own release marker.
+    if let Some(child_prompt) = prompt.trim().strip_prefix("subagent batch async ") {
+        let (first, second) = child_prompt
+            .split_once("\nmock_second_child ")
+            .unwrap_or((child_prompt, child_prompt));
+        let requests =
+            [("mock-tool-1", first), ("mock-tool-2", second)].map(|(id, child_prompt)| {
+                let mut request = parse_mock_prompt(&format!("subagent async {child_prompt}"))
+                    .expect("async subagent request");
+                request.id = id.to_string();
+                request
+            });
+        let tool_calls = requests
+            .iter()
+            .map(|request| RawToolCall {
+                id: request.id.clone(),
+                function_name: request.name.as_str().to_string(),
+                arguments: request.raw_arguments.clone().unwrap_or_default(),
+            })
+            .collect();
+        return ProviderResponse {
+            steps: requests.into_iter().map(ProviderStep::ToolCall).collect(),
+            assistant_content: None,
+            assistant_reasoning: None,
+            tool_calls,
+            usage: None,
