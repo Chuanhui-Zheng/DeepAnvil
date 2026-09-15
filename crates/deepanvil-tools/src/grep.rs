@@ -746,3 +746,751 @@ impl SearchLine {
             }
             visit(self.number, &self.bytes, self.length);
             self.bytes.clear();
+            self.length = 0;
+            self.last = None;
+        }
+    }
+}
+
+fn render_search(
+    request: &ToolRequest,
+    collector: GrepPageCollector,
+    max_bytes: usize,
+) -> ToolResult {
+    let no_matches = collector.total_lines == 0;
+    let skipped_lines = collector.skipped_lines;
+    let (mut output, truncated) = if no_matches {
+        ("(no matches)".to_string(), false)
+    } else {
+        match collector.render(max_bytes) {
+            Ok(page) => page,
+            Err(error) => return ToolResult::failed(request, error, None),
+        }
+    };
+    if skipped_lines > 0 {
+        output.push_str(&format!(
+            "\n{skipped_lines} lines longer than 16 MiB were not searched"
+        ));
+    }
+    ToolResult::completed_kind(
+        request,
+        output,
+        truncated || skipped_lines > 0,
+        if no_matches {
+            ToolResultKind::NoMatches
+        } else if truncated || skipped_lines > 0 {
+            ToolResultKind::Truncated
+        } else {
+            ToolResultKind::Success
+        },
+    )
+}
+
+fn parse_args(request: &ToolRequest) -> GrepArgs {
+    request
+        .raw_arguments
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<GrepArgs>(raw).ok())
+        .unwrap_or_default()
+}
+
+fn normalized_head_limit(head_limit: Option<usize>) -> usize {
+    match head_limit {
+        None | Some(0) => DEFAULT_GREP_HEAD_LIMIT,
+        Some(limit) => limit.min(MAX_GREP_HEAD_LIMIT),
+    }
+}
+
+struct GrepPageCollector {
+    offset: usize,
+    limit: usize,
+    total_lines: usize,
+    retained_bytes: usize,
+    retained_budget: usize,
+    lines: Vec<StoredLine>,
+    skipped_lines: usize,
+}
+
+struct StoredLine {
+    text: String,
+    truncated: bool,
+}
+
+impl GrepPageCollector {
+    fn new(offset: usize, limit: usize, retained_budget: usize) -> Self {
+        Self {
+            offset,
+            limit,
+            total_lines: 0,
+            retained_bytes: 0,
+            retained_budget,
+            lines: Vec::new(),
+            skipped_lines: 0,
+        }
+    }
+
+    fn has_next_page(&self) -> bool {
+        self.total_lines.saturating_sub(self.offset) > self.limit
+    }
+
+    fn push(
+        &mut self,
+        path: Option<&str>,
+        number: usize,
+        line: &[u8],
+        length: usize,
+        max_line_bytes: usize,
+    ) {
+        let index = self.total_lines;
+        self.total_lines = self.total_lines.saturating_add(1);
+        if index < self.offset || index - self.offset >= self.limit {
+            return;
+        }
+        let prefix = match path {
+            Some(path) => format!("{path}:{number}:"),
+            None => format!("{number}:"),
+        };
+        let mut keep = line.len().min(max_line_bytes);
+        if length > keep {
+            let notice_bytes =
+                crate::process::preserve_ingress_omission_notice(String::new(), length).len();
+            let preview_budget = self
+                .retained_budget
+                .saturating_sub(prefix.len() + notice_bytes + MAX_GREP_CONTINUATION_BYTES);
+            if preview_budget > 0 {
+                keep = keep.min(preview_budget);
+            }
+        }
+        while keep < line.len() && keep > 0 && line[keep] & 0xc0 == 0x80 {
+            keep -= 1;
+        }
+        let omitted = length.saturating_sub(keep);
+        let line = String::from_utf8_lossy(&line[..keep]);
+        let mut text = prefix;
+        text.push_str(&line);
+        let text = crate::process::preserve_ingress_omission_notice(text, omitted);
+        self.retain(StoredLine {
+            text,
+            truncated: omitted > 0,
+        });
+    }
+
+    // Retain original records through the first one that exceeds the page budget.
+    // A worker's budget starts at zero, so the final page can only need fewer.
+    fn retain(&mut self, line: StoredLine) {
+        let separator = usize::from(!self.lines.is_empty());
+        if self.retained_bytes.saturating_add(separator) >= self.retained_budget {
+            return;
+        }
+        self.retained_bytes += separator + line.text.len();
+        self.lines.push(line);
+    }
+
+    fn append_first_page(&mut self, page: Self) {
+        debug_assert_eq!(self.offset, 0);
+        let selected = self
+            .limit
+            .saturating_sub(self.total_lines)
+            .min(page.total_lines);
+        self.total_lines = self.total_lines.saturating_add(page.total_lines);
+        self.skipped_lines += page.skipped_lines;
+        for line in page.lines.into_iter().take(selected) {
+            self.retain(line);
+        }
+    }
+    fn render(mut self, max_bytes: usize) -> Result<(String, bool), &'static str> {
+        let remaining = self.total_lines.saturating_sub(self.offset);
+        if remaining == 0 {
+            return Ok((String::new(), false));
+        }
+        let notice = loop {
+            let shown = self.lines.len();
+            if shown == 0 {
+                return Err("grep output budget is too small to show a result");
+            }
+            let notice = (shown < remaining).then(|| {
+                let next_offset = self.offset + shown;
+                if self.offset == 0 {
+                    format!("[Showing first {shown} results; use offset={next_offset} to continue]")
+                } else {
+                    format!(
+                        "[Showing results {}-{next_offset} of {}; use offset={next_offset} to continue]",
+                        self.offset + 1,
+                        self.total_lines,
+                    )
+                }
+            });
+            let notice_bytes = notice.as_ref().map_or(0, |text| text.len() + 1);
+            if self.retained_bytes.saturating_add(notice_bytes) <= max_bytes {
+                break notice;
+            }
+            let removed = self.lines.pop().expect("there is a record to remove");
+            self.retained_bytes -= removed.text.len() + usize::from(!self.lines.is_empty());
+        };
+        let truncated = self.lines.len() < remaining.min(self.limit)
+            || self.lines.iter().any(|line| line.truncated);
+        let mut output = String::with_capacity(self.retained_bytes);
+        for line in self.lines {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&line.text);
+        }
+        if let Some(notice) = notice {
+            output.push('\n');
+            output.push_str(&notice);
+        }
+        Ok((output, truncated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::tool_types::{ToolName, ToolResultKind, ToolStatus};
+
+    use super::*;
+
+    #[test]
+    fn grep_retries_starting_the_pool_after_a_failure() {
+        let pool = Mutex::new(None);
+        let failed = grep_pool(&pool, || {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .spawn_handler(|_| Err(io::Error::other("could not start a thread")))
+                .build()
+        });
+        assert!(failed.is_none());
+        let running = grep_pool(&pool, || {
+            rayon::ThreadPoolBuilder::new().num_threads(1).build()
+        });
+        assert!(running.is_some(), "the next search must retry pool startup");
+    }
+
+    #[test]
+    fn a_search_after_a_stalled_one_still_completes() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let cwd = fixture.path();
+        fs::write(cwd.join("notes.txt"), "needle\n").unwrap();
+        let pool = GrepPool {
+            threads: Mutex::new(Some(Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap(),
+            ))),
+            busy: AtomicBool::new(false),
+        };
+        let search = |stop: &(dyn Fn() -> bool + Sync)| {
+            let workspace = crate::resolve_workspace_read_path(cwd, None).unwrap();
+            let directory = open_directory(&workspace.root, &workspace.canonical).unwrap();
+            let reads = IgnoreReads::new(stop);
+            let ignores = WorkspaceIgnores::new(&workspace.root, cwd, None, &reads);
+            let mut page = GrepPageCollector::new(0, 10, 4096);
+            DirectorySearch {
+                workspace: &workspace,
+                label: Path::new(""),
+                regex: &Regex::new("needle").unwrap(),
+                max_line_bytes: 4096,
+                ignores: &ignores,
+            }
+            .search(&directory, &mut page, &reads, &stop, &pool)
+            .unwrap();
+            page.total_lines
+        };
+
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = Mutex::new(Some(blocked));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                search(&|| {
+                    if rayon::current_thread_index().is_some()
+                        && let Some(blocked) = blocked.lock().unwrap().take()
+                    {
+                        started.send(()).unwrap();
+                        // Hold the worker until the second search returns.
+                        let _ = blocked.recv();
+                    }
+                    stop.load(Ordering::Relaxed)
+                })
+            });
+            let first_started = waiting.recv_timeout(Duration::from_secs(2));
+            // The caller sets this flag at the deadline, even if a read is still pending.
+            stop.store(true, Ordering::Relaxed);
+            let (finished, result) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = finished.send(search(&|| false));
+            });
+            let second = result.recv_timeout(Duration::from_secs(2));
+            drop(release);
+
+            first_started.expect("the first search entered the pool");
+            assert_eq!(second.expect("the second search finished"), 1);
+            assert_eq!(first.join().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn grep_returns_at_the_deadline_while_the_search_is_still_blocked() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        let (entered, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let request = grep_request(r#"{"pattern":"needle"}"#);
+                let output = execute_search(
+                    &request,
+                    cwd,
+                    4096,
+                    None,
+                    &|| false,
+                    Duration::from_millis(250),
+                    move |_, _| {
+                        entered.send(()).unwrap();
+                        let _ = blocked.recv();
+                        None
+                    },
+                );
+                finished.send(output).unwrap();
+            });
+            let started = waiting.recv_timeout(Duration::from_secs(2));
+            let outcome = result.recv_timeout(Duration::from_secs(2));
+            let _ = release.send(());
+            started.expect("the search reached the blocking read");
+            let output = outcome.expect("grep must return while its read is still blocked");
+            assert_eq!(output.error.as_deref(), Some("grep timed out after 120s"));
+        });
+    }
+
+    #[test]
+    fn grep_matches_the_whole_line_without_matching_a_cut() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        for (pattern, text, matched) in [
+            (
+                "needle",
+                format!("{}needle\n", "x".repeat(1024 * 1024)),
+                true,
+            ),
+            ("x$", format!("{}needle\n", "x".repeat(1024 * 1024)), false),
+            (
+                "�",
+                format!("{}界needle\n", "x".repeat(1024 * 1024 - 1)),
+                false,
+            ),
+        ] {
+            fs::write(workspace.path().join("long.txt"), text).unwrap();
+            let request = grep_request(&serde_json::json!({"pattern": pattern}).to_string());
+            let result = execute(&request, workspace.path(), 4096);
+            assert_eq!(
+                result.output.as_deref() != Some("(no matches)"),
+                matched,
+                "{pattern}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn grep_notes_each_line_over_sixteen_mib_once() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let oversized = format!("needle{}\n", "x".repeat(16 * 1024 * 1024));
+        for name in ["a.txt", "b.txt"] {
+            fs::write(workspace.path().join(name), &oversized).unwrap();
+        }
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, workspace.path(), 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("(no matches)\n2 lines longer than 16 MiB were not searched")
+        );
+    }
+
+    #[test]
+    fn grep_continues_at_the_first_match_cut_by_the_byte_budget() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        fs::write(
+            cwd.join("notes.txt"),
+            "needle 1\nneedle 2\nneedle 3\nneedle 4\n",
+        )
+        .unwrap();
+        let first = execute(
+            &grep_request(r#"{"pattern":"needle","path":"notes.txt","head_limit":3}"#),
+            cwd,
+            80,
+        );
+        assert_eq!(
+            first.output.as_deref(),
+            Some("notes.txt:1:needle 1\n[Showing first 1 results; use offset=1 to continue]"),
+        );
+        let second = execute(
+            &grep_request(r#"{"pattern":"needle","path":"notes.txt","offset":1}"#),
+            cwd,
+            80,
+        );
+        assert_eq!(
+            second.output.as_deref(),
+            Some("notes.txt:2:needle 2\nnotes.txt:3:needle 3\nnotes.txt:4:needle 4"),
+        );
+    }
+
+    #[test]
+    fn grep_reports_a_budget_too_small_to_show_a_match() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        fs::write(workspace.path().join("notes.txt"), "needle\n").unwrap();
+        let result = execute(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            8,
+        );
+        assert_eq!(
+            result.error.as_deref(),
+            Some("grep output budget is too small to show a result")
+        );
+    }
+
+    #[test]
+    fn grep_paginates_without_skipping_matches_across_chunk_and_batch_boundaries() {
+        for boundary in [16, 128] {
+            let workspace = crate::workspace_tempdir().unwrap();
+            let first = "needle first";
+            let second = format!("needle{}", "b".repeat(120));
+            for index in 0..=boundary {
+                let content = match index {
+                    0 => first,
+                    index if index == boundary => second.as_str(),
+                    _ => "miss",
+                };
+                fs::write(workspace.path().join(format!("{index:03}.txt")), content).unwrap();
+            }
+            let request = grep_request(r#"{"pattern":"needle","head_limit":2}"#);
+            let result = execute(&request, workspace.path(), 100);
+            assert_eq!(
+                result.output.as_deref(),
+                Some("000.txt:1:needle first\n[Showing first 1 results; use offset=1 to continue]"),
+            );
+            let next = grep_request(r#"{"pattern":"needle","offset":1}"#);
+            let next_page = execute(&next, workspace.path(), 200);
+            assert_eq!(
+                next_page.output.as_deref(),
+                Some(format!("{boundary:03}.txt:1:{second}").as_str()),
+            );
+        }
+    }
+
+    #[test]
+    fn grep_checks_cancellation_during_discovery() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let result = execute_search(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            4096,
+            None,
+            &|| waiting.try_recv().is_ok(),
+            Duration::from_secs(2),
+            move |_, reads| {
+                entered.send(()).unwrap();
+                let started = Instant::now();
+                while !(reads.stop)() && started.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                None
+            },
+        );
+        assert_eq!(result.status, ToolStatus::Cancelled);
+    }
+
+    #[test]
+    fn grep_skips_an_oversized_ignore_file() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let mut rules = String::from("notes.txt\n#");
+        rules.push_str(&"x".repeat(1024 * 1024));
+        fs::write(workspace.path().join(".ignore"), rules).unwrap();
+        fs::write(workspace.path().join("notes.txt"), "needle").unwrap();
+        let result = execute(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            4096,
+        );
+        assert_eq!(result.output.as_deref(), Some("notes.txt:1:needle"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_searches_deep_trees_with_a_low_descriptor_limit() {
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "DEEPANVIL_TEST_GREP_LOW_DESCRIPTOR_LIMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "grep::tests::grep_searches_deep_trees_with_a_low_descriptor_limit",
+                ])
+                .env(CHILD, "1");
+            unsafe {
+                child.pre_exec(|| {
+                    let mut limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    limit.rlim_cur = 48.min(limit.rlim_max);
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let workspace = crate::workspace_tempdir().unwrap();
+        let leaf = workspace.path().join("level/".repeat(64));
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("notes.txt"), "needle").unwrap();
+        let result = execute(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            4096,
+        );
+        assert!(
+            result
+                .output
+                .as_deref()
+                .unwrap_or_default()
+                .contains("notes.txt:1:needle"),
+            "{result:?}"
+        );
+        let mut descriptors = Vec::new();
+        while let Ok(file) = File::open(leaf.join("notes.txt")) {
+            descriptors.push(file);
+        }
+        assert_eq!(
+            execute(
+                &grep_request(r#"{"pattern":"needle"}"#),
+                workspace.path(),
+                4096
+            )
+            .status,
+            ToolStatus::Failed
+        );
+    }
+
+    #[test]
+    fn grep_uses_byte_regex_with_unicode_defaults() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        fs::write(workspace.path().join("notes.txt"), b"needle\xff\n").unwrap();
+        for (pattern, expected) in [
+            (r"(?-u:\xFF)", "notes.txt:1:needle�"),
+            ("�", "(no matches)"),
+        ] {
+            let request = grep_request(&serde_json::json!({"pattern": pattern}).to_string());
+            let result = execute(&request, workspace.path(), 4096);
+            assert_eq!(result.output.as_deref(), Some(expected), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn grep_refuses_explicit_line_breaks_in_patterns() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        for pattern in [r"needle\n", r"\x0a", "needle\n", r"[\n]"] {
+            let request = grep_request(&serde_json::json!({"pattern": pattern}).to_string());
+            let result = execute(&request, workspace.path(), 4096);
+            assert_eq!(
+                result.error.as_deref(),
+                Some(
+                    format!(
+                        "the pattern can match a line break, which grep does not support: {pattern}"
+                    )
+                    .as_str()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn grep_admits_whitelisted_hidden_files_and_always_skips_dot_git() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        fs::create_dir(cwd.join(".git")).unwrap();
+        fs::write(cwd.join(".git/notes.txt"), "needle\n").unwrap();
+        fs::write(cwd.join(".env"), "needle\r\n").unwrap();
+        fs::write(cwd.join(".hidden"), "needle\n").unwrap();
+        fs::write(cwd.join(".ignore"), "!.env\n!.git/\n").unwrap();
+        for (target, expected) in [
+            (".", ".env:1:needle"),
+            (".env", ".env:1:needle"),
+            (".git/notes.txt", "(no matches)"),
+        ] {
+            let request = grep_request(
+                &serde_json::json!({"pattern": "^needle$", "path": target}).to_string(),
+            );
+            assert_eq!(
+                execute(&request, cwd, 4096).output.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn grep_reports_explicit_binary_matches() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        fs::write(cwd.join("notes.bin"), b"needle\n\0\n").unwrap();
+        let search = |path, pattern| {
+            execute(
+                &grep_request(&serde_json::json!({"pattern": pattern, "path": path}).to_string()),
+                cwd,
+                4096,
+            )
+        };
+        assert_eq!(
+            search("notes.bin", "needle").output.as_deref(),
+            Some("notes.bin: binary file matches")
+        );
+        assert_eq!(
+            search("notes.bin", "other").output.as_deref(),
+            Some("(no matches)")
+        );
+        assert_eq!(
+            search(".", "needle").output.as_deref(),
+            Some("(no matches)")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_reports_an_unreadable_explicit_file_and_skips_it_recursively() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = crate::workspace_tempdir().unwrap();
+        let path = workspace.path().join("notes.txt");
+        fs::write(&path, "needle").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            return;
+        }
+        let explicit = execute(
+            &grep_request(r#"{"pattern":"needle","path":"notes.txt"}"#),
+            workspace.path(),
+            4096,
+        );
+        assert_eq!(explicit.status, ToolStatus::Failed);
+        let error = explicit.error.as_deref().unwrap();
+        assert!(error.contains("notes.txt"), "{error}");
+        assert!(
+            error.contains(&fs::File::open(&path).unwrap_err().to_string()),
+            "{error}"
+        );
+        let recursive = execute(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            4096,
+        );
+        assert_eq!(recursive.output.as_deref(), Some("(no matches)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_preserves_literal_backslashes_in_unix_paths() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        fs::write(workspace.path().join(r"one\two.txt"), "needle").unwrap();
+        let result = execute(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            4096,
+        );
+        assert_eq!(result.output.as_deref(), Some(r"one\two.txt:1:needle"));
+    }
+
+    #[test]
+    fn grep_resolves_a_relative_global_excludes_file_from_the_workspace() {
+        const CHILD: &str = "DEEPANVIL_TEST_GREP_GLOBAL_CONFIG";
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        if std::env::var_os(CHILD).is_none() {
+            let config = cwd.join("gitconfig");
+            fs::write(&config, "[core]\n  excludesFile = excludes\n").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "grep::tests::grep_resolves_a_relative_global_excludes_file_from_the_workspace",
+                ])
+                .env("GIT_CONFIG_GLOBAL", config)
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        fs::create_dir(cwd.join(".git")).unwrap();
+        fs::write(cwd.join("excludes"), "notes.txt\n").unwrap();
+        fs::write(cwd.join("notes.txt"), "needle").unwrap();
+        let result = execute(&grep_request(r#"{"pattern":"needle"}"#), cwd, 4096);
+        assert_eq!(result.output.as_deref(), Some("(no matches)"));
+    }
+
+    #[test]
+    fn directory_search_keeps_matches_in_utf8_files_with_a_bom() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        fs::write(
+            workspace.path().join("bom.txt"),
+            b"\xef\xbb\xbfneedle one\nneedle two\n",
+        )
+        .unwrap();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, workspace.path(), 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("bom.txt:1:needle one\nbom.txt:2:needle two")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_grep_keeps_native_filenames_in_the_page() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let workspace = crate::workspace_tempdir().unwrap();
+        for name in ["z.txt", "a\nfile.txt"] {
+            fs::write(workspace.path().join(name), "needle\n").unwrap();
+        }
+        let native = workspace
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"b\xff.txt"));
+        let (middle, name) = match fs::write(native, "needle\n") {
+            Ok(()) => ("b�.txt", None),
+            Err(_) if cfg!(target_os = "macos") => ("b-é.txt", Some("b-é.txt")),
+            Err(error) => panic!("cannot create byte filename: {error}"),
+        };
+        if let Some(name) = name {
+            fs::write(workspace.path().join(name), "needle\n").unwrap();
+        }
+        let result = execute(
+            &grep_request(r#"{"pattern":"needle","offset":1,"head_limit":1}"#),
+            workspace.path(),
+            4096,
+        );
+        assert_eq!(
+            result.output.as_deref(),
+            Some(
+                format!("{middle}:1:needle\n[Showing results 2-2 of 3; use offset=2 to continue]")
