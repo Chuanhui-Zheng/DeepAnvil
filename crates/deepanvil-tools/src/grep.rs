@@ -1494,3 +1494,750 @@ mod tests {
             result.output.as_deref(),
             Some(
                 format!("{middle}:1:needle\n[Showing results 2-2 of 3; use offset=2 to continue]")
+                    .as_str()
+            )
+        );
+        let result = execute(
+            &grep_request(r#"{"pattern":"needle","head_limit":3}"#),
+            workspace.path(),
+            4096,
+        );
+        assert_eq!(
+            result.output.as_deref(),
+            Some(format!("a\nfile.txt:1:needle\n{middle}:1:needle\nz.txt:1:needle").as_str())
+        );
+    }
+
+    #[test]
+    fn recursive_grep_decodes_unicode_and_returns_a_sorted_page() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        for (name, big_endian) in [("z-be.txt", true), ("a-le.txt", false)] {
+            let mut bytes = if big_endian {
+                vec![0xfe, 0xff]
+            } else {
+                vec![0xff, 0xfe]
+            };
+            for unit in "first line\r\nneedle 🌱\n".encode_utf16() {
+                bytes.extend(if big_endian {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                });
+            }
+            fs::write(workspace.path().join(name), bytes).unwrap();
+        }
+        fs::write(workspace.path().join("m.txt"), b"\xef\xbb\xbfneedle\n").unwrap();
+        fs::write(
+            workspace.path().join("b-binary.txt"),
+            b"needle\nsecond line\0\n",
+        )
+        .unwrap();
+        fs::write(workspace.path().join(".hidden.txt"), "needle\n").unwrap();
+        let request = grep_request(r#"{"pattern":"^needle","offset":1,"head_limit":1}"#);
+        for _ in 0..3 {
+            let result = execute(&request, workspace.path(), 4096);
+            assert_eq!(
+                result.output.as_deref(),
+                Some("m.txt:1:needle\n[Showing results 2-2 of 3; use offset=2 to continue]")
+            );
+        }
+        let request = grep_request(r#"{"pattern":"^needle","head_limit":3}"#);
+        let result = execute(&request, workspace.path(), 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("a-le.txt:2:needle 🌱\nm.txt:1:needle\nz-be.txt:2:needle 🌱")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_skipped_and_search_continues() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = crate::workspace_tempdir().unwrap();
+        let unreadable = workspace.path().join("denied.txt");
+        fs::write(&unreadable, "needle\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(workspace.path().join("visible.txt"), "needle\n").unwrap();
+        let can_read_denied = File::open(&unreadable).is_ok();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, workspace.path(), 4096);
+        assert_eq!(result.status, ToolStatus::Completed);
+        let output = result.output.unwrap();
+        assert_eq!(output.contains("denied.txt"), can_read_denied);
+        assert!(output.contains("visible.txt:1:needle"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_ignore_file_pointing_outside_is_not_read() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("workspace");
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        fs::write(cwd.join("notes.txt"), "needle\n").unwrap();
+        let outside = fixture.path().join("rules");
+        fs::write(&outside, "notes.txt\n").unwrap();
+        crate::tests::symlink(&outside, cwd.join(".gitignore")).unwrap();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, &cwd, 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("notes.txt:1:needle"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn the_global_excludes_file_still_filters() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("workspace");
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        fs::write(cwd.join("excluded.txt"), "needle\n").unwrap();
+        fs::write(cwd.join("visible.txt"), "needle\n").unwrap();
+        let excludes = fixture.path().join("global-excludes");
+        fs::write(&excludes, "excluded.txt\n").unwrap();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute_search(
+            &request,
+            &cwd,
+            4096,
+            None,
+            &|| false,
+            GREP_TIMEOUT,
+            move |_, _| Some(excludes),
+        );
+        assert_eq!(
+            result.output.as_deref(),
+            Some("visible.txt:1:needle"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_linked_worktrees_info_exclude_still_filters() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("linked");
+        let common = fixture.path().join("repo/.git");
+        let worktree = common.join("worktrees/linked");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir(common.join("info")).unwrap();
+        fs::write(cwd.join(".git"), "gitdir: ../repo/.git/worktrees/linked\n").unwrap();
+        fs::write(worktree.join("commondir"), "../..\n").unwrap();
+        fs::write(worktree.join("gitdir"), "../../../../linked/.git\n").unwrap();
+        fs::write(common.join("info/exclude"), "excluded.txt\n").unwrap();
+        fs::write(cwd.join("excluded.txt"), "needle\n").unwrap();
+        fs::write(cwd.join("visible.txt"), "needle\n").unwrap();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, &cwd, 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("visible.txt:1:needle"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn repository_excludes_apply_when_the_workspace_is_a_subdirectory() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("src");
+        let info = fixture.path().join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::create_dir(&cwd).unwrap();
+        fs::write(info.join("exclude"), "/src/excluded.txt\n").unwrap();
+        fs::write(cwd.join("excluded.txt"), "needle\n").unwrap();
+        fs::write(cwd.join("visible.txt"), "needle\n").unwrap();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, &cwd, 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("visible.txt:1:needle"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn ancestor_ignore_rules_stop_at_the_repository_root() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        let parent = repo.join("src");
+        let cwd = parent.join("workspace");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(fixture.path().join(".ignore"), "visible.txt\n").unwrap();
+        fs::write(
+            repo.join(".gitignore"),
+            "\u{feff}/src/workspace/excluded.txt\nrestored.txt\n",
+        )
+        .unwrap();
+        fs::write(
+            parent.join(".ignore"),
+            "more.txt\n!restored.txt\n!.hidden.txt\n",
+        )
+        .unwrap();
+        for name in [
+            "excluded.txt",
+            "more.txt",
+            "restored.txt",
+            "visible.txt",
+            ".hidden.txt",
+        ] {
+            fs::write(cwd.join(name), "needle\n").unwrap();
+        }
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute_search(
+            &request,
+            &cwd,
+            4096,
+            None,
+            &|| false,
+            GREP_TIMEOUT,
+            |_, _| None,
+        );
+        let output = result.output.unwrap();
+        let mut lines = output.lines().collect::<Vec<_>>();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                ".hidden.txt:1:needle",
+                "restored.txt:1:needle",
+                "visible.txt:1:needle"
+            ]
+        );
+    }
+
+    #[test]
+    fn outside_repository_excludes_require_an_association() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let root = fixture.path();
+        let cwd = root.join("workspace");
+        let common = root.join("repository.git");
+        let worktree = common.join("worktrees/record");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir(common.join("info")).unwrap();
+        fs::write(common.join("info/exclude"), "excluded.txt\n").unwrap();
+        for name in ["excluded.txt", "visible.txt"] {
+            fs::write(cwd.join(name), "needle\n").unwrap();
+        }
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let search = || {
+            execute_search(
+                &request,
+                &cwd,
+                4096,
+                None,
+                &|| false,
+                GREP_TIMEOUT,
+                |_, _| None,
+            )
+            .output
+            .unwrap()
+        };
+        fs::write(
+            cwd.join(".git"),
+            "gitdir: ../repository.git/worktrees/record\n",
+        )
+        .unwrap();
+        fs::write(worktree.join("gitdir"), "../../../elsewhere/.git\n").unwrap();
+        assert!(search().contains("excluded.txt"));
+        fs::write(worktree.join("gitdir"), "../../../workspace/.git\n").unwrap();
+        assert_eq!(search(), "visible.txt:1:needle");
+        fs::write(cwd.join(".git"), "gitdir: ../repository.git\n").unwrap();
+        fs::write(
+            common.join("config"),
+            "[other]\nworktree = ../workspace\n[core]\nworktree = ../elsewhere\n",
+        )
+        .unwrap();
+        assert!(search().contains("excluded.txt"));
+        fs::write(
+            common.join("config"),
+            "[core]\nworktree = \"../workspace\" # location\n",
+        )
+        .unwrap();
+        assert_eq!(search(), "visible.txt:1:needle");
+    }
+
+    #[test]
+    fn in_tree_gitignore_still_filters() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let cwd = fixture.path();
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::write(cwd.join("src/.gitignore"), "ignored.txt\n").unwrap();
+        fs::write(cwd.join("src/ignored.txt"), "needle\n").unwrap();
+        fs::write(cwd.join("src/visible.txt"), "needle\n").unwrap();
+        let request = grep_request(r#"{"pattern":"needle"}"#);
+        let result = execute(&request, cwd, 4096);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("src/visible.txt:1:needle"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_starting_with_a_dash_is_searched_literally() {
+        let cwd = temp_dir("grep-dash-pattern");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(
+            cwd.join("lib.rs"),
+            "fn load() -> Result<()> {\nfn other() {}\n",
+        )
+        .expect("write fixture");
+
+        let result = execute(
+            &grep_request(r#"{"pattern":"-> Result","path":"."}"#),
+            &cwd,
+            4096,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        let output = result.output.as_deref().expect("grep output");
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("fn load() -> Result<()> {"), "{output}");
+    }
+
+    #[test]
+    fn option_shaped_patterns_are_searched_literally() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        fs::write(
+            cwd.join("notes.txt"),
+            "pass --files to list them\n-e option\n",
+        )
+        .unwrap();
+        fs::write(cwd.join("other.txt"), "nothing here\n").unwrap();
+        for (pattern, output) in [
+            ("--files", "notes.txt:1:pass --files to list them"),
+            ("-e", "notes.txt:2:-e option"),
+        ] {
+            let arguments = serde_json::json!({ "pattern": pattern });
+            let result = execute(&grep_request(&arguments.to_string()), cwd, 4096);
+            assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            assert_eq!(result.output.as_deref(), Some(output));
+        }
+    }
+
+    #[test]
+    fn a_pattern_with_an_equals_sign_is_searched_literally() {
+        let cwd = temp_dir("grep-equals-pattern");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(cwd.join("notes.txt"), "a=b\nab\n").expect("write fixture");
+
+        let result = execute(&grep_request(r#"{"pattern":"a=b"}"#), &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        let output = result.output.as_deref().expect("grep output");
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("a=b"), "{output}");
+    }
+
+    #[test]
+    fn an_empty_pattern_still_matches_every_line() {
+        let cwd = temp_dir("grep-empty-pattern");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(cwd.join("notes.txt"), "first line\nsecond line\n").expect("write fixture");
+
+        let result = execute(&grep_request(r#"{"pattern":""}"#), &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        let output = result.output.as_deref().expect("grep output");
+        assert_eq!(output.lines().count(), 2);
+        assert!(output.contains("first line"), "{output}");
+        assert!(output.contains("second line"), "{output}");
+    }
+
+    #[test]
+    fn a_path_outside_the_workspace_is_refused() {
+        let root = temp_dir("grep-outside-path");
+        let cwd = root.join("workspace");
+        let outside = root.join("outside");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::create_dir_all(&outside).expect("create neighboring directory");
+        fs::write(outside.join("notes.txt"), "needle outside the workspace\n")
+            .expect("write neighboring fixture");
+
+        for path in [Path::new(".."), outside.as_path()] {
+            let arguments = serde_json::json!({"pattern": "needle", "path": path});
+            let result = execute(&grep_request(&arguments.to_string()), &cwd, 4096);
+
+            assert_eq!(result.status, ToolStatus::Failed, "{path:?}: {result:?}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("path escapes workspace")),
+                "{path:?}: {result:?}",
+            );
+            assert!(
+                !result
+                    .output
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("needle outside the workspace"),
+                "{path:?}: {result:?}",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_leading_out_of_the_workspace_is_refused() {
+        let cwd = temp_dir("grep-symlink-workspace");
+        let outside = temp_dir("grep-symlink-neighbor");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::create_dir_all(&outside).expect("create neighboring directory");
+        fs::write(outside.join("notes.txt"), "needle outside the workspace\n")
+            .expect("write neighboring fixture");
+        std::os::unix::fs::symlink(&outside, cwd.join("link")).expect("create symlink fixture");
+
+        let request = grep_request(r#"{"pattern":"needle","path":"link"}"#);
+        let result = execute(&request, &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("path escapes workspace")),
+            "{result:?}",
+        );
+    }
+
+    #[test]
+    fn a_path_naming_the_workspace_itself_searches_everything() {
+        let cwd = temp_dir("grep-workspace-path");
+        fs::create_dir_all(cwd.join("src")).expect("create temp workspace");
+        fs::write(cwd.join("notes.txt"), "needle at the workspace root\n").expect("write fixture");
+
+        for path in [".", "./", "src/.."] {
+            let arguments = serde_json::json!({"pattern": "needle", "path": path});
+            let result = execute(&grep_request(&arguments.to_string()), &cwd, 4096);
+
+            assert_eq!(result.status, ToolStatus::Completed, "{path}: {result:?}");
+            let output = result.output.as_deref().expect("grep output");
+            assert!(output.contains("notes.txt:1:needle at the workspace root"));
+        }
+    }
+
+    #[test]
+    fn an_absolute_path_inside_the_workspace_is_searched() {
+        let cwd = temp_dir("grep-absolute-path");
+        let src = cwd.join("src");
+        fs::create_dir_all(&src).expect("create temp workspace");
+        fs::write(src.join("a.rs"), "needle in src\n").expect("write fixture");
+        let arguments = serde_json::json!({"pattern": "needle", "path": src});
+
+        let result = execute(&grep_request(&arguments.to_string()), &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        let output = result.output.as_deref().expect("grep output");
+        assert!(output.contains("a.rs:1:needle in src"), "{output}");
+    }
+
+    #[test]
+    fn a_dot_slash_prefix_keeps_relative_output() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        fs::create_dir(workspace.path().join("src")).unwrap();
+        fs::write(workspace.path().join("src/notes.txt"), "needle\n").unwrap();
+        let request = grep_request(r#"{"pattern":"needle","path":"./src"}"#);
+        let result = execute(&request, workspace.path(), 4096);
+        assert_eq!(result.output.as_deref(), Some("src/notes.txt:1:needle"));
+    }
+
+    #[test]
+    fn a_path_named_dash_is_searched_as_a_file() {
+        let cwd = temp_dir("grep-dash-path");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(cwd.join("-"), "needle in the file named dash\n").expect("write fixture");
+
+        let request = grep_request(r#"{"pattern":"needle","path":"-"}"#);
+        let result = execute(&request, &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        let output = result.output.as_deref().expect("grep output");
+        assert!(output.contains("needle in the file named dash"), "{output}");
+    }
+
+    #[test]
+    fn search_matches_the_resolved_path() {
+        let cwd = temp_dir("grep-fallback-dash-pattern");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(
+            cwd.join("lib.rs"),
+            "fn load() -> Result<()> {\nfn other() {}\n",
+        )
+        .expect("write fixture");
+        let request = grep_request(r#"{"pattern":"-> Result","path":"."}"#);
+        let result = execute(&request, &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            result.output.as_deref(),
+            Some("lib.rs:1:fn load() -> Result<()> {"),
+        );
+    }
+
+    #[test]
+    fn missing_search_path_completes_with_no_matches() {
+        let cwd = temp_dir("grep-missing");
+        fs::create_dir_all(cwd.join("tests")).expect("create temp workspace");
+        let request = ToolRequest {
+            id: "grep-1".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(r#"{"path":"tests/fixtures"}"#.to_string()),
+        };
+
+        let result = execute(&request, &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.kind, ToolResultKind::NoMatches);
+        assert_eq!(result.output.as_deref(), Some("(no matches)"));
+        assert_eq!(result.error, None);
+    }
+
+    #[test]
+    fn grep_defaults_to_first_250_results() {
+        let cwd = temp_dir("grep-default-page");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        let contents = (0..300)
+            .map(|index| format!("needle {index:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(cwd.join("notes.txt"), contents).expect("write fixture");
+        let request = ToolRequest {
+            id: "grep-1".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(r#"{"pattern":"needle","path":"notes.txt"}"#.to_string()),
+        };
+
+        let result = execute(&request, &cwd, 100_000);
+        let output = result.output.as_deref().expect("grep output");
+        let lines = output.lines().collect::<Vec<_>>();
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(lines.len(), 251);
+        assert!(lines[0].contains("needle 000"));
+        assert!(lines[249].contains("needle 249"));
+        assert_eq!(
+            lines[250],
+            "[Showing first 250 results; use offset=250 to continue]"
+        );
+    }
+
+    #[test]
+    fn grep_respects_explicit_offset_and_head_limit() {
+        let cwd = temp_dir("grep-offset-page");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        let contents = (0..300)
+            .map(|index| format!("needle {index:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(cwd.join("notes.txt"), contents).expect("write fixture");
+        let request = ToolRequest {
+            id: "grep-1".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(
+                r#"{"pattern":"needle","path":"notes.txt","head_limit":10,"offset":250}"#
+                    .to_string(),
+            ),
+        };
+
+        let result = execute(&request, &cwd, 100_000);
+        let output = result.output.as_deref().expect("grep output");
+        let lines = output.lines().collect::<Vec<_>>();
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(lines.len(), 11);
+        assert!(lines[0].contains("needle 250"));
+        assert!(lines[9].contains("needle 259"));
+        assert_eq!(
+            lines[10],
+            "[Showing results 251-260 of 300; use offset=260 to continue]"
+        );
+    }
+
+    #[test]
+    fn grep_zero_head_limit_uses_default_page() {
+        let cwd = temp_dir("grep-zero-limit");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        let contents = (0..300)
+            .map(|index| format!("needle {index:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(cwd.join("notes.txt"), contents).expect("write fixture");
+        let request = ToolRequest {
+            id: "grep-zero-limit".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(
+                r#"{"pattern":"needle","path":"notes.txt","head_limit":0}"#.to_string(),
+            ),
+        };
+
+        let result = execute(&request, &cwd, 100_000);
+        let lines = result
+            .output
+            .as_deref()
+            .expect("grep output")
+            .lines()
+            .collect::<Vec<_>>();
+
+        assert_eq!(lines.len(), DEFAULT_GREP_HEAD_LIMIT + 1);
+        assert!(lines[DEFAULT_GREP_HEAD_LIMIT - 1].contains("needle 249"));
+        assert_eq!(
+            lines[DEFAULT_GREP_HEAD_LIMIT],
+            "[Showing first 250 results; use offset=250 to continue]"
+        );
+    }
+
+    #[test]
+    fn grep_head_limit_is_clamped_to_safety_ceiling() {
+        assert_eq!(normalized_head_limit(Some(usize::MAX)), MAX_GREP_HEAD_LIMIT);
+    }
+
+    #[test]
+    fn grep_paginates_the_complete_stream_before_retention() {
+        let cwd = temp_dir("grep-complete-stream-page");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        let padding = "x".repeat(4096);
+        let contents = (0..500)
+            .map(|index| format!("needle {index:03} {padding}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(cwd.join("notes.txt"), contents).expect("write fixture");
+        let request = ToolRequest {
+            id: "grep-middle-page".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(
+                r#"{"pattern":"needle","path":"notes.txt","offset":240,"head_limit":5}"#
+                    .to_string(),
+            ),
+        };
+
+        let result = execute(&request, &cwd, 100_000);
+        let lines = result
+            .output
+            .as_deref()
+            .expect("grep output")
+            .lines()
+            .collect::<Vec<_>>();
+
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].contains("needle 240"), "first line: {}", lines[0]);
+        assert!(lines[4].contains("needle 244"), "last line: {}", lines[4]);
+        assert_eq!(
+            lines[5],
+            "[Showing results 241-245 of 500; use offset=245 to continue]"
+        );
+    }
+
+    #[test]
+    fn grep_output_is_bounded_at_process_ingress() {
+        let cwd = temp_dir("grep-bounded-ingress");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        let line = format!("needle {}", "x".repeat(2 * 1024 * 1024));
+        fs::write(cwd.join("notes.txt"), line).expect("write large fixture");
+        let request = ToolRequest {
+            id: "grep-1".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(
+                r#"{"pattern":"needle","path":"notes.txt","head_limit":1}"#.to_string(),
+            ),
+        };
+
+        let result = execute(&request, &cwd, 2 * 1024 * 1024);
+        let output = result.output.as_deref().expect("grep output");
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert!(result.truncated);
+        assert!(output.len() <= 1024 * 1024 + 128);
+        assert!(output.contains("bytes of output omitted"));
+    }
+
+    #[test]
+    fn search_reports_no_matches_with_the_builtin_contract() {
+        let cwd = temp_dir("grep-fallback-no-matches");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(cwd.join("notes.txt"), "haystack\n").expect("write fixture");
+        let request = ToolRequest {
+            id: "grep-fallback-no-matches".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: Some("needle".to_string()),
+            raw_arguments: Some(r#"{"pattern":"needle","path":"notes.txt"}"#.to_string()),
+        };
+
+        let result = execute(&request, &cwd, 4096);
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.kind, ToolResultKind::NoMatches);
+        assert_eq!(result.output.as_deref(), Some("(no matches)"));
+    }
+
+    #[test]
+    fn a_search_told_to_stop_is_cancelled() {
+        let cwd = temp_dir("grep-cancel");
+        fs::create_dir_all(&cwd).expect("create temp workspace");
+        fs::write(cwd.join("notes.txt"), "needle\n").expect("write fixture");
+        let request = ToolRequest {
+            id: "grep-cancel".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"pattern":"needle"}"#.to_string()),
+        };
+
+        let result = execute_or_cancel(&request, &cwd, 4096, || true);
+        assert_eq!(result.status, ToolStatus::Cancelled);
+        assert_eq!(result.error.as_deref(), Some("grep was cancelled"));
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn grep_keeps_a_cancellation_observed_once() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        fs::write(workspace.path().join("notes.txt"), "needle\n").unwrap();
+        let cancelled = Cell::new(true);
+        let result = execute_or_cancel(
+            &grep_request(r#"{"pattern":"needle"}"#),
+            workspace.path(),
+            4096,
+            || cancelled.replace(false),
+        );
+        assert_eq!(result.status, ToolStatus::Cancelled);
+    }
+
+    fn grep_request(arguments: &str) -> ToolRequest {
+        ToolRequest {
+            id: "grep-1".to_string(),
+            name: ToolName::Grep,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        }
+    }
+
+    fn temp_dir(prefix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "deepanvil-{prefix}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+}
