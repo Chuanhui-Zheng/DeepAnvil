@@ -717,3 +717,722 @@ fn normalize_requested_path(cwd: &Path, target: &Path) -> (PathBuf, bool) {
             _ => normalized.push(component),
         }
     }
+    (normalized, has_parent_component)
+}
+
+fn resolve_parent_components<'a>(
+    components: impl Iterator<Item = std::path::Component<'a>>,
+) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+
+    let mut resolved = PathBuf::new();
+    for component in components {
+        match component {
+            Component::ParentDir => {
+                // Check the directory before crossing its parent, including
+                // when it is a link or junction to a different location.
+                resolved = resolved.canonicalize()?;
+                if !resolved.is_dir() {
+                    return Err(std::io::ErrorKind::NotADirectory.into());
+                }
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => resolved.push(component),
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_path_in_workspace(cwd: &Path, path: &Path) -> Option<PathBuf> {
+    use deepanvil_platform::fs::VerifiedDirectory;
+    use unicode_casefold::UnicodeCaseFold;
+    use unicode_normalization::UnicodeNormalization;
+
+    let depth = path
+        .components()
+        .count()
+        .checked_sub(cwd.components().count())?;
+    let prefix = path.ancestors().nth(depth)?;
+    let normalize =
+        |path: &Path| -> Option<String> { Some(path.to_str()?.nfc().case_fold().nfc().collect()) };
+    let resolved_prefix = prefix.canonicalize().ok()?;
+    if normalize(cwd)? != normalize(&resolved_prefix)? {
+        return None;
+    }
+    let expected = open_workspace_root(cwd).ok()?.identity().ok()?;
+    let actual = VerifiedDirectory::open(&resolved_prefix)
+        .ok()?
+        .identity()
+        .ok()?;
+    (expected == actual).then(|| cwd.join(path.strip_prefix(prefix).expect("checked prefix")))
+}
+
+#[cfg(any(test, windows))]
+fn reject_drive_relative(path: &str) -> Result<(), String> {
+    let spelling = path.replace('/', "\\");
+    let spelling = spelling.strip_prefix(r"\\?\").unwrap_or(&spelling);
+    let bytes = spelling.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && bytes.get(2) != Some(&b'\\')
+    {
+        return Err(format!("drive-relative paths are not supported: {path}"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, windows))]
+fn windows_path_identity(path: &str) -> Result<deepanvil_platform::fs::PathIdentity, String> {
+    reject_drive_relative(path)?;
+    deepanvil_platform::fs::PathIdentity::windows(path).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn windows_path_in_workspace(cwd: &Path, path: &Path, target: &str) -> Result<PathBuf, String> {
+    let workspace = windows_path_identity(&cwd.to_string_lossy())?;
+    let candidate = windows_path_identity(&path.to_string_lossy())?;
+    if !candidate.is_within(&workspace) {
+        return Err(format!("path escapes workspace: {target}"));
+    }
+    let mut path = cwd.to_owned();
+    path.extend(candidate.components().skip(workspace.components().count()));
+    Ok(path)
+}
+
+#[cfg(test)]
+pub(crate) fn workspace_tempdir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+}
+
+/// Makes `link` a junction to the folder `target`, a link to a folder that
+/// any Windows user can make.
+#[cfg(all(test, windows))]
+pub(crate) fn junction(link: &Path, target: &Path) {
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/D", "/S", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::approval_types::ActionKind;
+    #[cfg(unix)]
+    use deepanvil_core::mcp_types::{McpServerConfig, McpTransportKind};
+    use deepanvil_core::tool_types::{
+        InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolStatus, truncate_output,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_file_used_as_a_directory_is_an_error() {
+        let workspace = workspace_tempdir().unwrap();
+        fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::create_dir(workspace.path().join("crates")).unwrap();
+        assert!(resolve_workspace_path(workspace.path(), Some("Cargo.toml/../crates")).is_err());
+    }
+
+    #[test]
+    fn a_missing_intermediate_directory_is_an_error() {
+        let workspace = workspace_tempdir().unwrap();
+        fs::create_dir(workspace.path().join("crates")).unwrap();
+        assert!(resolve_workspace_path(workspace.path(), Some("missing/../crates")).is_err());
+        assert!(resolve_workspace_path(workspace.path(), Some("missing/file.txt")).is_err());
+        assert!(resolve_workspace_path(workspace.path(), Some("crates/file.txt")).is_ok());
+    }
+
+    #[test]
+    fn an_empty_path_means_the_workspace_root() {
+        let workspace = workspace_tempdir().unwrap();
+        assert_eq!(
+            resolve_workspace_path(workspace.path(), Some("")).unwrap(),
+            workspace.path()
+        );
+    }
+
+    #[test]
+    fn relative_targets_are_normalized_against_verbatim_workspace_spellings() {
+        for base in [r"\\?\C:\work\repo", r"\\?\UNC\server\share\repo"] {
+            let base = Path::new(base);
+            for (target, expected) in [
+                (".", base.to_path_buf()),
+                ("", base.to_path_buf()),
+                ("./src", base.join("src")),
+                ("src/../src", base.join("src")),
+            ] {
+                let (path, has_parent) = normalize_requested_path(base, Path::new(target));
+                assert_eq!(path.as_os_str(), expected.as_os_str(), "{target:?}");
+                assert_eq!(has_parent, target == "src/../src", "{target:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolver_accepts_relative_targets_from_a_verbatim_workspace() {
+        let fixture = workspace_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        assert!(root.to_string_lossy().starts_with(r"\\?\"));
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        for (target, expected) in [
+            (".", &root),
+            ("", &root),
+            ("./src", &src),
+            ("src/../src", &src),
+        ] {
+            assert_eq!(
+                &resolve_workspace_path(&root, Some(target)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            resolve_workspace_path(&root, Some("..")).unwrap_err(),
+            "path escapes workspace: .."
+        );
+    }
+
+    #[test]
+    fn verbatim_and_normal_windows_paths_compare_equal() {
+        assert_eq!(
+            windows_path_identity(r"\\?\C:\work\repo\src").unwrap(),
+            windows_path_identity(r"C:\work/repo\src").unwrap(),
+        );
+    }
+
+    #[test]
+    fn verbatim_unc_and_unc_compare_equal() {
+        assert_eq!(
+            windows_path_identity(r"\\?\UNC\server\share\repo\src").unwrap(),
+            windows_path_identity(r"\\server/share\repo/src").unwrap(),
+        );
+    }
+
+    #[test]
+    fn drive_relative_paths_are_refused() {
+        assert_eq!(
+            windows_path_identity("C:foo").unwrap_err(),
+            "drive-relative paths are not supported: C:foo",
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_read_resolver_accepts_equivalent_root_spellings_by_identity() {
+        let fixture = workspace_tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("Répo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("notes.txt"), "inside").unwrap();
+        let mut tested = false;
+        for spelling in ["répo", "Re\u{301}po"] {
+            let alternate = base.join(spelling).join("notes.txt");
+            if alternate.is_file() {
+                tested = true;
+                let resolved = resolve_workspace_read_path(&root, alternate.to_str()).unwrap();
+                assert_eq!(resolved.path, root.join("notes.txt"));
+            }
+        }
+        assert!(tested, "expected a normalization-equivalent path on macOS");
+        assert!(resolve_workspace_read_path(&root, base.join("other/notes.txt").to_str()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolver_accepts_normal_and_verbatim_paths_with_mixed_separators() {
+        let fixture = workspace_tempdir().unwrap();
+        let verbatim = fixture.path().canonicalize().unwrap();
+        let plain = Path::new(verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        fs::create_dir(plain.join("src")).unwrap();
+        for (root, target) in [
+            (&verbatim as &Path, plain.join("src")),
+            (plain, verbatim.join("src")),
+        ] {
+            let mixed = target.to_str().unwrap().replace(r"\src", "/src");
+            assert_eq!(
+                resolve_workspace_path(root, Some(&mixed)).unwrap(),
+                root.join("src")
+            );
+        }
+        assert_eq!(
+            resolve_workspace_path(plain, Some("C:foo")).unwrap_err(),
+            "drive-relative paths are not supported: C:foo",
+        );
+    }
+
+    /// The tools find a file by a path in another case, or without the
+    /// prefix of a resolved one, so a rule for it meets a write to it there.
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_rules_meet_a_file_however_its_absolute_path_is_written() {
+        let fixture = workspace_tempdir().unwrap();
+        let verbatim = fixture.path().canonicalize().unwrap();
+        let plain = PathBuf::from(verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        fs::write(plain.join("secret.txt"), "").unwrap();
+        for name in ["secret.txt", "missing.txt"] {
+            let written = plain.join(name).to_str().unwrap().to_owned();
+            for cwd in [&verbatim, &plain] {
+                for target in [
+                    written.clone(),
+                    written.replace('\\', "/"),
+                    written.to_ascii_uppercase(),
+                    verbatim.join(name).to_str().unwrap().to_owned(),
+                ] {
+                    let targets = write_rule_targets(cwd, Some(&target)).unwrap_or_default();
+                    assert!(
+                        targets.iter().any(|known| known.eq_ignore_ascii_case(name)),
+                        "{target} in {}: {targets:?}",
+                        cwd.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_reads_refuse_a_swapped_root_junction() {
+        let fixture = workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("workspace");
+        let neighbor = fixture.path().join("neighbor");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(&neighbor).unwrap();
+        fs::write(cwd.join("notes.txt"), "inside").unwrap();
+        fs::write(neighbor.join("notes.txt"), "outside").unwrap();
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("notes.txt".into()),
+            raw_arguments: None,
+        };
+        let accepted = cwd.canonicalize().unwrap();
+        fs::rename(&cwd, fixture.path().join("old")).unwrap();
+        junction(&cwd, &neighbor);
+        let result = read_file::execute(&request, &accepted, 4096);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("workspace path changed while DeepAnvil was running")
+        );
+        fs::remove_dir(cwd).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspace_reads_refuse_a_spill_junction_swap() {
+        let fixture = workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("workspace");
+        let session = fixture.path().join("session");
+        let spill = session.join("spill");
+        let neighbor = fixture.path().join("neighbor");
+        for dir in [&cwd, &spill, &neighbor.join("spill")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let file = spill.join("call.txt");
+        fs::write(&file, "saved result").unwrap();
+        fs::write(neighbor.join("spill/call.txt"), "outside").unwrap();
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some(file.to_str().unwrap().into()),
+            raw_arguments: None,
+        };
+        let read = || read_file::execute_in_session(&request, &cwd, 4096, Some(&spill), || false);
+        assert!(read().output.unwrap().contains("saved result"));
+        fs::rename(&session, fixture.path().join("old")).unwrap();
+        junction(&session, &neighbor);
+        let result = read();
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(result.output.is_none());
+        fs::remove_dir(session).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unc_paths_use_the_workspace_spelling() {
+        let plain = Path::new(r"\\server\share\repo");
+        let verbatim = Path::new(r"\\?\UNC\server\share\repo");
+        for (root, target) in [(plain, verbatim), (verbatim, plain)] {
+            let target = target.join("src");
+            assert_eq!(
+                windows_path_in_workspace(root, &target, "src").unwrap(),
+                root.join("src")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) use std::os::unix::fs::symlink;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_after_resolution_is_refused() {
+        let fixture = workspace_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("workspace");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("file.txt"), "workspace text").unwrap();
+        let replacement = fixture.path().join("replacement");
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("file.txt"), "neighbor text").unwrap();
+
+        let path = resolve_workspace_path(&root, Some("folder/file.txt")).unwrap();
+        fs::rename(&folder, root.join("previous")).unwrap();
+        symlink(&replacement, &folder).unwrap();
+
+        assert_eq!(
+            open_workspace_file(&root, &path).unwrap_err().to_string(),
+            format!("path changed while it was opened: {}", path.display())
+        );
+    }
+
+    #[cfg(unix)]
+    fn read_workspace_notes(root: &Path) -> deepanvil_core::tool_types::ToolResult {
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("notes.txt".into()),
+            raw_arguments: None,
+        };
+        read_file::execute(&request, root, 4096)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_swapped_for_a_link_before_the_first_read_is_refused() {
+        let fixture = workspace_tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let neighbor = base.join("neighbor");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&neighbor).unwrap();
+        fs::write(neighbor.join("notes.txt"), "neighbor text").unwrap();
+        let accepted = root.canonicalize().unwrap();
+        fs::rename(&root, base.join("previous")).unwrap();
+        symlink(&neighbor, &root).unwrap();
+        assert_eq!(
+            read_workspace_notes(&accepted).error.as_deref().unwrap(),
+            format!(
+                "workspace path changed while DeepAnvil was running: {}",
+                accepted.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    fn read_after_reclone(new_session: bool) {
+        let fixture = workspace_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("notes.txt"), "original").unwrap();
+        let accepted = root.canonicalize().unwrap();
+        assert!(
+            read_workspace_notes(&accepted)
+                .output
+                .unwrap()
+                .contains("original")
+        );
+        fs::rename(&root, root.with_file_name("previous")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("notes.txt"), "recloned").unwrap();
+        let accepted = if new_session {
+            root.canonicalize().unwrap()
+        } else {
+            accepted
+        };
+        assert!(
+            read_workspace_notes(&accepted)
+                .output
+                .unwrap()
+                .contains("recloned")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recloned_workspace_at_the_same_path_keeps_working() {
+        read_after_reclone(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_session_after_a_reclone_reads_normally() {
+        read_after_reclone(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_root_swapped_after_resolution_is_refused() {
+        let fixture = workspace_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("workspace");
+        let neighbor = fixture.path().join("neighbor");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&neighbor).unwrap();
+        fs::write(root.join("notes.txt"), "workspace text").unwrap();
+        fs::write(neighbor.join("notes.txt"), "neighbor text").unwrap();
+        let path = resolve_workspace_read_path(&root, Some("notes.txt")).unwrap();
+        fs::rename(&root, fixture.path().join("previous")).unwrap();
+        symlink(&neighbor, &root).unwrap();
+        assert!(crate::workspace_read::open_read_file(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_outward_link_in_a_parent_is_refused() {
+        let fixture = workspace_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("workspace");
+        let neighbor = fixture.path().join("neighbor");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&neighbor).unwrap();
+        fs::write(neighbor.join("file.txt"), "neighbor text").unwrap();
+        let link = root.join("folder");
+        symlink(&neighbor, &link).unwrap();
+
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("folder/file.txt".into()),
+            raw_arguments: None,
+        };
+        let result = read_file::execute(&request, &root, 4096);
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("escapes workspace")
+        );
+    }
+
+    #[test]
+    fn micro_compact_preserves_head_and_tail() {
+        let output = format!("{}{}{}", "a".repeat(80), "middle", "z".repeat(80));
+        let (truncated, was_truncated) = truncate_output(output, 80);
+        assert!(was_truncated);
+        assert!(truncated.starts_with("aaaa"));
+        assert!(truncated.contains("micro-compacted"));
+        assert!(truncated.ends_with("zzzz"));
+    }
+
+    #[test]
+    fn default_registry_exposes_builtin_tool_metadata() {
+        let reg = registry::default_tool_registry();
+
+        let tool = reg
+            .get("read_file")
+            .expect("read_file is registered as a tool");
+        let request = ToolRequest {
+            id: "read".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("README.md".to_string()),
+            raw_arguments: None,
+        };
+
+        assert_eq!(tool.name(), "read_file");
+        assert_eq!(tool.action_kind(), ActionKind::Read);
+        assert!(tool.is_read_only(&request));
+        assert!(tool.is_concurrent_safe(&request));
+        assert_eq!(reg.iter().next().map(|tool| tool.name()), Some("read_file"));
+
+        assert_eq!(
+            reg.get("web_search").unwrap().action_kind(),
+            ActionKind::Network
+        );
+        assert_eq!(
+            reg.get("subagent").unwrap().action_kind(),
+            ActionKind::Agent
+        );
+    }
+
+    #[test]
+    fn registry_control_semantics_resolves_registered_identity_and_aliases() {
+        let default_registry = registry::default_tool_registry();
+        assert_eq!(
+            default_registry.control_semantics(&ToolName::Bash),
+            Some(ToolControlSemantics {
+                interrupt: InterruptSemantics::CooperativeCancel,
+                replay: ReplaySemantics::IndeterminateAfterStart,
+            })
+        );
+        assert_eq!(
+            default_registry.control_semantics(&ToolName::plain("list_files")),
+            Some(ToolControlSemantics {
+                interrupt: InterruptSemantics::WaitForTerminal,
+                replay: ReplaySemantics::SafeToRetry,
+            })
+        );
+        assert_eq!(
+            default_registry.control_semantics(&ToolName::plain("not_registered")),
+            None
+        );
+
+        let external_tools = vec![ExternalToolConfig {
+            name: "inspect_remote".to_string(),
+            description: "external read-like tool".to_string(),
+            action_kind: ActionKind::Read,
+            command: "printf inspected".to_string(),
+            schema: serde_json::json!({}),
+        }];
+        let registry = registry::tool_registry_with_mcp_and_external(None, &external_tools);
+        assert_eq!(
+            registry.control_semantics(&ToolName::plain("inspect_remote")),
+            Some(ToolControlSemantics {
+                interrupt: InterruptSemantics::CooperativeCancel,
+                replay: ReplaySemantics::IndeterminateAfterStart,
+            })
+        );
+        assert_eq!(
+            registry.control_semantics(&ToolName::ReadFile),
+            Some(ToolControlSemantics {
+                interrupt: InterruptSemantics::WaitForTerminal,
+                replay: ReplaySemantics::SafeToRetry,
+            }),
+            "dynamic tools cannot shadow a builtin policy"
+        );
+    }
+
+    #[test]
+    fn registry_resolves_list_files_to_discovery_capabilities() {
+        let reg = registry::default_tool_registry();
+        let resolved = reg.resolve("list_files").expect("list_files alias");
+
+        assert_eq!(resolved.tool.name(), "glob");
+        assert!(resolved.spec.capabilities.is_read_only());
+        assert_eq!(resolved.requested_name.as_str(), "list_files");
+    }
+
+    #[test]
+    fn model_visible_tools_hide_list_files_after_glob_exists() {
+        let reg = registry::default_tool_registry();
+        let names = reg
+            .model_visible_tools()
+            .map(|tool| tool.name().to_string())
+            .collect::<Vec<_>>();
+
+        assert!(names.contains(&"glob".to_string()));
+        assert!(!names.contains(&"list_files".to_string()));
+    }
+
+    #[test]
+    fn request_user_input_is_not_registered_after_canonical_name_migration() {
+        let reg = registry::default_tool_registry();
+        assert!(reg.get("request_user_input").is_none());
+        assert!(reg.resolve("request_user_input").is_none());
+        assert!(
+            reg.model_visible_tools()
+                .all(|tool| tool.name() != "request_user_input")
+        );
+    }
+
+    #[test]
+    fn ask_user_question_tool_exposes_structured_questionnaire_contract() {
+        let reg = registry::default_tool_registry();
+        let tool = reg
+            .get("ask_user_question")
+            .expect("ask_user_question is registered");
+        let schema = &tool.spec().input_schema;
+        let question_items = &schema["properties"]["questions"];
+        let option_items = &question_items["items"]["properties"]["options"];
+
+        assert!(tool.spec().exposure.is_model_visible());
+        assert_eq!(tool.spec().name.as_str(), "ask_user_question");
+        // The tool is offered only where someone can answer, so the
+        // description makes no claim about runs where nobody can.
+        assert_eq!(
+            tool.spec().description,
+            "Ask the user one to four structured questions when progress requires clarification. Each question offers two to four choices, while the user may also type a custom answer."
+        );
+        assert!(
+            reg.resolve("AskUserQuestion").is_none(),
+            "PascalCase spelling must not remain as an alias"
+        );
+        assert_eq!(question_items["minItems"], 1);
+        assert_eq!(question_items["maxItems"], 4);
+        assert_eq!(option_items["minItems"], 2);
+        assert_eq!(option_items["maxItems"], 4);
+        assert_eq!(
+            question_items["items"]["required"],
+            serde_json::json!(["header", "question", "options"])
+        );
+        assert_eq!(
+            option_items["items"]["required"],
+            serde_json::json!(["label", "description"])
+        );
+        assert_eq!(
+            question_items["items"]["properties"]["multiSelect"]["type"],
+            "boolean"
+        );
+
+        let request = ToolRequest {
+            id: "questionnaire".to_string(),
+            name: ToolName::plain("ask_user_question"),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(
+                r#"{"questions":[{"header":"Runtime","question":"Which path?","options":[{"label":"Reuse","description":"Use the runtime broker"},{"label":"New","description":"Create another path"}],"multiSelect":false}]}"#
+                    .to_string(),
+            ),
+        };
+
+        assert!(tool.is_read_only(&request));
+        assert!(!tool.is_concurrent_safe(&request));
+        let result = reg.execute(&request, &registry::ToolContext::new(Path::new(".")));
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide."
+            )
+        );
+    }
+
+    #[test]
+    fn skill_tools_are_model_visible_readonly_tools() {
+        let reg = registry::default_tool_registry();
+        for name in ["list_skills", "read_skill"] {
+            let tool = reg.get(name).expect("skill tool is registered");
+            let request = ToolRequest {
+                id: name.to_string(),
+                name: ToolName::plain(name),
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(r#"{"id":"debugging"}"#.to_string()),
+            };
+
+            assert!(tool.spec().exposure.is_model_visible());
+            assert!(tool.is_read_only(&request));
+            assert!(tool.is_concurrent_safe(&request));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_tool_execution_observes_cancel_callback() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        let server = temp_dir.path().join("slow_mcp_server.sh");
+        fs::write(
+            &server,
+            r#"#!/bin/sh
