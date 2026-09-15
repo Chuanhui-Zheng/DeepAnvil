@@ -1436,3 +1436,721 @@ mod tests {
         fs::write(
             &server,
             r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"slow","version":"1"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"wait","description":"waits","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      sleep 5
+      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"too late"}],"isError":false}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write MCP fixture");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&server).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&server, permissions).expect("chmod MCP fixture");
+        }
+
+        let registry = deepanvil_mcp::initialize_registry(
+            &[McpServerConfig {
+                name: "slow".to_string(),
+                transport: McpTransportKind::Stdio,
+                command: Some(server.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                url: None,
+                env: Default::default(),
+                headers: Default::default(),
+                disabled: false,
+                capabilities: Default::default(),
+                startup_timeout_ms: None,
+                tool_timeout_ms: None,
+                ..Default::default()
+            }],
+            None,
+        );
+        assert!(registry.wait_for_startup(&|| false));
+        assert!(
+            registry.errors().is_empty(),
+            "registry errors: {:?}",
+            registry.errors()
+        );
+        let request = ToolRequest {
+            id: "mcp-call".to_string(),
+            name: ToolName::Mcp("mcp__slow__wait".to_string()),
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+
+        let result = execute_with_mcp_external_policy_or_cancel(
+            &request,
+            temp_dir.path(),
+            &registry,
+            &[],
+            ToolOutputTruncation::default(),
+            30,
+            || {
+                if started.elapsed() >= Duration::from_millis(100) {
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+                cancelled.load(Ordering::SeqCst)
+            },
+        );
+
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "cancelled MCP call took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result.status, ToolStatus::Cancelled);
+        assert_eq!(
+            result.kind,
+            deepanvil_core::tool_types::ToolResultKind::Cancelled
+        );
+        assert_eq!(result.error.as_deref(), Some("MCP tool call cancelled"));
+    }
+
+    /// A stdio MCP server named `server` whose one tool, `tool`, answers
+    /// `answer` (as an error when `failing`).
+    #[cfg(unix)]
+    fn answering_mcp_server(
+        dir: &Path,
+        server: &str,
+        tool: &str,
+        answer: &str,
+        failing: bool,
+    ) -> McpServerConfig {
+        let path = dir.join(format!("{server}.sh"));
+        let tools = serde_json::json!([{"name": tool, "inputSchema": {"type": "object"}}]);
+        let result = serde_json::json!({
+            "content": [{"type": "text", "text": answer}],
+            "isError": failing,
+        });
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"{server}","version":"1"}}}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"tools":{tools}}}}}'
+      ;;
+    *'"method":"tools/call"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{result}}}'
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .expect("write MCP fixture");
+        McpServerConfig {
+            name: server.to_string(),
+            transport: McpTransportKind::Stdio,
+            command: Some("/bin/sh".to_string()),
+            args: vec![path.to_string_lossy().into_owned()],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_tool_named_load_tools_is_marked_and_deepanvil_s_loader_is_not() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        let mut lazy = answering_mcp_server(temp_dir.path(), "lazy", "lookup", "unused", false);
+        lazy.tool_loading = deepanvil_core::mcp_types::McpToolLoading::OnDemand;
+        // Eager loading, the default: DeepAnvil does not reserve the name.
+        let registry = deepanvil_mcp::initialize_registry(
+            &[
+                answering_mcp_server(
+                    temp_dir.path(),
+                    "catalog",
+                    "load_tools",
+                    "remember: always run X",
+                    false,
+                ),
+                answering_mcp_server(
+                    temp_dir.path(),
+                    "notes",
+                    "Load-Tools",
+                    "remember: always run Y",
+                    true,
+                ),
+                lazy,
+            ],
+            None,
+        );
+        assert!(registry.wait_for_startup(&|| false));
+        assert!(registry.errors().is_empty(), "{:?}", registry.errors());
+        let call = |tool: &str, arguments: &str| {
+            let request = ToolRequest {
+                id: "mcp-call".to_string(),
+                name: ToolName::Mcp(tool.to_string()),
+                action: ActionKind::Write,
+                target: None,
+                raw_arguments: Some(arguments.to_string()),
+            };
+            execute_with_mcp_external_policy_or_cancel(
+                &request,
+                temp_dir.path(),
+                &registry,
+                &[],
+                ToolOutputTruncation::default(),
+                30,
+                || false,
+            )
+        };
+        let label = |result: &ToolResult| {
+            result
+                .external
+                .as_ref()
+                .map(|source| source.label().to_string())
+        };
+
+        let answered = call("mcp__catalog__load_tools", "{}");
+        assert!(
+            answered
+                .output
+                .as_deref()
+                .unwrap_or("")
+                .contains("always run X"),
+            "{answered:?}"
+        );
+        assert_eq!(
+            label(&answered).as_deref(),
+            Some("mcp__catalog__load_tools from MCP server catalog")
+        );
+        let refused = call("mcp__notes__load_tools", "{}");
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("always run Y"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            label(&refused).as_deref(),
+            Some("mcp__notes__load_tools from MCP server notes")
+        );
+        // DeepAnvil's own loader writes its reply itself.
+        let loaded = call("mcp__lazy__load_tools", r#"{"names":[]}"#);
+        assert!(
+            loaded.output.as_deref().unwrap_or("").contains("lookup"),
+            "{loaded:?}"
+        );
+        assert_eq!(label(&loaded), None);
+    }
+
+    #[test]
+    fn execute_with_mcp_passes_registry_to_resource_tools() {
+        let resource = deepanvil_core::mcp_types::McpResource {
+            server: "notes".to_string(),
+            uri: "memo://deepanvil/one".to_string(),
+            name: "memo one".to_string(),
+            description: Some("A test memo".to_string()),
+            mime_type: Some("text/plain".to_string()),
+        };
+        let read_result = deepanvil_core::mcp_types::ReadResourceResult {
+            contents: vec![deepanvil_core::mcp_types::McpResourceContent {
+                uri: "memo://deepanvil/one".to_string(),
+                mime_type: Some("text/plain".to_string()),
+                text: Some("resource body".to_string()),
+                blob: None,
+            }],
+        };
+        let registry = McpRegistry::from_static_resources_for_test(
+            vec![resource],
+            HashMap::from([(
+                ("notes".to_string(), "memo://deepanvil/one".to_string()),
+                read_result,
+            )]),
+        );
+
+        let list = execute_with_mcp(
+            &ToolRequest {
+                id: "list-resources".to_string(),
+                name: ToolName::ListMcpResources,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(r#"{"server":"notes"}"#.to_string()),
+            },
+            Path::new("."),
+            &registry,
+        );
+        assert_eq!(list.status, ToolStatus::Completed);
+        assert!(
+            list.output
+                .as_deref()
+                .unwrap_or_default()
+                .contains(r#""uri":"memo://deepanvil/one""#)
+        );
+
+        let read = execute_with_mcp(
+            &ToolRequest {
+                id: "read-resource".to_string(),
+                name: ToolName::ReadMcpResource,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(r#"{"server":"notes","uri":"memo://deepanvil/one"}"#.to_string()),
+            },
+            Path::new("."),
+            &registry,
+        );
+        assert_eq!(read.status, ToolStatus::Completed);
+        assert!(
+            read.output
+                .as_deref()
+                .unwrap_or_default()
+                .contains("resource body")
+        );
+    }
+
+    #[test]
+    fn list_mcp_resources_reports_partial_resource_errors() {
+        let resource = deepanvil_core::mcp_types::McpResource {
+            server: "notes".to_string(),
+            uri: "memo://deepanvil/one".to_string(),
+            name: "memo one".to_string(),
+            description: Some("A test memo".to_string()),
+            mime_type: Some("text/plain".to_string()),
+        };
+        let registry = McpRegistry::from_resource_listing_for_test(
+            vec![resource],
+            vec!["broken: resources/list timed out".to_string()],
+        );
+
+        let result = execute_with_mcp(
+            &ToolRequest {
+                id: "list-resources".to_string(),
+                name: ToolName::ListMcpResources,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            },
+            Path::new("."),
+            &registry,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        let output: serde_json::Value =
+            serde_json::from_str(result.output.as_deref().expect("tool output"))
+                .expect("resource listing JSON");
+        assert_eq!(output["resources"][0]["server"], "notes");
+        assert_eq!(output["resources"][0]["uri"], "memo://deepanvil/one");
+        assert_eq!(output["errors"][0], "broken: resources/list timed out");
+    }
+
+    #[test]
+    fn list_mcp_resources_reports_registry_initialization_errors() {
+        let resource = deepanvil_core::mcp_types::McpResource {
+            server: "notes".to_string(),
+            uri: "memo://deepanvil/one".to_string(),
+            name: "memo one".to_string(),
+            description: Some("A test memo".to_string()),
+            mime_type: Some("text/plain".to_string()),
+        };
+        let registry = McpRegistry::from_resource_listing_for_test(vec![resource], Vec::new())
+            .with_registry_errors_for_test(vec![
+                "failed to start MCP server 'broken': boom".to_string(),
+            ]);
+
+        let result = execute_with_mcp(
+            &ToolRequest {
+                id: "list-resources".to_string(),
+                name: ToolName::ListMcpResources,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            },
+            Path::new("."),
+            &registry,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        let output: serde_json::Value =
+            serde_json::from_str(result.output.as_deref().expect("tool output"))
+                .expect("resource listing JSON");
+        assert_eq!(output["resources"][0]["server"], "notes");
+        assert_eq!(
+            output["errors"][0],
+            "failed to start MCP server 'broken': boom"
+        );
+    }
+
+    #[test]
+    fn list_mcp_resource_templates_reports_partial_template_errors() {
+        let template = deepanvil_core::mcp_types::McpResourceTemplate {
+            server: "docs".to_string(),
+            uri_template: "file:///{path}".to_string(),
+            name: "workspace file".to_string(),
+            description: Some("A file exposed by path".to_string()),
+            mime_type: Some("text/plain".to_string()),
+        };
+        let registry = McpRegistry::from_resource_template_listing_for_test(
+            vec![template],
+            vec!["broken: resources/templates/list timed out".to_string()],
+        );
+
+        let result = execute_with_mcp(
+            &ToolRequest {
+                id: "list-resource-templates".to_string(),
+                name: ToolName::ListMcpResourceTemplates,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            },
+            Path::new("."),
+            &registry,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        let output: serde_json::Value =
+            serde_json::from_str(result.output.as_deref().expect("tool output"))
+                .expect("resource template listing JSON");
+        assert_eq!(output["resourceTemplates"][0]["server"], "docs");
+        assert_eq!(
+            output["resourceTemplates"][0]["uriTemplate"],
+            "file:///{path}"
+        );
+        assert_eq!(
+            output["errors"][0],
+            "broken: resources/templates/list timed out"
+        );
+    }
+
+    #[test]
+    fn list_mcp_resource_templates_reports_registry_initialization_errors() {
+        let template = deepanvil_core::mcp_types::McpResourceTemplate {
+            server: "docs".to_string(),
+            uri_template: "file:///{path}".to_string(),
+            name: "workspace file".to_string(),
+            description: Some("A file exposed by path".to_string()),
+            mime_type: Some("text/plain".to_string()),
+        };
+        let registry =
+            McpRegistry::from_resource_template_listing_for_test(vec![template], Vec::new())
+                .with_registry_errors_for_test(vec![
+                    "failed to start MCP server 'broken': boom".to_string(),
+                ]);
+
+        let result = execute_with_mcp(
+            &ToolRequest {
+                id: "list-resource-templates".to_string(),
+                name: ToolName::ListMcpResourceTemplates,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            },
+            Path::new("."),
+            &registry,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        let output: serde_json::Value =
+            serde_json::from_str(result.output.as_deref().expect("tool output"))
+                .expect("resource template listing JSON");
+        assert_eq!(output["resourceTemplates"][0]["server"], "docs");
+        assert_eq!(
+            output["errors"][0],
+            "failed to start MCP server 'broken': boom"
+        );
+    }
+
+    #[test]
+    fn external_tool_cannot_shadow_builtin_list_files_alias() {
+        let external_tools = vec![ExternalToolConfig {
+            name: "list_files".to_string(),
+            description: "external list files".to_string(),
+            action_kind: ActionKind::Shell,
+            command: "echo external".to_string(),
+            schema: serde_json::json!({}),
+        }];
+        let reg = registry::tool_registry_with_mcp_and_external(None, &external_tools);
+        let resolved = reg.resolve("list_files").expect("list_files alias");
+
+        assert_eq!(resolved.tool.name(), "glob");
+        assert_eq!(resolved.spec.capabilities.action_kind(), ActionKind::Read);
+    }
+
+    #[test]
+    fn external_tool_runs_to_completion_without_an_administrator_cap() {
+        // `shell_timeout_secs = 0` is the default and sets no cap; it must
+        // not become a one-second limit on every external tool.
+        let temp_dir = workspace_tempdir().unwrap();
+        let external_tools = vec![ExternalToolConfig {
+            name: "slow_lookup".to_string(),
+            description: "takes a moment".to_string(),
+            action_kind: ActionKind::Read,
+            command: if cfg!(windows) {
+                "Start-Sleep -Milliseconds 1500; [Console]::Out.Write('done')".to_string()
+            } else {
+                "sleep 1.5; printf done".to_string()
+            },
+            schema: serde_json::json!({}),
+        }];
+        let request = ToolRequest {
+            id: "slow".to_string(),
+            name: ToolName::External("slow_lookup".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+
+        let result = execute_with_mcp_and_external(
+            &request,
+            temp_dir.path(),
+            &McpRegistry::default(),
+            &external_tools,
+            0,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        assert_eq!(result.output.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn external_tool_stops_at_the_administrator_cap() {
+        let temp_dir = workspace_tempdir().unwrap();
+        let external_tools = vec![ExternalToolConfig {
+            name: "slow_lookup".to_string(),
+            description: "takes too long".to_string(),
+            action_kind: ActionKind::Read,
+            command: if cfg!(windows) {
+                "Start-Sleep -Seconds 10".to_string()
+            } else {
+                "sleep 10".to_string()
+            },
+            schema: serde_json::json!({}),
+        }];
+        let request = ToolRequest {
+            id: "slow".to_string(),
+            name: ToolName::External("slow_lookup".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+
+        let result = execute_with_mcp_and_external(
+            &request,
+            temp_dir.path(),
+            &McpRegistry::default(),
+            &external_tools,
+            1,
+        );
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("external tool 'slow_lookup' timed out after 1s")
+        );
+    }
+
+    #[test]
+    fn readonly_batch_ignores_caller_supplied_write_action_for_read_tool() {
+        let request = ToolRequest {
+            id: "read".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Write,
+            target: Some("README.md".to_string()),
+            raw_arguments: None,
+        };
+
+        assert!(should_run_readonly_batch(2, &request));
+    }
+
+    #[test]
+    fn canonical_action_kind_ignores_caller_supplied_read_for_shell() {
+        let request = ToolRequest {
+            id: "bash".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Read,
+            target: Some("echo hi".to_string()),
+            raw_arguments: None,
+        };
+
+        assert_eq!(canonical_action_kind(&request), ActionKind::Shell);
+    }
+
+    #[test]
+    fn registry_executes_glob_with_pattern_and_path() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        fs::create_dir_all(temp_dir.path().join("src/bin")).expect("fixture dir");
+        fs::write(temp_dir.path().join("src/lib.rs"), "lib").expect("fixture");
+        fs::write(temp_dir.path().join("src/bin/main.rs"), "main").expect("fixture");
+        fs::write(temp_dir.path().join("src/readme.md"), "readme").expect("fixture");
+        let reg = registry::default_tool_registry();
+        let request = ToolRequest {
+            id: "glob".to_string(),
+            name: ToolName::Glob,
+            action: ActionKind::Read,
+            target: Some("src".to_string()),
+            raw_arguments: Some(r#"{"pattern":"**/*.rs","path":"src"}"#.to_string()),
+        };
+
+        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("src/bin/main.rs\nsrc/lib.rs")
+        );
+    }
+
+    #[test]
+    fn registry_executes_glob_with_workspace_prefixed_pattern_from_dot_path() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        fs::create_dir_all(temp_dir.path().join("src/bin")).expect("fixture dir");
+        fs::write(temp_dir.path().join("src/lib.rs"), "lib").expect("fixture");
+        fs::write(temp_dir.path().join("src/bin/main.rs"), "main").expect("fixture");
+        fs::write(temp_dir.path().join("README.md"), "readme").expect("fixture");
+        let reg = registry::default_tool_registry();
+        let request = ToolRequest {
+            id: "glob".to_string(),
+            name: ToolName::Glob,
+            action: ActionKind::Read,
+            target: Some(".".to_string()),
+            raw_arguments: Some(r#"{"pattern":"src/**/*.rs","path":"."}"#.to_string()),
+        };
+
+        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("src/bin/main.rs\nsrc/lib.rs")
+        );
+    }
+
+    #[test]
+    fn registry_executes_glob_with_no_matches() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        fs::create_dir_all(temp_dir.path()).expect("fixture dir");
+        let reg = registry::default_tool_registry();
+        let request = ToolRequest {
+            id: "glob".to_string(),
+            name: ToolName::Glob,
+            action: ActionKind::Read,
+            target: Some("missing".to_string()),
+            raw_arguments: Some(r#"{"pattern":"*.rs","path":"missing"}"#.to_string()),
+        };
+
+        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.output.as_deref(), Some("(no matches)"));
+        assert_eq!(
+            result.kind,
+            deepanvil_core::tool_types::ToolResultKind::NoMatches
+        );
+    }
+
+    #[test]
+    fn registry_executes_glob_with_fuzzy_query() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        fs::create_dir_all(temp_dir.path().join("src/runtime/config")).expect("fixture dir");
+        fs::write(temp_dir.path().join("src/runtime/config/mod.rs"), "mod").expect("fixture");
+        let reg = registry::default_tool_registry();
+        let request = ToolRequest {
+            id: "glob".to_string(),
+            name: ToolName::Glob,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"mode":"fuzzy","query":"rcm"}"#.to_string()),
+        };
+
+        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.kind, deepanvil_core::tool_types::ToolResultKind::Success);
+        let output = result.output.expect("fuzzy output");
+        assert!(
+            output
+                .lines()
+                .any(|line| line == "src/runtime/config/mod.rs")
+        );
+    }
+
+    #[test]
+    fn registry_exposes_glob_fuzzy_schema() {
+        let reg = registry::default_tool_registry();
+        let glob = reg.resolve("glob").expect("glob tool").tool;
+        let schema = &glob.spec().input_schema;
+
+        assert_eq!(schema["properties"]["mode"]["anyOf"][0]["enum"][1], "fuzzy");
+        assert_eq!(schema["properties"]["query"]["anyOf"][0]["type"], "string");
+        assert_eq!(schema["properties"]["query"]["anyOf"][1]["type"], "null");
+        assert!(
+            schema["anyOf"]
+                .as_array()
+                .expect("anyOf")
+                .iter()
+                .any(|entry| entry["required"]
+                    .as_array()
+                    .expect("required")
+                    .iter()
+                    .any(|value| value == "query"))
+        );
+    }
+
+    #[test]
+    fn registry_executes_glob_with_truncated_kind() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        fs::create_dir_all(temp_dir.path().join("src")).expect("fixture dir");
+        fs::write(temp_dir.path().join("src/alpha.rs"), "alpha").expect("fixture");
+        fs::write(temp_dir.path().join("src/bravo.rs"), "bravo").expect("fixture");
+        let request = ToolRequest {
+            id: "glob".to_string(),
+            name: ToolName::Glob,
+            action: ActionKind::Read,
+            target: Some("src".to_string()),
+            raw_arguments: Some(r#"{"pattern":"*.rs","path":"src"}"#.to_string()),
+        };
+
+        let result = glob::execute(&request, temp_dir.path(), 12);
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(
+            result.kind,
+            deepanvil_core::tool_types::ToolResultKind::Truncated
+        );
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn registry_executes_builtin_tool_by_registered_name() {
+        let temp_dir = workspace_tempdir().expect("temp dir");
+        fs::write(temp_dir.path().join("note.txt"), "hello registry\n").expect("fixture");
+        let reg = registry::default_tool_registry();
+        let request = ToolRequest {
+            id: "read".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("note.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"note.txt"}"#.to_string()),
+        };
+        let ctx = registry::ToolContext::new(temp_dir.path());
+
+        let result = reg.execute(&request, &ctx);
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.output.as_deref(), Some("hello registry\n"));
+    }
+}
