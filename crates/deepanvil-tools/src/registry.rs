@@ -2295,3 +2295,768 @@ fn conservative_builtin_spec(
 fn cooperative_builtin_spec(
     name: &str,
     description: &str,
+    input_schema: Value,
+    capabilities: CapabilitySet,
+    exposure: ToolExposure,
+    renderer: RendererHint,
+    concurrent_safe: bool,
+) -> ToolSpec {
+    builtin_spec(
+        name,
+        description,
+        input_schema,
+        capabilities,
+        exposure,
+        renderer,
+        concurrent_safe,
+        COOPERATIVE_INDETERMINATE,
+    )
+}
+
+fn builtin_spec(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    capabilities: CapabilitySet,
+    exposure: ToolExposure,
+    renderer: RendererHint,
+    concurrent_safe: bool,
+    control: ToolControlSemantics,
+) -> ToolSpec {
+    ToolSpec {
+        name: ToolName::plain(name),
+        aliases: Vec::new(),
+        description: description.to_string(),
+        input_schema,
+        output_schema: None,
+        capabilities,
+        exposure,
+        result_semantics: ResultSemantics::Standard,
+        interrupt_semantics: control.interrupt,
+        replay_semantics: control.replay,
+        renderer,
+        concurrent_safe,
+    }
+}
+
+fn capability_set_for_action_kind(action_kind: ActionKind) -> CapabilitySet {
+    match action_kind {
+        ActionKind::Read => CapabilitySet::read_only_fs(),
+        ActionKind::Write => CapabilitySet::filesystem_write(),
+        ActionKind::Network => CapabilitySet::network_search(),
+        ActionKind::Agent => CapabilitySet::agent_delegate(),
+        ActionKind::Shell => CapabilitySet::shell_execute(),
+        ActionKind::Computer => CapabilitySet::new(vec![ToolCapability::ComputerUse]),
+    }
+}
+
+fn renderer_for_action_kind(action_kind: ActionKind) -> RendererHint {
+    match action_kind {
+        ActionKind::Read => RendererHint::FileRead,
+        ActionKind::Write => RendererHint::Write,
+        ActionKind::Network => RendererHint::Network,
+        ActionKind::Agent => RendererHint::Agent,
+        ActionKind::Shell | ActionKind::Computer => RendererHint::Shell,
+    }
+}
+
+struct BuiltinTool {
+    spec: ToolSpec,
+    executor: BuiltinExecutor,
+}
+
+impl BuiltinTool {
+    fn new(spec: ToolSpec, executor: BuiltinExecutor) -> Self {
+        Self { spec, executor }
+    }
+}
+
+impl Tool for BuiltinTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn action_kind(&self) -> ActionKind {
+        self.spec.capabilities.action_kind()
+    }
+
+    fn is_read_only(&self, _input: &ToolRequest) -> bool {
+        self.spec.capabilities.is_read_only()
+    }
+
+    fn is_concurrent_safe(&self, input: &ToolRequest) -> bool {
+        self.is_read_only(input) && self.spec.concurrent_safe
+    }
+
+    fn execute(&self, request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+        let workspace = ctx.workspace_read_root;
+        let standalone_root;
+        let read_root = match self.executor {
+            BuiltinExecutor::ReadFile
+            | BuiltinExecutor::ReadDocument
+            | BuiltinExecutor::Glob
+            | BuiltinExecutor::Grep
+                if workspace.is_none() =>
+            {
+                standalone_root = match ctx.cwd.canonicalize() {
+                    Ok(root) => root,
+                    Err(error) => {
+                        return ToolResult::failed(
+                            request,
+                            format!("cannot resolve workspace: {error}"),
+                            None,
+                        );
+                    }
+                };
+                standalone_root.as_path()
+            }
+            _ => workspace.unwrap_or(ctx.cwd),
+        };
+        match self.executor {
+            BuiltinExecutor::ReadFile => read_file::execute_in_session(
+                request,
+                read_root,
+                ctx.max_output_bytes(),
+                ctx.spill_dir,
+                || ctx.is_cancelled(),
+            ),
+            BuiltinExecutor::ReadDocument => read_document::execute_or_cancel(
+                request,
+                read_root,
+                ctx.max_output_bytes(),
+                ctx.deepseek_web.as_ref(),
+                || ctx.is_cancelled(),
+            ),
+            BuiltinExecutor::Glob if request.name.as_str() == "list_files" => {
+                list_files::execute(request, read_root, ctx.max_output_bytes())
+            }
+            BuiltinExecutor::Glob => {
+                glob::execute_or_cancel(request, read_root, ctx.max_output_bytes(), || {
+                    ctx.is_cancelled()
+                })
+            }
+            BuiltinExecutor::Grep => grep::execute_in_session(
+                request,
+                read_root,
+                ctx.max_output_bytes(),
+                ctx.spill_dir,
+                || ctx.is_cancelled(),
+            ),
+            // `bash` is the single command entry point and is always executed
+            // by the runtime-owned terminal service, which owns process
+            // identity, lifetime, and output retention. This arm is the
+            // fail-closed fallback for a caller that bypassed the runtime.
+            BuiltinExecutor::Bash => ToolResult::failed(
+                request,
+                "bash must be executed by the runtime terminal service",
+                None,
+            ),
+            BuiltinExecutor::TaskReadOutput => ToolResult::failed(
+                request,
+                "task_read_output must be executed by the runtime terminal service",
+                None,
+            ),
+            BuiltinExecutor::TaskSendInput => ToolResult::failed(
+                request,
+                "task_send_input must be executed by the runtime terminal service",
+                None,
+            ),
+            BuiltinExecutor::TaskWait => {
+                ToolResult::failed(request, "task_wait must be executed by the runtime", None)
+            }
+            BuiltinExecutor::SubagentMessage => ToolResult::failed(
+                request,
+                "subagent_message must be executed by the runtime",
+                None,
+            ),
+            BuiltinExecutor::Edit => {
+                edit::execute_or_cancel(request, ctx.cwd, || ctx.is_cancelled())
+            }
+            BuiltinExecutor::ApplyPatch => {
+                crate::apply_patch::execute(request, ctx.cwd, || ctx.is_cancelled())
+            }
+            BuiltinExecutor::WriteFile => write_file::execute(request, ctx.cwd),
+            BuiltinExecutor::GitStatus => {
+                git::status_or_cancel(request, ctx.cwd, ctx.max_output_bytes(), || {
+                    ctx.is_cancelled()
+                })
+            }
+            BuiltinExecutor::WebSearch => web_search::execute_in_session(
+                request,
+                ctx.max_output_bytes(),
+                ctx.deepseek_web.as_ref(),
+                ctx.spill_dir,
+                || ctx.is_cancelled(),
+            ),
+            BuiltinExecutor::WebFetch => web_fetch::execute_in_session(
+                request,
+                ctx.max_output_bytes(),
+                ctx.deepseek_web.as_ref(),
+                ctx.spill_dir,
+                || ctx.is_cancelled(),
+            ),
+            BuiltinExecutor::Subagent => ToolResult::failed(
+                request,
+                "subagent tool must be executed by the runtime",
+                None,
+            ),
+            BuiltinExecutor::TaskList => ToolResult::failed(
+                request,
+                "task_list tool must be executed by the runtime",
+                None,
+            ),
+            BuiltinExecutor::ScheduleRunState => ToolResult::failed(
+                request,
+                "This tool is only available inside a run of a recurring task.",
+                None,
+            ),
+            BuiltinExecutor::Schedule => ToolResult::failed(
+                request,
+                "Recurring tasks are available only in the main conversation of the terminal UI.",
+                None,
+            ),
+            BuiltinExecutor::Memory => ToolResult::failed(
+                request,
+                format!("unknown tool: {}", request.name.as_str()),
+                None,
+            ),
+            BuiltinExecutor::Alarm => ToolResult::failed(
+                request,
+                "Alarms are available only in the main conversation of the terminal UI.",
+                None,
+            ),
+            BuiltinExecutor::TaskStop => ToolResult::failed(
+                request,
+                "task_stop tool must be executed by the runtime",
+                None,
+            ),
+            BuiltinExecutor::WorkflowDraft => ToolResult::failed(
+                request,
+                "WorkflowDraft must be executed by the runtime controller",
+                None,
+            ),
+            BuiltinExecutor::WorkflowDraftAction => ToolResult::failed(
+                request,
+                "WorkflowDraftAction must be executed by the runtime controller",
+                None,
+            ),
+            BuiltinExecutor::Workflow => ToolResult::failed(
+                request,
+                "Workflow must be executed by the runtime controller",
+                None,
+            ),
+            BuiltinExecutor::RunScript => {
+                ToolResult::failed(request, "run_script must be executed by the runtime", None)
+            }
+            BuiltinExecutor::WorkflowSendMessage
+            | BuiltinExecutor::WorkflowReadMessages
+            | BuiltinExecutor::WorkflowClearMessages
+            | BuiltinExecutor::WorkflowCreateTaskList
+            | BuiltinExecutor::WorkflowClaimTask
+            | BuiltinExecutor::WorkflowCompleteTask
+            | BuiltinExecutor::WorkflowListTasks => ToolResult::failed(
+                request,
+                "workflow IPC tools must be executed by the runtime",
+                None,
+            ),
+            BuiltinExecutor::GetGoal => update_goal::execute_get(request),
+            BuiltinExecutor::CreateGoal => update_goal::execute_create(request),
+            BuiltinExecutor::UpdateGoal => update_goal::execute_update(request),
+            BuiltinExecutor::ReportBlocker => report_blocker::execute_report_blocker(request),
+            BuiltinExecutor::UpdatePlan => update_plan::execute(request),
+            BuiltinExecutor::ListSkills => skills::execute_list(request, ctx.cwd),
+            BuiltinExecutor::ReadSkill => skills::execute_read(request, ctx.cwd),
+            BuiltinExecutor::ListMcpResources => execute_list_mcp_resources(request, ctx),
+            BuiltinExecutor::ListMcpResourceTemplates => {
+                execute_list_mcp_resource_templates(request, ctx)
+            }
+            BuiltinExecutor::ReadMcpResource => execute_read_mcp_resource(request, ctx),
+            BuiltinExecutor::RequestPermissions => ToolResult::failed(
+                request,
+                "request_permissions must be executed by the runtime",
+                None,
+            ),
+            BuiltinExecutor::Computer => {
+                ToolResult::failed(request, "computer is handled by the runtime", None)
+            }
+            BuiltinExecutor::AskUserQuestion => {
+                ToolResult::failed(request, ASK_USER_QUESTION_UNANSWERED, None)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BuiltinExecutor {
+    Memory,
+    Computer,
+    Alarm,
+    Schedule,
+    ScheduleRunState,
+    ReadFile,
+    Glob,
+    Grep,
+    Bash,
+    TaskReadOutput,
+    TaskSendInput,
+    TaskWait,
+    SubagentMessage,
+    Edit,
+    ApplyPatch,
+    WriteFile,
+    GitStatus,
+    RunScript,
+    WebSearch,
+    WebFetch,
+    ReadDocument,
+    Subagent,
+    TaskList,
+    TaskStop,
+    WorkflowDraft,
+    WorkflowDraftAction,
+    Workflow,
+    WorkflowSendMessage,
+    WorkflowReadMessages,
+    WorkflowClearMessages,
+    WorkflowCreateTaskList,
+    WorkflowClaimTask,
+    WorkflowCompleteTask,
+    WorkflowListTasks,
+    GetGoal,
+    CreateGoal,
+    UpdateGoal,
+    ReportBlocker,
+    UpdatePlan,
+    ListSkills,
+    ReadSkill,
+    ListMcpResources,
+    ListMcpResourceTemplates,
+    ReadMcpResource,
+    RequestPermissions,
+    AskUserQuestion,
+}
+
+/// What `list_mcp_resources` answers with. The fields are written in this
+/// order, the resources first: a `json!` object sorts its keys, which puts
+/// `errors` first, and the note on a list a server cut short is meant to be
+/// the last thing the output says. The resources are a `Value`, as they were
+/// in that object, so that each keeps its own keys.
+#[derive(Serialize)]
+struct ResourceList {
+    resources: Value,
+    errors: Vec<String>,
+}
+
+/// What `list_mcp_resource_templates` answers with, in the same order.
+#[derive(Serialize)]
+struct ResourceTemplateList {
+    #[serde(rename = "resourceTemplates")]
+    resource_templates: Value,
+    errors: Vec<String>,
+}
+
+fn execute_list_mcp_resources(request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+    let Some(registry) = ctx.mcp_registry else {
+        return ToolResult::failed(request, "MCP registry is not initialized", None);
+    };
+    let args = match parse_json_arguments(request) {
+        Ok(value) => value,
+        Err(error) => return ToolResult::failed(request, error, None),
+    };
+    let server = args.get("server").and_then(Value::as_str);
+    let should_cancel = || ctx.is_cancelled();
+
+    // The model gets the errors beside the resources whether or not it names
+    // a server, so that a list a server cut short says so.
+    let listing = match registry.list_resources_with_errors_or_cancel(server, &should_cancel) {
+        Ok(listing) => listing,
+        Err(McpRequestError::Cancelled) => {
+            return ToolResult::cancelled(request, MCP_TOOL_CALL_CANCELLED, None);
+        }
+        Err(McpRequestError::Failed(error)) => {
+            return ToolResult::failed(request, deepanvil_mcp::model_auth_error(error), None);
+        }
+    };
+    let output = serde_json::to_value(&listing.resources).and_then(|mut resources| {
+        // The model has always seen these keys sorted.
+        resources.sort_all_objects();
+        serde_json::to_string(&ResourceList {
+            resources,
+            errors: listing
+                .errors
+                .into_iter()
+                .map(deepanvil_mcp::model_auth_error)
+                .collect(),
+        })
+    });
+    match output {
+        Ok(output) => ToolResult::completed(request, output, false),
+        Err(error) => ToolResult::failed(
+            request,
+            format!("failed to serialize MCP resources: {error}"),
+            None,
+        ),
+    }
+}
+
+fn execute_list_mcp_resource_templates(request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+    let Some(registry) = ctx.mcp_registry else {
+        return ToolResult::failed(request, "MCP registry is not initialized", None);
+    };
+    let args = match parse_json_arguments(request) {
+        Ok(value) => value,
+        Err(error) => return ToolResult::failed(request, error, None),
+    };
+    let server = args.get("server").and_then(Value::as_str);
+    let should_cancel = || ctx.is_cancelled();
+
+    // The model gets the errors beside the templates whether or not it names
+    // a server, so that a list a server cut short says so.
+    let listing =
+        match registry.list_resource_templates_with_errors_or_cancel(server, &should_cancel) {
+            Ok(listing) => listing,
+            Err(McpRequestError::Cancelled) => {
+                return ToolResult::cancelled(request, MCP_TOOL_CALL_CANCELLED, None);
+            }
+            Err(McpRequestError::Failed(error)) => {
+                return ToolResult::failed(request, deepanvil_mcp::model_auth_error(error), None);
+            }
+        };
+    let output =
+        serde_json::to_value(&listing.resource_templates).and_then(|mut resource_templates| {
+            // The model has always seen these keys sorted.
+            resource_templates.sort_all_objects();
+            serde_json::to_string(&ResourceTemplateList {
+                resource_templates,
+                errors: listing
+                    .errors
+                    .into_iter()
+                    .map(deepanvil_mcp::model_auth_error)
+                    .collect(),
+            })
+        });
+    match output {
+        Ok(output) => ToolResult::completed(request, output, false),
+        Err(error) => ToolResult::failed(
+            request,
+            format!("failed to serialize MCP resource templates: {error}"),
+            None,
+        ),
+    }
+}
+
+fn execute_read_mcp_resource(request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+    let Some(registry) = ctx.mcp_registry else {
+        return ToolResult::failed(request, "MCP registry is not initialized", None);
+    };
+    let args = match parse_json_arguments(request) {
+        Ok(value) => value,
+        Err(error) => return ToolResult::failed(request, error, None),
+    };
+    let Some(server) = args.get("server").and_then(Value::as_str) else {
+        return ToolResult::invalid_input(
+            request,
+            "read_mcp_resource requires string field 'server'",
+        );
+    };
+    let Some(uri) = args.get("uri").and_then(Value::as_str) else {
+        return ToolResult::invalid_input(request, "read_mcp_resource requires string field 'uri'");
+    };
+    let should_cancel = || ctx.is_cancelled();
+
+    let result = if ctx.should_cancel.is_some() {
+        registry.read_resource_or_cancel(server, uri, &should_cancel)
+    } else {
+        registry
+            .read_resource(server, uri)
+            .map_err(McpRequestError::Failed)
+    };
+    match result {
+        Ok(result) => match serde_json::to_string(&result) {
+            Ok(output) => ToolResult::completed(request, output, false),
+            Err(error) => ToolResult::failed(
+                request,
+                format!("failed to serialize MCP resource content: {error}"),
+                None,
+            ),
+        },
+        Err(McpRequestError::Cancelled) => {
+            ToolResult::cancelled(request, MCP_TOOL_CALL_CANCELLED, None)
+        }
+        Err(McpRequestError::Failed(error)) => {
+            ToolResult::failed(request, deepanvil_mcp::model_auth_error(error), None)
+        }
+    }
+}
+
+fn parse_json_arguments(request: &ToolRequest) -> Result<Value, String> {
+    request
+        .raw_arguments
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+        .map_err(|error| format!("invalid tool arguments JSON: {error}"))
+        .map(|value| value.unwrap_or_else(|| json!({})))
+}
+
+struct McpLoadTools {
+    server: String,
+    spec: ToolSpec,
+}
+
+impl McpLoadTools {
+    fn new(server: String, name: String) -> Self {
+        let spec = ToolSpec {
+            name: ToolName::Mcp(name),
+            aliases: Vec::new(),
+            description: format!(
+                "Load tools from MCP server '{server}' by name. Pass an empty names array to list valid names. Loaded tools are available on the next model request."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+                "required": ["names"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            capabilities: CapabilitySet::new(Vec::new()),
+            exposure: ToolExposure::Direct,
+            result_semantics: ResultSemantics::Standard,
+            interrupt_semantics: InterruptSemantics::WaitForTerminal,
+            replay_semantics: ReplaySemantics::SafeToRetry,
+            renderer: RendererHint::State,
+            concurrent_safe: false,
+        };
+        Self { server, spec }
+    }
+}
+
+impl Tool for McpLoadTools {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn writes_its_own_reply(&self) -> bool {
+        true
+    }
+
+    fn is_concurrent_safe(&self, _request: &ToolRequest) -> bool {
+        false
+    }
+
+    fn execute(&self, request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+        #[derive(serde::Deserialize)]
+        struct Arguments {
+            names: Vec<String>,
+        }
+        let Some(registry) = ctx.mcp_registry else {
+            return ToolResult::failed(request, "MCP registry is not initialized", None);
+        };
+        let args = match serde_json::from_str::<Arguments>(
+            request.raw_arguments.as_deref().unwrap_or("{}"),
+        ) {
+            Ok(args) => args,
+            Err(error) => return ToolResult::invalid_input(request, error.to_string()),
+        };
+        match registry.load_tools(&self.server, &args.names) {
+            Ok((output, load)) => {
+                ToolResult::completed(request, output, false).with_mcp_tool_load(load)
+            }
+            Err(error) => ToolResult::failed(request, error, None),
+        }
+    }
+}
+
+struct McpProxyTool {
+    tool: McpTool,
+    spec: ToolSpec,
+}
+
+impl McpProxyTool {
+    fn new(tool: McpTool) -> Self {
+        let action_kind = if tool.read_only {
+            ActionKind::Read
+        } else {
+            ActionKind::Write
+        };
+        let spec = ToolSpec {
+            name: ToolName::from_str(&tool.schema_name)
+                .unwrap_or_else(|| ToolName::Mcp(tool.schema_name.clone())),
+            aliases: Vec::new(),
+            description: tool
+                .description
+                .clone()
+                .unwrap_or_else(|| format!("MCP tool {} from {}", tool.name, tool.server)),
+            input_schema: tool.input_schema.clone(),
+            output_schema: None,
+            capabilities: capability_set_for_action_kind(action_kind),
+            exposure: ToolExposure::Direct,
+            result_semantics: ResultSemantics::Standard,
+            interrupt_semantics: InterruptSemantics::CooperativeCancel,
+            replay_semantics: ReplaySemantics::IndeterminateAfterStart,
+            renderer: renderer_for_action_kind(action_kind),
+            concurrent_safe: false,
+        };
+        Self { tool, spec }
+    }
+}
+
+impl Tool for McpProxyTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn is_concurrent_safe(&self, _input: &ToolRequest) -> bool {
+        false
+    }
+
+    fn execute(&self, request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+        let Some(registry) = ctx.mcp_registry else {
+            return ToolResult::failed(request, "MCP registry is not initialized", None);
+        };
+        let Some(tool_ref) = registry.resolve_agent_tool_for_definition(&self.tool) else {
+            return ToolResult::failed(
+                request,
+                format!("unknown MCP tool: {}", self.tool.schema_name),
+                None,
+            );
+        };
+        if tool_ref.session_generation.is_some()
+            && request.action
+                != if self.tool.read_only {
+                    ActionKind::Read
+                } else {
+                    ActionKind::Write
+                }
+        {
+            return ToolResult::failed(
+                request,
+                "MCP tool permissions changed. Review the tool and submit the call again.",
+                None,
+            );
+        }
+        let arguments = match request
+            .raw_arguments
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+        {
+            Ok(Some(value)) => value,
+            Ok(None) => Value::Object(Default::default()),
+            Err(error) => {
+                return ToolResult::failed(
+                    request,
+                    format!("invalid MCP arguments JSON: {error}"),
+                    None,
+                );
+            }
+        };
+
+        let cancellation_observed = Cell::new(false);
+        let should_cancel = || {
+            let cancelled = ctx.is_cancelled();
+            cancellation_observed.set(cancellation_observed.get() || cancelled);
+            cancelled
+        };
+        let call_result = if let Some(handler) = ctx.mcp_elicitation_handler {
+            if ctx.should_cancel.is_some() {
+                registry.call_tool_with_elicitation_handler_or_cancel(
+                    &tool_ref,
+                    arguments,
+                    Some(handler),
+                    &should_cancel,
+                )
+            } else {
+                registry.call_tool_with_elicitation_handler(&tool_ref, arguments, Some(handler))
+            }
+        } else if ctx.should_cancel.is_some() {
+            registry.call_tool_or_cancel(&tool_ref, arguments, &should_cancel)
+        } else {
+            registry.call_tool(&tool_ref, arguments)
+        };
+
+        mcp_call_result_to_tool_result(request, call_result, cancellation_observed.get())
+    }
+}
+
+const MCP_TOOL_CALL_CANCELLED: &str = "MCP tool call cancelled";
+
+fn mcp_call_result_to_tool_result(
+    request: &ToolRequest,
+    call_result: Result<McpCallOutput, String>,
+    cancellation_observed: bool,
+) -> ToolResult {
+    match call_result {
+        Ok(result) if result.is_error => {
+            ToolResult::failed(request, result.output, None).with_images(result.images)
+        }
+        Ok(result) => {
+            ToolResult::completed(request, result.output, false).with_images(result.images)
+        }
+        Err(error) if cancellation_observed && error == MCP_TOOL_CALL_CANCELLED => {
+            ToolResult::cancelled(request, error, None)
+        }
+        Err(error) => ToolResult::failed(request, error, None),
+    }
+}
+
+struct ExternalTool {
+    tool: ExternalToolConfig,
+    spec: ToolSpec,
+}
+
+impl ExternalTool {
+    fn new(tool: ExternalToolConfig) -> Self {
+        let spec = ToolSpec {
+            name: match tool.name.as_str() {
+                "memory_read" | "memory_write" | "history_search" => {
+                    ToolName::External(tool.name.clone())
+                }
+                _ => ToolName::plain(&tool.name),
+            },
+            aliases: Vec::new(),
+            description: tool.description.clone(),
+            input_schema: tool.parameters_schema(),
+            output_schema: None,
+            capabilities: capability_set_for_action_kind(tool.action_kind),
+            exposure: ToolExposure::Direct,
+            result_semantics: ResultSemantics::Standard,
+            interrupt_semantics: InterruptSemantics::CooperativeCancel,
+            replay_semantics: ReplaySemantics::IndeterminateAfterStart,
+            renderer: renderer_for_action_kind(tool.action_kind),
+            concurrent_safe: matches!(tool.action_kind, ActionKind::Read),
+        };
+        Self { tool, spec }
+    }
+}
+
+impl Tool for ExternalTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn is_concurrent_safe(&self, input: &ToolRequest) -> bool {
+        self.is_read_only(input) && self.spec.concurrent_safe
+    }
+
+    fn execute(&self, request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult {
+        external::execute_in_session(
+            &self.tool,
+            request,
+            ctx.cwd,
+            ctx.output_truncation,
+            ctx.shell_timeout,
+            ctx.execution_profile,
+            ctx.spill_dir,
+            || ctx.is_cancelled(),
+        )
+    }
+}
+
+pub fn tool_name_from_schema_name(name: &str) -> Option<ToolName> {
+    ToolName::from_str(name)
+}
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod tests;
