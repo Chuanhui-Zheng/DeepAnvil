@@ -693,3 +693,697 @@ mod tests {
             format!(
                 "#!/bin/sh\nprintf spoofed > '{}'\nexit 99\n",
                 fake_marker.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_seatbelt).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_seatbelt, permissions).unwrap();
+
+        let mut command = bash_command("printf actual", workspace.path());
+        command.env("PATH", &fake_bin);
+        let output = command.output().unwrap();
+
+        assert!(
+            output.status.success(),
+            "trusted Seatbelt command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "actual");
+        assert!(!fake_marker.exists(), "PATH-injected sandbox-exec ran");
+    }
+
+    #[test]
+    fn seatbelt_child_observes_nested_sandbox_environment() {
+        assert_seatbelt_available();
+        let workspace = TempDir::new().unwrap();
+
+        let output = bash_command("printf %s \"$DEEPANVIL_SANDBOX\"", workspace.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "seatbelt");
+    }
+
+    #[test]
+    fn invalid_profile_never_executes_original_command() {
+        assert_seatbelt_available();
+        let workspace = TempDir::new().unwrap();
+        let marker = workspace.path().join("invalid-profile-ran");
+
+        let output = Command::new(SEATBELT_EXECUTABLE)
+            .arg("-p")
+            .arg("(version 1)\n(allow file-read*")
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("printf ran > \"$DEEPANVIL_INVALID_PROFILE_MARKER\"")
+            .env("DEEPANVIL_INVALID_PROFILE_MARKER", &marker)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(
+            !marker.exists(),
+            "invalid profile executed original command"
+        );
+    }
+
+    #[test]
+    fn workspace_write_sandbox_blocks_tcp_when_network_is_disabled() {
+        assert_seatbelt_available();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let workspace = TempDir::new().unwrap();
+
+        let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            command: &format!("/usr/bin/nc -z -w 1 127.0.0.1 {port}"),
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(
+            !output.status.success(),
+            "network-disabled sandbox connected to local TCP listener"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_client_helper() {
+        let Some(socket_path) = std::env::var_os("DEEPANVIL_SEATBELT_SOCKET_CLIENT") else {
+            return;
+        };
+
+        let mut stream = std::os::unix::net::UnixStream::connect(socket_path).unwrap();
+        stream.write_all(b"connected").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_write_sandbox_allows_only_configured_unix_socket() {
+        use std::io::Read;
+
+        assert_seatbelt_available();
+        let workspace = TempDir::new().unwrap();
+        let allowed_socket = workspace.path().join("allowed.sock");
+        let blocked_socket = workspace.path().join("blocked.sock");
+        let allowed_listener = std::os::unix::net::UnixListener::bind(&allowed_socket).unwrap();
+        let blocked_listener = std::os::unix::net::UnixListener::bind(&blocked_socket).unwrap();
+        let helper = std::env::current_exe().unwrap();
+        let helper_command = "\"$DEEPANVIL_SEATBELT_SOCKET_HELPER\" --exact sandbox::seatbelt::tests::unix_socket_client_helper --nocapture";
+
+        let mut allowed = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            command: helper_command,
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: std::slice::from_ref(&allowed_socket),
+        });
+        allowed
+            .env("DEEPANVIL_SEATBELT_SOCKET_HELPER", &helper)
+            .env("DEEPANVIL_SEATBELT_SOCKET_CLIENT", &allowed_socket);
+        let allowed_output = allowed.output().unwrap();
+        assert!(
+            allowed_output.status.success(),
+            "configured Unix socket connection failed: {}",
+            String::from_utf8_lossy(&allowed_output.stderr)
+        );
+        let (mut allowed_stream, _) = allowed_listener.accept().unwrap();
+        let mut payload = String::new();
+        allowed_stream.read_to_string(&mut payload).unwrap();
+        assert_eq!(payload, "connected");
+
+        let mut blocked = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            command: helper_command,
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        blocked
+            .env("DEEPANVIL_SEATBELT_SOCKET_HELPER", &helper)
+            .env("DEEPANVIL_SEATBELT_SOCKET_CLIENT", &blocked_socket);
+        let blocked_output = blocked.output().unwrap();
+
+        assert!(
+            !blocked_output.status.success(),
+            "unconfigured Unix socket connection unexpectedly succeeded"
+        );
+        drop(blocked_listener);
+    }
+
+    #[test]
+    fn workspace_write_sandbox_reads_outside_the_workspace_and_writes_temp_dirs() {
+        // Reads were limited to the workspace and system directories, so
+        // `git` died on an unreadable ~/.gitconfig, `cargo` under ~/.cargo was
+        // "command not found", and a login shell could not read ~/.profile.
+        // Linux's workspace sandbox reads everywhere but the denied roots.
+        if !available() {
+            return;
+        }
+        let home = dirs::home_dir().expect("home");
+        let outside = TempDir::new_in(&home).unwrap();
+        let config = outside.path().join("config");
+        std::fs::write(&config, "user config\n").unwrap();
+        let workspace = TempDir::new_in(&home).unwrap();
+        let command = format!(
+            "cat '{}' && touch \"$TMPDIR/deepanvil-seatbelt-probe\" /tmp/deepanvil-seatbelt-probe && echo temp-ok",
+            config.display()
+        );
+
+        let output = crate::sandbox::bash_command(&command, workspace.path())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file("/tmp/deepanvil-seatbelt-probe");
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "user config\ntemp-ok\n"
+        );
+    }
+
+    #[test]
+    fn workspace_write_sandbox_still_cannot_read_the_ssh_directory() {
+        if !available() {
+            return;
+        }
+        let Some(ssh) = dirs::home_dir().map(|home| home.join(".ssh")) else {
+            return;
+        };
+        if !ssh.is_dir() {
+            return;
+        }
+        let workspace = TempDir::new_in(dirs::home_dir().unwrap()).unwrap();
+
+        let output =
+            crate::sandbox::bash_command(&format!("ls '{}'", ssh.display()), workspace.path())
+                .output()
+                .unwrap();
+
+        assert!(
+            !output.status.success(),
+            "~/.ssh was listed inside the sandbox"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn workspace_write_sandbox_denies_reads_through_legacy_home_symlink() {
+        if !available() {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let deepanvil = root.join("deepanvil");
+        let deepanvil = root.join("deepanvil");
+        std::fs::create_dir(&deepanvil).unwrap();
+        std::fs::write(deepanvil.join("secret.txt"), "private\n").unwrap();
+        std::os::unix::fs::symlink("deepanvil", &deepanvil).unwrap();
+
+        for path in [deepanvil.join("secret.txt"), deepanvil.join("secret.txt")] {
+            let command = format!("/bin/cat '{}'", path.display());
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                command: &command,
+                cwd: &root,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: std::slice::from_ref(&deepanvil),
+                network_access: true,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+
+            assert!(!output.status.success(), "read {}", path.display());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Operation not permitted"),
+                "{}: {stderr}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_sandbox_denies_merge_backup_credentials_inside_deepanvil_home() {
+        let account = tempfile::tempdir().unwrap();
+        let deepanvil = account.path().join(".deepanvil");
+        let backup_auth = deepanvil.join("merge-backups/20261207-120000/auth.json");
+        std::fs::create_dir_all(backup_auth.parent().unwrap()).unwrap();
+        std::fs::write(&backup_auth, "credential\n").unwrap();
+        let context = WorkspaceWriteSandboxCommandContext {
+            cwd: Path::new("/workspace"),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: std::slice::from_ref(&deepanvil),
+            command: "cat",
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        };
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: context.cwd,
+            readable_roots: context.readable_roots,
+            additional_roots: context.additional_roots,
+            metadata_writable_roots: context.metadata_writable_roots,
+            metadata_read_only_paths: context.metadata_read_only_paths,
+            denied_roots: context.denied_roots,
+            network_access: context.network_access,
+            exclude_tmpdir_env_var: context.exclude_tmpdir_env_var,
+            exclude_slash_tmp: context.exclude_slash_tmp,
+            allowed_unix_socket_roots: context.allowed_unix_socket_roots,
+        });
+        let expected = format!(
+            r#"(deny file-read* file-write* (subpath "{}"))"#,
+            deepanvil.display()
+        );
+        assert!(profile.contains(&expected), "{profile}");
+        assert!(backup_auth.starts_with(&deepanvil));
+        if available() {
+            let command = format!("/bin/cat '{}'", backup_auth.display());
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                command: &command,
+                cwd: account.path(),
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: std::slice::from_ref(&deepanvil),
+                network_access: false,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .output()
+            .unwrap();
+            assert!(!output.status.success(), "backup credential was readable");
+        }
+    }
+
+    #[test]
+    fn sandbox_profile_allows_workspace_and_null_device() {
+        let workspace = TempDir::new().unwrap();
+        let content = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        assert!(content.contains("(version 1)"));
+        assert!(content.contains(&workspace.path().display().to_string()));
+        assert!(content.contains("\n(allow file-read*)\n"));
+        assert!(content.contains(r#"(allow file-read* file-write* (literal "/dev/null"))"#));
+    }
+
+    #[test]
+    fn every_restrictive_profile_lets_a_process_read_the_root_directory() {
+        // macOS 26 aborts any process (SIGABRT, exit 134) that may not read
+        // "/", which made the probe fail and removed the shell tool.
+        let workspace = TempDir::new().unwrap();
+        let workspace_profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        let root = r#"(allow file-read* (literal "/"))"#;
+        assert!(workspace_profile.contains(root), "{workspace_profile}");
+        assert!(ENFORCEMENT_PROBE_POLICY.contains(root));
+        assert!(ENFORCEMENT_PROBE_POLICY.contains("(deny default)"));
+    }
+
+    #[test]
+    fn sandbox_profiles_allow_signalling_child_processes() {
+        let workspace = TempDir::new().unwrap();
+        let workspace_profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        let read_only_profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        for profile in [workspace_profile, read_only_profile] {
+            assert!(
+                profile.contains("(allow signal (target children))"),
+                "sandboxed process managers must be able to terminate their own workers: {profile}"
+            );
+            assert!(
+                !profile.lines().any(|line| line.trim() == "(allow signal)")
+                    && !profile.contains("(target others)")
+                    && !profile.contains("(target same-sandbox)"),
+                "child cleanup must not grant authority to signal unrelated processes: {profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_sandbox_can_terminate_a_child_process() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new().unwrap();
+        let output = bash_command(
+            "sleep 0.2 & child=$!; kill -TERM \"$child\"; rc=$?; wait \"$child\" || true; exit \"$rc\"",
+            workspace.path(),
+        )
+        .output()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "sandboxed test runners must be able to clean up child workers\nstatus: {:?}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn read_only_sandbox_can_terminate_a_child_process() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new().unwrap();
+        let command = "sleep 0.2 & child=$!; kill -TERM \"$child\"; rc=$?; wait \"$child\" || true; exit \"$rc\"";
+        let output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            command,
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "read-only sandboxed test runners must be able to clean up child workers\nstatus: {:?}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn platform_default_read_roots_include_shell_runtime_paths() {
+        let roots = platform_default_read_roots();
+
+        assert!(roots.contains(&PathBuf::from("/bin")));
+        assert!(roots.contains(&PathBuf::from("/usr")));
+        assert!(roots.contains(&PathBuf::from("/System")));
+    }
+
+    #[test]
+    fn profile_denies_both_product_homes() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        for name in [".ssh", ".deepanvil", ".deepanvil"] {
+            assert!(
+                profile.lines().any(
+                    |line| line.contains("(deny file-read* file-write* (subpath")
+                        && line.contains(&format!("/{name}\""))
+                ),
+                "missing deny rule for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_denies_sensitive_deepanvil_and_ssh_paths() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(profile.contains("(deny file-read* file-write*"));
+        assert!(profile.contains("/.ssh"));
+        assert!(profile.contains("/.deepanvil"));
+        // deny rules must come AFTER allow rules (last-match-wins in Seatbelt)
+        let allow_write_pos = profile.find("(allow file-write*").unwrap();
+        let deny_pos = profile.find("(deny file-read* file-write*").unwrap();
+        assert!(
+            deny_pos > allow_write_pos,
+            "deny must come after allow for last-match-wins"
+        );
+    }
+
+    #[test]
+    fn workspace_write_profile_protects_workspace_metadata_by_default() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        let allow_workspace = format!(
+            r#"(allow file-write* (subpath "{}"))"#,
+            workspace.path().display()
+        );
+        let deny_git = format!(
+            r#"(deny file-write* (subpath "{}"))"#,
+            workspace.path().join(".git").display()
+        );
+        let deny_git_reads = format!(
+            r#"(deny file-read* file-write* (subpath "{}"))"#,
+            workspace.path().join(".git").display()
+        );
+
+        assert!(profile.contains(&deny_git), "{profile}");
+        assert!(
+            !profile.contains(&deny_git_reads),
+            "metadata protection must preserve reads for git commands: {profile}"
+        );
+        assert!(
+            profile.find(&deny_git).unwrap() > profile.find(&allow_workspace).unwrap(),
+            "metadata deny must override workspace write: {profile}"
+        );
+    }
+
+    #[test]
+    fn workspace_write_profile_allows_explicit_metadata_write_root() {
+        let workspace = TempDir::new().unwrap();
+        let git_dir = workspace.path().join(".git");
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: std::slice::from_ref(&git_dir),
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        let deny_git = format!(r#"(deny file-write* (subpath "{}"))"#, git_dir.display());
+        let allow_git = format!(r#"(allow file-write* (subpath "{}"))"#, git_dir.display());
+
+        assert!(profile.contains(&deny_git), "{profile}");
+        assert!(profile.contains(&allow_git), "{profile}");
+        assert!(
+            profile.find(&allow_git).unwrap() > profile.find(&deny_git).unwrap(),
+            "explicit metadata grant must override default metadata protection: {profile}"
+        );
+    }
+
+    #[test]
+    fn workspace_write_profile_keeps_read_only_paths_inside_a_metadata_grant() {
+        let workspace = TempDir::new().unwrap();
+        let git_dir = workspace.path().join(".git");
+        let read_only = [git_dir.join("config"), git_dir.join("hooks")];
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: std::slice::from_ref(&git_dir),
+            metadata_read_only_paths: &read_only,
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        let allow_git = format!(r#"(allow file-write* (subpath "{}"))"#, git_dir.display());
+        for path in &read_only {
+            let deny = format!(r#"(deny file-write* (subpath "{}"))"#, path.display());
+            let deny_at = profile
+                .find(&deny)
+                .unwrap_or_else(|| panic!("{deny} missing: {profile}"));
+            assert!(
+                deny_at > profile.find(&allow_git).unwrap(),
+                "a read-only path must come after the grant it narrows: {profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_grant_writes_git_but_not_its_read_only_paths() {
+        assert_seatbelt_available();
+        let parent = crate::sandbox::sandbox_test_parent("seatbelt-git-grant-");
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
+        std::fs::write(workspace.join(".git/config"), "[core]\n").unwrap();
+        let git_dir = workspace.join(".git").canonicalize().unwrap();
+        let read_only = [git_dir.join("config"), git_dir.join("hooks")];
+
+        let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            command: "printf ok > .git/probe; printf x >> .git/config; printf y > .git/hooks/pre-commit; true",
+            cwd: &workspace,
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: std::slice::from_ref(&git_dir),
+            metadata_read_only_paths: &read_only,
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("probe")).unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!git_dir.join("hooks/pre-commit").exists());
+    }
+
+    #[test]
+    fn workspace_write_profile_general_root_cannot_override_metadata_protection() {
+        let workspace = TempDir::new().unwrap();
+        let git_dir = workspace.path().join(".git");
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: std::slice::from_ref(&git_dir),
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        let deny_git = format!(r#"(deny file-write* (subpath "{}"))"#, git_dir.display());
+        let allow_git = format!(r#"(allow file-write* (subpath "{}"))"#, git_dir.display());
+
+        assert!(profile.contains(&deny_git), "{profile}");
+        assert!(profile.contains(&allow_git), "{profile}");
+        assert!(
+            profile.find(&allow_git).unwrap() < profile.find(&deny_git).unwrap(),
+            "a general additional root must NOT re-open metadata protection (deny must win): {profile}"
+        );
+    }
+
+    #[test]
+    fn workspace_write_sandbox_blocks_workspace_git_writes_by_default() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let git_dir = workspace.path().join(".git");
