@@ -1,0 +1,695 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use deepanvil_core::capability::{EnforcementState, SandboxEnforcementDecision, SandboxProbeEvidence};
+
+use crate::sandbox::{ReadOnlySandboxCommandContext, WorkspaceWriteSandboxCommandContext};
+
+static SEATBELT_AVAILABLE: OnceLock<bool> = OnceLock::new();
+static SEATBELT_ENFORCEMENT: OnceLock<SandboxEnforcementDecision> = OnceLock::new();
+
+/// Absolute path to the macOS Seatbelt binary. Invoking it by absolute path
+/// (rather than resolving `sandbox-exec` via `PATH`) prevents a spoofed
+/// executable placed earlier in `PATH` from intercepting sandboxed execution.
+const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
+const SEATBELT_BASE_POLICY: &str = include_str!("seatbelt_base_policy.sbpl");
+
+struct SeatbeltProfile {
+    policy: String,
+    parameters: Vec<(String, PathBuf)>,
+}
+
+struct SeatbeltProfileBuilder {
+    policy: String,
+    parameters: Vec<(String, PathBuf)>,
+}
+
+impl SeatbeltProfileBuilder {
+    fn new() -> Self {
+        Self {
+            policy: SEATBELT_BASE_POLICY.trim_end().to_string(),
+            parameters: Vec::new(),
+        }
+    }
+
+    fn push_rule(&mut self, rule: impl AsRef<str>) {
+        let rule = rule.as_ref();
+        if !rule.is_empty() {
+            self.policy.push('\n');
+            self.policy.push_str(rule);
+        }
+    }
+
+    fn path_parameter(&mut self, prefix: &str, path: &Path) -> String {
+        let key = format!("{prefix}_{}", self.parameters.len());
+        self.parameters.push((key.clone(), path.to_path_buf()));
+        format!(r#"(param "{key}")"#)
+    }
+
+    fn finish(mut self) -> SeatbeltProfile {
+        self.policy.push('\n');
+        SeatbeltProfile {
+            policy: self.policy,
+            parameters: self.parameters,
+        }
+    }
+}
+
+struct WorkspaceWriteProfileContext<'a> {
+    cwd: &'a Path,
+    readable_roots: &'a [PathBuf],
+    additional_roots: &'a [PathBuf],
+    metadata_writable_roots: &'a [PathBuf],
+    metadata_read_only_paths: &'a [PathBuf],
+    denied_roots: &'a [PathBuf],
+    network_access: bool,
+    exclude_tmpdir_env_var: bool,
+    exclude_slash_tmp: bool,
+    allowed_unix_socket_roots: &'a [PathBuf],
+}
+
+struct ReadOnlyProfileContext<'a> {
+    cwd: &'a Path,
+    readable_roots: &'a [PathBuf],
+    additional_roots: &'a [PathBuf],
+    metadata_writable_roots: &'a [PathBuf],
+    denied_roots: &'a [PathBuf],
+    network_access: bool,
+    allow_global_read: bool,
+    allowed_unix_socket_roots: &'a [PathBuf],
+}
+
+pub fn bash_command(command: &str, cwd: &Path) -> Command {
+    workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+        command,
+        cwd,
+        readable_roots: &[],
+        additional_roots: &[],
+        metadata_writable_roots: &[],
+        metadata_read_only_paths: &[],
+        denied_roots: &[],
+        network_access: true,
+        exclude_tmpdir_env_var: false,
+        exclude_slash_tmp: false,
+        allowed_unix_socket_roots: &[],
+    })
+}
+
+pub fn bash_command_with_additional_roots(
+    command: &str,
+    cwd: &Path,
+    additional_roots: &[PathBuf],
+) -> Command {
+    workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+        command,
+        cwd,
+        readable_roots: &[],
+        additional_roots,
+        metadata_writable_roots: &[],
+        metadata_read_only_paths: &[],
+        denied_roots: &[],
+        network_access: true,
+        exclude_tmpdir_env_var: false,
+        exclude_slash_tmp: false,
+        allowed_unix_socket_roots: &[],
+    })
+}
+
+pub fn workspace_write_bash_command(context: WorkspaceWriteSandboxCommandContext<'_>) -> Command {
+    let canonical_cwd = context
+        .cwd
+        .canonicalize()
+        .unwrap_or_else(|_| normalize_path_for_seatbelt(context.cwd));
+    let canonical_readable_roots = context
+        .readable_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_additional_roots = context
+        .additional_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_metadata_writable_roots = context
+        .metadata_writable_roots
+        .iter()
+        .filter(|root| crate::sandbox::is_safe_metadata_writable_root(root))
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_metadata_read_only_paths = context
+        .metadata_read_only_paths
+        .iter()
+        .map(|path| normalize_path_for_seatbelt(path))
+        .collect::<Vec<_>>();
+    let canonical_denied_roots = context
+        .denied_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_unix_socket_roots = context
+        .allowed_unix_socket_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let profile = build_workspace_write_profile(WorkspaceWriteProfileContext {
+        cwd: &canonical_cwd,
+        readable_roots: &canonical_readable_roots,
+        additional_roots: &canonical_additional_roots,
+        metadata_writable_roots: &canonical_metadata_writable_roots,
+        metadata_read_only_paths: &canonical_metadata_read_only_paths,
+        denied_roots: &canonical_denied_roots,
+        network_access: context.network_access,
+        exclude_tmpdir_env_var: context.exclude_tmpdir_env_var,
+        exclude_slash_tmp: context.exclude_slash_tmp,
+        allowed_unix_socket_roots: &canonical_unix_socket_roots,
+    });
+    let mut cmd = seatbelt_command(profile);
+    cmd.arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(context.command)
+        .current_dir(context.cwd);
+    for name in deepanvil_core::brand::child_env_names("SANDBOX") {
+        cmd.env(name, "seatbelt");
+    }
+    cmd
+}
+
+pub fn read_only_bash_command(context: ReadOnlySandboxCommandContext<'_>) -> Command {
+    let canonical_cwd = context
+        .cwd
+        .canonicalize()
+        .unwrap_or_else(|_| normalize_path_for_seatbelt(context.cwd));
+    let canonical_readable_roots = context
+        .readable_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_metadata_writable_roots = context
+        .metadata_writable_roots
+        .iter()
+        .filter(|root| crate::sandbox::is_safe_metadata_writable_root(root))
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_additional_roots = context
+        .additional_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_denied_roots = context
+        .denied_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let canonical_unix_socket_roots = context
+        .allowed_unix_socket_roots
+        .iter()
+        .map(|root| normalize_path_for_seatbelt(root))
+        .collect::<Vec<_>>();
+    let profile = build_read_only_profile(ReadOnlyProfileContext {
+        cwd: &canonical_cwd,
+        readable_roots: &canonical_readable_roots,
+        additional_roots: &canonical_additional_roots,
+        metadata_writable_roots: &canonical_metadata_writable_roots,
+        denied_roots: &canonical_denied_roots,
+        network_access: context.network_access,
+        allow_global_read: context.allow_global_read,
+        allowed_unix_socket_roots: &canonical_unix_socket_roots,
+    });
+    let mut cmd = seatbelt_command(profile);
+    cmd.arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(context.command)
+        .current_dir(context.cwd);
+    for name in deepanvil_core::brand::child_env_names("SANDBOX") {
+        cmd.env(name, "seatbelt");
+    }
+    cmd
+}
+
+fn seatbelt_command(profile: SeatbeltProfile) -> Command {
+    let mut command = Command::new(SEATBELT_EXECUTABLE);
+    command.arg("-p").arg(profile.policy);
+    for (key, value) in profile.parameters {
+        let mut definition = OsString::from("-D");
+        definition.push(key);
+        definition.push("=");
+        definition.push(value);
+        command.arg(definition);
+    }
+    command
+}
+
+fn normalize_path_for_seatbelt(path: &Path) -> PathBuf {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(mut canonical) = ancestor.canonicalize() {
+            for component in suffix.iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+        let Some(name) = ancestor.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return path.to_path_buf();
+        };
+        ancestor = parent;
+    }
+}
+
+pub fn available() -> bool {
+    *SEATBELT_AVAILABLE.get_or_init(|| {
+        Command::new(SEATBELT_EXECUTABLE)
+            .arg("-p")
+            .arg("(version 1) (allow default)")
+            .arg("true")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// Probe the actual restrictive path used for tool execution. A permissive
+/// binary probe is insufficient in privileged/container runtimes where the
+/// kernel refuses to install a sandbox profile.
+pub fn enforced_available() -> bool {
+    enforcement_decision().state == EnforcementState::Enforced
+}
+
+pub fn enforcement_evidence() -> &'static SandboxProbeEvidence {
+    enforcement_decision()
+        .probes
+        .first()
+        .expect("Seatbelt enforcement always records one probe")
+}
+
+pub fn enforcement_decision() -> &'static SandboxEnforcementDecision {
+    SEATBELT_ENFORCEMENT.get_or_init(|| probe_enforcement(Path::new(SEATBELT_EXECUTABLE)))
+}
+
+/// macOS 26 checks every component a path lookup walks through, including
+/// the system symlinks `/var`, `/tmp`, and `/etc` in front of `/private`.
+/// Temp directories and sockets are usually named through them.
+const SYSTEM_SYMLINK_LOOKUP_RULE: &str =
+    "(allow file-read-metadata (literal \"/var\") (literal \"/tmp\") (literal \"/etc\"))";
+
+/// The smallest restrictive profile a trivial process runs under. macOS 26
+/// aborts a process that may not read "/", so that literal is allowed.
+const ENFORCEMENT_PROBE_POLICY: &str = "(version 1) (deny default) (allow process*) (allow sysctl-read) (allow file-read* (literal \"/\")) (allow file-read* (literal \"/dev/null\"))";
+
+fn probe_enforcement(executable: &Path) -> SandboxEnforcementDecision {
+    let output = Command::new(executable)
+        .arg("-p")
+        .arg(ENFORCEMENT_PROBE_POLICY)
+        .arg("true")
+        .output();
+    let evidence =
+        super::command_probe_evidence("seatbelt", Some(executable.to_path_buf()), output);
+    let state = if evidence.available() {
+        EnforcementState::Enforced
+    } else {
+        EnforcementState::Unavailable
+    };
+    SandboxEnforcementDecision::new(state, "seatbelt", vec![evidence])
+}
+
+pub fn platform_default_read_roots() -> Vec<PathBuf> {
+    // `/bin/sh` is a shim that reads `/private/var/select/sh` to pick the
+    // shell it runs.
+    [
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/System",
+        "/Library",
+        "/etc",
+        "/private/var/select",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+fn build_workspace_write_profile(context: WorkspaceWriteProfileContext<'_>) -> SeatbeltProfile {
+    let WorkspaceWriteProfileContext {
+        cwd,
+        readable_roots,
+        additional_roots,
+        metadata_writable_roots,
+        metadata_read_only_paths,
+        denied_roots,
+        network_access,
+        exclude_tmpdir_env_var,
+        exclude_slash_tmp,
+        allowed_unix_socket_roots,
+    } = context;
+    let mut profile = SeatbeltProfileBuilder::new();
+    // The workspace sandbox limits writes, not reads, as on Linux: tools read
+    // their own config and installs anywhere (~/.gitconfig, ~/.cargo, a
+    // login shell's ~/.profile). The denied roots below still override it.
+    profile.push_rule("(allow file-read*)");
+    // macOS 26 aborts a process that may not read "/" (exit 134).
+    profile.push_rule("(allow file-read* (literal \"/\"))");
+    profile.push_rule(SYSTEM_SYMLINK_LOOKUP_RULE);
+    let cwd_param = profile.path_parameter("WORKSPACE", cwd);
+    append_read_allow_rules(&mut profile, &[cwd.to_path_buf()]);
+    append_path_ancestor_metadata_rules(&mut profile, cwd);
+    profile.push_rule(format!("(allow file-write* (subpath {cwd_param}))"));
+    append_read_allow_rules(&mut profile, &platform_default_read_roots());
+    append_read_allow_rules(&mut profile, readable_roots);
+    append_read_allow_rules(&mut profile, additional_roots);
+    if !exclude_tmpdir_env_var && let Some(path) = std::env::var_os("TMPDIR").map(PathBuf::from) {
+        let path = path.canonicalize().unwrap_or(path);
+        append_write_allow_rule(&mut profile, "TMPDIR", &path);
+    }
+    if !exclude_slash_tmp {
+        append_write_allow_rule(&mut profile, "SLASH_TMP", Path::new("/tmp"));
+        if let Ok(canonical) = Path::new("/tmp").canonicalize()
+            && canonical != Path::new("/tmp")
+        {
+            append_write_allow_rule(&mut profile, "SLASH_TMP", &canonical);
+        }
+    }
+    append_write_allow_rules(&mut profile, "WRITABLE_ROOT", additional_roots);
+    append_protected_metadata_name_deny_rule(&mut profile);
+    append_protected_workspace_metadata_deny_rules(&mut profile, cwd);
+    // Explicit metadata escalation: emitted AFTER the metadata deny rules so a
+    // precisely-approved `.git`/`.agents`/`.codex` target can override the
+    // default protection. General `additional_roots` are emitted BEFORE the
+    // deny rules and can therefore never re-open workspace metadata.
+    append_metadata_write_allow_rules(&mut profile, metadata_writable_roots);
+    append_metadata_read_only_rules(&mut profile, metadata_read_only_paths);
+    append_access_deny_rules(&mut profile, denied_roots);
+    if let Some(home) = dirs::home_dir() {
+        append_access_deny_rule(&mut profile, "SSH_DENY", &home.join(".ssh"), false);
+        append_access_deny_rule(
+            &mut profile,
+            "DEEPANVIL_DENY",
+            &home.join(deepanvil_core::brand::LEGACY_HOME_DIR_NAME),
+            false,
+        );
+        // Seatbelt receives these paths literally. The DeepAnvil rule also protects
+        // reads through an old DeepAnvil home symlink that resolves to the DeepAnvil home.
+        append_access_deny_rule(
+            &mut profile,
+            "DEEPANVIL_DENY",
+            &home.join(deepanvil_core::brand::HOME_DIR_NAME),
+            false,
+        );
+    }
+    if network_access {
+        profile.push_rule("(allow network-outbound)");
+    }
+    append_unix_socket_allow_rules(&mut profile, allowed_unix_socket_roots);
+    profile.finish()
+}
+
+fn build_read_only_profile(context: ReadOnlyProfileContext<'_>) -> SeatbeltProfile {
+    let ReadOnlyProfileContext {
+        cwd,
+        readable_roots,
+        additional_roots,
+        metadata_writable_roots,
+        denied_roots,
+        network_access,
+        allow_global_read,
+        allowed_unix_socket_roots,
+    } = context;
+    let mut profile = SeatbeltProfileBuilder::new();
+    if allow_global_read {
+        profile.push_rule("(allow file-read*)");
+    }
+    profile.push_rule("(allow file-read* (literal \"/\"))");
+    profile.push_rule(SYSTEM_SYMLINK_LOOKUP_RULE);
+    append_read_allow_rules(&mut profile, &[cwd.to_path_buf()]);
+    append_path_ancestor_metadata_rules(&mut profile, cwd);
+    append_read_allow_rules(&mut profile, readable_roots);
+    append_read_allow_rules(&mut profile, additional_roots);
+    append_write_allow_rules(&mut profile, "WRITABLE_ROOT", additional_roots);
+    append_protected_metadata_name_deny_rule(&mut profile);
+    append_protected_workspace_metadata_deny_rules(&mut profile, cwd);
+    append_metadata_write_allow_rules(&mut profile, metadata_writable_roots);
+    append_access_deny_rules(&mut profile, denied_roots);
+    if network_access {
+        profile.push_rule("(allow network-outbound)");
+    }
+    append_unix_socket_allow_rules(&mut profile, allowed_unix_socket_roots);
+    profile.finish()
+}
+
+#[cfg(test)]
+fn workspace_write_profile(context: WorkspaceWriteProfileContext<'_>) -> String {
+    render_profile_for_tests(build_workspace_write_profile(context))
+}
+
+#[cfg(test)]
+fn read_only_profile(context: ReadOnlyProfileContext<'_>) -> String {
+    render_profile_for_tests(build_read_only_profile(context))
+}
+
+#[cfg(test)]
+fn render_profile_for_tests(profile: SeatbeltProfile) -> String {
+    let mut rendered = profile.policy;
+    for (key, value) in profile.parameters {
+        rendered = rendered.replace(
+            &format!(r#"(param "{key}")"#),
+            &format!(r#""{}""#, seatbelt_escape(&value.display().to_string())),
+        );
+    }
+    rendered
+}
+
+fn append_unix_socket_allow_rules(
+    profile: &mut SeatbeltProfileBuilder,
+    allowed_unix_socket_roots: &[PathBuf],
+) {
+    if allowed_unix_socket_roots.is_empty() {
+        return;
+    }
+    profile.push_rule("(allow system-socket (socket-domain AF_UNIX))");
+    for root in allowed_unix_socket_roots
+        .iter()
+        .flat_map(|root| root_and_resolved(root))
+    {
+        let path = profile.path_parameter("UNIX_SOCKET_ROOT", &root);
+        profile.push_rule(format!(
+            "(allow network-bind (local unix-socket (literal {path})))"
+        ));
+        profile.push_rule(format!(
+            "(allow network-bind (local unix-socket (subpath {path})))"
+        ));
+        profile.push_rule(format!(
+            "(allow network-outbound (remote unix-socket (literal {path})))"
+        ));
+        profile.push_rule(format!(
+            "(allow network-outbound (remote unix-socket (subpath {path})))"
+        ));
+        append_path_ancestor_metadata_rules(profile, &root);
+    }
+}
+
+fn append_read_allow_rules(profile: &mut SeatbeltProfileBuilder, readable_roots: &[PathBuf]) {
+    for root in readable_roots {
+        for root in root_and_resolved(root) {
+            let path = profile.path_parameter("READABLE_ROOT", &root);
+            profile.push_rule(format!("(allow file-read* (subpath {path}))"));
+            append_path_ancestor_metadata_rules(profile, &root);
+        }
+    }
+}
+
+/// A root as written and as the kernel resolves it. Seatbelt matches resolved
+/// paths, and macOS 26 also checks every component a lookup walks through, so
+/// a root behind a symlink (`/tmp`, `/etc`) needs both spellings.
+fn root_and_resolved(root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(resolved) = root.canonicalize()
+        && resolved != root
+    {
+        roots.push(resolved);
+    }
+    roots
+}
+
+fn append_path_ancestor_metadata_rules(profile: &mut SeatbeltProfileBuilder, path: &Path) {
+    for ancestor in path.ancestors() {
+        let parameter = profile.path_parameter("PATH_ANCESTOR", ancestor);
+        profile.push_rule(format!("(allow file-read-metadata (literal {parameter}))"));
+        if ancestor == Path::new("/") {
+            break;
+        }
+    }
+}
+
+fn append_write_allow_rules(profile: &mut SeatbeltProfileBuilder, prefix: &str, roots: &[PathBuf]) {
+    for root in roots {
+        append_write_allow_rule(profile, prefix, root);
+    }
+}
+
+fn append_write_allow_rule(profile: &mut SeatbeltProfileBuilder, prefix: &str, root: &Path) {
+    let path = profile.path_parameter(prefix, root);
+    profile.push_rule(format!("(allow file-write* (subpath {path}))"));
+    append_path_ancestor_metadata_rules(profile, root);
+}
+
+fn append_metadata_write_allow_rules(profile: &mut SeatbeltProfileBuilder, roots: &[PathBuf]) {
+    for root in roots {
+        let path = profile.path_parameter("METADATA_WRITABLE_ROOT", root);
+        profile.push_rule(format!("(allow file-write* (literal {path}))"));
+        profile.push_rule(format!("(allow file-write* (subpath {path}))"));
+    }
+}
+
+/// Paths inside a granted metadata root that stay read-only. Emitted after the
+/// grant, so they win over it.
+fn append_metadata_read_only_rules(profile: &mut SeatbeltProfileBuilder, paths: &[PathBuf]) {
+    for path in paths {
+        let path = profile.path_parameter("METADATA_READ_ONLY", path);
+        profile.push_rule(format!("(deny file-write* (literal {path}))"));
+        profile.push_rule(format!("(deny file-write* (subpath {path}))"));
+    }
+}
+
+fn append_access_deny_rules(profile: &mut SeatbeltProfileBuilder, denied_roots: &[PathBuf]) {
+    for root in denied_roots {
+        append_access_deny_rule(profile, "DENIED_ROOT", root, root.is_file());
+    }
+}
+
+fn append_access_deny_rule(
+    profile: &mut SeatbeltProfileBuilder,
+    prefix: &str,
+    root: &Path,
+    literal: bool,
+) {
+    let path = profile.path_parameter(prefix, root);
+    let matcher = if literal { "literal" } else { "subpath" };
+    profile.push_rule(format!("(deny file-read* file-write* ({matcher} {path}))"));
+}
+
+fn append_protected_metadata_name_deny_rule(profile: &mut SeatbeltProfileBuilder) {
+    profile.push_rule(r#"(deny file-write* (regex #"(^|/)\.(git|agents|codex)(/.*)?$"))"#);
+}
+
+fn append_protected_workspace_metadata_deny_rules(
+    profile: &mut SeatbeltProfileBuilder,
+    cwd: &Path,
+) {
+    for name in [".git", ".agents", ".codex"] {
+        let metadata = cwd.join(name);
+        let mut protected_paths = vec![metadata.clone()];
+        if let Ok(canonical) = metadata.canonicalize()
+            && !protected_paths.contains(&canonical)
+        {
+            protected_paths.push(canonical);
+        }
+        for path in protected_paths {
+            let path = profile.path_parameter("PROTECTED_METADATA", &path);
+            profile.push_rule(format!("(deny file-write* (literal {path}))"));
+            profile.push_rule(format!("(deny file-write* (subpath {path}))"));
+        }
+    }
+}
+
+#[cfg(test)]
+fn seatbelt_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn platform_unix_socket_path(name: &str) -> PathBuf {
+        PathBuf::from("/tmp").join(name)
+    }
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::process::Output;
+    use tempfile::TempDir;
+
+    fn assert_seatbelt_available() {
+        assert!(
+            available(),
+            "macOS Seatbelt is required: {SEATBELT_EXECUTABLE} could not compile and run the probe policy"
+        );
+    }
+
+    #[test]
+    fn seatbelt_command_uses_trusted_absolute_executable() {
+        let workspace = TempDir::new().unwrap();
+        let command = bash_command("true", workspace.path());
+
+        assert_eq!(command.get_program(), OsStr::new(SEATBELT_EXECUTABLE));
+    }
+
+    #[test]
+    fn filesystem_paths_are_passed_as_seatbelt_parameters() {
+        let workspace = TempDir::new().unwrap();
+        let injected = workspace
+            .path()
+            .join("write-root\n(allow file-write* (subpath \"/\"))");
+        let command = bash_command_with_additional_roots(
+            "true",
+            workspace.path(),
+            std::slice::from_ref(&injected),
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let policy = args
+            .windows(2)
+            .find(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].as_str())
+            .expect("seatbelt profile after -p");
+
+        assert!(
+            !policy.contains(&injected.display().to_string()),
+            "filesystem path was interpolated into SBPL: {policy}"
+        );
+        assert!(
+            args.iter().any(|arg| {
+                arg.starts_with("-DWRITABLE_ROOT_")
+                    && arg.ends_with(&injected.display().to_string())
+            }),
+            "filesystem path was not passed through a Seatbelt parameter: {args:?}"
+        );
+    }
+
+    #[test]
+    fn seatbelt_command_marks_nested_sandbox_environment() {
+        let workspace = TempDir::new().unwrap();
+        let command = bash_command("true", workspace.path());
+
+        for name in ["DEEPANVIL_SANDBOX", "DEEPANVIL_SANDBOX"] {
+            assert!(command.get_envs().any(|(key, value)| {
+                key == OsStr::new(name) && value == Some(OsStr::new("seatbelt"))
+            }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_cannot_override_seatbelt_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_seatbelt_available();
+        let workspace = TempDir::new().unwrap();
+        let fake_bin = workspace.path().join("fake-bin");
+        std::fs::create_dir(&fake_bin).unwrap();
+        let fake_marker = workspace.path().join("fake-seatbelt-ran");
+        let fake_seatbelt = fake_bin.join("sandbox-exec");
+        std::fs::write(
+            &fake_seatbelt,
+            format!(
+                "#!/bin/sh\nprintf spoofed > '{}'\nexit 99\n",
+                fake_marker.display()
