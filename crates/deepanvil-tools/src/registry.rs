@@ -764,3 +764,769 @@ fn register_memory_tools(registry: &mut ToolRegistry) {
     );
     registry.register(BuiltinTool::new(write, BuiltinExecutor::Memory));
     let history = safe_local_read_builtin_spec(
+        "history_search",
+        r#"Search your earlier conversations with the person: their prompts, your replies and the names of the tools you called. Use it when they refer to earlier work or a decision that memory does not hold. query is keywords separated by spaces; it lists up to 10 conversations that contain any of the keywords, ignoring case, those with more of them first, then the newest, each with an excerpt. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. scope "project" (the default) searches this workspace; "all" searches every project. To see more matches in one conversation, pass its session_id. Tool results and the current conversation are not searched. What was said then may be out of date: check it before relying on it."#,
+        json!({"type":"object","properties":{
+            "query":{"type":"string","minLength":1},
+            "scope":{"type":"string","enum":["project","all"]},
+            "session_id":{"type":"string","minLength":1}},
+            "required":["query"],"additionalProperties":false}),
+        CapabilitySet::new(vec![ToolCapability::Memory]),
+        ToolExposure::Direct,
+        RendererHint::State,
+        true,
+    );
+    registry.register(BuiltinTool::new(history, BuiltinExecutor::Memory));
+}
+
+fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
+    registry.register(BuiltinTool::new(
+        safe_local_read_builtin_spec(
+            "read_file",
+            "Read a file relative to the workspace root. Use this instead of `cat`, `head`, `tail` or `sed` through bash.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based line or byte."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Line or byte count."
+                    },
+                    "unit": {
+                        "type": "string",
+                        "enum": ["bytes"],
+                        "description": "Lines unless set for a saved result's absolute path."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::read_only_fs(),
+            ToolExposure::Direct,
+            RendererHint::FileRead,
+            true,
+        ),
+        BuiltinExecutor::ReadFile,
+    ));
+    let mut glob = safe_local_read_builtin_spec(
+        "glob",
+        "Find files and directories by glob pattern or fuzzy path query. Use this for project file discovery.",
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Glob pattern such as **/*.rs"
+                },
+                "query": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Fuzzy path query used when mode is fuzzy, such as rcm for runtime/config/mod.rs"
+                },
+                "mode": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["glob", "fuzzy"]},
+                        {"type": "null"}
+                    ],
+                    "description": "Search mode. Defaults to glob."
+                },
+                "path": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Directory to search in (default: '.')"
+                },
+                "head_limit": {
+                    "anyOf": [
+                        {"type": "integer", "minimum": 0},
+                        {"type": "null"}
+                    ],
+                    "description": "Maximum number of paths to return. Defaults to 500. Use 0 for unlimited."
+                },
+                "offset": {
+                    "anyOf": [
+                        {"type": "integer", "minimum": 0},
+                        {"type": "null"}
+                    ],
+                    "description": "Zero-based result offset for pagination."
+                }
+            },
+            "anyOf": [
+                {
+                    "required": ["pattern"],
+                    "properties": {
+                        "mode": { "enum": ["glob"] }
+                    }
+                },
+                {
+                    "required": ["mode", "query"],
+                    "properties": {
+                        "mode": { "enum": ["fuzzy"] }
+                    }
+                }
+            ],
+            "additionalProperties": false
+        }),
+        CapabilitySet::new(vec![ToolCapability::FsList, ToolCapability::FsSearch]),
+        ToolExposure::Direct,
+        RendererHint::FileSearch,
+        true,
+    );
+    glob.aliases.push(ToolName::plain("list_files"));
+    registry.register(BuiltinTool::new(glob, BuiltinExecutor::Glob));
+    registry.register(BuiltinTool::new(
+        safe_local_read_builtin_spec(
+            "grep",
+            "Search for a regex pattern in files. Returns matching lines with line numbers.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Regex pattern to search for"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Directory or file to search in (default: '.')"
+                    },
+                    "head_limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Maximum number of matches to return. Defaults to 250. Use 0 for unlimited."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Zero-based result offset for pagination."
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::FsSearch]),
+            ToolExposure::Direct,
+            RendererHint::FileSearch,
+            true,
+        ),
+        BuiltinExecutor::Grep,
+    ));
+    registry.register(BuiltinTool::new(
+        cooperative_builtin_spec(
+            "bash",
+            "Start a command in the resolved host shell named in the environment. Use its syntax. \
+             The command is owned by the runtime task system from process start and can outlast `yield_time_ms`. \
+             Use `task_read_output` for more output, `task_send_input` for pty input, `task_wait` to wait, \
+             and `task_stop` to stop. This is the only command entry point. \
+             Each call starts a fresh shell. Set `workdir` instead of `cd`. \
+             A sandbox block is a policy decision. If blocked, report it or ask, and do not retry another way. \
+             In POSIX shells, guard variables with `${VAR:?}` when commands delete or overwrite paths built from them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The shell command to run, in the host shell dialect named in the environment section"
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "Working directory. Relative paths resolve from the workspace directory; the resolved path is checked against the workspace."
+                    },
+                    "terminal": {
+                        "type": "string",
+                        "enum": ["pipe", "pty"],
+                        "description": "pipe (default) captures stdout/stderr separately and closes stdin. Use pty for interactive programs and REPLs that need input."
+                    },
+                    "yield_time_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 30000,
+                        "description": "How long this call waits before returning. Defaults to 10000 for pipe commands and 1000 for pty commands. 0 returns as soon as the process is registered. Elapsing never stops the command."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional execution deadline in milliseconds, measured from process start. Omit for no extra deadline. This limits how long the process may run; yield_time_ms limits only this call."
+                    },
+                    "lifetime": {
+                        "type": "string",
+                        "enum": ["task", "workspace"],
+                        "description": "task (default) ties the command to this task: it must finish or be handed off before the task is done. workspace is only for long-lived services the user asked to keep running. This changes ownership, not permissions."
+                    },
+                    "max_output_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20000,
+                        "description": "Approximate token budget for the output returned by this call. Defaults to 2000. It does not limit how long the command runs."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::shell_execute(),
+            ToolExposure::Direct,
+            RendererHint::Shell,
+            false,
+        ),
+        BuiltinExecutor::Bash,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "edit",
+            "Replace exact text. `old_text` must match once. Read the file first unless you just created or edited it in this session.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root"
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Exact text to find (must match uniquely in the file)"
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text"
+                    }
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+            CapabilitySet::filesystem_write(),
+            ToolExposure::Direct,
+            RendererHint::Write,
+            false,
+        ),
+        BuiltinExecutor::Edit,
+    ));
+    if apply_patch {
+        let mut spec = conservative_builtin_spec(
+            "apply_patch",
+            "Apply a patch to one or more workspace files. A preflight error leaves the workspace unchanged. A commit error can leave changes listed under Written or Partially written. Use *** Add File, *** Delete File or *** Update File headers. Updates use @@ hunks with context lines prefixed by a space, removals by -, and additions by +. An update can include *** Move to immediately after its header. Example:\n*** Begin Patch\n*** Add File: notes.txt\n+Hello\n*** End Patch",
+            json!({
+                "type": "object",
+                "properties": { "input": { "type": "string" } },
+                "required": ["input"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::filesystem_write(),
+            ToolExposure::Direct,
+            RendererHint::Write,
+            false,
+        );
+        spec.name = ToolName::ApplyPatch;
+        registry.register(BuiltinTool::new(spec, BuiltinExecutor::ApplyPatch));
+    }
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "write_file",
+            "Create or overwrite a file with the given content. Use for creating new files or completely replacing file contents.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The full content to write to the file"
+                    }
+                },
+                "required": ["path", "content"]
+            }),
+            CapabilitySet::filesystem_write(),
+            ToolExposure::Direct,
+            RendererHint::Write,
+            false,
+        ),
+        BuiltinExecutor::WriteFile,
+    ));
+    registry.register(BuiltinTool::new(
+        safe_local_read_builtin_spec(
+            "git_status",
+            "Show the git working tree status in short format.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            CapabilitySet::new(vec![ToolCapability::GitInspect]),
+            ToolExposure::Direct,
+            RendererHint::State,
+            true,
+        ),
+        BuiltinExecutor::GitStatus,
+    ));
+    registry.register(BuiltinTool::new(
+        // A script may run for a while: an interrupt stops it rather than
+        // waiting it out.
+        cooperative_builtin_spec(
+            "run_script",
+            "Run JavaScript that calls read-only tools itself and returns only what it computes. Use it when one question takes several searches or reads whose raw output you do not need: search, read the hits, keep the lines that matter, return those. `script` is the body of an async function. In it, `await tools.read_file(args)`, `tools.glob(args)`, `tools.grep(args)` and `tools.git_status()` take the same arguments as the tools of those names and resolve to the same text; a call that fails rejects with an Error, and so does one whose result is over 256 KiB (read a large file in parts with `offset` and `limit`). Calls started together, as with `Promise.all`, run at the same time. `console.log(...)` adds a line to the result and `return value` ends it (objects are returned as JSON). Nothing else exists in the script: no modules, no network, no timers, and nothing kept from an earlier call. It cannot change anything.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "script": {
+                        "type": "string",
+                        "description": "Body of an async JavaScript function, e.g. `const hits = await tools.grep({ pattern: \"TODO\" }); return hits.split(\"\\n\").length;`"
+                    }
+                },
+                "required": ["script"]
+            }),
+            CapabilitySet::new(vec![
+                ToolCapability::FsRead,
+                ToolCapability::FsList,
+                ToolCapability::FsSearch,
+                ToolCapability::GitInspect,
+            ]),
+            ToolExposure::Direct,
+            RendererHint::State,
+            // It runs its own calls and their hooks: never one of a read batch.
+            false,
+        ),
+        BuiltinExecutor::RunScript,
+    ));
+    registry.register(BuiltinTool::new(
+        cooperative_builtin_spec(
+            "web_search",
+            "Search the web for current information. Returns the top results with title, URL, publication date when known, and a summary.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "Number of results to return, 1-10 (default: 5)"
+                    },
+                    "fresh_days": {
+                        "type": "integer",
+                        "description": "Optional recency window in days (1-365): only return pages published in the last N days. Use 1 for today, 7 for this week, 30 for recent news or releases."
+                    }
+                },
+                "required": ["query"]
+            }),
+            CapabilitySet::network_search(),
+            ToolExposure::Direct,
+            RendererHint::Network,
+            false,
+        ),
+        BuiltinExecutor::WebSearch,
+    ));
+    registry.register(BuiltinTool::new(
+        cooperative_builtin_spec(
+            "web_fetch",
+            "Fetch a URL and return its readable text content. Extracts the main body from HTML pages. Optionally filter the result to sections relevant to a prompt.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The URL to fetch (http or https)"
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Optional topic or question; when provided, only sections relevant to the prompt are returned"
+                    }
+                },
+                "required": ["url"]
+            }),
+            CapabilitySet::network_search(),
+            ToolExposure::Direct,
+            RendererHint::Network,
+            false,
+        ),
+        BuiltinExecutor::WebFetch,
+    ));
+    registry.register(BuiltinTool::new(
+        cooperative_builtin_spec(
+            "read_document",
+            "Read a PDF, Word, PowerPoint or image file as text through DeepSeek OCR. Uploads the file (billed per page) and returns its pages; rereading the same file reuses the result. Use read_file for text files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based line of the recognized text to start from."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Number of lines of the recognized text to read."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::network_search(),
+            ToolExposure::Direct,
+            RendererHint::Network,
+            false,
+        ),
+        BuiltinExecutor::ReadDocument,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "subagent",
+            "Launch/resume a bounded multi-step child; quickly returns task_id (queued means accepted: do not resubmit). Continue independent work; task_wait for needed results, task_read_output for evidence, subagent_message for guidance, task_stop to cancel. Wait timeouts do not stop execution. Completion: concise summary and resume hint. No mode parameter.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "description": {
+                        "type": "string",
+                        "description": "3-8 word task label."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Standalone goal, context, scope, permissions, and expected report."
+                    },
+                    "subagent_type": {
+                        "type": "string",
+                        "description": "Catalog role/alias or ASCII custom id; invalid/unknown agents fail closed. Omit on resume to inherit the frozen definition."
+                    },
+                    "model": {
+                        "type": "string",
+                        "enum": [
+                            "auto",
+                            "deepseek-flash",
+                            "deepseek-v4-pro"
+                        ],
+                        "description": "Override: auto routes, flash favors speed, pro deep reasoning."
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["low", "high", "max"],
+                        "description": "Reasoning effort; omit to inherit, use low for quick lookups and simple edits."
+                    },
+                    "context": {
+                        "type": "string",
+                        "enum": ["fresh", "fork"],
+                        "default": "fresh",
+                        "description": "Fork reuses completed parent history and its model. Fresh uses a standalone brief."
+                    },
+                    "isolation": {
+                        "type": "string",
+                        "enum": ["none", "worktree"],
+                        "description": "none: current checkout. worktree: detached git worktree, preserved if files change."
+                    },
+                    "schema": {
+                        "type": "object",
+                        "description": "Final-output validation: type, required, properties. Only for a downstream machine requiring this structure; omit for ordinary human-readable evidence reports."
+                    },
+                    "resume_from": {
+                        "type": "string",
+                        "description": "Prior continuation id/compatible agent_id: append prompt to same conversation, inherit subagent_type/model/isolation/cwd/worktree; conflicting overrides fail closed."
+                    },
+                    "deadline_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Deadline in ms from now, including queueing/suspension; never reset by a resume. Descendants cannot outlive it; omit for no deadline."
+                    }
+                },
+                "required": ["description", "prompt"]
+            }),
+            CapabilitySet::agent_delegate(),
+            ToolExposure::Direct,
+            RendererHint::Agent,
+            false,
+        ),
+        BuiltinExecutor::Subagent,
+    ));
+    registry.register(BuiltinTool::new(
+        safe_local_read_builtin_spec(
+            "task_list",
+            "List background tasks in the current session, including shell, workflow, and subagent work.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::TaskRead]),
+            ToolExposure::Direct,
+            RendererHint::Agent,
+            true,
+        ),
+        BuiltinExecutor::TaskList,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "task_stop",
+            "Request that a running background task stop. Prefer task_id; shell_id is accepted as a deprecated compatibility alias.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task id returned by task_list or shell/start"
+                    },
+                    "shell_id": {
+                        "type": "string",
+                        "description": "Deprecated alias accepted for package 3 compatibility"
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::TaskControl]),
+            ToolExposure::Direct,
+            RendererHint::Agent,
+            false,
+        ),
+        BuiltinExecutor::TaskStop,
+    ));
+    registry.register(BuiltinTool::new(
+        safe_local_read_builtin_spec(
+            "task_read_output",
+            "Read already-produced output from a task started by bash (or another background task). \
+             Reads use the cursor you pass, so two readers never steal each other's output and a \
+             repeated cursor returns the same bytes. This never consumes or advances a shared cursor \
+             and never changes the task.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task id returned by bash, task_list, or a completion notification"
+                    },
+                    "cursor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Byte offset to read from. Omit to read from the cursor this task last reported to you. Use next_cursor from the previous response to continue."
+                    },
+                    "max_output_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20000,
+                        "description": "Approximate token budget for this read. Defaults to 2000."
+                    }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::TaskRead]),
+            ToolExposure::Direct,
+            RendererHint::Shell,
+            true,
+        ),
+        BuiltinExecutor::TaskReadOutput,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "task_send_input",
+            "Write data to the standard input of a task started by bash with terminal \"pty\". \
+             Send eof to close stdin. This changes the running command's input, so it is not a read.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task id of a pty task started by bash"
+                    },
+                    "chars": {
+                        "type": "string",
+                        "description": "Characters to write. Control characters may be sent with their Unicode escape, for example \\u0003 for Ctrl-C."
+                    },
+                    "eof": {
+                        "type": "boolean",
+                        "description": "Close the task's standard input after writing. Defaults to false."
+                    },
+                    "yield_time_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 30000,
+                        "description": "How long to wait for output produced by this input. Defaults to 250."
+                    },
+                    "max_output_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20000,
+                        "description": "Approximate token budget for the output returned by this call. Defaults to 2000."
+                    }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::TaskControl]),
+            ToolExposure::Direct,
+            RendererHint::Shell,
+            false,
+        ),
+        BuiltinExecutor::TaskSendInput,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "subagent_message",
+            "Send guidance to a child agent that is still running. The message joins the child's \
+             conversation before its next model request; it is not a new task and does not start a \
+             new attempt. Sending takes no execution slot, so a saturated scope can still be \
+             steered. A child that already finished must be resumed with resume_from instead.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task id of the running child agent, from subagent or task_list"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Guidance for the child. State what changed or what to do differently; the child keeps its original brief and reports conflicts."
+                    }
+                },
+                "required": ["task_id", "message"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::TaskControl]),
+            ToolExposure::Direct,
+            RendererHint::Agent,
+            false,
+        ),
+        BuiltinExecutor::SubagentMessage,
+    ));
+    registry.register(BuiltinTool::new(
+        safe_local_read_builtin_spec(
+            "task_wait",
+            "Wait until one or more tasks change state or finish. Waiting never stops, restarts, or \
+             consumes a task, and a timeout returns the current state with everything still running. \
+             Use this instead of sleep or repeated short polling when you must have a result.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "Task ids to wait for. The call returns as soon as any of them changes state."
+                    },
+                    "until": {
+                        "type": "string",
+                        "enum": ["state_change", "terminal"],
+                        "description": "terminal (default) waits for a task to finish. state_change also returns on a non-terminal change such as an approval request."
+                    },
+                    "condition": {
+                        "type": "string",
+                        "enum": ["any", "all"],
+                        "description": "Complete when any or all targets are terminal. Defaults to all."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 60000,
+                        "description": "How long to wait. Defaults to 30000, maximum 60000. On timeout every task keeps running."
+                    },
+                    "max_output_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20000,
+                        "description": "Approximate token budget for the returned output tails. Defaults to 2000."
+                    }
+                },
+                "required": ["task_ids"],
+                "additionalProperties": false
+            }),
+            CapabilitySet::new(vec![ToolCapability::TaskRead]),
+            ToolExposure::Direct,
+            RendererHint::Shell,
+            true,
+        ),
+        BuiltinExecutor::TaskWait,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "WorkflowDraft",
+            "Preview phases and raw JavaScript before launch; use Workflow.script syntax.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "script": {
+                        "type": "string",
+                        "description": "Self-contained script to preview without running; launch with Workflow(draftId)."
+                    }
+                },
+                "required": ["script"]
+            }),
+            CapabilitySet::filesystem_write(),
+            ToolExposure::Direct,
+            RendererHint::Agent,
+            false,
+        ),
+        BuiltinExecutor::WorkflowDraft,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "WorkflowDraftAction",
+            "Decide a preview: run approved draft; edit script and re-render metadata; save reusable command; cancel/discard.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "draftId": {
+                        "type": "string",
+                        "description": "WorkflowDraft id."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["run", "edit", "save", "cancel"],
+                        "description": "Preview decision."
+                    },
+                    "script": {
+                        "type": "string",
+                        "description": "edit: replacement JavaScript."
+                    },
+                    "saveAs": {
+                        "type": "string",
+                        "description": "save: reusable name; defaults to meta.name."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "user"],
+                        "description": "Save scope: project=.deepanvil/workflows; user=the DeepAnvil home's workflows/ (DEEPANVIL_HOME or DEEPANVIL_HOME overrides)."
+                    },
+                    "args": {
+                        "type": "object",
+                        "description": "run: structured args."
+                    },
+                    "tokenBudget": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Run token budget; see Workflow.tokenBudget."
+                    }
+                },
+                "required": ["draftId", "action"]
+            }),
+            CapabilitySet::filesystem_write(),
+            ToolExposure::Direct,
+            RendererHint::Agent,
+            false,
+        ),
+        BuiltinExecutor::WorkflowDraftAction,
+    ));
+    registry.register(BuiltinTool::new(
+        conservative_builtin_spec(
+            "Workflow",
+            "Run background JavaScript orchestration. Returns task metadata immediately; final report arrives as a task notification.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "script": {
+                        "type": "string",
+                        "description": "Self-contained script with export const meta = { name, description, phases }. Exactly one shape: auto phases: [{ name, tasks: [{ prompt: \"...\" }] }] (each task an object with non-empty prompt); or hand-written phases: [\"phase-name\"] plus top-level await phase(\"phase-name\", async () => agent(\"prompt\")), then export default result. Do not export `run`, `async function run`, helper functions, or arbitrary symbols; only export const meta, phases, args, or default."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Saved name in .deepanvil/workflows/ or user workflow directory."
+                    },
+                    "description": {
+                        "type": "string",
