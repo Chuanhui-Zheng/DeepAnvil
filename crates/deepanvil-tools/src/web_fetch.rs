@@ -676,3 +676,681 @@ fn extract_tag_inner(html: &str, tag: &str) -> Option<String> {
 }
 
 fn extract_meta_description(html: &str) -> Option<String> {
+    let re = Regex::new(r#"(?i)<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']"#)
+        .ok()?;
+    if let Some(caps) = re.captures(html) {
+        return Some(caps.get(1)?.as_str().to_string());
+    }
+    // Alternative attribute order: content= before name=
+    let re2 = Regex::new(r#"(?i)<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']"#)
+        .ok()?;
+    re2.captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn remove_tag_block(html: &str, tag: &str) -> String {
+    let re = Regex::new(&format!(r"(?is)<{tag}[^>]*>.*?</{tag}>")).expect("valid regex");
+    re.replace_all(html, " ").into_owned()
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&hellip;", "…")
+        .replace("&laquo;", "«")
+        .replace("&raquo;", "»")
+        .replace("&copy;", "©")
+        .replace("&reg;", "®")
+}
+
+// ── prompt keyword filter ──────────────────────────────────────────────────────
+
+/// When `prompt` is provided, return only paragraphs/lines that contain at
+/// least one keyword from the prompt. Falls back to the full text when no
+/// keyword matches anything (avoids returning an empty result).
+fn apply_prompt_filter(text: &str, prompt: Option<&str>) -> String {
+    let Some(prompt) = prompt else {
+        return text.to_string();
+    };
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return text.to_string();
+    }
+
+    // Split prompt into lowercase keywords (words ≥ 3 chars, de-duped).
+    let mut keywords: Vec<String> = prompt
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.len() >= 3)
+        .collect();
+    keywords.dedup();
+
+    if keywords.is_empty() {
+        return text.to_string();
+    }
+
+    // Split text into paragraphs, keep those containing any keyword.
+    let paragraphs: Vec<&str> = text.split("\n\n").collect();
+    let matched: Vec<&str> = paragraphs
+        .iter()
+        .copied()
+        .filter(|para| {
+            let lower = para.to_lowercase();
+            keywords.iter().any(|kw| lower.contains(kw.as_str()))
+        })
+        .collect();
+
+    if matched.is_empty() {
+        text.to_string() // no match: return everything
+    } else {
+        matched.join("\n\n")
+    }
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_web_fetch_result_is_saved() {
+        let text = format!("# First\n\n{}\n\nLast", " hello".repeat(20_000));
+        let fixture = crate::test_http::serve(vec![(200, page_json("A", &text))]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: String::new(),
+                readable: false,
+            }),
+            Some(&access),
+            &|| false,
+        ))
+        .unwrap();
+        let expected = format!("{}\n\n{}", fetched.note.as_deref().unwrap(), fetched.text);
+        let session = tempfile::tempdir().unwrap();
+        let spill = session.path().join("spill");
+        let file = spill.join("fetch.txt");
+        let request = ToolRequest {
+            id: "fetch".into(),
+            name: deepanvil_core::tool_types::ToolName::WebFetch,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let result = finish_result(&request, fetched, None, 8192, Some(&spill));
+        assert_eq!(result.service_usage.deepseek_fetches, 1);
+        let preview = result.output.unwrap();
+        assert!(file.is_file());
+        assert!(preview.contains("# First") && preview.contains("Last"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), expected);
+        fixture.requests();
+    }
+
+    #[test]
+    fn normalise_url_upgrades_http_to_https() {
+        assert_eq!(
+            normalise_url("http://example.com/path"),
+            Some("https://example.com/path".to_string())
+        );
+    }
+
+    #[test]
+    fn normalise_url_rejects_credentials() {
+        assert!(normalise_url("https://user:pass@example.com/").is_none());
+    }
+
+    #[test]
+    fn normalise_url_rejects_single_label_host() {
+        assert!(normalise_url("https://localhost/").is_none());
+    }
+
+    #[test]
+    fn normalise_url_rejects_single_label_host_with_trailing_dot() {
+        assert!(normalise_url("https://nas./").is_none());
+        assert!(normalise_url("https://example.com./a").is_some());
+    }
+
+    #[test]
+    fn normalise_url_rejects_non_http_scheme() {
+        assert!(normalise_url("ftp://example.com/file").is_none());
+    }
+
+    #[test]
+    fn is_permitted_redirect_allows_www_addition() {
+        assert!(is_permitted_redirect(
+            "https://example.com/a",
+            "https://www.example.com/b"
+        ));
+    }
+
+    #[test]
+    fn is_permitted_redirect_blocks_cross_origin() {
+        assert!(!is_permitted_redirect(
+            "https://example.com/a",
+            "https://evil.com/b"
+        ));
+    }
+
+    #[test]
+    fn is_permitted_redirect_blocks_protocol_downgrade() {
+        assert!(!is_permitted_redirect(
+            "https://example.com/a",
+            "http://example.com/b"
+        ));
+    }
+
+    #[test]
+    fn html_to_text_extracts_title_and_strips_tags() {
+        let html = r#"<html><head><title>Hello World</title></head>
+            <body><p>First paragraph.</p><p>Second paragraph.</p></body></html>"#;
+        let text = html_to_text(html);
+        assert!(
+            text.contains("# Hello World"),
+            "title should appear as header"
+        );
+        assert!(text.contains("First paragraph."));
+        assert!(text.contains("Second paragraph."));
+        assert!(!text.contains('<'), "no raw tags should remain");
+    }
+
+    #[test]
+    fn html_to_text_removes_script_and_style_blocks() {
+        let html = r#"<html><body>
+            <script>var x = 1;</script>
+            <style>body { color: red; }</style>
+            <p>Visible text.</p>
+        </body></html>"#;
+        let text = html_to_text(html);
+        assert!(!text.contains("var x"), "script content should be removed");
+        assert!(
+            !text.contains("color: red"),
+            "style content should be removed"
+        );
+        assert!(text.contains("Visible text."));
+    }
+
+    #[test]
+    fn html_to_text_decodes_entities() {
+        let html = "<p>Rust &amp; Go &lt;3 &quot;rocks&quot;</p>";
+        let text = html_to_text(html);
+        assert!(text.contains("Rust & Go <3 \"rocks\""));
+    }
+
+    #[test]
+    fn html_to_text_passthrough_for_plain_text() {
+        let plain = "No HTML here, just plain text.";
+        assert_eq!(html_to_text(plain), plain);
+    }
+
+    #[test]
+    fn apply_prompt_filter_keeps_matching_paragraphs() {
+        let text = "Rust is fast.\n\nPython is popular.\n\nRust has ownership.";
+        let filtered = apply_prompt_filter(text, Some("rust ownership"));
+        assert!(filtered.contains("Rust is fast."));
+        assert!(!filtered.contains("Python is popular."));
+        assert!(filtered.contains("Rust has ownership."));
+    }
+
+    #[test]
+    fn apply_prompt_filter_returns_all_when_no_match() {
+        let text = "Alpha\n\nBeta\n\nGamma";
+        let filtered = apply_prompt_filter(text, Some("zzznotfound"));
+        assert_eq!(filtered, text);
+    }
+
+    #[test]
+    fn apply_prompt_filter_noop_when_prompt_absent() {
+        let text = "Some text here.";
+        assert_eq!(apply_prompt_filter(text, None), text);
+    }
+
+    const PAGE_URL: &str = "https://example.com/a";
+    const LOCAL_403: &str = "HTTP 403 Forbidden fetching https://example.com/a";
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test fetch runtime")
+            .block_on(future)
+    }
+
+    fn page_json(title: &str, content: &str) -> String {
+        serde_json::json!({ "title": title, "content": content }).to_string()
+    }
+
+    fn failure_message(error: FetchError) -> String {
+        match error {
+            FetchError::Failed { message, .. } | FetchError::Rejected(message) => message,
+            FetchError::Cancelled => "cancelled".to_string(),
+        }
+    }
+
+    #[test]
+    fn retry_decision_skips_rejections_missing_pages_and_private_hosts() {
+        for rejected in [
+            "cross-origin redirect blocked: https://elsewhere.example/",
+            "too many redirects (exceeded 10)",
+        ] {
+            assert!(
+                !should_retry_with_deepseek(&FetchError::Rejected(rejected.into()), PAGE_URL),
+                "{rejected}"
+            );
+        }
+        for missing in [404, 410] {
+            assert!(
+                !should_retry_with_deepseek(&FetchError::status(missing, "gone".into()), PAGE_URL),
+                "HTTP {missing}"
+            );
+        }
+        for host in [
+            "10.0.0.5",
+            "192.168.1.10",
+            "172.16.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.1.2.3",
+            "100.64.0.1",
+            "192.0.0.8",
+            "198.18.0.5",
+            "224.0.0.1",
+            "240.0.0.1",
+            "[fd00::1]",
+            "[::1]",
+            "printer.local",
+            "svc.internal",
+            "nas.lan",
+            "router.home.arpa",
+            "box.localdomain",
+            "files.corp",
+            "nas.home",
+            "wiki.intranet",
+            "app.private",
+            "nas.",
+        ] {
+            assert!(
+                !should_retry_with_deepseek(
+                    &FetchError::status(503, "down".into()),
+                    &format!("https://{host}/x")
+                ),
+                "{host}"
+            );
+        }
+        for status in [403, 429, 503] {
+            assert!(
+                should_retry_with_deepseek(&FetchError::status(status, "no".into()), PAGE_URL),
+                "HTTP {status}"
+            );
+        }
+        assert!(should_retry_with_deepseek(
+            &FetchError::failed("timed out fetching https://example.com/a", "timed out"),
+            PAGE_URL
+        ));
+    }
+
+    #[test]
+    fn empty_extraction_is_retried() {
+        let fixture = crate::test_http::serve(vec![(200, page_json("A", "# A\n\nbody"))]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: "# App".to_string(),
+                readable: false,
+            }),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("DeepSeek answers");
+
+        assert_eq!(
+            fetched.note.as_deref(),
+            Some(
+                "[The direct request failed (no readable text), so this page was fetched through the DeepSeek Fetch API.]"
+            )
+        );
+        assert_eq!(fetched.text, "# A\n\nbody");
+        assert_eq!(fixture.requests().len(), 1);
+    }
+
+    #[test]
+    fn app_shell_page_has_no_readable_body() {
+        let shell = r#"<!doctype html><html><head><title>App</title><meta name="description" content="An app"></head><body><div id="root"></div><noscript>You need to enable JavaScript to run this app.</noscript><script>boot()</script></body></html>"#;
+
+        let page = read_page(shell);
+
+        assert!(!page.readable, "{}", page.text);
+        assert!(page.text.starts_with("# App"), "{}", page.text);
+        assert!(
+            read_page("<html><head><title>Post</title></head><body><p>Real words.</p><noscript>Enable JS</noscript></body></html>")
+                .readable
+        );
+        assert!(read_page("plain text").readable);
+        assert!(!read_page("  \n").readable);
+    }
+
+    fn untouched_deepseek() -> (crate::test_http::Untouched, DeepSeekWebAccess) {
+        let deepseek = crate::test_http::untouched();
+        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
+        (deepseek, access)
+    }
+
+    #[test]
+    fn cross_origin_redirect_is_rejected_and_never_sent_to_deepseek() {
+        let site = crate::test_http::serve_replies(vec![crate::test_http::Reply::redirect(
+            302,
+            "http://elsewhere.example/landing",
+        )]);
+        let local = block_on(fetch_or_cancel(&format!("{}/a", site.origin), &|| false));
+        assert!(
+            matches!(&local, Err(FetchError::Rejected(message)) if message.starts_with("cross-origin redirect blocked")),
+            "{local:?}"
+        );
+        let (deepseek, access) = untouched_deepseek();
+
+        let outcome = block_on(finish_with_deepseek(
+            PAGE_URL,
+            local,
+            Some(&access),
+            &|| false,
+        ));
+
+        assert!(
+            matches!(outcome, Err(FetchError::Rejected(_))),
+            "{outcome:?}"
+        );
+        deepseek.assert_untouched("DeepSeek");
+        assert_eq!(site.requests().len(), 1);
+    }
+
+    #[test]
+    fn redirect_loop_is_rejected_and_never_sent_to_deepseek() {
+        let site = crate::test_http::serve_replies(
+            (0..=MAX_REDIRECTS)
+                .map(|_| crate::test_http::Reply::redirect(302, "/loop"))
+                .collect(),
+        );
+        let local = block_on(fetch_or_cancel(&format!("{}/loop", site.origin), &|| false));
+        assert!(
+            matches!(&local, Err(FetchError::Rejected(message)) if message.starts_with("too many redirects")),
+            "{local:?}"
+        );
+        let (deepseek, access) = untouched_deepseek();
+
+        let outcome = block_on(finish_with_deepseek(
+            PAGE_URL,
+            local,
+            Some(&access),
+            &|| false,
+        ));
+
+        assert!(
+            matches!(outcome, Err(FetchError::Rejected(_))),
+            "{outcome:?}"
+        );
+        deepseek.assert_untouched("DeepSeek");
+        assert_eq!(site.requests().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[test]
+    fn direct_requests_identify_deepanvil() {
+        let site = crate::test_http::serve(vec![(200, "plain body".into())]);
+
+        let page = block_on(fetch_or_cancel(&format!("{}/a", site.origin), &|| false))
+            .expect("the fixture answers");
+
+        assert_eq!(page.text, "plain body");
+        let requests = site.requests();
+        let expected = format!("\r\nuser-agent: {USER_AGENT}\r\n").to_ascii_lowercase();
+        assert!(
+            requests[0].to_ascii_lowercase().contains(&expected),
+            "{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn missing_page_is_never_sent_to_deepseek() {
+        let site = crate::test_http::serve(vec![(404, "missing".into())]);
+        let local = block_on(fetch_or_cancel(&format!("{}/gone", site.origin), &|| false));
+        assert!(
+            matches!(
+                &local,
+                Err(FetchError::Failed {
+                    status: Some(404),
+                    ..
+                })
+            ),
+            "{local:?}"
+        );
+        let (deepseek, access) = untouched_deepseek();
+
+        let outcome = block_on(finish_with_deepseek(
+            PAGE_URL,
+            local,
+            Some(&access),
+            &|| false,
+        ));
+
+        assert!(
+            matches!(
+                outcome,
+                Err(FetchError::Failed {
+                    status: Some(404),
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        deepseek.assert_untouched("DeepSeek");
+        site.requests();
+    }
+
+    #[test]
+    fn fallback_output_starts_with_note_and_applies_prompt_filter() {
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            page_json("A", "# A\n\nRust has ownership.\n\nPython is popular."),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Err(FetchError::status(403, LOCAL_403.into())),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("DeepSeek answers");
+        let output = render(fetched, Some("rust ownership"));
+
+        assert!(
+            output.starts_with(
+                "[The direct request failed (HTTP 403), so this page was fetched through the DeepSeek Fetch API.]\n\n"
+            ),
+            "{output}"
+        );
+        assert!(output.contains("Rust has ownership."), "{output}");
+        assert!(!output.contains("Python is popular."), "{output}");
+        fixture.requests();
+    }
+
+    #[test]
+    fn cancelled_local_fetch_is_not_retried() {
+        let (deepseek, access) = untouched_deepseek();
+
+        let outcome = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Err(FetchError::Cancelled),
+            Some(&access),
+            &|| false,
+        ));
+
+        assert!(matches!(outcome, Err(FetchError::Cancelled)), "{outcome:?}");
+        deepseek.assert_untouched("DeepSeek");
+    }
+
+    #[test]
+    fn cancelling_during_the_deepseek_retry_cancels_the_fetch() {
+        // The listener never answers, so only cancellation ends the retry.
+        let (_deepseek, access) = untouched_deepseek();
+        let started = std::time::Instant::now();
+
+        let outcome = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Err(FetchError::status(403, LOCAL_403.into())),
+            Some(&access),
+            &|| started.elapsed() > Duration::from_millis(200),
+        ));
+
+        assert!(matches!(outcome, Err(FetchError::Cancelled)), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn unreadable_page_notes_a_failed_retry() {
+        let fixture =
+            crate::test_http::serve(vec![(500, r#"{"error":{"message":"boom"}}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: "# App".to_string(),
+                readable: false,
+            }),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("the local page comes back");
+
+        assert_eq!(
+            fetched.note.as_deref(),
+            Some(
+                "[The page has no readable text, and the DeepSeek Fetch API could not read it either: DeepSeek returned HTTP 500: boom.]"
+            )
+        );
+        assert_eq!(fetched.text, "# App");
+        fixture.requests();
+    }
+
+    #[test]
+    fn both_failures_are_reported_together() {
+        let fixture =
+            crate::test_http::serve(vec![(500, r#"{"error":{"message":"boom"}}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let error = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Err(FetchError::status(403, LOCAL_403.into())),
+            Some(&access),
+            &|| false,
+        ))
+        .expect_err("both requests fail");
+
+        assert_eq!(
+            failure_message(error),
+            format!("{LOCAL_403}; DeepSeek Fetch also failed: DeepSeek returned HTTP 500: boom")
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn a_page_from_deepseek_is_one_billed_fetch() {
+        let fixture = crate::test_http::serve(vec![(200, page_json("A", "# A\n\nbody"))]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Err(FetchError::status(403, LOCAL_403.into())),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("DeepSeek answers");
+
+        assert_eq!(fetched.deepseek_fetches, 1);
+        fixture.requests();
+    }
+
+    #[test]
+    fn a_direct_page_is_not_billed() {
+        let (deepseek, access) = untouched_deepseek();
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: "# Page\n\nReal words.".to_string(),
+                readable: true,
+            }),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("the direct page");
+
+        assert_eq!(fetched.deepseek_fetches, 0);
+        deepseek.assert_untouched("DeepSeek");
+    }
+
+    #[test]
+    fn a_failed_deepseek_retry_is_not_billed() {
+        let fixture =
+            crate::test_http::serve(vec![(500, r#"{"error":{"message":"boom"}}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: "# App".to_string(),
+                readable: false,
+            }),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("the local page comes back");
+
+        assert_eq!(
+            fetched.deepseek_fetches, 0,
+            "DeepSeek bills no failed fetch"
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn without_deepseek_access_errors_are_unchanged() {
+        let error = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Err(FetchError::status(403, LOCAL_403.into())),
+            None,
+            &|| false,
+        ))
+        .expect_err("nothing retries");
+        assert_eq!(failure_message(error), LOCAL_403);
+
+        let blank = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: "# App".to_string(),
+                readable: false,
+            }),
+            None,
+            &|| false,
+        ))
+        .expect("a page without readable text is returned as before");
+        assert_eq!(blank.note, None);
+        assert_eq!(blank.text, "# App");
+    }
+}
