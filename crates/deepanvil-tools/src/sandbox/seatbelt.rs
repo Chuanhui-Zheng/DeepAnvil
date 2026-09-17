@@ -1387,3 +1387,697 @@ mod tests {
 
         let workspace = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
         let git_dir = workspace.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let target = git_dir.join("config");
+
+        let output = bash_command(
+            &format!("printf blocked > {}", target.display()),
+            workspace.path(),
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn workspace_write_sandbox_allows_workspace_git_reads_by_default() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let git_dir = workspace.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\nrepositoryformatversion = 0\n",
+        )
+        .unwrap();
+
+        let output = bash_command("cat .git/config", workspace.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "workspace metadata reads must be allowed for git commands\nstatus: {:?}\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("repositoryformatversion"));
+    }
+
+    #[test]
+    fn workspace_write_sandbox_general_root_cannot_write_workspace_git() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let git_dir = workspace.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let target = git_dir.join("config");
+
+        // A general additional writable root that happens to cover `.git` must
+        // NOT be able to write workspace metadata; the deny rule wins.
+        let output = bash_command_with_additional_roots(
+            &format!("printf blocked > {}", target.display()),
+            workspace.path(),
+            std::slice::from_ref(&git_dir),
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn workspace_write_sandbox_parent_root_cannot_write_workspace_metadata() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+
+        for metadata_name in [".git", ".agents", ".codex"] {
+            let metadata_dir = workspace.join(metadata_name);
+            std::fs::create_dir(&metadata_dir).unwrap();
+            let target = metadata_dir.join("blocked.txt");
+            let output = bash_command_with_additional_roots(
+                &format!("printf blocked > {}", target.display()),
+                &workspace,
+                &[parent.path().to_path_buf()],
+            )
+            .output()
+            .unwrap();
+
+            assert!(
+                !output.status.success(),
+                "broad parent grant unexpectedly opened {metadata_name}"
+            );
+            assert!(!target.exists(), "{metadata_name} write escaped protection");
+        }
+    }
+
+    #[test]
+    fn workspace_write_sandbox_external_root_cannot_write_its_metadata() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        let external_repo = parent.path().join("external-repo");
+        let external_git = external_repo.join(".git");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir_all(&external_git).unwrap();
+        let target = external_git.join("blocked.txt");
+
+        let output = bash_command_with_additional_roots(
+            &format!("printf blocked > {}", target.display()),
+            &workspace,
+            std::slice::from_ref(&external_repo),
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn workspace_write_sandbox_metadata_descendant_grant_does_not_escalate() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        let external_git = parent.path().join("external-repo").join(".git");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir_all(&external_git).unwrap();
+        let target = external_git.join("config");
+
+        let output = bash_command_with_additional_roots(
+            &format!("printf blocked > {}", target.display()),
+            &workspace,
+            std::slice::from_ref(&target),
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn workspace_write_sandbox_parent_root_cannot_overwrite_git_pointer_file() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let git_pointer = workspace.join(".git");
+        std::fs::write(&git_pointer, "gitdir: ../metadata").unwrap();
+
+        let output = bash_command_with_additional_roots(
+            &format!("printf replaced > {}", git_pointer.display()),
+            &workspace,
+            &[parent.path().to_path_buf()],
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(
+            std::fs::read_to_string(git_pointer).unwrap(),
+            "gitdir: ../metadata"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_write_sandbox_cannot_write_through_symlinked_workspace_metadata() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        let metadata_target = parent.path().join("metadata-target");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&metadata_target).unwrap();
+        std::os::unix::fs::symlink(&metadata_target, workspace.join(".git")).unwrap();
+        let target = metadata_target.join("blocked.txt");
+        let symlinked_target = workspace.join(".git").join("blocked.txt");
+
+        let output = bash_command_with_additional_roots(
+            &format!("printf blocked > {}", symlinked_target.display()),
+            &workspace,
+            &[parent.path().to_path_buf()],
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_write_sandbox_rejects_explicit_symlinked_metadata_root() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        let metadata_target = parent.path().join("external-target");
+        let metadata_link = workspace.join(".agents");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&metadata_target).unwrap();
+        std::os::unix::fs::symlink(&metadata_target, &metadata_link).unwrap();
+        let target = metadata_target.join("blocked.txt");
+
+        let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            command: &format!("printf blocked > {}", target.display()),
+            cwd: &workspace,
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: std::slice::from_ref(&metadata_link),
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: true,
+            exclude_slash_tmp: true,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn workspace_write_sandbox_allows_explicit_metadata_write_root() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let git_dir = workspace.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let target = git_dir.join("config");
+
+        // Only an explicit metadata escalation may override the default
+        // protection and write workspace metadata.
+        let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            command: &format!("printf allowed > {}", target.display()),
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: std::slice::from_ref(&git_dir),
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "allowed");
+    }
+
+    #[test]
+    fn read_only_profile_does_not_allow_workspace_writes() {
+        let workspace = TempDir::new().unwrap();
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(!profile.contains(&format!(
+            r#"(allow file-write* (subpath "{}"))"#,
+            workspace.path().display()
+        )));
+        assert!(!profile.contains("network-outbound"));
+    }
+
+    #[test]
+    fn read_only_profile_allows_additional_write_roots() {
+        let workspace = TempDir::new().unwrap();
+        let extra = TempDir::new().unwrap();
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[extra.path().to_path_buf()],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(!profile.contains(&format!(
+            r#"(allow file-write* (subpath "{}"))"#,
+            workspace.path().display()
+        )));
+        assert!(profile.contains(&format!(
+            r#"(allow file-write* (subpath "{}"))"#,
+            extra.path().display()
+        )));
+        assert!(!profile.contains("network-outbound"));
+    }
+
+    #[test]
+    fn read_only_sandbox_parent_write_root_cannot_write_workspace_metadata() {
+        assert_seatbelt_available();
+
+        let parent = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let workspace = parent.path().join("workspace");
+        let git_dir = workspace.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let target = git_dir.join("blocked.txt");
+
+        let output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            command: &format!("printf blocked > {}", target.display()),
+            cwd: &workspace,
+            readable_roots: &[],
+            additional_roots: &[parent.path().to_path_buf()],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn read_only_profile_allows_additional_read_roots_without_writes() {
+        let readable = TempDir::new().unwrap();
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: readable.path(),
+            readable_roots: &[readable.path().to_path_buf()],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(profile.contains(&format!(
+            r#"(allow file-read* (subpath "{}"))"#,
+            readable.path().display()
+        )));
+        assert!(!profile.contains(&format!(
+            r#"(allow file-write* (subpath "{}"))"#,
+            readable.path().display()
+        )));
+    }
+
+    #[test]
+    fn read_only_profile_denies_additional_root_descendant_access() {
+        let extra = TempDir::new().unwrap();
+        let blocked = extra.path().join("blocked");
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: extra.path(),
+            readable_roots: &[],
+            additional_roots: &[extra.path().to_path_buf()],
+            metadata_writable_roots: &[],
+            denied_roots: std::slice::from_ref(&blocked),
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        let allow = format!(
+            r#"(allow file-write* (subpath "{}"))"#,
+            extra.path().display()
+        );
+        let deny = format!(
+            r#"(deny file-read* file-write* (subpath "{}"))"#,
+            blocked.display()
+        );
+
+        assert!(profile.contains(&allow));
+        assert!(profile.contains(&deny));
+        assert!(
+            profile.find(&deny).unwrap() > profile.find(&allow).unwrap(),
+            "deny access rules must come after allow rules"
+        );
+    }
+
+    #[test]
+    fn read_only_profile_uses_literal_deny_rules_for_files() {
+        let extra = TempDir::new().unwrap();
+        let denied_file = extra.path().join("secret.env");
+        std::fs::write(&denied_file, "secret").unwrap();
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: extra.path(),
+            readable_roots: &[],
+            additional_roots: &[extra.path().to_path_buf()],
+            metadata_writable_roots: &[],
+            denied_roots: std::slice::from_ref(&denied_file),
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(profile.contains(&format!(
+            r#"(deny file-read* file-write* (literal "{}"))"#,
+            denied_file.display()
+        )));
+    }
+
+    #[test]
+    fn read_only_profile_can_disable_global_reads() {
+        let readable = TempDir::new().unwrap();
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: readable.path(),
+            readable_roots: &[readable.path().to_path_buf()],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: false,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(!profile.contains("\n(allow file-read*)\n"));
+        assert!(profile.contains(&format!(
+            r#"(allow file-read* (subpath "{}"))"#,
+            readable.path().display()
+        )));
+    }
+
+    #[test]
+    fn strict_read_only_sandbox_blocks_reads_outside_allowed_roots() {
+        assert_seatbelt_available();
+
+        let parent = crate::sandbox::sandbox_test_parent("seatbelt-outside-deny-");
+        let workspace_path = parent.path().join("workspace");
+        let readable_path = parent.path().join("readable");
+        std::fs::create_dir(&workspace_path).unwrap();
+        std::fs::create_dir(&readable_path).unwrap();
+        let allowed = readable_path.join("allowed.txt");
+        let blocked = parent.path().join("blocked.txt");
+        std::fs::write(&allowed, "allowed").unwrap();
+        std::fs::write(&blocked, "blocked").unwrap();
+
+        let command_text = format!(
+            "cat {} >/dev/null && cat {} >/dev/null",
+            allowed.display(),
+            blocked.display()
+        );
+        let output: Output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            command: &command_text,
+            cwd: &workspace_path,
+            readable_roots: &[readable_path],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(
+            !output.status.success(),
+            "strict read-only sandbox should reject unlisted reads"
+        );
+    }
+
+    #[test]
+    fn strict_read_only_sandbox_allows_basic_shell_commands() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new().unwrap();
+        let roots = platform_default_read_roots();
+        let output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            command: "echo hi",
+            cwd: workspace.path(),
+            readable_roots: &roots,
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "strict read-only shell failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "hi\n");
+    }
+
+    #[test]
+    fn workspace_write_profile_includes_canonical_slash_tmp_rule() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(profile.contains(r#"(allow file-write* (subpath "/tmp"))"#));
+        if let Ok(canonical) = Path::new("/tmp").canonicalize()
+            && canonical != Path::new("/tmp")
+        {
+            assert!(
+                profile.contains(&format!(
+                    r#"(allow file-write* (subpath "{}"))"#,
+                    canonical.display()
+                )),
+                "profile must allow the resolved /tmp path (seatbelt matches resolved paths): {profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_sandbox_allows_writes_under_slash_tmp() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new_in(std::env::current_dir().unwrap()).unwrap();
+        let tmp_target = TempDir::new_in("/tmp").unwrap();
+        let target = tmp_target.path().join("allowed.txt");
+
+        let output = bash_command(
+            &format!("printf allowed > {}", target.display()),
+            workspace.path(),
+        )
+        .output()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "writes under /tmp must be allowed by the workspace profile\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "allowed");
+    }
+
+    #[test]
+    fn workspace_write_profile_can_exclude_tmp_writes_and_network() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: true,
+            exclude_slash_tmp: true,
+            allowed_unix_socket_roots: &[],
+        });
+
+        assert!(!profile.contains(r#"(subpath "/tmp")"#));
+        assert!(!profile.contains("network-outbound"));
+    }
+
+    #[test]
+    fn workspace_write_profile_allows_configured_unix_sockets_without_full_network() {
+        let workspace = TempDir::new().unwrap();
+        let socket_root = platform_unix_socket_path("deepanvil-browser.sock");
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: true,
+            exclude_slash_tmp: true,
+            allowed_unix_socket_roots: &[socket_root],
+        });
+
+        assert!(profile.contains("(allow system-socket (socket-domain AF_UNIX))"));
+        assert!(
+            profile.contains(
+                r#"(allow network-bind (local unix-socket (subpath "/tmp/deepanvil-browser.sock")))"#
+            ),
+            "profile should allow binding the configured unix socket: {profile}"
+        );
+        assert!(
+            profile.contains(r#"(allow network-outbound (remote unix-socket (subpath "/tmp/deepanvil-browser.sock")))"#),
+            "profile should allow outbound traffic to the configured unix socket: {profile}"
+        );
+        assert!(!profile.contains("\n(allow network-outbound)\n"));
+    }
+
+    #[test]
+    fn read_only_profile_allows_configured_unix_sockets_without_full_network() {
+        let socket_root = platform_unix_socket_path("deepanvil-browser.sock");
+        let workspace = TempDir::new().unwrap();
+        let profile = read_only_profile(ReadOnlyProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: false,
+            allowed_unix_socket_roots: &[socket_root],
+        });
+
+        assert!(profile.contains("(allow system-socket (socket-domain AF_UNIX))"));
+        assert!(
+            profile.contains(r#"(allow network-outbound (remote unix-socket (subpath "/tmp/deepanvil-browser.sock")))"#),
+            "profile should allow outbound traffic to the configured unix socket: {profile}"
+        );
+        assert!(!profile.contains("\n(allow network-outbound)\n"));
+    }
+
+    #[test]
+    fn sandbox_blocks_writes_outside_workspace() {
+        assert_seatbelt_available();
+
+        let parent = crate::sandbox::sandbox_test_parent("seatbelt-outside-deny-");
+        let workspace_path = parent.path().join("workspace");
+        std::fs::create_dir(&workspace_path).unwrap();
+        let outside = parent.path().join("blocked.txt");
+
+        let output: Output = bash_command(
+            &format!("printf blocked > {}", outside.display()),
+            &workspace_path,
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn sandbox_allows_writes_to_additional_roots() {
+        assert_seatbelt_available();
+
+        let parent = crate::sandbox::sandbox_test_parent("seatbelt-additional-roots-");
+        let workspace_path = parent.path().join("workspace");
+        let extra = parent.path().join("extra");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir(&workspace_path).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let extra_file = extra.join("allowed.txt");
+        let outside_file = outside.join("blocked.txt");
+
+        let output: Output = bash_command_with_additional_roots(
+            &format!(
+                "printf allowed > {} && printf blocked > {}",
+                extra_file.display(),
+                outside_file.display()
+            ),
+            &workspace_path,
+            &[extra],
+        )
+        .output()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read_to_string(extra_file).unwrap(), "allowed");
+        assert!(!outside_file.exists());
+    }
+
+    #[test]
+    fn sandbox_allows_basic_shell_commands_and_null_device() {
+        assert_seatbelt_available();
+
+        let workspace = TempDir::new().unwrap();
+        let output: Output = bash_command("printf ok >/dev/null && printf done", workspace.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "status: {:?}\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "done");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    }
+}
