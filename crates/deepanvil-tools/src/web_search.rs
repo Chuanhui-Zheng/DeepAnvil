@@ -719,3 +719,723 @@ fn infer_recency(query: &str) -> Option<Recency> {
         1
     } else if has_phrase(&["本周", "这周"]) {
         7
+    } else if has_word(&["latest", "current", "recent", "news", "updates", "update"])
+        || has_phrase(&["最新", "近期", "新闻"])
+    {
+        31
+    } else {
+        return None;
+    };
+    Some(Recency::LastDays(days))
+}
+
+fn is_iso_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, byte)| matches!(idx, 4 | 7) || byte.is_ascii_digit())
+}
+
+fn exa_query(args: &SearchArgs) -> String {
+    match &args.recency {
+        Some(Recency::LastDays(1)) => format!("{} from the last 24 hours", args.query),
+        Some(Recency::LastDays(days)) => format!("{} from the last {days} days", args.query),
+        Some(Recency::Range { start, end }) => {
+            format!("{} published between {start} and {end}", args.query)
+        }
+        None => args.query.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::tool_types::{ToolName, ToolStatus};
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn request(raw_arguments: Option<String>, target: Option<String>) -> ToolRequest {
+        ToolRequest {
+            id: "search-1".to_string(),
+            name: ToolName::WebSearch,
+            action: ActionKind::Read,
+            target,
+            raw_arguments,
+        }
+    }
+
+    #[test]
+    fn web_search_cancellation_preempts_http_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind withheld-response server");
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 4096];
+            let _ = connection.read(&mut request);
+            accepted_tx.send(()).expect("announce accepted request");
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = std::thread::spawn(move || {
+            execute_exa_at_or_cancel(
+                &request(Some(r#"{"query":"rust","count":3}"#.to_string()), None),
+                16_384,
+                &endpoint,
+                || worker_cancelled.load(Ordering::Acquire),
+            )
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("search request reaches withheld server");
+        let cancelled_at = Instant::now();
+        cancelled.store(true, Ordering::Release);
+        let result = worker.join().expect("search worker joins");
+
+        assert_eq!(result.status, ToolStatus::Cancelled);
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(250),
+            "cancellation took {:?}",
+            cancelled_at.elapsed()
+        );
+        server.join().expect("withheld-response server joins");
+    }
+
+    #[test]
+    fn parses_json_args() {
+        let args = parse_args(&request(
+            Some(r#"{"query":"rust","count":3}"#.to_string()),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(args.query, "rust");
+        assert_eq!(args.count, 3);
+    }
+
+    #[test]
+    fn parses_target_fallback() {
+        let args = parse_args(&request(None, Some("rust async".to_string()))).unwrap();
+        assert_eq!(args.query, "rust async");
+        assert_eq!(args.count, 5);
+    }
+
+    #[test]
+    fn parses_recency_intent_query_with_month_freshness() {
+        let args = parse_args(&request(
+            Some(r#"{"query":"deepseek latest news","count":3}"#.to_string()),
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(args.recency, Some(Recency::LastDays(31)));
+    }
+
+    #[test]
+    fn brave_query_params_include_inferred_freshness() {
+        let args = parse_args(&request(
+            Some(r#"{"query":"deepseek latest news","count":3}"#.to_string()),
+            None,
+        ))
+        .unwrap();
+
+        let params = brave_query_params(&args, args.count, today());
+
+        assert_eq!(
+            params,
+            vec![
+                ("q", "deepseek latest news".to_string()),
+                ("count", "3".to_string()),
+                ("freshness", "pm".to_string())
+            ]
+        );
+    }
+
+    fn today() -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 14).expect("valid test date")
+    }
+
+    fn recency_of(raw: &str) -> Option<Recency> {
+        parse_args(&request(Some(raw.to_string()), None))
+            .expect("arguments parse")
+            .recency
+    }
+
+    fn range(start: &str, end: &str) -> Recency {
+        Recency::Range {
+            start: start.to_string(),
+            end: end.to_string(),
+        }
+    }
+
+    #[test]
+    fn fresh_days_maps_to_brave_codes_and_custom_ranges() {
+        for (days, expected) in [
+            (1, "pd"),
+            (7, "pw"),
+            (30, "pm"),
+            (31, "pm"),
+            (365, "py"),
+            (3, "2026-11-11to2026-11-14"),
+        ] {
+            assert_eq!(
+                brave_freshness(&Recency::LastDays(days), today()),
+                expected,
+                "{days} days"
+            );
+        }
+        assert_eq!(
+            brave_freshness(&range("2026-01-01", "2026-02-01"), today()),
+            "2026-01-01to2026-02-01"
+        );
+    }
+
+    #[test]
+    fn fresh_days_accepts_whole_and_fractional_numbers() {
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":7.0}"#),
+            Some(Recency::LastDays(7))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":"7.0"}"#),
+            Some(Recency::LastDays(7))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":7.6}"#),
+            Some(Recency::LastDays(8))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":18446744073709551615}"#),
+            Some(Recency::LastDays(365))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":1e30}"#),
+            Some(Recency::LastDays(365))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":0.3}"#),
+            Some(Recency::LastDays(1))
+        );
+    }
+
+    #[test]
+    fn fresh_days_accepts_numeric_strings_and_clamps() {
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":"7"}"#),
+            Some(Recency::LastDays(7))
+        );
+        assert_eq!(recency_of(r#"{"query":"x","fresh_days":0}"#), None);
+        assert_eq!(recency_of(r#"{"query":"x","fresh_days":-3}"#), None);
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":9999}"#),
+            Some(Recency::LastDays(365))
+        );
+        assert_eq!(recency_of(r#"{"query":"x","fresh_days":"abc"}"#), None);
+    }
+
+    #[test]
+    fn legacy_freshness_codes_still_parse() {
+        assert_eq!(
+            recency_of(r#"{"query":"x","freshness":"pw"}"#),
+            Some(Recency::LastDays(7))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","freshness":"pm"}"#),
+            Some(Recency::LastDays(31))
+        );
+        assert_eq!(
+            recency_of(r#"{"query":"x","freshness":"2026-01-01to2026-02-01"}"#),
+            Some(range("2026-01-01", "2026-02-01"))
+        );
+    }
+
+    #[test]
+    fn fresh_days_wins_over_legacy_freshness() {
+        assert_eq!(
+            recency_of(r#"{"query":"x","fresh_days":1,"freshness":"py"}"#),
+            Some(Recency::LastDays(1))
+        );
+    }
+
+    #[test]
+    fn explicit_fresh_days_wins_over_inferred_keywords() {
+        assert_eq!(
+            recency_of(r#"{"query":"rust news today","fresh_days":30}"#),
+            Some(Recency::LastDays(30))
+        );
+    }
+
+    #[test]
+    fn inferred_recency_understands_today_and_chinese_keywords() {
+        assert_eq!(infer_recency("rust news today"), Some(Recency::LastDays(1)));
+        assert_eq!(infer_recency("今天 天气"), Some(Recency::LastDays(1)));
+        assert_eq!(infer_recency("本周 rust 发布"), Some(Recency::LastDays(7)));
+        assert_eq!(
+            infer_recency("deepseek 最新 模型"),
+            Some(Recency::LastDays(31))
+        );
+        assert_eq!(
+            infer_recency("latest rust release"),
+            Some(Recency::LastDays(31))
+        );
+        assert_eq!(infer_recency("rust ownership"), None);
+    }
+
+    #[test]
+    fn exa_query_describes_day_windows_and_ranges() {
+        let args = |recency| SearchArgs {
+            query: "q".to_string(),
+            count: 5,
+            recency,
+            recency_inferred: false,
+        };
+        assert_eq!(
+            exa_query(&args(Some(Recency::LastDays(1)))),
+            "q from the last 24 hours"
+        );
+        assert_eq!(
+            exa_query(&args(Some(Recency::LastDays(3)))),
+            "q from the last 3 days"
+        );
+        assert_eq!(
+            exa_query(&args(Some(range("2026-01-01", "2026-02-01")))),
+            "q published between 2026-01-01 and 2026-02-01"
+        );
+    }
+
+    /// An Exa endpoint nothing listens on; a test that reaches it fails.
+    const UNREACHABLE_EXA: &str = "http://127.0.0.1:9/mcp";
+
+    const EXA_ONE_RESULT: &str = r#"data: {"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"Title: Example\nURL: https://example.com/\nText: An example site."}]}}"#;
+
+    const DEEPSEEK_BOOM: &str = r#"{"error":{"message":"boom"}}"#;
+
+    fn search_args(query: &str, count: usize, recency: Option<Recency>) -> SearchArgs {
+        SearchArgs {
+            query: query.to_string(),
+            count,
+            recency,
+            recency_inferred: false,
+        }
+    }
+
+    #[test]
+    fn deepseek_ignores_inferred_recency() {
+        let fixture = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+        let args = parse_args(&request(
+            Some(r#"{"query":"rust std::env::current_dir","count":3}"#.to_string()),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            args.recency,
+            Some(Recency::LastDays(31)),
+            "Brave and Exa still get the inferred window"
+        );
+
+        search_with(SearchBackend::DeepSeek(&access), &args, UNREACHABLE_EXA)
+            .expect("search succeeds");
+
+        let requests = fixture.requests();
+        let body: Value =
+            serde_json::from_str(crate::test_http::body(&requests[0])).expect("JSON request body");
+        assert_eq!(body["query"], "rust std::env::current_dir");
+    }
+
+    #[test]
+    fn ambiguous_chinese_words_do_not_imply_recency() {
+        assert_eq!(infer_recency("最近邻 搜索 rust"), None);
+        assert_eq!(infer_recency("最近公共祖先 算法"), None);
+        assert_eq!(infer_recency("今日头条 开放平台 API"), None);
+    }
+
+    fn search_with(
+        backend: SearchBackend<'_>,
+        args: &SearchArgs,
+        exa_endpoint: &str,
+    ) -> Result<String, String> {
+        search_usage_with(backend, args, exa_endpoint).map(|output| output.text)
+    }
+
+    /// [`search_with`], keeping the DeepSeek calls the search was billed for.
+    fn search_usage_with(
+        backend: SearchBackend<'_>,
+        args: &SearchArgs,
+        exa_endpoint: &str,
+    ) -> Result<SearchOutput, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test search runtime");
+        match runtime.block_on(search_output(args, backend, exa_endpoint, today(), &|| {
+            false
+        })) {
+            Ok(output) => Ok(output),
+            Err(SearchError::Cancelled) => Err("cancelled".to_string()),
+            Err(SearchError::Failed(error)) => Err(error),
+        }
+    }
+
+    #[test]
+    fn deepseek_search_with_results_is_one_billed_search() {
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            r#"{"results":[{"title":"T","url":"https://example.com/","summary":"S"}]}"#.into(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let output = search_usage_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+
+        assert_eq!(output.deepseek_searches, 1);
+        fixture.requests();
+    }
+
+    #[test]
+    fn an_empty_deepseek_search_is_not_billed() {
+        let fixture = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let output = search_usage_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+
+        assert_eq!(output.text, "(no web search results)");
+        assert_eq!(
+            output.deepseek_searches, 0,
+            "DeepSeek bills no empty search"
+        );
+        fixture.requests();
+    }
+
+    #[test]
+    fn deepseek_search_counts_results_it_drops() {
+        // DeepSeek billed a search whose results array was not empty, even
+        // when none of the results had the URL DeepAnvil needs to show it.
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            r#"{"results":[{"title":"T","summary":"S"}]}"#.into(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let output = search_usage_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+
+        assert_eq!(output.text, "(no web search results)");
+        assert_eq!(output.deepseek_searches, 1);
+        fixture.requests();
+    }
+
+    #[test]
+    fn a_failed_deepseek_search_answered_by_exa_is_not_billed() {
+        let deepseek = crate::test_http::serve(vec![(500, DEEPSEEK_BOOM.into())]);
+        let exa = crate::test_http::serve(vec![(200, EXA_ONE_RESULT.into())]);
+        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
+
+        let output = search_usage_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            &format!("{}/mcp", exa.origin),
+        )
+        .expect("the Exa fallback succeeds");
+
+        assert!(
+            output.text.contains("These results come from Exa."),
+            "{}",
+            output.text
+        );
+        assert_eq!(output.deepseek_searches, 0);
+        deepseek.requests();
+        exa.requests();
+    }
+
+    #[test]
+    fn deepseek_search_posts_query_with_recency_operator_and_bearer_key() {
+        let fixture = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust release", 3, Some(Recency::LastDays(7))),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /v1/tools/search HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer sk-test\r\n"),
+            "{request}"
+        );
+        let body: Value =
+            serde_json::from_str(crate::test_http::body(request)).expect("JSON request body");
+        assert_eq!(
+            body,
+            serde_json::json!({"query": "rust release after:2026-11-07", "count": 3})
+        );
+    }
+
+    #[test]
+    fn deepseek_titles_are_flattened_to_one_line() {
+        let response = serde_json::json!({"results": [{
+            "title": "Line one\n\n  Line two",
+            "url": "https://example.com/a",
+            "summary": "S"
+        }]})
+        .to_string();
+        let fixture = crate::test_http::serve(vec![(200, response)]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let output = search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 5, None),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+        fixture.requests();
+
+        assert_eq!(output, "1. Line one Line two\nS\nhttps://example.com/a");
+    }
+
+    #[test]
+    fn deepseek_summaries_are_flattened_to_one_paragraph() {
+        let response = serde_json::json!({"results": [{
+            "title": "Title",
+            "url": "https://example.com/a",
+            "summary": "## What's new\n\n### Never type\n\nStable  now.\t"
+        }]})
+        .to_string();
+        let fixture = crate::test_http::serve(vec![(200, response)]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let output = search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 5, None),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+        fixture.requests();
+
+        assert_eq!(
+            output,
+            "1. Title\n## What's new ### Never type Stable now.\nhttps://example.com/a"
+        );
+    }
+
+    #[test]
+    fn deepseek_search_formats_date_and_caps_summary_at_800_chars() {
+        let response = serde_json::json!({"results": [{
+            "title": "Title",
+            "url": "https://example.com/a",
+            "summary": "长".repeat(1000),
+            "snippet": "short",
+            "date": "2026-11-12T16:00:00+00:00"
+        }]})
+        .to_string();
+        let fixture = crate::test_http::serve(vec![(200, response)]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let output = search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 5, None),
+            UNREACHABLE_EXA,
+        )
+        .expect("search succeeds");
+        fixture.requests();
+
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines[0], "1. Title (2026-11-12)");
+        assert_eq!(lines[1], format!("{}…", "长".repeat(800)));
+        assert_eq!(lines[2], "https://example.com/a");
+    }
+
+    #[test]
+    fn deepseek_query_with_operators_stays_within_128_chars() {
+        let query = "查".repeat(150);
+
+        let built = deepseek_query(&query, Some(&Recency::LastDays(7)), today());
+
+        assert!(
+            built.chars().count() <= 128,
+            "{} chars",
+            built.chars().count()
+        );
+        assert!(built.ends_with(" after:2026-11-07"), "{built}");
+    }
+
+    #[test]
+    fn auto_backend_prefers_brave_then_deepseek_then_exa() {
+        let access = DeepSeekWebAccess::for_test("http://127.0.0.1:9", "sk-test");
+
+        assert!(matches!(
+            choose_search_backend(Some("k"), Some(&access)),
+            SearchBackend::Brave("k")
+        ));
+        assert!(matches!(
+            choose_search_backend(Some("k"), None),
+            SearchBackend::Brave("k")
+        ));
+        assert!(matches!(
+            choose_search_backend(None, Some(&access)),
+            SearchBackend::DeepSeek(_)
+        ));
+        assert!(matches!(
+            choose_search_backend(Some("  "), Some(&access)),
+            SearchBackend::DeepSeek(_)
+        ));
+        assert!(matches!(
+            choose_search_backend(None, None),
+            SearchBackend::Exa
+        ));
+        assert!(matches!(
+            choose_search_backend(Some("  "), None),
+            SearchBackend::Exa
+        ));
+    }
+
+    #[test]
+    fn deepseek_failure_falls_back_to_exa_with_note() {
+        let deepseek = crate::test_http::serve(vec![(500, DEEPSEEK_BOOM.into())]);
+        let exa = crate::test_http::serve(vec![(200, EXA_ONE_RESULT.into())]);
+        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
+
+        let output = search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            &format!("{}/mcp", exa.origin),
+        )
+        .expect("the Exa fallback succeeds");
+
+        assert!(
+            output.starts_with(
+                "[DeepSeek search failed: DeepSeek returned HTTP 500: boom. These results come from Exa.]"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains("1. Example\nAn example site.\nhttps://example.com/"),
+            "{output}"
+        );
+        assert_eq!(deepseek.requests().len(), 1);
+        assert_eq!(exa.requests().len(), 1);
+    }
+
+    #[test]
+    fn deepseek_and_exa_failures_are_reported_together() {
+        let deepseek = crate::test_http::serve(vec![(500, DEEPSEEK_BOOM.into())]);
+        let exa = crate::test_http::serve(vec![(503, "{}".into())]);
+        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
+
+        let error = search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            &format!("{}/mcp", exa.origin),
+        )
+        .expect_err("both backends fail");
+
+        assert!(
+            error.starts_with("DeepSeek search failed: DeepSeek returned HTTP 500: boom; "),
+            "{error}"
+        );
+        assert!(error.contains("Exa search failed with 503"), "{error}");
+        deepseek.requests();
+        exa.requests();
+    }
+
+    #[test]
+    fn empty_deepseek_results_do_not_fall_back() {
+        let deepseek = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
+        let exa = TcpListener::bind("127.0.0.1:0").expect("bind Exa listener");
+        let exa_endpoint = format!("http://{}/mcp", exa.local_addr().unwrap());
+        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
+
+        let output = search_with(
+            SearchBackend::DeepSeek(&access),
+            &search_args("rust", 3, None),
+            &exa_endpoint,
+        )
+        .expect("search succeeds");
+
+        assert_eq!(output, "(no web search results)");
+        deepseek.requests();
+        exa.set_nonblocking(true)
+            .expect("non-blocking Exa listener");
+        assert!(
+            matches!(exa.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "Exa must not be contacted"
+        );
+    }
+
+    #[test]
+    fn exa_query_includes_recency_window_when_backend_has_no_freshness_arg() {
+        let args = parse_args(&request(
+            Some(r#"{"query":"deepseek latest news","count":3}"#.to_string()),
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            exa_query(&args),
+            "deepseek latest news from the last 31 days"
+        );
+    }
+
+    #[test]
+    fn parse_exa_text_results_extracts_entries() {
+        let text = "\
+Title: Rust Programming Language
+URL: https://www.rust-lang.org/
+Text: A language empowering everyone to build reliable software.
+
+Title: Rust Documentation
+URL: https://doc.rust-lang.org/
+Text: Official Rust documentation and guides.";
+        let results = parse_exa_text_results(text);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Rust Programming Language");
+        assert_eq!(results[0].url, "https://www.rust-lang.org/");
+        assert_eq!(
+            results[0].description,
+            "A language empowering everyone to build reliable software."
+        );
+        assert_eq!(results[1].url, "https://doc.rust-lang.org/");
+        assert_eq!(results[1].title, "Rust Documentation");
+    }
+
+    #[test]
+    fn parse_exa_response_handles_sse_format() {
+        let sse = r#"data: {"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"Title: Example\nURL: https://example.com/\nText: An example site."}]}}"#;
+        let results = parse_exa_response(sse).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Example");
+        assert_eq!(results[0].url, "https://example.com/");
+    }
+}
