@@ -845,3 +845,850 @@ fn registry_rejects_arguments_that_do_not_match_tool_schema() {
     );
 
     assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tool arguments failed schema validation"),
+        "error={:?}",
+        result.error
+    );
+}
+
+#[test]
+fn update_goal_schema_accepts_structured_evidence_and_blocker() {
+    validate_tool_request(
+        default_tool_registry(),
+        &request(
+            ToolName::UpdateGoal,
+            r#"{
+                    "status":"blocked",
+                    "reason":"waiting for a credential",
+                    "evidence":[{
+                        "kind":"observation",
+                        "summary":"credential lookup returned no value",
+                        "target":"DEEPSEEK_API_KEY"
+                    }],
+                    "blocker":{
+                        "kind":"missing_authority",
+                        "summary":"the user must provide a credential"
+                    }
+                }"#,
+        ),
+    )
+    .expect("structured terminal evidence must match advertised schema");
+}
+
+#[test]
+fn registry_rejects_glob_arguments_that_match_no_any_of_branch() {
+    let registry = default_tool_registry();
+    let result =
+        validate_tool_request(registry, &request(ToolName::Glob, r#"{"mode":"fuzzy"}"#));
+
+    assert!(
+        result
+            .expect_err("anyOf should reject missing query")
+            .contains("expected at least one anyOf schema to match"),
+    );
+}
+
+#[test]
+fn update_plan_accepts_null_explanation() {
+    // DeepSeek strict mode forces `explanation` to always be emitted,
+    // sometimes as null; the base schema must accept that shape too.
+    let registry = default_tool_registry();
+    validate_tool_request(
+        registry,
+        &request(
+            ToolName::UpdatePlan,
+            r#"{"explanation":null,"plan":[{"step":"a","status":"pending"}]}"#,
+        ),
+    )
+    .expect("null explanation must validate");
+}
+
+#[test]
+fn validation_errors_teach_allowed_and_required_properties() {
+    let registry = default_tool_registry();
+
+    let unexpected = validate_tool_request(
+        registry,
+        &request(
+            ToolName::UpdatePlan,
+            r#"{"plan":[{"status":"completed","step":"a","extra":true}]}"#,
+        ),
+    )
+    .expect_err("unexpected property must be rejected");
+    assert!(
+        unexpected.contains(r#"unexpected property "extra" (allowed: "status", "step")"#),
+        "error should list allowed properties: {unexpected}"
+    );
+
+    let missing = validate_tool_request(
+        registry,
+        &request(ToolName::UpdatePlan, r#"{"plan":[{"step":"a"}]}"#),
+    )
+    .expect_err("missing status must be rejected");
+    assert!(
+        missing.contains(r#"missing required property "status" (required: "status", "step")"#),
+        "error should list required properties: {missing}"
+    );
+}
+
+#[test]
+fn validator_rejects_arguments_that_match_multiple_one_of_branches() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "id": { "type": "integer" }
+        },
+        "oneOf": [
+            { "required": ["path"] },
+            { "required": ["id"] }
+        ],
+        "additionalProperties": false
+    });
+    let result = validate_arguments(
+        &request(
+            ToolName::plain("custom_oneof"),
+            r#"{"path":"README.md","id":1}"#,
+        ),
+        &schema,
+    );
+
+    assert!(
+        result
+            .expect_err("oneOf should reject ambiguous branch match")
+            .contains("expected exactly one oneOf schema to match"),
+    );
+}
+
+#[test]
+fn validator_accepts_arguments_that_match_any_of_branch() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "id": { "type": "integer" }
+        },
+        "anyOf": [
+            { "required": ["path"] },
+            { "required": ["id"] }
+        ],
+        "additionalProperties": false
+    });
+
+    let result = validate_arguments(
+        &request(ToolName::plain("custom_anyof"), r#"{"path":"README.md"}"#),
+        &schema,
+    );
+
+    assert!(result.is_ok(), "result={result:?}");
+}
+
+#[test]
+fn validator_rejects_arguments_that_match_no_any_of_branch() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "id": { "type": "integer" }
+        },
+        "anyOf": [
+            { "required": ["path"] },
+            { "required": ["id"] }
+        ],
+        "additionalProperties": false
+    });
+
+    let result =
+        validate_arguments(&request(ToolName::plain("custom_anyof"), r#"{}"#), &schema);
+
+    assert!(
+        result
+            .expect_err("anyOf should reject missing branch")
+            .contains("expected at least one anyOf schema to match")
+    );
+}
+
+#[test]
+fn run_script_is_a_read_only_tool_the_read_batch_never_takes() {
+    let registry = default_tool_registry();
+    let resolved = registry.resolve("run_script").expect("run_script tool");
+
+    assert_eq!(ToolName::from_str("run_script"), Some(ToolName::RunScript));
+    assert_eq!(ToolName::RunScript.as_str(), "run_script");
+    assert!(resolved.spec.capabilities.is_read_only());
+    assert_eq!(resolved.spec.capabilities.action_kind(), ActionKind::Read);
+    // It runs calls and hooks of its own, so it must not be dispatched
+    // as one of a batch of plain reads.
+    assert!(!resolved.spec.concurrent_safe);
+    assert!(!crate::tool_is_available_readonly_concurrent(&request(
+        ToolName::RunScript,
+        r#"{"script":"return 1;"}"#,
+    )));
+}
+
+#[test]
+fn run_script_outside_the_runtime_says_so() {
+    let cwd = crate::workspace_tempdir().unwrap();
+
+    let result =
+        crate::execute_with_mcp_external_roots_policy_or_cancel_and_elicitation_with_profile(
+            &request(ToolName::RunScript, r#"{"script":"return 1;"}"#),
+            cwd.path(),
+            &[],
+            &deepanvil_mcp::McpRegistry::default(),
+            &[],
+            ToolOutputTruncation::default(),
+            0,
+            None,
+            deepanvil_core::capability::ExecutionProfile::ReadOnly,
+            None,
+            || false,
+        );
+
+    assert_eq!(
+        result.error.as_deref(),
+        Some("run_script must be executed by the runtime")
+    );
+}
+
+#[test]
+fn workflow_mailbox_tools_have_autoedit_safe_action_kinds() {
+    let registry = default_tool_registry();
+
+    assert_eq!(
+        registry
+            .get("Workflow")
+            .expect("workflow tool")
+            .action_kind(),
+        ActionKind::Agent
+    );
+    assert_eq!(
+        registry
+            .get("workflow_send_message")
+            .expect("workflow_send_message tool")
+            .action_kind(),
+        ActionKind::Write
+    );
+    assert_eq!(
+        registry
+            .get("workflow_read_messages")
+            .expect("workflow_read_messages tool")
+            .action_kind(),
+        ActionKind::Read
+    );
+    assert_eq!(
+        registry
+            .get("workflow_clear_messages")
+            .expect("workflow_clear_messages tool")
+            .action_kind(),
+        ActionKind::Write
+    );
+}
+
+#[test]
+fn workflow_task_list_tools_have_autoedit_safe_action_kinds() {
+    let registry = default_tool_registry();
+
+    assert_eq!(
+        registry
+            .get("workflow_create_task_list")
+            .expect("workflow_create_task_list tool")
+            .action_kind(),
+        ActionKind::Write
+    );
+    assert_eq!(
+        registry
+            .get("workflow_claim_task")
+            .expect("workflow_claim_task tool")
+            .action_kind(),
+        ActionKind::Write
+    );
+    assert_eq!(
+        registry
+            .get("workflow_complete_task")
+            .expect("workflow_complete_task tool")
+            .action_kind(),
+        ActionKind::Write
+    );
+    assert_eq!(
+        registry
+            .get("workflow_list_tasks")
+            .expect("workflow_list_tasks tool")
+            .action_kind(),
+        ActionKind::Read
+    );
+}
+
+#[test]
+fn package3_task_tools_are_model_visible_with_safe_action_kinds() {
+    let registry = default_tool_registry();
+
+    let task_list = registry.get("task_list").expect("task_list tool");
+    assert_eq!(task_list.action_kind(), ActionKind::Read);
+    assert!(task_list.spec().exposure.is_model_visible());
+    assert!(task_list.is_concurrent_safe(&request(ToolName::TaskList, "{}")));
+
+    let task_stop = registry.get("task_stop").expect("task_stop tool");
+    assert_eq!(task_stop.action_kind(), ActionKind::Write);
+    assert!(task_stop.spec().exposure.is_model_visible());
+    assert!(
+        !task_stop.is_concurrent_safe(&request(ToolName::TaskStop, r#"{"task_id":"task-1"}"#))
+    );
+    assert!(
+        task_stop
+            .spec()
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties")
+            .contains_key("shell_id"),
+        "task_stop should accept package 3's deprecated shell_id alias"
+    );
+}
+
+#[test]
+fn bash_is_the_only_model_visible_command_entry_point() {
+    let registry = default_tool_registry();
+
+    assert!(
+        registry.resolve("exec_command").is_none(),
+        "exec_command must not survive as a second start entry point"
+    );
+    assert!(
+        registry.resolve("write_stdin").is_none(),
+        "write_stdin mixed writing with reading and waiting"
+    );
+
+    let bash = registry.resolve("bash").expect("bash");
+    assert!(bash.tool.spec().exposure.is_model_visible());
+    assert_eq!(bash.tool.action_kind(), ActionKind::Shell);
+    assert!(
+        !bash
+            .tool
+            .is_concurrent_safe(&request(ToolName::Bash, r#"{"command":"sleep 1"}"#,))
+    );
+
+    let command_starters = registry
+        .model_visible_tools()
+        .filter(|tool| tool.action_kind() == ActionKind::Shell)
+        .map(|tool| tool.name().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        command_starters,
+        vec!["bash".to_string()],
+        "exactly one model-visible tool may start a process"
+    );
+}
+
+#[test]
+fn bash_schema_separates_waiting_from_the_execution_deadline() {
+    let registry = default_tool_registry();
+    let bash = registry.get("bash").expect("bash");
+    let properties = bash.spec().input_schema["properties"]
+        .as_object()
+        .expect("bash properties");
+
+    for field in [
+        "command",
+        "workdir",
+        "terminal",
+        "yield_time_ms",
+        "timeout_ms",
+        "lifetime",
+        "max_output_tokens",
+    ] {
+        assert!(properties.contains_key(field), "bash is missing {field}");
+    }
+    assert!(
+        !properties.contains_key("run_in_background"),
+        "every command can outlive the call; a background flag would imply otherwise"
+    );
+    assert_eq!(
+        bash.spec().input_schema["required"],
+        json!(["command"]),
+        "only the command itself is required"
+    );
+    let yield_description = properties["yield_time_ms"]["description"]
+        .as_str()
+        .expect("yield_time_ms description");
+    assert!(
+        yield_description.contains("pipe") && yield_description.contains("10000"),
+        "ordinary pipe commands should advertise the longer inline wait: {yield_description}"
+    );
+    assert!(
+        yield_description.contains("pty") && yield_description.contains("1000"),
+        "interactive pty commands should preserve the short default: {yield_description}"
+    );
+    assert!(
+        yield_description.contains("0 returns"),
+        "explicit immediate yielding should remain documented: {yield_description}"
+    );
+}
+
+#[test]
+fn workflow_and_subagent_schemas_document_runtime_contracts() {
+    let registry = default_tool_registry();
+
+    let workflow = registry.get("Workflow").expect("workflow tool");
+    let workflow_script_description =
+        workflow.spec().input_schema["properties"]["script"]["description"]
+            .as_str()
+            .expect("workflow script description");
+    assert!(workflow_script_description.contains("Do not export `run`"));
+    assert!(workflow_script_description.contains("tasks: [{ prompt:"));
+    assert!(workflow.spec().input_schema["properties"]["tokenBudget"].is_object());
+
+    let subagent = registry.get("subagent").expect("subagent tool");
+    let properties = subagent.spec().input_schema["properties"]
+        .as_object()
+        .expect("subagent properties");
+    assert!(
+        !properties.contains_key("mode"),
+        "submission has one protocol; sync and async are not a model choice"
+    );
+    assert!(
+        properties.contains_key("deadline_ms"),
+        "a caller-set execution deadline is part of the submission contract"
+    );
+    let deadline = properties["deadline_ms"]["description"]
+        .as_str()
+        .expect("deadline description");
+    assert!(deadline.contains("queueing"), "{deadline}");
+    assert!(deadline.contains("never reset by a resume"), "{deadline}");
+}
+
+#[test]
+fn subagent_schema_offers_a_reasoning_effort_for_the_child() {
+    let registry = default_tool_registry();
+    let subagent = registry.get("subagent").expect("subagent tool");
+    let effort = &subagent.spec().input_schema["properties"]["reasoning_effort"];
+
+    assert_eq!(effort["type"], "string");
+    assert_eq!(effort["enum"], json!(["low", "high", "max"]));
+    let description = effort["description"]
+        .as_str()
+        .expect("reasoning_effort description");
+    assert!(description.contains("low"), "{description}");
+    assert_eq!(
+        description.matches(". ").count(),
+        0,
+        "one short sentence: {description}"
+    );
+    assert!(description.len() <= 100, "{description}");
+    assert!(
+        !subagent.spec().input_schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reasoning_effort")),
+        "omitting the effort inherits the parent's"
+    );
+}
+
+#[test]
+fn workflow_draft_save_scope_names_the_deepanvil_homes_workflows_directory() {
+    let registry = default_tool_registry();
+    let action = registry
+        .get("WorkflowDraftAction")
+        .expect("workflow draft action tool");
+    let scope = action.spec().input_schema["properties"]["scope"]["description"]
+        .as_str()
+        .expect("scope description");
+
+    // A user-scope save goes where the rest of the DeepAnvil home is, which
+    // DEEPANVIL_HOME moves.
+    assert!(scope.contains("DeepAnvil home"), "{scope}");
+    assert!(scope.contains("DEEPANVIL_HOME"), "{scope}");
+    assert!(scope.contains("DEEPANVIL_HOME"), "{scope}");
+    assert!(scope.contains(".deepanvil/workflows"), "{scope}");
+}
+
+#[test]
+fn request_permissions_tool_is_model_visible_runtime_special() {
+    let registry = default_tool_registry();
+
+    let tool = registry
+        .get("request_permissions")
+        .expect("request_permissions tool");
+    assert_eq!(tool.action_kind(), ActionKind::Write);
+    assert!(tool.spec().exposure.is_model_visible());
+    assert!(!tool.is_concurrent_safe(&request(
+        ToolName::RequestPermissions,
+        r#"{"reason":"write generated files","permissions":{"fileSystem":{"write":["/tmp/deepanvil-extra"]}}}"#
+    )));
+    assert!(
+        tool.spec()
+            .input_schema
+            .pointer("/properties/permissions/properties/fileSystem/properties/write")
+            .is_some(),
+        "schema should expose Codex-style fileSystem.write permission requests"
+    );
+    assert_eq!(
+        tool.spec()
+            .input_schema
+            .pointer("/properties/permissions/properties/fileSystem/properties/entries/items/properties/access/enum")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        vec![json!("read"), json!("write"), json!("readWrite")],
+        "schema should expose Codex-style fileSystem.entries access modes"
+    );
+    assert_eq!(
+        tool.spec()
+            .input_schema
+            .pointer("/properties/permissions/properties/network/properties/domains/additionalProperties/enum")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        vec![json!("allow"), json!("deny")],
+        "schema should expose permission-profile network domain requests"
+    );
+}
+
+#[test]
+fn mcp_resource_tools_are_model_visible_readonly_tools() {
+    let registry = default_tool_registry();
+
+    let list = registry
+        .get("list_mcp_resources")
+        .expect("list_mcp_resources tool");
+    assert_eq!(list.action_kind(), ActionKind::Read);
+    assert!(list.spec().exposure.is_model_visible());
+    assert!(
+        list.is_concurrent_safe(&request(ToolName::ListMcpResources, r#"{"server":"docs"}"#))
+    );
+    assert!(
+        list.spec()
+            .input_schema
+            .pointer("/properties/server")
+            .is_some(),
+        "list_mcp_resources should accept an optional server filter"
+    );
+
+    let templates = registry
+        .get("list_mcp_resource_templates")
+        .expect("list_mcp_resource_templates tool");
+    assert_eq!(templates.action_kind(), ActionKind::Read);
+    assert!(templates.spec().exposure.is_model_visible());
+    assert!(templates.is_concurrent_safe(&request(
+        ToolName::ListMcpResourceTemplates,
+        r#"{"server":"docs"}"#
+    )));
+    assert!(
+        templates
+            .spec()
+            .input_schema
+            .pointer("/properties/server")
+            .is_some(),
+        "list_mcp_resource_templates should accept an optional server filter"
+    );
+
+    let read = registry
+        .get("read_mcp_resource")
+        .expect("read_mcp_resource tool");
+    assert_eq!(read.action_kind(), ActionKind::Read);
+    assert!(read.spec().exposure.is_model_visible());
+    assert!(read.is_concurrent_safe(&request(
+        ToolName::ReadMcpResource,
+        r#"{"server":"docs","uri":"memo://one"}"#
+    )));
+    let required = read
+        .spec()
+        .input_schema
+        .pointer("/required")
+        .and_then(Value::as_array)
+        .expect("required fields");
+    assert!(required.contains(&Value::String("server".to_string())));
+    assert!(required.contains(&Value::String("uri".to_string())));
+}
+
+/// How a server serves its lists in the tests below: a resource and a
+/// resource template on every page.
+#[derive(Clone, Copy)]
+enum Lists {
+    /// One page, the last.
+    Complete,
+    /// Every page names the same next cursor.
+    RepeatedCursor,
+    /// Every page names a new next cursor, so the list has no end.
+    NewCursors,
+    /// Every request fails.
+    Failing,
+}
+
+impl Lists {
+    /// The cursor of the page after the one that starts at `cursor`.
+    fn next_cursor(self, cursor: Option<&str>) -> Result<Option<String>, String> {
+        match self {
+            Self::Complete => Ok(None),
+            Self::RepeatedCursor => Ok(Some("again".to_string())),
+            Self::NewCursors => {
+                let page: usize = cursor.map_or(0, |cursor| {
+                    cursor.parse().expect("a cursor this server named")
+                });
+                Ok(Some((page + 1).to_string()))
+            }
+            Self::Failing => Err("the list timed out".to_string()),
+        }
+    }
+}
+
+impl McpTransport for Lists {
+    fn initialize(&self) -> Result<Value, String> {
+        Ok(json!({"capabilities": {"resources": {}}}))
+    }
+
+    fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+        Ok(json!({"tools": []}))
+    }
+
+    fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+        Err("not asked for".to_string())
+    }
+
+    fn list_resources(&self, cursor: Option<&str>) -> Result<Value, String> {
+        Ok(json!({
+            "resources": [{"uri": "memo://deepanvil/one", "name": "memo one"}],
+            "nextCursor": self.next_cursor(cursor)?,
+        }))
+    }
+
+    fn list_resource_templates(&self, cursor: Option<&str>) -> Result<Value, String> {
+        Ok(json!({
+            "resourceTemplates": [{"uriTemplate": "memo://deepanvil/{id}", "name": "memo"}],
+            "nextCursor": self.next_cursor(cursor)?,
+        }))
+    }
+
+    fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+        Err("not asked for".to_string())
+    }
+}
+
+/// A registry of one server, `server`, that serves its lists as `lists`
+/// has it.
+fn registry_serving(server: &str, lists: Lists) -> McpRegistry {
+    McpRegistry::from_resource_transports_for_test([(
+        server.to_string(),
+        Box::new(lists) as Box<dyn McpTransport>,
+    )])
+}
+
+/// What the list tool `name` makes of `arguments` over `mcp`.
+fn list_tool_result(mcp: &McpRegistry, name: ToolName, arguments: &str) -> ToolResult {
+    default_tool_registry().execute(
+        &request(name, arguments),
+        &ToolContext::new(Path::new(".")).with_mcp(mcp),
+    )
+}
+
+#[test]
+fn mcp_resource_tools_use_deepanvil_in_login_errors_on_an_deepanvil_launch() {
+    use deepanvil_mcp::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    const HINT: &str =
+        "MCP server requires login: run 'deepanvil mcp login docs', or log in from /mcp";
+    let fixture = tempfile::tempdir().unwrap();
+    let (_server, mcp) = OAuthTestServer::registry_with_revoked_login(
+        "deepanvil",
+        &fixture.path().join("creds.json"),
+    );
+    let read = list_tool_result(
+        &mcp,
+        ToolName::ReadMcpResource,
+        r#"{"server":"docs","uri":"memo://readme"}"#,
+    );
+    assert_eq!(read.error.as_deref(), Some(HINT));
+    for tool in [
+        ToolName::ListMcpResources,
+        ToolName::ListMcpResourceTemplates,
+    ] {
+        let named = list_tool_result(&mcp, tool.clone(), r#"{"server":"docs"}"#);
+        assert_eq!(named.error.as_deref(), Some(HINT));
+        assert_eq!(
+            completed_listing(&list_tool_result(&mcp, tool, "{}"))["errors"],
+            json!([format!("docs: {HINT}")])
+        );
+    }
+    let echo = mcp.resolve_tool("mcp__docs__echo").unwrap();
+    assert_eq!(mcp.call_tool(&echo, json!({})).unwrap_err(), HINT);
+
+    let startup = OAuthTestServer::start(OAuthTestBehavior::default());
+    let credentials = tempfile::tempdir().unwrap();
+    let mcp = deepanvil_mcp::initialize_registry_for_test(
+        &[startup.config("docs")],
+        Some(credentials.path().join("creds.json")),
+        "deepanvil",
+    );
+    assert!(mcp.wait_for_startup(&|| false));
+    for tool in [
+        ToolName::ListMcpResources,
+        ToolName::ListMcpResourceTemplates,
+    ] {
+        assert_eq!(
+            completed_listing(&list_tool_result(&mcp, tool, "{}"))["errors"],
+            json!([HINT])
+        );
+    }
+}
+
+/// The JSON a list tool completed with.
+fn completed_listing(result: &ToolResult) -> Value {
+    assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+    serde_json::from_str(result.output.as_deref().expect("tool output")).expect("listing JSON")
+}
+
+/// The output of the list tool `name`, over a server that cuts its list
+/// short, keeps what was read (under `items`) and ends with `errors`,
+/// which has the line the server's own errors have for a list cut short
+/// on `method`: that the list is incomplete, whose, and why. The server
+/// is asked for by name, and among every server, of which it is the one.
+fn assert_cut_short_list_tells_the_model(name: ToolName, items: &str, method: &str) {
+    for (lists, pages_read, reason) in [
+        (
+            Lists::RepeatedCursor,
+            2,
+            "MCP server repeated a list cursor",
+        ),
+        (Lists::NewCursors, 100, "MCP list stopped after 100 pages"),
+    ] {
+        let mcp = registry_serving("paged", lists);
+
+        for arguments in [r#"{"server":"paged"}"#, "{}"] {
+            let result = list_tool_result(&mcp, name.clone(), arguments);
+
+            let output = completed_listing(&result);
+            assert_eq!(
+                output[items].as_array().map(Vec::len),
+                Some(pages_read),
+                "what the server gave stays in the list: {arguments} {output}"
+            );
+            assert_eq!(
+                output["errors"],
+                json!([format!("incomplete {method} result for 'paged': {reason}")]),
+                "{arguments}"
+            );
+            let text = result.output.as_deref().expect("tool output");
+            let entries_at = text.find(&format!("\"{items}\":")).expect("the entries");
+            let errors_at = text.find("\"errors\":").expect("the errors");
+            assert!(
+                entries_at < errors_at,
+                "the errors come after the entries: {arguments} {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_short_resource_list_of_one_server_tells_the_model() {
+    assert_cut_short_list_tells_the_model(
+        ToolName::ListMcpResources,
+        "resources",
+        "resources/list",
+    );
+}
+
+#[test]
+fn a_cut_short_template_list_of_one_server_tells_the_model() {
+    assert_cut_short_list_tells_the_model(
+        ToolName::ListMcpResourceTemplates,
+        "resourceTemplates",
+        "resources/templates/list",
+    );
+}
+
+#[test]
+fn the_list_of_one_server_has_the_shape_of_the_list_of_all_servers() {
+    let mcp = registry_serving("notes", Lists::Complete);
+
+    // The entries come first and the errors last, and an entry keeps the
+    // keys it has always had.
+    for (name, expected) in [
+        (
+            ToolName::ListMcpResources,
+            r#"{"resources":[{"description":null,"name":"memo one","server":"notes","uri":"memo://deepanvil/one"}],"errors":[]}"#,
+        ),
+        (
+            ToolName::ListMcpResourceTemplates,
+            r#"{"resourceTemplates":[{"description":null,"name":"memo","server":"notes","uriTemplate":"memo://deepanvil/{id}"}],"errors":[]}"#,
+        ),
+    ] {
+        let all = list_tool_result(&mcp, name.clone(), "{}");
+        let one = list_tool_result(&mcp, name, r#"{"server":"notes"}"#);
+
+        assert_eq!(one.output.as_deref(), Some(expected));
+        assert_eq!(all.output, one.output);
+    }
+}
+
+#[test]
+fn a_list_of_one_server_that_cannot_be_read_still_fails_the_call() {
+    let mcp = registry_serving("broken", Lists::Failing);
+
+    for name in [
+        ToolName::ListMcpResources,
+        ToolName::ListMcpResourceTemplates,
+    ] {
+        // Asked for by name, a server that cannot be listed fails the
+        // call with its error, and is not an entry in `errors`.
+        let failed = list_tool_result(&mcp, name.clone(), r#"{"server":"broken"}"#);
+        assert_eq!(failed.status, ToolStatus::Failed, "{name:?}");
+        assert_eq!(failed.error.as_deref(), Some("the list timed out"));
+
+        let missing = list_tool_result(&mcp, name, r#"{"server":"gone"}"#);
+        assert_eq!(missing.status, ToolStatus::Failed);
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("MCP server 'gone' is not connected")
+        );
+    }
+}
+
+#[test]
+fn a_cancelled_list_is_cancelled_with_or_without_a_server() {
+    let mcp = registry_serving("notes", Lists::Complete);
+    let cancelled = || true;
+
+    for name in [
+        ToolName::ListMcpResources,
+        ToolName::ListMcpResourceTemplates,
+    ] {
+        for arguments in ["{}", r#"{"server":"notes"}"#] {
+            let result = default_tool_registry().execute(
+                &request(name.clone(), arguments),
+                &ToolContext::new(Path::new("."))
+                    .with_mcp(&mcp)
+                    .with_cancel(&cancelled),
+            );
+
+            assert_eq!(result.status, ToolStatus::Cancelled, "{name:?} {arguments}");
+            assert_eq!(result.error.as_deref(), Some(MCP_TOOL_CALL_CANCELLED));
+        }
+    }
+}
+
+#[test]
+fn request_permissions_schema_accepts_null_overlay_sections() {
+    let registry = default_tool_registry();
+    let result = registry.execute(
+        &request(
+            ToolName::RequestPermissions,
+            r#"{"reason":"temporary write","permissions":{"fileSystem":{"read":null,"write":["/tmp/deepanvil-extra"]},"network":null}}"#,
+        ),
+        &ToolContext::new(Path::new(".")),
+    );
+
+    assert!(
+        !result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("tool arguments failed schema validation"),
+        "schema should accept Codex-style null overlay sections: {:?}",
+        result.error
+    );
+}
