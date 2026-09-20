@@ -4278,3 +4278,859 @@ mod tests {
             serde_json::json!({
                 "version": 1,
                 "sessionId": "wire-contract",
+                "interactionId": uuid::Uuid::from_bytes(*interaction_id.as_bytes())
+                    .hyphenated()
+                    .to_string(),
+                "request": {
+                    "question": "Continue?",
+                    "suggestions": ["yes", "no"],
+                },
+            })
+        );
+
+        let mcp =
+            AcpInteractionWireRequest::McpElicitation(DeepAnvilAcpMcpElicitationExtensionRequestV1 {
+                version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                session_id,
+                interaction_id,
+                server_name: NonEmptyText::try_new("docs").unwrap(),
+                server_request_id: NonEmptyText::try_new("request-1").unwrap(),
+                message: DisplayText::new("Open sign-in?"),
+                request: DeepAnvilAcpMcpElicitationRequestV1::Url {
+                    raw_url: Some(DisplayText::new("https://example.test/sign-in")),
+                    requested_schema: None,
+                },
+            });
+        assert_eq!(
+            mcp.wire_method(),
+            format!("_{DEEPANVIL_ACP_MCP_ELICITATION_METHOD}")
+        );
+        let params = mcp.params_value().expect("MCP elicitation params encode");
+        assert_eq!(params["request"]["mode"], "url");
+        assert_eq!(params["request"]["rawUrl"], "https://example.test/sign-in");
+
+        assert!(
+            AcpInteractionWireResponse::decode(
+                AcpInteractionResponseKind::UserInput,
+                serde_json::json!({ "version": 1 }),
+            )
+            .is_err(),
+            "missing response identity and decision must fail closed"
+        );
+    }
+
+    #[test]
+    fn standard_acp_routes_supported_interactions_only_to_granted_attachment() {
+        let acp = attachment_id(1);
+        let other = attachment_id(2);
+        let acp_route = SurfaceInteractionRoute::Exclusive {
+            epoch: crate::surface::ResponseRouteEpoch::try_new(1).expect("valid route epoch"),
+            attachment_id: acp.clone(),
+        };
+        let other_route = SurfaceInteractionRoute::Exclusive {
+            epoch: crate::surface::ResponseRouteEpoch::try_new(1).expect("valid route epoch"),
+            attachment_id: other,
+        };
+
+        assert!(standard_acp_routes_interaction(
+            &acp,
+            SurfaceInteractionKind::ToolApproval,
+            &acp_route,
+        ));
+        assert!(!standard_acp_routes_interaction(
+            &acp,
+            SurfaceInteractionKind::ToolApproval,
+            &other_route,
+        ));
+        assert!(standard_acp_routes_interaction(
+            &acp,
+            SurfaceInteractionKind::PermissionRequest,
+            &acp_route,
+        ));
+        assert!(standard_acp_routes_interaction(
+            &acp,
+            SurfaceInteractionKind::UserInput,
+            &acp_route,
+        ));
+        assert!(standard_acp_routes_interaction(
+            &acp,
+            SurfaceInteractionKind::McpElicitation,
+            &acp_route,
+        ));
+        assert!(!standard_acp_routes_interaction(
+            &acp,
+            SurfaceInteractionKind::BackgroundApproval,
+            &acp_route,
+        ));
+    }
+
+    #[test]
+    fn extension_answers_validate_identity_and_map_typed_decisions() {
+        let session_id = SessionId::new("extension-session");
+        let interaction_id = interaction_id(9);
+        let user_answer = interaction_answer(
+            AcpInteractionWireResponse::UserInput(DeepAnvilAcpUserInputExtensionResponseV1 {
+                version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                session_id: session_id.clone(),
+                interaction_id: interaction_id.clone(),
+                response: DeepAnvilAcpUserInputResponseV1::Answer {
+                    value: DisplayText::new("yes"),
+                },
+            }),
+            AcpInteractionTarget::UserInput {
+                session_id: session_id.clone(),
+                interaction_id: interaction_id.clone(),
+            },
+        )
+        .expect("valid user input extension response");
+        assert_eq!(
+            user_answer,
+            SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Answer(DisplayText::new("yes")),
+            }
+        );
+        let user_cancel = interaction_answer(
+            AcpInteractionWireResponse::UserInput(DeepAnvilAcpUserInputExtensionResponseV1 {
+                version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                session_id: session_id.clone(),
+                interaction_id: interaction_id.clone(),
+                response: DeepAnvilAcpUserInputResponseV1::Cancelled,
+            }),
+            AcpInteractionTarget::UserInput {
+                session_id: session_id.clone(),
+                interaction_id: interaction_id.clone(),
+            },
+        )
+        .expect("cancelled user input extension response");
+        assert_eq!(
+            user_cancel,
+            SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Cancel,
+            }
+        );
+
+        let content = crate::surface::SurfaceDataValue::String(DisplayText::new("accepted"));
+        let mcp_answer = interaction_answer(
+            AcpInteractionWireResponse::McpElicitation(DeepAnvilAcpMcpElicitationExtensionResponseV1 {
+                version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                session_id: session_id.clone(),
+                interaction_id: interaction_id.clone(),
+                response: DeepAnvilAcpMcpElicitationResponseV1::Accept {
+                    content: content.clone(),
+                },
+            }),
+            AcpInteractionTarget::McpElicitation {
+                session_id: session_id.clone(),
+                interaction_id: interaction_id.clone(),
+            },
+        )
+        .expect("valid MCP elicitation extension response");
+        assert_eq!(
+            mcp_answer,
+            SurfaceClientInteractionAnswer::McpElicitation {
+                decision: SurfaceMcpElicitationDecision::Accept { content },
+            }
+        );
+        for response in [
+            DeepAnvilAcpMcpElicitationResponseV1::Decline,
+            DeepAnvilAcpMcpElicitationResponseV1::Cancelled,
+        ] {
+            let mcp_decline = interaction_answer(
+                AcpInteractionWireResponse::McpElicitation(
+                    DeepAnvilAcpMcpElicitationExtensionResponseV1 {
+                        version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                        session_id: session_id.clone(),
+                        interaction_id: interaction_id.clone(),
+                        response,
+                    },
+                ),
+                AcpInteractionTarget::McpElicitation {
+                    session_id: session_id.clone(),
+                    interaction_id: interaction_id.clone(),
+                },
+            )
+            .expect("negative MCP elicitation extension response");
+            assert_eq!(
+                mcp_decline,
+                SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: SurfaceMcpElicitationDecision::Decline,
+                }
+            );
+        }
+
+        let error = interaction_answer(
+            AcpInteractionWireResponse::UserInput(DeepAnvilAcpUserInputExtensionResponseV1 {
+                version: 2,
+                session_id,
+                interaction_id: interaction_id.clone(),
+                response: DeepAnvilAcpUserInputResponseV1::Cancelled,
+            }),
+            AcpInteractionTarget::UserInput {
+                session_id: SessionId::new("extension-session"),
+                interaction_id,
+            },
+        )
+        .expect_err("unknown extension versions must fail closed");
+        assert!(error.contains("unsupported DeepAnvil ACP interaction extension version"));
+    }
+
+    #[test]
+    fn permission_cancel_before_registration_is_not_lost() {
+        let (bridge, _requests) = AcpClientBridge::new();
+        let session_id = SessionId::new("cancel-before-register");
+        bridge.cancel_session(&session_id);
+
+        let result =
+            bridge.request_permission(permission_request("cancel-before-register", "tool-1"));
+        assert_eq!(result, Err(AcpInteractionWaitError::Cancelled));
+    }
+
+    #[test]
+    fn permission_cancel_wakes_waiter_and_does_not_reuse_key() {
+        let (bridge, mut requests) = AcpClientBridge::new();
+        let session_id = SessionId::new("cancel-waiter");
+        let waiter_bridge = Arc::clone(&bridge);
+        let waiter = std::thread::spawn(move || {
+            waiter_bridge.request_permission(permission_request("cancel-waiter", "tool-1"))
+        });
+        let request = requests
+            .blocking_recv()
+            .expect("permission request is queued");
+        assert!(bridge.is_pending(&request.key));
+        bridge.cancel_session(&session_id);
+        assert_eq!(
+            waiter.join().expect("permission waiter joins"),
+            Err(AcpInteractionWaitError::Cancelled)
+        );
+        assert!(!bridge.is_pending(&request.key));
+    }
+
+    #[test]
+    fn permission_response_releases_exact_waiter() {
+        let (bridge, mut requests) = AcpClientBridge::new();
+        let waiter_bridge = Arc::clone(&bridge);
+        let waiter = std::thread::spawn(move || {
+            waiter_bridge.request_permission(permission_request("respond", "tool-1"))
+        });
+        let request = requests
+            .blocking_recv()
+            .expect("permission request is queued");
+        bridge.complete_interaction(
+            &request.key,
+            Ok(AcpInteractionWireResponse::Permission(
+                RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                    SelectedPermissionOutcome::new("allow_once"),
+                )),
+            )),
+        );
+        let response = waiter
+            .join()
+            .expect("permission waiter joins")
+            .expect("permission response succeeds");
+        assert!(matches!(
+            response.outcome,
+            RequestPermissionOutcome::Selected(_)
+        ));
+    }
+
+    #[test]
+    fn lost_subscription_reconciles_durable_terminal_without_cancelling_operation() {
+        let host = RuntimeHost::start_with_executor(Arc::new(CompleteImmediatelyExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let surface_host = host.surface_handle().bind_new_connection();
+        let config = test_run_config(cwd.path().to_path_buf());
+        let thread =
+            std::thread::spawn(move || surface_host.start_thread(config, "ACP reconcile").unwrap())
+                .join()
+                .unwrap();
+        let surface = thread.acp_surface().expect("ACP surface");
+        let input = decode_prompt_content(
+            &[ContentBlock::from("complete".to_string())],
+            AcpClientCapabilityProfile::negotiated_for_test(),
+        )
+        .expect("decode typed prompt");
+        let mut prepared = prepare_surface_prompt(
+            &surface,
+            &SessionId::new("reconcile"),
+            input,
+            1,
+            AcpClientCapabilityProfile::negotiated_for_test(),
+            None,
+        )
+        .unwrap();
+        let operation_id = prepared.operation_id.clone();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "operation did not reach a terminal event"
+            );
+            let Some(item) = prepared
+                .subscription
+                .recv_timeout(Duration::from_millis(50))
+            else {
+                continue;
+            };
+            let SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            if batch.events.as_slice().iter().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                        if record.operation_id == operation_id
+                )
+            }) {
+                break;
+            }
+        }
+
+        let error = reconcile_lost_subscription(&mut prepared, "gap").unwrap_err();
+        assert!(error.contains("after durable terminal EndTurn"));
+        drop(prepared);
+
+        let snapshot = match surface.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Acp,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment.baseline.snapshot,
+            _ => panic!("unexpected snapshot attachment"),
+        };
+        let terminal = snapshot
+            .operation_history
+            .iter()
+            .chain(snapshot.foreground_operation.iter())
+            .find(|operation| operation.operation_id == operation_id)
+            .and_then(|operation| operation.terminal.as_ref())
+            .expect("durable operation terminal");
+        assert!(matches!(
+            terminal.terminal,
+            OperationTerminal::Succeeded { .. }
+        ));
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn sealed_subscription_reconciles_terminal_from_retained_runtime_snapshot() {
+        let host = RuntimeHost::start_with_executor(Arc::new(CompleteImmediatelyExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let surface_host = host.surface_handle().bind_new_connection();
+        let config = test_run_config(cwd.path().to_path_buf());
+        let thread =
+            std::thread::spawn(move || surface_host.start_thread(config, "ACP sealed").unwrap())
+                .join()
+                .unwrap();
+        let surface = thread.acp_surface().expect("ACP surface");
+        let input = decode_prompt_content(
+            &[ContentBlock::from("complete".to_string())],
+            AcpClientCapabilityProfile::negotiated_for_test(),
+        )
+        .expect("decode typed prompt");
+        let mut prepared = prepare_surface_prompt(
+            &surface,
+            &SessionId::new("sealed"),
+            input,
+            1,
+            AcpClientCapabilityProfile::negotiated_for_test(),
+            None,
+        )
+        .unwrap();
+        let operation_id = prepared.operation_id.clone();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "operation did not reach terminal before shutdown"
+            );
+            let Some(item) = prepared
+                .subscription
+                .recv_timeout(Duration::from_millis(50))
+            else {
+                continue;
+            };
+            let SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            if batch.events.as_slice().iter().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    SurfaceEvent::Operation(OperationPatch::Terminal { record })
+                        if record.operation_id == operation_id
+                )
+            }) {
+                break;
+            }
+        }
+
+        host.shutdown().unwrap();
+        let sealed = prepared
+            .subscription
+            .recv_timeout(Duration::from_secs(5))
+            .expect("runtime shutdown seals the subscription");
+        assert!(matches!(
+            sealed,
+            SurfaceSubscriptionItem::Sealed {
+                reason: crate::runtime_surface::SurfaceSubscriptionSealReason::HostShutdown,
+            }
+        ));
+        let error = reconcile_lost_subscription(&mut prepared, "sealed").unwrap_err();
+        assert!(error.contains("after durable terminal EndTurn"));
+    }
+
+    /// A turn that attached an MCP resource reaches a client following the
+    /// session as it happens, without the lines that mark the resource's text.
+    #[tokio::test]
+    async fn a_followed_prompt_shows_an_attached_resource_without_its_marker_lines() {
+        use deepanvil_core::external_content::{ExternalSource, mark};
+
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let cwd = tempfile::tempdir().unwrap();
+        let config = test_run_config(cwd.path().to_path_buf());
+        let source = ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://one from MCP server notes"),
+        );
+        let resource = |text: &str| {
+            format!(
+                "summarize @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+            )
+        };
+        let sent = resource(&mark(&source, "Memo text."));
+        let host = RuntimeHost::start().unwrap();
+        let surface_host = host.surface_handle().bind_new_connection();
+        let config_for_thread = config.clone();
+        let thread = tokio::task::spawn_blocking(move || {
+            surface_host
+                .start_thread(config_for_thread, "ACP followed prompt")
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let surface = thread.acp_surface().unwrap();
+        let session_id = SessionId::new("followed-resource-prompt");
+        let (observer_tx, mut observer_rx) = mpsc::channel(128);
+        let observer = super::super::observer::Observer::start(
+            surface.clone(),
+            session_id.clone(),
+            AcpNotificationSender::Buffered(observer_tx),
+            config.approval_mode,
+            config,
+        )
+        .await
+        .unwrap();
+        let (prompt_tx, _prompt_rx) = mpsc::channel(128);
+        let (operation_id, result) = tokio::time::timeout(
+            TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let capabilities = AcpClientCapabilityProfile::negotiated_for_test();
+                let input =
+                    decode_prompt_content(&[ContentBlock::from(sent)], capabilities).unwrap();
+                let prepared =
+                    prepare_surface_prompt(&surface, &session_id, input, 1, capabilities, None)
+                        .unwrap();
+                let operation_id = prepared.operation_id.clone();
+                let result = drain_surface_prompt(
+                    prepared,
+                    session_id,
+                    AcpNotificationSender::Buffered(prompt_tx),
+                );
+                (operation_id, result)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        result.unwrap();
+        observer
+            .delivery()
+            .wait_terminal(&operation_id)
+            .await
+            .unwrap();
+        let mut shown = Vec::new();
+        while let Ok(note) = observer_rx.try_recv() {
+            if let SessionUpdate::UserMessageChunk(chunk) = note.update
+                && let ContentBlock::Text(text) = chunk.content
+            {
+                shown.push(text.text);
+            }
+        }
+        drop(observer);
+        tokio::task::spawn_blocking(move || host.shutdown().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(shown, [resource("Memo text.")]);
+    }
+
+    #[tokio::test]
+    async fn a_kept_reply_with_split_redaction_is_not_resent() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let cwd = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (release, hold) = std_mpsc::channel();
+        let mut config = test_run_config(cwd.path().to_path_buf());
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let token_fragment = "secrettoken12345 ";
+        let incremental = format!(
+            "prefix-{}",
+            crate::thread_store::redact_sensitive_text(token_fragment)
+        );
+        let completed =
+            crate::thread_store::redact_sensitive_text(&format!("prefix-{token_fragment}"));
+        assert!(!completed.starts_with(&incremental));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; content_length]).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for text in ["prefix-", token_fragment] {
+                let delta = serde_json::json!({"choices": [{"delta": {"content": text}, "finish_reason": null}]});
+                write!(stream, "data: {delta}\n\n").unwrap();
+                hold.recv_timeout(TIMEOUT).unwrap();
+            }
+            write!(stream, "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]\n\n").unwrap();
+        });
+
+        let host = RuntimeHost::start().unwrap();
+        let surface_host = host.surface_handle().bind_new_connection();
+        let config_for_thread = config.clone();
+        let thread = tokio::task::spawn_blocking(move || {
+            surface_host
+                .start_thread(config_for_thread, "ACP kept reply")
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let surface = thread.acp_surface().unwrap();
+        let session_id = SessionId::new("split-redaction-kept-reply");
+        let (observer_tx, mut observer_rx) = mpsc::channel(128);
+        let observer = super::super::observer::Observer::start(
+            surface.clone(),
+            session_id.clone(),
+            AcpNotificationSender::Buffered(observer_tx),
+            config.approval_mode,
+            config,
+        )
+        .await
+        .unwrap();
+        let (prompt_tx, mut prompt_rx) = mpsc::channel(128);
+        let prompt = tokio::task::spawn_blocking(move || {
+            let capabilities = AcpClientCapabilityProfile::negotiated_for_test();
+            let input =
+                decode_prompt_content(&[ContentBlock::from("explain".to_string())], capabilities)
+                    .unwrap();
+            let prepared =
+                prepare_surface_prompt(&surface, &session_id, input, 1, capabilities, None)
+                    .unwrap();
+            let operation_id = prepared.operation_id.clone();
+            let result = drain_surface_prompt(
+                prepared,
+                session_id,
+                AcpNotificationSender::Buffered(prompt_tx),
+            );
+            (operation_id, result)
+        });
+
+        let mut observer_text = String::new();
+        let mut reloaded = false;
+        let mut collect = |note: SessionNotification| {
+            reloaded |= note.meta.as_ref().is_some_and(|meta| {
+                meta.get(super::super::observer::PROJECTION_META)
+                    .is_some_and(|value| value["phase"] == "reload_required")
+            });
+            if let SessionUpdate::AgentMessageChunk(chunk) = note.update
+                && let ContentBlock::Text(text) = chunk.content
+            {
+                observer_text.push_str(&text.text);
+                true
+            } else {
+                false
+            }
+        };
+        for _ in 0..2 {
+            loop {
+                let note = tokio::time::timeout(TIMEOUT, observer_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if collect(note) {
+                    break;
+                }
+            }
+            release.send(()).unwrap();
+        }
+        let (operation_id, result) = tokio::time::timeout(TIMEOUT, prompt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.unwrap_err().contains("finish_reason=length"));
+        observer
+            .delivery()
+            .wait_terminal(&operation_id)
+            .await
+            .unwrap();
+        while let Ok(note) = observer_rx.try_recv() {
+            collect(note);
+        }
+        let mut prompt_text = String::new();
+        while let Ok(note) = prompt_rx.try_recv() {
+            if let SessionUpdate::AgentMessageChunk(chunk) = note.update
+                && let ContentBlock::Text(text) = chunk.content
+            {
+                prompt_text.push_str(&text.text);
+            }
+        }
+        drop(observer);
+        tokio::task::spawn_blocking(move || host.shutdown().unwrap())
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            observer_text == incremental && prompt_text == incremental && !reloaded,
+            "observer length {}, prompt length {}, expected length {}, reload requested {reloaded}",
+            observer_text.len(),
+            prompt_text.len(),
+            incremental.len()
+        );
+    }
+
+    #[test]
+    fn a_kept_stream_is_not_retracted() {
+        use crate::runtime_surface::{
+            ByteOffset, SurfaceAssistantMessageItem, SurfaceAssistantStream,
+            SurfaceAssistantStreamState, SurfaceCompletedModelResponse, SurfaceItemId,
+            SurfaceOperationFence, UuidV7,
+        };
+        use deepanvil_core::conversation::CutShort;
+
+        let (note_tx, mut note_rx) = mpsc::channel(8);
+        let note_tx = AcpNotificationSender::Buffered(note_tx);
+        let session_id = SessionId::new("kept-reply");
+        let item_id = SurfaceItemId::new();
+        let stream_id = SurfaceStreamId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let turn_id = TurnId::new();
+        let fence = SurfaceOperationFence {
+            thread_id: crate::surface::SurfaceThreadId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            thread_owner_epoch: crate::surface::ThreadOwnerEpoch::new(1),
+            operation_id: crate::surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            generation_id: crate::surface::SurfaceGenerationId::new(1),
+        };
+        let mut streams = HashMap::new();
+        for patch in [
+            AssistantPatch::StreamOpened {
+                stream: SurfaceAssistantStream {
+                    stream_id: stream_id.clone(),
+                    fence,
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    channel: AssistantChannel::Message,
+                    next_offset: ByteOffset::new(0),
+                    text: DisplayText::new(""),
+                    state: SurfaceAssistantStreamState::Open,
+                },
+            },
+            AssistantPatch::Delta {
+                stream_id,
+                offset: ByteOffset::new(0),
+                text: DisplayText::new("answer"),
+            },
+            AssistantPatch::ResponseKept {
+                response: SurfaceCompletedModelResponse {
+                    response_id: UuidV7::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+                    turn_id: turn_id.clone(),
+                    message_item: Some(SurfaceAssistantMessageItem {
+                        id: item_id,
+                        turn_id,
+                        text: DisplayText::new("answer"),
+                        pinned: false,
+                    }),
+                    reasoning_item: None,
+                    plan_item: None,
+                    tool_calls: Vec::new(),
+                },
+                reason: CutShort::Interrupted,
+            },
+        ] {
+            emit_assistant_patch(&session_id, &note_tx, &patch, &mut streams, &[]);
+        }
+        assert!(matches!(
+            note_rx.try_recv().unwrap().update,
+            SessionUpdate::AgentMessageChunk(_)
+        ));
+        assert!(matches!(
+            note_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn tool_events_project_as_typed_acp_updates() {
+        let request = SurfaceToolRequest {
+            tool_call_id: crate::runtime_surface::SurfaceToolCallId::try_new("tool-typed").unwrap(),
+            source_response_id: None,
+            turn_id: TurnId::new(),
+            name: NonEmptyText::try_new("shell").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: Some(DisplayText::new("cargo test")),
+            raw_arguments: DisplayText::new(r#"{"command":"cargo test"}"#),
+            arguments_digest: crate::runtime_surface::Sha256Digest::new([0; 32]),
+        };
+        let (note_tx, mut note_rx) = mpsc::channel(8);
+        let note_tx = AcpNotificationSender::Buffered(note_tx);
+        let mut tool_outputs = HashMap::new();
+        emit_surface_event(
+            &SessionId::new("typed-tools"),
+            &note_tx,
+            &SurfaceEvent::Tool(ToolPatch::Requested {
+                request: request.clone(),
+            }),
+            &mut tool_outputs,
+        );
+        let update = note_rx.try_recv().expect("tool request update");
+        match update.update {
+            SessionUpdate::ToolCall(call) => {
+                assert_eq!(call.kind, ToolKind::Execute);
+                assert_eq!(call.status, ToolCallStatus::Pending);
+                assert_eq!(call.title, "shell: cargo test");
+                assert!(call.raw_input.is_some());
+            }
+            other => panic!("expected typed tool call, got {other:?}"),
+        }
+
+        emit_surface_event(
+            &SessionId::new("typed-tools"),
+            &note_tx,
+            &SurfaceEvent::Tool(ToolPatch::OutputDelta {
+                tool_call_id: request.tool_call_id.clone(),
+                offset: crate::runtime_surface::ByteOffset::new(0),
+                chunk: DisplayText::new("done"),
+            }),
+            &mut tool_outputs,
+        );
+        let _ = note_rx.try_recv().expect("tool output update");
+        emit_surface_event(
+            &SessionId::new("typed-tools"),
+            &note_tx,
+            &SurfaceEvent::Tool(ToolPatch::OutputDelta {
+                tool_call_id: request.tool_call_id.clone(),
+                offset: crate::runtime_surface::ByteOffset::new(0),
+                chunk: DisplayText::new("done"),
+            }),
+            &mut tool_outputs,
+        );
+        assert!(
+            note_rx.try_recv().is_err(),
+            "duplicate output must be suppressed"
+        );
+        emit_surface_event(
+            &SessionId::new("typed-tools"),
+            &note_tx,
+            &SurfaceEvent::Tool(ToolPatch::Completed {
+                result: SurfaceToolResult {
+                    tool_call_id: request.tool_call_id,
+                    name: request.name,
+                    terminal: SurfaceToolTerminal {
+                        kind: SurfaceToolResultKind::Success,
+                        source: ToolTerminalSource::Observed,
+                        invocation_started: ToolInvocationStarted::Yes,
+                    },
+                    output: Some(DisplayText::new("done")),
+                    error: None,
+                    exit_code: Some(0),
+                    truncated: false,
+                    file_change: None,
+                },
+            }),
+            &mut tool_outputs,
+        );
+        let update = note_rx.try_recv().expect("tool completion update");
+        match update.update {
+            SessionUpdate::ToolCallUpdate(update) => {
+                assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
+            }
+            other => panic!("expected typed tool completion, got {other:?}"),
+        }
+    }
+
+    fn test_run_config(cwd: PathBuf) -> RunConfig {
+        // Every test resolves DEEPANVIL_HOME to the process-wide isolated home so
+        // parallel tests never contend with live `deepanvil` processes or each
+        // other's deleted temp dirs; an explicitly provided home (recovery
+        // child fixture) is preserved.
+        let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+        RunConfig {
+            app_version: "test".to_string(),
+            prompt: String::new(),
+            cwd: Some(cwd),
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::FullAuto,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).unwrap(),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Record,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: HashMap::new(),
+            runtime_workspace_roots: None,
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+}
