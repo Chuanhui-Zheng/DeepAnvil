@@ -3422,3 +3422,859 @@ impl DeepAnvilAcpAgent {
             .sessions
             .into_iter()
             .filter(|session| {
+                cwd.as_ref()
+                    .is_none_or(|cwd| Path::new(&session.cwd) == cwd)
+            })
+            .map(|session| {
+                agent_client_protocol::schema::v1::SessionInfo::new(
+                    SessionId::new(session.session_id),
+                    PathBuf::from(session.cwd),
+                )
+                .title(session.title)
+            })
+            .collect();
+        Ok(
+            agent_client_protocol::schema::v1::ListSessionsResponse::new(sessions)
+                .next_cursor(page.next_offset.map(|offset| offset.to_string())),
+        )
+    }
+
+    pub async fn cancel(&self, args: CancelNotification) -> Result<(), Error> {
+        if let Some(bridge) = self.client_bridge.as_ref() {
+            bridge.cancel_session(&args.session_id);
+            bridge.wait_for_capability_writes(&args.session_id).await;
+        }
+        let session_id = NonEmptyText::try_new(args.session_id.to_string()).map_err(|error| {
+            Error::invalid_params().data(format!("invalid ACP session id: {error}"))
+        })?;
+        loop {
+            let binding = {
+                let state = self.state.borrow();
+                match state.sessions.get(&args.session_id) {
+                    Some(SessionEntry {
+                        prompt_binding:
+                            Some(AcpPromptBinding::Bound {
+                                client,
+                                inbound_seq,
+                                ..
+                            }),
+                        ..
+                    }) => Some(Ok((client.clone(), *inbound_seq))),
+                    Some(SessionEntry {
+                        prompt_binding: Some(AcpPromptBinding::Decoded { ready }),
+                        ..
+                    }) => Some(Err(ready.clone())),
+                    Some(_) | None => None,
+                }
+            };
+            match binding {
+                Some(Ok((client, inbound_seq))) => {
+                    let session_id = session_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        client.cancel_acp_prompt_binding(
+                            SurfaceRequestId::new(),
+                            session_id,
+                            inbound_seq,
+                        )
+                    })
+                    .await
+                    .map_err(Error::into_internal_error)?
+                    .map_err(|error| match error {
+                        SurfaceClientCommandError::RuntimeUnavailable => Error::internal_error()
+                            .data("ACP cancel could not commit runtime state"),
+                        SurfaceClientCommandError::Unauthorized => Error::internal_error()
+                            .data("ACP cancel was rejected by runtime ownership"),
+                    })?;
+                    break;
+                }
+                Some(Err(ready)) => ready.notified().await,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::runtime_host::{
+        GenerationContext, HostedTurnRequest, RuntimeHost, ThreadOperationExecutor,
+        ThreadOperationOutcome,
+    };
+    use crate::runtime_surface::{
+        SurfaceEvent, SurfaceToolRequest, SurfaceToolResult, SurfaceToolTerminal,
+        ToolInvocationStarted, ToolTerminalSource,
+    };
+    use crate::thread::RuntimeThread;
+    use agent_client_protocol::schema::v1::{
+        EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+    };
+    use deepanvil_core::approval_types::ApprovalMode;
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::config::{
+        HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName,
+        ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::event_schema::{EventFactory, RunStatus};
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use deepanvil_core::thread_identity::TurnId;
+
+    fn test_absolute_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
+    #[test]
+    fn startup_warning_meta_is_typed_and_omitted_when_empty() {
+        assert!(startup_warnings_meta(&[]).is_none());
+
+        let meta =
+            startup_warnings_meta(&["shell unavailable".to_string()]).expect("readiness metadata");
+        assert_eq!(
+            meta[crate::acp::READINESS_META]["startupWarnings"],
+            serde_json::json!(["shell unavailable"])
+        );
+        assert_eq!(meta[crate::acp::READINESS_META]["version"], 1);
+    }
+
+    struct CompleteImmediatelyExecutor;
+
+    impl ThreadOperationExecutor for CompleteImmediatelyExecutor {
+        fn run_turn(
+            &self,
+            _thread: &mut RuntimeThread,
+            _request: &HostedTurnRequest,
+            _generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            _cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            Ok(RunStatus::Success.into())
+        }
+    }
+
+    /// Records whether each turn's tool list offers `ask_user_question`.
+    #[derive(Default)]
+    struct QuestionToolExecutor {
+        offered: Mutex<Vec<bool>>,
+    }
+
+    impl ThreadOperationExecutor for QuestionToolExecutor {
+        fn run_turn(
+            &self,
+            _thread: &mut RuntimeThread,
+            _request: &HostedTurnRequest,
+            generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            _cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            let config = generation.config();
+            let provider = crate::tool_invocation::provider_config_for_agent_loop(
+                config,
+                config.cwd.as_deref().expect("session cwd"),
+                0,
+                &deepanvil_core::subagent_types::SubagentType::General,
+                crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+                &deepanvil_mcp::McpRegistry::default(),
+                &crate::extension::ExtensionData::new("acp-question-tool"),
+            );
+            let offered = provider
+                .tools_override
+                .expect("tool list")
+                .iter()
+                .any(|tool| tool.name == "ask_user_question");
+            self.offered.lock().unwrap().push(offered);
+            Ok(RunStatus::Success.into())
+        }
+    }
+
+    #[test]
+    fn ask_user_question_is_offered_only_to_a_client_that_answers_it() {
+        for user_input in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let executor = Arc::new(QuestionToolExecutor::default());
+            let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+            let (note_tx, _note_rx) = mpsc::channel(256);
+            let agent = DeepAnvilAcpAgent::new(
+                host.surface_handle(),
+                test_run_config(cwd.path().to_path_buf()),
+                note_tx,
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&runtime, async {
+                agent
+                    .initialize(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(extension_capabilities(1, user_input, false)),
+                    )
+                    .await
+                    .unwrap();
+                let session = agent
+                    .new_session(NewSessionRequest::new(cwd.path().to_path_buf()))
+                    .await
+                    .unwrap();
+                agent
+                    .prompt(PromptRequest::new(
+                        session.session_id,
+                        vec![ContentBlock::from("Clean up this folder".to_string())],
+                    ))
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(
+                *executor.offered.lock().unwrap(),
+                [user_input],
+                "client declares userInput: {user_input}"
+            );
+            host.shutdown().unwrap();
+        }
+    }
+
+    fn permission_request(session_id: &str, tool_call_id: &str) -> RequestPermissionRequest {
+        RequestPermissionRequest::new(
+            SessionId::new(session_id),
+            ToolCallUpdate::new(ToolCallId::new(tool_call_id), ToolCallUpdateFields::new()),
+            Vec::new(),
+        )
+    }
+
+    fn attachment_id(seed: u8) -> SurfaceAttachmentId {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        SurfaceAttachmentId::try_from_bytes(bytes).expect("valid UUIDv7 attachment id")
+    }
+
+    fn interaction_id(seed: u8) -> SurfaceInteractionId {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        SurfaceInteractionId::try_from_bytes(bytes).expect("valid UUIDv7 interaction id")
+    }
+
+    fn extension_capabilities(
+        version: u32,
+        user_input: bool,
+        mcp_elicitation: bool,
+    ) -> ClientCapabilities {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            DEEPANVIL_ACP_INTERACTION_CAPABILITIES_META_KEY.to_string(),
+            serde_json::json!({
+                "version": version,
+                "userInput": user_input,
+                "mcpElicitation": mcp_elicitation,
+            }),
+        );
+        ClientCapabilities::new().meta(meta)
+    }
+
+    #[test]
+    fn prompt_content_decodes_supported_blocks_in_original_order() {
+        use agent_client_protocol::schema::v1::{
+            EmbeddedResource, EmbeddedResourceResource, ResourceLink, TextResourceContents,
+        };
+
+        let blocks = vec![
+            ContentBlock::from("first".to_string()),
+            ContentBlock::ResourceLink(
+                ResourceLink::new("notes", "file:///workspace/notes.txt")
+                    .description("notes description")
+                    .mime_type("text/plain"),
+            ),
+            ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::TextResourceContents(
+                    TextResourceContents::new("embedded", "file:///workspace/context.txt")
+                        .mime_type("text/markdown"),
+                ),
+            )),
+            ContentBlock::from("last".to_string()),
+        ];
+
+        let decoded = decode_prompt_content(
+            &blocks,
+            AcpClientCapabilityProfile {
+                read_text_file: true,
+                ..AcpClientCapabilityProfile::negotiated_for_test()
+            },
+        )
+        .expect("supported ACP prompt content");
+        let decoded = decoded.blocks.as_slice();
+        assert_eq!(decoded.len(), 4);
+        assert!(matches!(
+            &decoded[0],
+            SurfaceInputRequestBlock::Text { text } if text.as_str() == "first"
+        ));
+        assert!(matches!(
+            &decoded[1],
+            SurfaceInputRequestBlock::ResourceLink {
+                uri,
+                name,
+                description: Some(description),
+                mime: Some(mime),
+            } if uri.as_str() == "file:///workspace/notes.txt"
+                && name.as_str() == "notes"
+                && description.as_str() == "notes description"
+                && mime.as_str() == "text/plain"
+        ));
+        assert!(matches!(
+            &decoded[2],
+            SurfaceInputRequestBlock::EmbeddedText {
+                uri,
+                mime,
+                text,
+                ..
+            } if uri.as_str() == "file:///workspace/context.txt"
+                && mime.as_str() == "text/markdown"
+                && text.as_str() == "embedded"
+        ));
+        assert!(matches!(
+            &decoded[3],
+            SurfaceInputRequestBlock::Text { text } if text.as_str() == "last"
+        ));
+    }
+
+    #[test]
+    fn prompt_content_maps_image_blocks_before_surface_reservation() {
+        use agent_client_protocol::schema::v1::ImageContent;
+
+        for media_type in ["image/jpeg", "image/png", "image/gif", "image/webp"] {
+            let decoded = decode_prompt_content(
+                &[ContentBlock::Image(ImageContent::new(
+                    "aGVsbG8=", media_type,
+                ))],
+                AcpClientCapabilityProfile::negotiated_for_test(),
+            )
+            .expect("supported image content");
+            assert!(matches!(
+                decoded.blocks.as_slice(),
+                [SurfaceInputRequestBlock::Image {
+                    source: SurfaceImageSource::Base64 {
+                        media_type: actual_media_type,
+                        data,
+                        digest,
+                    },
+                    detail: SurfaceImageDetail::High,
+                }] if actual_media_type.as_str() == media_type
+                    && data == "aGVsbG8="
+                    && digest == &Sha256Digest::new(Sha256::digest(b"hello").into())
+            ));
+        }
+    }
+
+    #[test]
+    fn prompt_content_maps_http_image_uri_before_surface_reservation() {
+        use agent_client_protocol::schema::v1::ImageContent;
+
+        let decoded = decode_prompt_content(
+            &[ContentBlock::Image(
+                ImageContent::new("", "image/png").uri("https://example.test/image.png"),
+            )],
+            AcpClientCapabilityProfile::negotiated_for_test(),
+        )
+        .expect("supported image URI");
+        assert!(matches!(
+            decoded.blocks.as_slice(),
+            [SurfaceInputRequestBlock::Image {
+                source: SurfaceImageSource::Url { url },
+                detail: SurfaceImageDetail::High,
+            }] if url.as_str() == "https://example.test/image.png"
+        ));
+    }
+
+    #[test]
+    fn prompt_content_rejects_every_invalid_image_boundary_before_surface_reservation() {
+        use agent_client_protocol::schema::v1::ImageContent;
+
+        let cases = [
+            (
+                ImageContent::new("AA==", "not a mime"),
+                "invalid ACP image MIME",
+            ),
+            (
+                ImageContent::new("AA==", "image/bmp"),
+                "unsupported ACP image MIME",
+            ),
+            (
+                ImageContent::new("", "image/png").uri("file:///tmp/image.png"),
+                "ACP image URI must use http or https",
+            ),
+            (
+                ImageContent::new("not-base64", "image/png"),
+                "ACP image data is not valid base64",
+            ),
+        ];
+        for (image, expected) in cases {
+            let error = decode_prompt_content(
+                &[ContentBlock::Image(image)],
+                AcpClientCapabilityProfile::negotiated_for_test(),
+            )
+            .expect_err(expected);
+            assert!(error.contains(expected), "unexpected error: {error}");
+        }
+
+        let oversized_uri = format!(
+            "https://example.test/{}",
+            "a".repeat(ACP_MAX_IMAGE_URL_BYTES)
+        );
+        let error = decode_prompt_content(
+            &[ContentBlock::Image(
+                ImageContent::new("", "image/png").uri(oversized_uri),
+            )],
+            AcpClientCapabilityProfile::negotiated_for_test(),
+        )
+        .expect_err("oversized image URI");
+        assert!(error.contains("ACP image URI exceeds"));
+
+        let oversized_data =
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![0u8; ACP_MAX_INLINE_IMAGE_BYTES + 1]);
+        let error = decode_prompt_content(
+            &[ContentBlock::Image(ImageContent::new(
+                oversized_data,
+                "image/png",
+            ))],
+            AcpClientCapabilityProfile::negotiated_for_test(),
+        )
+        .expect_err("oversized inline image");
+        assert!(error.contains("inline limit"));
+
+        let images = (0..=ACP_MAX_IMAGE_COUNT)
+            .map(|_| ContentBlock::Image(ImageContent::new("AA==", "image/png")))
+            .collect::<Vec<_>>();
+        let error =
+            decode_prompt_content(&images, AcpClientCapabilityProfile::negotiated_for_test())
+                .expect_err("too many images");
+        assert!(error.contains("image limit"));
+    }
+
+    #[test]
+    fn acp_session_declarations_map_supported_mcp_and_canonical_roots() {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let extra = tempfile::tempdir().expect("additional directory");
+        let mut base = test_run_config(cwd.path().to_path_buf());
+        base.mcp_servers.clear();
+        base.additional_working_directories.clear();
+        base.runtime_workspace_roots = None;
+        let stdio_command = test_absolute_path("example-mcp-server");
+
+        let config = build_acp_session_config(
+            base,
+            cwd.path().to_path_buf(),
+            vec![
+                McpServer::Stdio(
+                    McpServerStdio::new("stdio", stdio_command.clone())
+                        .args(vec!["--stdio".to_string()])
+                        .env(vec![EnvVariable::new("TOKEN", "secret")]),
+                ),
+                McpServer::Sse(
+                    McpServerSse::new("sse", "https://example.test/mcp")
+                        .headers(vec![HttpHeader::new("Authorization", "Bearer secret")]),
+                ),
+            ],
+            vec![extra.path().to_path_buf()],
+        )
+        .expect("supported session declarations");
+
+        assert_eq!(
+            config.runtime_workspace_roots,
+            Some(vec![cwd.path().to_path_buf(), extra.path().to_path_buf()])
+        );
+        assert_eq!(config.additional_working_directories.len(), 1);
+        assert_eq!(config.additional_working_directories[0].path, extra.path());
+        assert_eq!(config.additional_working_directories[0].source, "acp");
+        assert_eq!(config.mcp_servers.len(), 2);
+        assert_eq!(config.mcp_servers[0].name, "stdio");
+        assert_eq!(
+            config.mcp_servers[0].command.as_deref(),
+            stdio_command.to_str()
+        );
+        assert_eq!(
+            config.mcp_servers[0].env.get("TOKEN").map(String::as_str),
+            Some("secret")
+        );
+        assert_eq!(config.mcp_servers[1].name, "sse");
+        assert_eq!(
+            config.mcp_servers[1].url.as_deref(),
+            Some("https://example.test/mcp")
+        );
+        assert_eq!(
+            config.mcp_servers[1]
+                .headers
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer secret")
+        );
+    }
+
+    #[test]
+    fn acp_session_declarations_reject_unsupported_or_ambiguous_scope() {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let relative = PathBuf::from("relative-root");
+        let absolute_command = test_absolute_path("mcp-server");
+        let base = test_run_config(cwd.path().to_path_buf());
+        assert!(
+            build_acp_session_config(
+                base.clone(),
+                cwd.path().to_path_buf(),
+                Vec::new(),
+                vec![relative],
+            )
+            .expect_err("relative additional directory must fail")
+            .contains("additional directory")
+        );
+        assert!(
+            build_acp_session_config(
+                base.clone(),
+                cwd.path().to_path_buf(),
+                vec![McpServer::Http(McpServerHttp::new(
+                    "http",
+                    "https://example.test/mcp",
+                ))],
+                Vec::new(),
+            )
+            .expect_err("HTTP MCP transport is not supported")
+            .contains("HTTP MCP transport")
+        );
+        assert!(
+            build_acp_session_config(
+                base.clone(),
+                cwd.path().to_path_buf(),
+                vec![McpServer::Stdio(McpServerStdio::new(
+                    "relative-command",
+                    "mcp-server",
+                ))],
+                Vec::new(),
+            )
+            .expect_err("relative executable must fail")
+            .contains("absolute command")
+        );
+        assert!(
+            build_acp_session_config(
+                base.clone(),
+                cwd.path().to_path_buf(),
+                vec![
+                    McpServer::Stdio(McpServerStdio::new("a-b", absolute_command.clone(),)),
+                    McpServer::Stdio(McpServerStdio::new("a_b", absolute_command)),
+                ],
+                Vec::new(),
+            )
+            .expect_err("canonical MCP names must be unique")
+            .contains("duplicate ACP MCP server")
+        );
+        assert!(
+            build_acp_session_config(
+                base,
+                cwd.path().to_path_buf(),
+                vec![McpServer::Sse(
+                    McpServerSse::new("headers", "https://example.test/mcp").headers(vec![
+                        HttpHeader::new("Authorization", "first"),
+                        HttpHeader::new("authorization", "second"),
+                    ]),
+                )],
+                Vec::new(),
+            )
+            .expect_err("header names are case-insensitive")
+            .contains("duplicate header name")
+        );
+    }
+
+    #[test]
+    fn blocked_terminal_ends_the_acp_turn_normally() {
+        let terminal = OperationTerminal::Blocked {
+            blocker: deepanvil_core::goal_runtime::BlockerSummary {
+                kind: deepanvil_core::goal_runtime::BlockerKind::UserDecision,
+                summary: "need a port".into(),
+                question: Some("Use port 8080?".into()),
+                fingerprint: "port".into(),
+                evidence: Vec::new(),
+            },
+            usage: crate::surface::UsageTotals::default(),
+        };
+        assert_eq!(terminal_to_stop_reason(&terminal), Ok(StopReason::EndTurn));
+    }
+
+    #[test]
+    fn terminal_mapping_preserves_only_exact_standard_stop_reasons() {
+        use crate::runtime_surface::{
+            NotAdmittedReason, OperationBudget, SurfaceShutdownReason, TurnRequestBudgetScope,
+        };
+
+        assert_eq!(
+            terminal_to_stop_reason(&OperationTerminal::BudgetExhausted {
+                budget: OperationBudget::ModelTokens {
+                    limit: Some(100),
+                    observed: Some(100),
+                },
+            }),
+            Ok(StopReason::MaxTokens)
+        );
+        assert_eq!(
+            terminal_to_stop_reason(&OperationTerminal::BudgetExhausted {
+                budget: OperationBudget::TurnRequests {
+                    scope: TurnRequestBudgetScope::AgentLoop,
+                    limit: 8,
+                    observed: 8,
+                },
+            }),
+            Ok(StopReason::MaxTurnRequests)
+        );
+        assert!(
+            terminal_to_stop_reason(&OperationTerminal::BudgetExhausted {
+                budget: OperationBudget::TurnRequests {
+                    scope: TurnRequestBudgetScope::Subagent,
+                    limit: 4,
+                    observed: 4,
+                },
+            })
+            .expect_err("subagent budget is not the ACP agent-loop turn limit")
+            .contains("Subagent")
+        );
+        assert_eq!(
+            terminal_to_stop_reason(&OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::CancelledBeforeAdmission,
+            }),
+            Ok(StopReason::Cancelled)
+        );
+        assert_eq!(
+            terminal_to_stop_reason(&OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::HostShutdown,
+            }),
+            Ok(StopReason::Cancelled)
+        );
+    }
+
+    #[test]
+    fn computer_approval_wire_request_names_the_resolved_app_and_non_shell_kind() {
+        for target in [
+            "com.apple.TextEdit",
+            "com.apple.TextEdit#secure",
+            "com.apple.TextEdit#window:7",
+        ] {
+            let view = crate::runtime_host::test_support::computer_approval_view(target);
+            let (wire, _) = build_interaction_request(&SessionId::new("computer"), &view).unwrap();
+            let AcpInteractionWireRequest::Permission(request) = wire else {
+                panic!("permission request")
+            };
+            let value = serde_json::to_value(request).unwrap();
+            assert_eq!(value["toolCall"]["kind"], "other");
+            assert_eq!(value["toolCall"]["rawInput"]["target"], target);
+            assert!(
+                value["toolCall"]["title"]
+                    .as_str()
+                    .unwrap()
+                    .contains(target)
+            );
+        }
+    }
+
+    #[test]
+    fn standard_tool_approval_options_never_fabricate_persistent_scope() {
+        let options = standard_tool_approval_options();
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.option_id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["allow_once".to_string(), "reject_once".to_string()]
+        );
+        let answer = interaction_answer(
+            AcpInteractionWireResponse::Permission(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow_always")),
+            )),
+            AcpInteractionTarget::ToolApproval,
+        )
+        .expect("unadvertised persistent grant fails closed as a denial");
+        assert_eq!(
+            answer,
+            SurfaceClientInteractionAnswer::ToolApproval {
+                decision: SurfaceAllowDeny::Deny,
+            }
+        );
+    }
+
+    #[test]
+    fn permission_options_preserve_scope_subset_and_strict_review_policy() {
+        let permissions = SurfacePermissionProfile {
+            file_system: None,
+            network: None,
+        };
+        for (option_id, expected) in [
+            (
+                "allow_once",
+                SurfacePermissionClientDecision::Allow {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            ),
+            (
+                "allow_once_strict",
+                SurfacePermissionClientDecision::Allow {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: true,
+                },
+            ),
+            (
+                "allow_always",
+                SurfacePermissionClientDecision::Allow {
+                    scope: crate::surface::PermissionGrantScope::Session,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            ),
+            (
+                "allow_always_strict",
+                SurfacePermissionClientDecision::Allow {
+                    scope: crate::surface::PermissionGrantScope::Session,
+                    permissions: permissions.clone(),
+                    strict_auto_review: true,
+                },
+            ),
+            (
+                "reject_once",
+                SurfacePermissionClientDecision::Deny {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            ),
+            (
+                "reject_always",
+                SurfacePermissionClientDecision::Deny {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            ),
+            (
+                "unknown-option",
+                SurfacePermissionClientDecision::Deny {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            ),
+        ] {
+            let answer = interaction_answer(
+                AcpInteractionWireResponse::Permission(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
+                )),
+                AcpInteractionTarget::PermissionRequest {
+                    permissions: permissions.clone(),
+                },
+            )
+            .expect("permission option maps to a typed broker decision");
+            assert_eq!(
+                answer,
+                SurfaceClientInteractionAnswer::PermissionRequest { decision: expected }
+            );
+        }
+
+        let cancelled = interaction_answer(
+            AcpInteractionWireResponse::Permission(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            )),
+            AcpInteractionTarget::PermissionRequest {
+                permissions: permissions.clone(),
+            },
+        )
+        .expect("cancelled permission request fails closed as a denial");
+        assert_eq!(
+            cancelled,
+            SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: SurfacePermissionClientDecision::Deny {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions,
+                    strict_auto_review: false,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn interaction_capabilities_require_exact_extension_v1_negotiation() {
+        let standard = AcpClientCapabilityProfile::from(&ClientCapabilities::new());
+        assert_eq!(
+            standard_interaction_capabilities(standard),
+            std::collections::BTreeSet::from([
+                SurfaceInteractionKind::ToolApproval,
+                SurfaceInteractionKind::PermissionRequest,
+            ])
+        );
+
+        let unsupported = AcpClientCapabilityProfile::from(&extension_capabilities(2, true, true));
+        assert_eq!(
+            standard_interaction_capabilities(unsupported),
+            standard_interaction_capabilities(standard)
+        );
+
+        let negotiated = AcpClientCapabilityProfile::from(&extension_capabilities(1, true, true));
+        assert_eq!(
+            standard_interaction_capabilities(negotiated),
+            std::collections::BTreeSet::from([
+                SurfaceInteractionKind::ToolApproval,
+                SurfaceInteractionKind::PermissionRequest,
+                SurfaceInteractionKind::UserInput,
+                SurfaceInteractionKind::McpElicitation,
+            ])
+        );
+
+        let user_input_only =
+            AcpClientCapabilityProfile::from(&extension_capabilities(1, true, false));
+        assert_eq!(
+            standard_interaction_capabilities(user_input_only),
+            std::collections::BTreeSet::from([
+                SurfaceInteractionKind::ToolApproval,
+                SurfaceInteractionKind::PermissionRequest,
+                SurfaceInteractionKind::UserInput,
+            ])
+        );
+
+        let mut malformed_meta = serde_json::Map::new();
+        malformed_meta.insert(
+            DEEPANVIL_ACP_INTERACTION_CAPABILITIES_META_KEY.to_string(),
+            serde_json::json!({ "version": 1, "userInput": "yes" }),
+        );
+        let malformed =
+            AcpClientCapabilityProfile::from(&ClientCapabilities::new().meta(malformed_meta));
+        assert_eq!(
+            standard_interaction_capabilities(malformed),
+            standard_interaction_capabilities(standard)
+        );
+    }
+
+    #[test]
+    fn extension_wire_contract_uses_prefixed_methods_and_rejects_invalid_schema() {
+        let session_id = SessionId::new("wire-contract");
+        let interaction_id = interaction_id(8);
+        let user_input = AcpInteractionWireRequest::UserInput(DeepAnvilAcpUserInputExtensionRequestV1 {
+            version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+            session_id: session_id.clone(),
+            interaction_id: interaction_id.clone(),
+            request: DeepAnvilAcpUserInputRequestV1 {
+                question: NonEmptyText::try_new("Continue?").unwrap(),
+                suggestions: vec![DisplayText::new("yes"), DisplayText::new("no")],
+                questionnaire: None,
+            },
+        });
+        assert_eq!(
+            user_input.wire_method(),
+            format!("_{DEEPANVIL_ACP_USER_INPUT_METHOD}")
+        );
+        let params = user_input.params_value().expect("user input params encode");
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "version": 1,
+                "sessionId": "wire-contract",
