@@ -1710,3 +1710,859 @@ pub(super) fn replay_snapshot(
         .collect::<HashSet<_>>();
     for tool in snapshot.tools.iter() {
         let call = ToolCall::new(
+            ToolCallId::new(tool.request.tool_call_id.as_str().to_string()),
+            tool_call_title(&tool.request),
+        )
+        .kind(tool_kind(tool.request.action))
+        .status(match tool.state {
+            SurfaceToolViewState::Requested => ToolCallStatus::Pending,
+            SurfaceToolViewState::Running => ToolCallStatus::InProgress,
+            SurfaceToolViewState::Completed => tool
+                .result
+                .as_ref()
+                .map(|result| tool_status(result.terminal.kind))
+                .unwrap_or(ToolCallStatus::Completed),
+        })
+        .raw_input(serde_json::from_str(tool.request.raw_arguments.as_str()).ok());
+        let _ = note_tx.send(SessionNotification::new(
+            session_id.clone(),
+            SessionUpdate::ToolCall(call),
+        ));
+        if let Some(result) = tool.result.as_ref() {
+            let output = result
+                .output
+                .as_ref()
+                .or(result.error.as_ref())
+                .map(|value| value.as_str().to_string())
+                .or_else(|| {
+                    (!tool.streamed_output.as_str().is_empty())
+                        .then(|| tool.streamed_output.as_str().to_string())
+                });
+            let mut fields = ToolCallUpdateFields::new().status(tool_status(result.terminal.kind));
+            if let Some(output) = output {
+                fields = fields.content(vec![ToolCallContent::from(ContentBlock::from(output))]);
+            }
+            let _ = note_tx.send(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    ToolCallId::new(tool.request.tool_call_id.as_str().to_string()),
+                    fields,
+                )),
+            ));
+        }
+    }
+    for item in snapshot.items.iter() {
+        let SurfaceItem::ToolResultMessage {
+            tool_call_id,
+            content,
+            terminal,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if known_tool_ids.contains(tool_call_id) {
+            continue;
+        }
+        let _ = note_tx.send(SessionNotification::new(
+            session_id.clone(),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new(tool_call_id.as_str().to_string()),
+                ToolCallUpdateFields::new()
+                    .status(tool_status(terminal.kind))
+                    .content(vec![ToolCallContent::from(ContentBlock::from(
+                        content.as_str().to_string(),
+                    ))]),
+            )),
+        ));
+    }
+    let plan = Plan::new(
+        snapshot
+            .plan
+            .items
+            .iter()
+            .map(|item| {
+                PlanEntry::new(
+                    item.step.as_str(),
+                    match item.priority {
+                        SurfacePlanPriority::Low => PlanEntryPriority::Low,
+                        SurfacePlanPriority::Medium => PlanEntryPriority::Medium,
+                        SurfacePlanPriority::High => PlanEntryPriority::High,
+                    },
+                    match item.status {
+                        SurfacePlanStatus::Pending => PlanEntryStatus::Pending,
+                        SurfacePlanStatus::InProgress => PlanEntryStatus::InProgress,
+                        SurfacePlanStatus::Completed => PlanEntryStatus::Completed,
+                    },
+                )
+            })
+            .collect(),
+    );
+    let _ = note_tx.send(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::Plan(plan),
+    ));
+}
+
+pub(super) fn replay_user_update(
+    input: &crate::runtime_surface::SurfaceUserInputState,
+) -> Option<SessionUpdate> {
+    let text = match input {
+        crate::runtime_surface::SurfaceUserInputState::Pending { presentation, .. }
+        | crate::runtime_surface::SurfaceUserInputState::ResolutionFailed {
+            presentation, ..
+        } => match presentation {
+            crate::runtime_surface::SurfaceInputPresentation::Visible { text } => {
+                Some(text.as_str().to_string())
+            }
+            crate::runtime_surface::SurfaceInputPresentation::Redacted => None,
+        },
+        crate::runtime_surface::SurfaceUserInputState::Resolved { fact } => match fact {
+            crate::runtime_surface::SurfaceResolvedInputFact::Replayable { input, .. } => {
+                Some(input.canonical_text.as_str().to_string())
+            }
+            crate::runtime_surface::SurfaceResolvedInputFact::NonReplayable {
+                presentation,
+                ..
+            } => match presentation {
+                crate::runtime_surface::SurfaceInputPresentation::Visible { text } => {
+                    Some(text.as_str().to_string())
+                }
+                crate::runtime_surface::SurfaceInputPresentation::Redacted => None,
+            },
+        },
+    }?;
+    Some(SessionUpdate::UserMessageChunk(
+        agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::from(text)),
+    ))
+}
+
+fn tool_status(kind: SurfaceToolResultKind) -> ToolCallStatus {
+    if kind == SurfaceToolResultKind::Success {
+        ToolCallStatus::Completed
+    } else {
+        ToolCallStatus::Failed
+    }
+}
+
+#[derive(Debug)]
+enum AcpPromptPrepareError {
+    InvalidInput(String),
+    Internal(String),
+}
+
+impl AcpPromptPrepareError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::InvalidInput(message.into())
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+
+    fn into_protocol_error(self) -> Error {
+        match self {
+            Self::InvalidInput(message) => Error::invalid_params().data(message),
+            Self::Internal(message) => Error::internal_error().data(message),
+        }
+    }
+}
+
+fn prepare_surface_prompt(
+    surface: &RuntimeSurfaceHandle,
+    session_id: &SessionId,
+    input: SurfaceInputRequest,
+    inbound_seq: u64,
+    client_capabilities: AcpClientCapabilityProfile,
+    client_bridge: Option<Arc<AcpClientBridge>>,
+) -> Result<PreparedSurfacePrompt, AcpPromptPrepareError> {
+    let attachment = match surface.attach_acp_fresh(
+        FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Acp,
+            requested_capabilities: std::collections::BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::SubmitOperation,
+                SurfaceCapability::ControlBoundOperation,
+                SurfaceCapability::RespondGrantedInteraction,
+            ]),
+            interaction_capabilities: standard_interaction_capabilities(client_capabilities),
+        },
+        client_capabilities.attachment_profile(),
+    ) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        AttachResult::Denied { .. } => {
+            return Err(AcpPromptPrepareError::internal(
+                "ACP surface attachment denied",
+            ));
+        }
+        AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. }
+        | AttachResult::ThreadClosed { .. }
+        | AttachResult::Unavailable { .. } => {
+            return Err(AcpPromptPrepareError::internal(
+                "ACP surface attachment unavailable",
+            ));
+        }
+    };
+    let mut cleanup = SurfaceAttachmentGuard::new(surface, attachment.client.clone());
+    let subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .ok_or_else(|| AcpPromptPrepareError::internal("ACP surface subscription unavailable"))?;
+    let read_text_file_dispatch = if client_capabilities.read_text_file {
+        Some(
+            surface
+                .claim_acp_read_text_file_dispatch(&attachment.client)
+                .ok_or_else(|| {
+                    AcpPromptPrepareError::internal(
+                        "ACP read capability transport lane unavailable",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let write_text_file_dispatch = if client_capabilities.write_text_file {
+        Some(
+            surface
+                .claim_acp_write_text_file_dispatch(&attachment.client)
+                .ok_or_else(|| {
+                    AcpPromptPrepareError::internal(
+                        "ACP write capability transport lane unavailable",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let terminal_create_dispatch = if client_capabilities.terminal {
+        Some(
+            surface
+                .claim_acp_terminal_create_dispatch(&attachment.client)
+                .ok_or_else(|| {
+                    AcpPromptPrepareError::internal(
+                        "ACP terminal create transport lane unavailable",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let terminal_observation_dispatch = if client_capabilities.terminal {
+        Some(
+            surface
+                .claim_acp_terminal_observation_dispatch(&attachment.client)
+                .ok_or_else(|| {
+                    AcpPromptPrepareError::internal(
+                        "ACP terminal observation transport lane unavailable",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let terminal_cleanup_dispatch = if client_capabilities.terminal {
+        Some(
+            surface
+                .claim_acp_terminal_cleanup_dispatch(&attachment.client)
+                .ok_or_else(|| {
+                    AcpPromptPrepareError::internal(
+                        "ACP terminal cleanup transport lane unavailable",
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let session_id = NonEmptyText::try_new(session_id.to_string()).map_err(|error| {
+        AcpPromptPrepareError::invalid(format!("invalid ACP session id: {error}"))
+    })?;
+    let intent = OperationRequestIntent {
+        correlation: OperationIngressCorrelation::AcpPrompt {
+            session_id,
+            inbound_seq: SequenceNumber::new(inbound_seq),
+            rpc_request_id: AcpRequestId::String(
+                NonEmptyText::try_new(format!("prompt-{}", uuid::Uuid::new_v4())).map_err(
+                    |error| {
+                        AcpPromptPrepareError::invalid(format!("invalid ACP request id: {error}"))
+                    },
+                )?,
+            ),
+        },
+        kind: OperationKind::UserTurn,
+        input: Some(input),
+        replayability: ReplayabilityRequest::CaptureReplayableCapsule,
+        settings_preparation: OperationSettingsPreparation::UseCurrent {
+            expected_settings_revision: attachment.baseline.snapshot.settings.thread_revision,
+            expected_policy_epoch: attachment.baseline.snapshot.settings.effective.policy_epoch,
+        },
+    };
+    let reserved = match attachment
+        .client
+        .reserve_operation(SurfaceRequestId::new(), intent)
+        .map_err(|error| {
+            AcpPromptPrepareError::internal(format!("ACP surface reserve failed: {error:?}"))
+        })? {
+        MutationReply::Committed { value, .. } => value,
+        MutationReply::Deferred { .. } => {
+            return Err(AcpPromptPrepareError::internal(
+                "ACP surface reserve did not commit",
+            ));
+        }
+        MutationReply::Uncommitted { mutation } => {
+            let message = uncommitted_mutation_message(&mutation).to_string();
+            return Err(match mutation {
+                UncommittedMutation::Invalid { .. } | UncommittedMutation::Stale { .. } => {
+                    AcpPromptPrepareError::invalid(message)
+                }
+                UncommittedMutation::Unavailable { .. }
+                | UncommittedMutation::CommitFailed { .. } => {
+                    AcpPromptPrepareError::internal(message)
+                }
+            });
+        }
+    };
+    let operation_id = reserved.operation_id.clone();
+    cleanup.operation_id = Some(operation_id.clone());
+    match attachment
+        .client
+        .admit_reserved(
+            SurfaceRequestId::new(),
+            operation_id.clone(),
+            reserved.lease.lease_id,
+        )
+        .map_err(|error| {
+            AcpPromptPrepareError::internal(format!("ACP surface admission failed: {error:?}"))
+        })? {
+        MutationReply::Committed { .. } => {}
+        MutationReply::Deferred { .. } | MutationReply::Uncommitted { .. } => {
+            return Err(AcpPromptPrepareError::internal(
+                "ACP surface admission did not commit",
+            ));
+        }
+    }
+    cleanup.disarm();
+    Ok(PreparedSurfacePrompt {
+        surface: surface.clone(),
+        client: attachment.client,
+        operation_id,
+        subscription,
+        read_text_file_dispatch,
+        write_text_file_dispatch,
+        terminal_create_dispatch,
+        terminal_observation_dispatch,
+        terminal_cleanup_dispatch,
+        client_bridge,
+        tool_outputs: HashMap::new(),
+        assistant_streams: HashMap::new(),
+        detached: false,
+        _turn_lease: None,
+    })
+}
+
+fn standard_interaction_capabilities(
+    client_capabilities: AcpClientCapabilityProfile,
+) -> std::collections::BTreeSet<SurfaceInteractionKind> {
+    let mut capabilities = std::collections::BTreeSet::from([
+        SurfaceInteractionKind::ToolApproval,
+        SurfaceInteractionKind::PermissionRequest,
+    ]);
+    if client_capabilities.user_input {
+        capabilities.insert(SurfaceInteractionKind::UserInput);
+    }
+    if client_capabilities.mcp_elicitation {
+        capabilities.insert(SurfaceInteractionKind::McpElicitation);
+    }
+    capabilities
+}
+
+fn standard_acp_routes_interaction(
+    attachment_id: &SurfaceAttachmentId,
+    kind: SurfaceInteractionKind,
+    route: &SurfaceInteractionRoute,
+) -> bool {
+    if !matches!(
+        kind,
+        SurfaceInteractionKind::ToolApproval
+            | SurfaceInteractionKind::PermissionRequest
+            | SurfaceInteractionKind::UserInput
+            | SurfaceInteractionKind::McpElicitation
+    ) {
+        return false;
+    }
+    match route {
+        SurfaceInteractionRoute::Unassigned { .. } => false,
+        SurfaceInteractionRoute::Exclusive {
+            attachment_id: routed,
+            ..
+        } => routed == attachment_id,
+        SurfaceInteractionRoute::SharedFirstCommitWins { attachments, .. } => {
+            attachments.as_set().contains(attachment_id)
+        }
+    }
+}
+
+fn uncommitted_mutation_message(mutation: &UncommittedMutation) -> &str {
+    match mutation {
+        UncommittedMutation::Invalid { error, .. } => error.error().message.as_str(),
+        UncommittedMutation::Stale { error, .. } => error.error().message.as_str(),
+        UncommittedMutation::Unavailable { error, .. } => error.error().message.as_str(),
+        UncommittedMutation::CommitFailed { error, .. } => error.error().message.as_str(),
+    }
+}
+
+#[derive(Clone)]
+enum AcpInteractionTarget {
+    ToolApproval,
+    PermissionRequest {
+        permissions: SurfacePermissionProfile,
+    },
+    UserInput {
+        session_id: SessionId,
+        interaction_id: SurfaceInteractionId,
+    },
+    McpElicitation {
+        session_id: SessionId,
+        interaction_id: SurfaceInteractionId,
+    },
+}
+
+/// Frozen intent: map one broker-selected runtime interaction to either the
+/// standard ACP permission request or the negotiated v1 DeepAnvil extension shape,
+/// retaining the identity needed to validate and type the response.
+fn build_interaction_request(
+    session_id: &SessionId,
+    interaction: &SurfaceInteractionView,
+) -> Result<(AcpInteractionWireRequest, AcpInteractionTarget), String> {
+    let (tool_call_id, title, raw_input, options, target) = match &interaction.request {
+        SurfaceInteractionRequest::ToolApproval {
+            tool, description, ..
+        } => (
+            tool.tool_call_id.as_str().to_string(),
+            description.as_str().to_string(),
+            None,
+            standard_tool_approval_options(),
+            AcpInteractionTarget::ToolApproval,
+        ),
+        SurfaceInteractionRequest::PermissionRequest {
+            tool_call_id,
+            context,
+            reason,
+            permissions,
+            ..
+        } => (
+            tool_call_id.as_str().to_string(),
+            reason
+                .as_ref()
+                .map(|reason| reason.as_str().to_string())
+                .unwrap_or_else(|| "Permission request".to_string()),
+            Some(serde_json::json!({
+                "permissions": permissions,
+                "context": context,
+            })),
+            standard_permission_request_options(),
+            AcpInteractionTarget::PermissionRequest {
+                permissions: permissions.clone(),
+            },
+        ),
+        SurfaceInteractionRequest::UserInput {
+            question,
+            suggestions,
+        } => {
+            return Ok((
+                AcpInteractionWireRequest::UserInput(DeepAnvilAcpUserInputExtensionRequestV1 {
+                    version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                    session_id: session_id.clone(),
+                    interaction_id: interaction.interaction_id.clone(),
+                    request: DeepAnvilAcpUserInputRequestV1 {
+                        question: question.clone(),
+                        suggestions: suggestions.clone(),
+                        questionnaire: None,
+                    },
+                }),
+                AcpInteractionTarget::UserInput {
+                    session_id: session_id.clone(),
+                    interaction_id: interaction.interaction_id.clone(),
+                },
+            ));
+        }
+        SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+            let first = &questionnaire.questions.as_slice()[0];
+            let mut legacy_question =
+                format!("{}: {}", first.header.as_str(), first.question.as_str());
+            if first.multi_select {
+                legacy_question.push_str(
+                    "\nSelect one or more choices separated by commas, or type a custom answer.",
+                );
+            }
+            return Ok((
+                AcpInteractionWireRequest::UserInput(DeepAnvilAcpUserInputExtensionRequestV1 {
+                    version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                    session_id: session_id.clone(),
+                    interaction_id: interaction.interaction_id.clone(),
+                    request: DeepAnvilAcpUserInputRequestV1 {
+                        question: NonEmptyText::try_new(legacy_question)
+                            .expect("structured question presentation is non-empty"),
+                        suggestions: first
+                            .options
+                            .iter()
+                            .map(|option| {
+                                let mut choice = format!(
+                                    "{} - {}",
+                                    option.label.as_str(),
+                                    option.description.as_str()
+                                );
+                                if let Some(preview) = option.preview.as_ref() {
+                                    choice.push_str("\nPreview:\n");
+                                    choice.push_str(preview.as_str());
+                                }
+                                DisplayText::new(choice)
+                            })
+                            .collect(),
+                        questionnaire: Some(questionnaire.clone()),
+                    },
+                }),
+                AcpInteractionTarget::UserInput {
+                    session_id: session_id.clone(),
+                    interaction_id: interaction.interaction_id.clone(),
+                },
+            ));
+        }
+        SurfaceInteractionRequest::McpElicitation {
+            server_name,
+            server_request_id,
+            message,
+            request,
+        } => {
+            let request = match request {
+                SurfaceMcpElicitationRequest::Form {
+                    requested_schema,
+                    supported_schema,
+                } => DeepAnvilAcpMcpElicitationRequestV1::Form {
+                    requested_schema: requested_schema.clone(),
+                    supported_schema: supported_schema.clone(),
+                },
+                SurfaceMcpElicitationRequest::Url {
+                    raw_url,
+                    requested_schema,
+                } => DeepAnvilAcpMcpElicitationRequestV1::Url {
+                    raw_url: raw_url.clone(),
+                    requested_schema: requested_schema.clone(),
+                },
+            };
+            return Ok((
+                AcpInteractionWireRequest::McpElicitation(
+                    DeepAnvilAcpMcpElicitationExtensionRequestV1 {
+                        version: DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION,
+                        session_id: session_id.clone(),
+                        interaction_id: interaction.interaction_id.clone(),
+                        server_name: server_name.clone(),
+                        server_request_id: server_request_id.clone(),
+                        message: message.clone(),
+                        request,
+                    },
+                ),
+                AcpInteractionTarget::McpElicitation {
+                    session_id: session_id.clone(),
+                    interaction_id: interaction.interaction_id.clone(),
+                },
+            ));
+        }
+        SurfaceInteractionRequest::BackgroundApproval { .. } => {
+            return Err("ACP client bridge does not support this interaction kind".to_string());
+        }
+    };
+    let mut fields = ToolCallUpdateFields::new().title(title);
+    if let SurfaceInteractionRequest::ToolApproval { tool, .. } = &interaction.request
+        && tool.name.as_str() == "computer"
+    {
+        fields = fields
+            .title(tool_call_title(tool))
+            .kind(tool_kind(tool.action))
+            .raw_input(serde_json::json!({
+                "tool": tool.name.as_str(),
+                "action": "computer",
+                "target": tool.target.as_ref().map(DisplayText::as_str),
+            }));
+    }
+    if let Some(raw_input) = raw_input {
+        fields = fields.raw_input(raw_input);
+    }
+    let tool_call = ToolCallUpdate::new(ToolCallId::new(tool_call_id), fields);
+    Ok((
+        AcpInteractionWireRequest::Permission(RequestPermissionRequest::new(
+            session_id.clone(),
+            tool_call,
+            options,
+        )),
+        target,
+    ))
+}
+
+fn standard_tool_approval_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
+        PermissionOption::new(
+            "reject_once",
+            "Reject once",
+            PermissionOptionKind::RejectOnce,
+        ),
+    ]
+}
+
+fn standard_permission_request_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new(
+            "allow_once",
+            "Allow for this turn",
+            PermissionOptionKind::AllowOnce,
+        ),
+        PermissionOption::new(
+            "allow_once_strict",
+            "Allow for this turn and require tool review",
+            PermissionOptionKind::AllowOnce,
+        ),
+        PermissionOption::new(
+            "allow_always",
+            "Allow for this session",
+            PermissionOptionKind::AllowAlways,
+        ),
+        PermissionOption::new(
+            "allow_always_strict",
+            "Allow for this session and require tool review",
+            PermissionOptionKind::AllowAlways,
+        ),
+        PermissionOption::new(
+            "reject_once",
+            "Deny for this turn",
+            PermissionOptionKind::RejectOnce,
+        ),
+    ]
+}
+
+/// Frozen intent: accept only a response matching the request kind and v1
+/// identity, then produce the exact typed broker answer. Permission
+/// cancellation and unknown options fail closed as explicit denials.
+fn interaction_answer(
+    response: AcpInteractionWireResponse,
+    target: AcpInteractionTarget,
+) -> Result<SurfaceClientInteractionAnswer, String> {
+    match (response, target) {
+        (AcpInteractionWireResponse::Permission(response), AcpInteractionTarget::ToolApproval) => {
+            let option_id = permission_option_id(response);
+            let decision = match option_id.as_deref() {
+                Some("allow_once") => SurfaceAllowDeny::Allow,
+                None | Some(_) => SurfaceAllowDeny::Deny,
+            };
+            Ok(SurfaceClientInteractionAnswer::ToolApproval { decision })
+        }
+        (
+            AcpInteractionWireResponse::Permission(response),
+            AcpInteractionTarget::PermissionRequest { permissions },
+        ) => {
+            let option_id = permission_option_id(response);
+            let (allow, scope, strict_auto_review) = match option_id.as_deref() {
+                Some("allow_once") => (true, crate::surface::PermissionGrantScope::Turn, false),
+                Some("allow_once_strict") => {
+                    (true, crate::surface::PermissionGrantScope::Turn, true)
+                }
+                Some("allow_always") => {
+                    (true, crate::surface::PermissionGrantScope::Session, false)
+                }
+                Some("allow_always_strict") => {
+                    (true, crate::surface::PermissionGrantScope::Session, true)
+                }
+                Some("reject_once") => (false, crate::surface::PermissionGrantScope::Turn, false),
+                None | Some(_) => (false, crate::surface::PermissionGrantScope::Turn, false),
+            };
+            let decision = if allow {
+                SurfacePermissionClientDecision::Allow {
+                    scope,
+                    permissions,
+                    strict_auto_review,
+                }
+            } else {
+                SurfacePermissionClientDecision::Deny {
+                    scope,
+                    permissions,
+                    strict_auto_review,
+                }
+            };
+            Ok(SurfaceClientInteractionAnswer::PermissionRequest { decision })
+        }
+        (
+            AcpInteractionWireResponse::UserInput(response),
+            AcpInteractionTarget::UserInput {
+                session_id,
+                interaction_id,
+            },
+        ) => {
+            validate_extension_response_identity(
+                response.version,
+                &response.session_id,
+                &response.interaction_id,
+                &session_id,
+                &interaction_id,
+            )?;
+            let decision = match response.response {
+                DeepAnvilAcpUserInputResponseV1::Answer { value } => {
+                    SurfaceUserInputDecision::Answer(value)
+                }
+                DeepAnvilAcpUserInputResponseV1::Submitted { response } => {
+                    SurfaceUserInputDecision::Submitted(response)
+                }
+                DeepAnvilAcpUserInputResponseV1::Chat { value } => SurfaceUserInputDecision::Chat(value),
+                DeepAnvilAcpUserInputResponseV1::Cancelled => SurfaceUserInputDecision::Cancel,
+            };
+            Ok(SurfaceClientInteractionAnswer::UserInput { decision })
+        }
+        (
+            AcpInteractionWireResponse::McpElicitation(response),
+            AcpInteractionTarget::McpElicitation {
+                session_id,
+                interaction_id,
+            },
+        ) => {
+            validate_extension_response_identity(
+                response.version,
+                &response.session_id,
+                &response.interaction_id,
+                &session_id,
+                &interaction_id,
+            )?;
+            let decision = match response.response {
+                DeepAnvilAcpMcpElicitationResponseV1::Accept { content } => {
+                    SurfaceMcpElicitationDecision::Accept { content }
+                }
+                DeepAnvilAcpMcpElicitationResponseV1::Decline
+                | DeepAnvilAcpMcpElicitationResponseV1::Cancelled => {
+                    SurfaceMcpElicitationDecision::Decline
+                }
+            };
+            Ok(SurfaceClientInteractionAnswer::McpElicitation { decision })
+        }
+        _ => Err("ACP interaction response kind does not match request".to_string()),
+    }
+}
+
+fn permission_option_id(response: RequestPermissionResponse) -> Option<String> {
+    match response.outcome {
+        RequestPermissionOutcome::Cancelled => None,
+        RequestPermissionOutcome::Selected(SelectedPermissionOutcome { option_id, .. }) => {
+            Some(option_id.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn validate_extension_response_identity(
+    version: u32,
+    observed_session_id: &SessionId,
+    observed_interaction_id: &SurfaceInteractionId,
+    expected_session_id: &SessionId,
+    expected_interaction_id: &SurfaceInteractionId,
+) -> Result<(), String> {
+    if version != DEEPANVIL_ACP_INTERACTION_EXTENSION_VERSION {
+        return Err(format!(
+            "unsupported DeepAnvil ACP interaction extension version {version}"
+        ));
+    }
+    if observed_session_id != expected_session_id {
+        return Err("DeepAnvil ACP interaction response session id mismatch".to_string());
+    }
+    if observed_interaction_id != expected_interaction_id {
+        return Err("DeepAnvil ACP interaction response interaction id mismatch".to_string());
+    }
+    Ok(())
+}
+
+fn drain_surface_prompt(
+    mut prepared: PreparedSurfacePrompt,
+    session_id: SessionId,
+    note_tx: AcpNotificationSender,
+) -> Result<StopReason, String> {
+    let terminal = loop {
+        drain_read_text_file_dispatch(&prepared);
+        drain_write_text_file_dispatch(&prepared);
+        drain_terminal_create_dispatch(&prepared);
+        drain_terminal_observation_dispatch(&prepared);
+        drain_terminal_cleanup_dispatch(&prepared);
+        let Some(item) = prepared
+            .subscription
+            .recv_timeout(std::time::Duration::from_millis(100))
+        else {
+            continue;
+        };
+        match item {
+            SurfaceSubscriptionItem::Batch { batch } => {
+                let mut terminal = None;
+                let kept_turns = kept_response_turns(batch.events.as_slice());
+                for envelope in batch.events.as_slice() {
+                    project_surface_event(
+                        &mut prepared,
+                        &session_id,
+                        &note_tx,
+                        &envelope.event,
+                        &kept_turns,
+                    )?;
+                    if let SurfaceEvent::Operation(OperationPatch::Terminal { record }) =
+                        &envelope.event
+                        && record.operation_id == prepared.operation_id
+                    {
+                        terminal = Some(record.terminal.clone());
+                    }
+                }
+                if let Some(terminal) = terminal {
+                    break terminal;
+                }
+            }
+            SurfaceSubscriptionItem::ProviderRetry { .. } => continue,
+            SurfaceSubscriptionItem::Gap { .. } => {
+                return reconcile_lost_subscription(&mut prepared, "gap");
+            }
+            SurfaceSubscriptionItem::Sealed { .. } => {
+                return reconcile_lost_subscription(&mut prepared, "sealed");
+            }
+        }
+    };
+    prepared.detach_once();
+    emit_blocked_terminal(&session_id, &note_tx, &terminal)
+        .map_err(|()| "ACP blocker notification delivery failed; reload session".to_string())?;
+    terminal_to_stop_reason(&terminal)
+}
+
+fn drain_write_text_file_dispatch(prepared: &PreparedSurfacePrompt) {
+    let Some(receiver) = prepared.write_text_file_dispatch.as_ref() else {
+        return;
+    };
+    loop {
+        let dispatch = match receiver.try_recv() {
+            Ok(dispatch) => dispatch,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Empty) => return,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Disconnected)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::StaleRoute)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::Full) => return,
+        };
+        let failed = match prepared.client_bridge.as_ref() {
+            Some(bridge) => bridge.dispatch_write_text_file(prepared.client.clone(), dispatch),
+            None => Err(dispatch),
+        };
+        if let Err(dispatch) = failed {
+            let _ = prepared.client.settle_acp_write_text_file(
+                dispatch.call_id,
+                dispatch.capability_revision,
+                crate::runtime_surface::AcpWriteTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP write capability transport lane is unavailable".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn drain_terminal_create_dispatch(prepared: &PreparedSurfacePrompt) {
+    let Some(receiver) = prepared.terminal_create_dispatch.as_ref() else {
+        return;
+    };
+    loop {
+        let dispatch = match receiver.try_recv() {
