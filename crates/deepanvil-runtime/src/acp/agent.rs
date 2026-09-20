@@ -2566,3 +2566,859 @@ fn drain_terminal_create_dispatch(prepared: &PreparedSurfacePrompt) {
     };
     loop {
         let dispatch = match receiver.try_recv() {
+            Ok(dispatch) => dispatch,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Empty) => return,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Disconnected)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::StaleRoute)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::Full) => return,
+        };
+        let failed = match prepared.client_bridge.as_ref() {
+            Some(bridge) => bridge.dispatch_terminal_create(prepared.client.clone(), dispatch),
+            None => Err(dispatch),
+        };
+        if let Err(dispatch) = failed {
+            let _ = prepared.client.settle_acp_terminal_create(
+                dispatch.call_id,
+                dispatch.capability_revision,
+                crate::runtime_surface::AcpTerminalCreateSettlement::FailedBeforeWrite {
+                    message: "ACP terminal create transport lane is unavailable".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn drain_terminal_cleanup_dispatch(prepared: &PreparedSurfacePrompt) {
+    let Some(receiver) = prepared.terminal_cleanup_dispatch.as_ref() else {
+        return;
+    };
+    loop {
+        let dispatch = match receiver.try_recv() {
+            Ok(dispatch) => dispatch,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Empty) => return,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Disconnected)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::StaleRoute)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::Full) => return,
+        };
+        let failed = match prepared.client_bridge.as_ref() {
+            Some(bridge) => bridge.dispatch_terminal_cleanup(prepared.client.clone(), dispatch),
+            None => Err(dispatch),
+        };
+        if let Err(dispatch) = failed {
+            let _ = prepared.client.settle_acp_terminal_cleanup(
+                dispatch.call_id,
+                dispatch.capability_revision,
+                crate::runtime_surface::AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal cleanup transport lane is unavailable".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn drain_terminal_observation_dispatch(prepared: &PreparedSurfacePrompt) {
+    let Some(receiver) = prepared.terminal_observation_dispatch.as_ref() else {
+        return;
+    };
+    loop {
+        let dispatch = match receiver.try_recv() {
+            Ok(dispatch) => dispatch,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Empty) => return,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Disconnected)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::StaleRoute)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::Full) => return,
+        };
+        let failed = match prepared.client_bridge.as_ref() {
+            Some(bridge) => bridge.dispatch_terminal_observation(prepared.client.clone(), dispatch),
+            None => Err(dispatch),
+        };
+        if let Err(dispatch) = failed {
+            let _ = prepared.client.settle_acp_terminal_observation(
+                dispatch.call_id,
+                dispatch.capability_revision,
+                crate::runtime_surface::AcpTerminalObservationSettlement::FailedBeforeWrite {
+                    message: "ACP terminal observation transport lane is unavailable".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn drain_read_text_file_dispatch(prepared: &PreparedSurfacePrompt) {
+    let Some(receiver) = prepared.read_text_file_dispatch.as_ref() else {
+        return;
+    };
+    loop {
+        let dispatch = match receiver.try_recv() {
+            Ok(dispatch) => dispatch,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Empty) => return,
+            Err(crate::runtime_surface::AcpCapabilityDispatchError::Disconnected)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::StaleRoute)
+            | Err(crate::runtime_surface::AcpCapabilityDispatchError::Full) => return,
+        };
+        let failed = match prepared.client_bridge.as_ref() {
+            Some(bridge) => bridge.dispatch_read_text_file(prepared.client.clone(), dispatch),
+            None => Err(dispatch),
+        };
+        if let Err(dispatch) = failed {
+            let _ = prepared.client.settle_acp_read_text_file(
+                dispatch.call_id,
+                dispatch.capability_revision,
+                crate::runtime_surface::AcpReadTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP read capability transport lane is unavailable".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn reconcile_lost_subscription(
+    prepared: &mut PreparedSurfacePrompt,
+    loss: &str,
+) -> Result<StopReason, String> {
+    let sealed_snapshot = prepared.subscription.sealed_snapshot();
+    prepared.detach_once();
+    if let Some(snapshot) = sealed_snapshot {
+        return reconcile_operation_snapshot(prepared, loss, snapshot.snapshot.as_ref());
+    }
+    let attachment = match prepared.surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Acp,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        AttachResult::Denied { .. }
+        | AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. }
+        | AttachResult::ThreadClosed { .. }
+        | AttachResult::Unavailable { .. } => {
+            if let Some(snapshot) = prepared.subscription.sealed_snapshot() {
+                return reconcile_operation_snapshot(prepared, loss, snapshot.snapshot.as_ref());
+            }
+            return Err(format!(
+                "ACP surface subscription {loss}; durable snapshot reconciliation unavailable"
+            ));
+        }
+    };
+    let cleanup = SurfaceAttachmentGuard::new(&prepared.surface, attachment.client.clone());
+    let result =
+        reconcile_operation_snapshot(prepared, loss, attachment.baseline.snapshot.as_ref());
+    cleanup.disarm();
+    let _ = prepared.surface.detach(
+        &attachment.client,
+        crate::surface::DetachRequest {
+            request_id: SurfaceRequestId::new(),
+        },
+    );
+    result
+}
+
+fn reconcile_operation_snapshot(
+    prepared: &PreparedSurfacePrompt,
+    loss: &str,
+    snapshot: &crate::runtime_surface::SurfaceSnapshot,
+) -> Result<StopReason, String> {
+    let terminal = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == prepared.operation_id)
+        .and_then(|operation| operation.terminal.as_ref())
+        .map(|record| record.terminal.clone());
+    match terminal {
+        Some(terminal) => {
+            let reason = terminal_to_stop_reason(&terminal)
+                .map(|reason| format!("{reason:?}"))
+                .unwrap_or_else(|error| error);
+            Err(format!(
+                "ACP surface subscription {loss} after durable terminal {reason}; reload session"
+            ))
+        }
+        None => Err(format!(
+            "ACP surface subscription {loss} before terminal; reload session"
+        )),
+    }
+}
+
+/// Uses the assistant notification lane before the prompt response can complete.
+/// Shared sessions call this from their observer; their prompt drain is silent.
+pub(super) fn emit_blocked_terminal(
+    session_id: &SessionId,
+    note_tx: &AcpNotificationSender,
+    terminal: &OperationTerminal,
+) -> Result<(), ()> {
+    if let OperationTerminal::Blocked { blocker, .. } = terminal {
+        let mut text = format!("Blocked: {}", blocker.summary);
+        if let Some(question) = &blocker.question {
+            text.push_str(&format!("\nQuestion: {question}"));
+        }
+        note_tx.send(SessionNotification::new(
+            session_id.clone(),
+            assistant_chunk(AssistantChannel::Message, &text),
+        ))?;
+    }
+    Ok(())
+}
+
+pub(super) fn terminal_to_stop_reason(terminal: &OperationTerminal) -> Result<StopReason, String> {
+    match terminal {
+        OperationTerminal::Succeeded { .. } => Ok(StopReason::EndTurn),
+        OperationTerminal::Cancelled { .. } => Ok(StopReason::Cancelled),
+        OperationTerminal::BudgetExhausted {
+            budget: OperationBudget::ModelTokens { .. },
+        } => Ok(StopReason::MaxTokens),
+        OperationTerminal::BudgetExhausted {
+            budget:
+                OperationBudget::TurnRequests {
+                    scope: TurnRequestBudgetScope::AgentLoop,
+                    ..
+                },
+        } => Ok(StopReason::MaxTurnRequests),
+        OperationTerminal::BudgetExhausted { budget } => {
+            // The private stable error name for budget dimensions ACP cannot
+            // represent as a standard StopReason (Subagent/Goal/Workflow/
+            // monetary/tool-call/wall-time budgets); the exact terminal
+            // metadata rides on the DeepAnvil surface record.
+            Err(format!("DeepAnvilBudgetExhausted: {budget:?}"))
+        }
+        OperationTerminal::NotAdmitted {
+            reason: NotAdmittedReason::CancelledBeforeAdmission,
+        } => Ok(StopReason::Cancelled),
+        OperationTerminal::NotAdmitted { reason } => {
+            Err(format!("ACP operation was not admitted: {reason:?}"))
+        }
+        // A permission the *client* declined is a decision, not an agent failure: report the
+        // ACP-idiomatic `Refusal` stop reason so an IDE does not surface "-32603 Internal
+        // error" (and does not retry) for something its user chose.
+        OperationTerminal::Failed {
+            class: FailureClass::LegacyApprovalRequired,
+            ..
+        } => Ok(StopReason::Refusal),
+        OperationTerminal::Failed { message, .. }
+        | OperationTerminal::Panicked { message }
+        | OperationTerminal::JoinFailed { message } => Err(message.as_str().to_string()),
+        OperationTerminal::AbortedByRuntimeRestart { .. } => {
+            Err("ACP operation aborted by runtime restart".to_string())
+        }
+        OperationTerminal::Blocked { .. } => Ok(StopReason::EndTurn),
+        OperationTerminal::Shutdown { .. } => Ok(StopReason::Cancelled),
+    }
+}
+
+pub(super) fn emit_surface_event(
+    session_id: &SessionId,
+    note_tx: &AcpNotificationSender,
+    event: &SurfaceEvent,
+    tool_outputs: &mut HashMap<String, ToolOutputAccumulator>,
+) {
+    // Assistant text needs per-stream state, so it goes through `emit_assistant_patch`.
+    let update = match event {
+        SurfaceEvent::Tool(ToolPatch::Requested { request }) => Some(SessionUpdate::ToolCall(
+            ToolCall::new(
+                ToolCallId::new(request.tool_call_id.as_str().to_string()),
+                tool_call_title(request),
+            )
+            .kind(tool_kind(request.action))
+            .status(ToolCallStatus::Pending)
+            .raw_input(serde_json::from_str(request.raw_arguments.as_str()).ok()),
+        )),
+        SurfaceEvent::Tool(ToolPatch::OutputDelta {
+            tool_call_id,
+            offset,
+            chunk,
+        }) => {
+            let output = tool_outputs
+                .entry(tool_call_id.as_str().to_string())
+                .or_default();
+            let start = offset.get();
+            if start > output.next_offset {
+                return;
+            }
+            let overlap = output.next_offset.saturating_sub(start) as usize;
+            if overlap >= chunk.as_str().len() || !chunk.as_str().is_char_boundary(overlap) {
+                return;
+            }
+            output.text.push_str(&chunk.as_str()[overlap..]);
+            output.next_offset = start + chunk.as_str().len() as u64;
+            Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new(tool_call_id.as_str().to_string()),
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::InProgress)
+                    .content(vec![ToolCallContent::from(ContentBlock::from(
+                        output.text.clone(),
+                    ))]),
+            )))
+        }
+        SurfaceEvent::Tool(ToolPatch::Completed { result }) => {
+            let output = result
+                .output
+                .as_ref()
+                .or(result.error.as_ref())
+                .map(|text| text.as_str().to_string());
+            let accumulated = tool_outputs
+                .entry(result.tool_call_id.as_str().to_string())
+                .or_default();
+            if let Some(output) = output {
+                accumulated.next_offset = output.len() as u64;
+                accumulated.text = output;
+            }
+            let status = if result.terminal.kind == SurfaceToolResultKind::Success {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Failed
+            };
+            let mut fields = ToolCallUpdateFields::new().status(status);
+            if !accumulated.text.is_empty() {
+                fields = fields.content(vec![ToolCallContent::from(ContentBlock::from(
+                    accumulated.text.clone(),
+                ))]);
+            }
+            Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new(result.tool_call_id.as_str().to_string()),
+                fields,
+            )))
+        }
+        _ => None,
+    };
+    if let Some(update) = update {
+        let _ = note_tx.send(SessionNotification::new(session_id.clone(), update));
+    }
+}
+
+pub(super) fn kept_response_turns(
+    events: &[crate::surface::SurfaceEventEnvelope],
+) -> Vec<&SurfaceTurnId> {
+    events
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            SurfaceEvent::Assistant(AssistantPatch::ResponseKept { response, .. }) => {
+                Some(&response.turn_id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn kept_message_suffix<'a>(completed: &'a str, delivered: &str) -> Option<&'a str> {
+    completed
+        .strip_prefix(delivered)
+        .filter(|suffix| !suffix.is_empty())
+}
+
+fn emit_assistant_patch(
+    session_id: &SessionId,
+    note_tx: &AcpNotificationSender,
+    patch: &AssistantPatch,
+    streams: &mut HashMap<SurfaceStreamId, StreamedItem>,
+    kept_turns: &[&SurfaceTurnId],
+) {
+    let update = match patch {
+        AssistantPatch::StreamOpened { stream } => {
+            streams.insert(
+                stream.stream_id.clone(),
+                StreamedItem {
+                    item_id: stream.item_id.clone(),
+                    turn_id: stream.turn_id.clone(),
+                    channel: stream.channel,
+                    text: String::new(),
+                },
+            );
+            None
+        }
+        AssistantPatch::Delta {
+            stream_id, text, ..
+        } => {
+            let channel = if let Some(stream) = streams.get_mut(stream_id) {
+                stream.text.push_str(text.as_str());
+                stream.channel
+            } else {
+                AssistantChannel::Message
+            };
+            Some(assistant_chunk(channel, text.as_str()))
+        }
+        AssistantPatch::ResponseCompleted { response } => response
+            .message_item
+            .as_ref()
+            .filter(|item| !streams.values().any(|stream| stream.item_id == item.id))
+            .map(|item| assistant_chunk(AssistantChannel::Message, item.text.as_str())),
+        AssistantPatch::ResponseKept { response, .. } => {
+            let update = response.message_item.as_ref().and_then(|item| {
+                let delivered = streams
+                    .values()
+                    .find(|stream| stream.item_id == item.id)
+                    .map_or("", |stream| stream.text.as_str());
+                kept_message_suffix(item.text.as_str(), delivered)
+                    .map(|suffix| assistant_chunk(AssistantChannel::Message, suffix))
+            });
+            streams.retain(|_, stream| stream.turn_id != response.turn_id);
+            update
+        }
+        AssistantPatch::StreamDiscarded { stream_id, .. } => {
+            if !streams
+                .get(stream_id)
+                .is_some_and(|stream| kept_turns.contains(&&stream.turn_id))
+            {
+                streams.remove(stream_id);
+            }
+            None
+        }
+    };
+    if let Some(update) = update {
+        let _ = note_tx.send(SessionNotification::new(session_id.clone(), update));
+    }
+}
+
+fn assistant_chunk(channel: AssistantChannel, text: &str) -> SessionUpdate {
+    let chunk =
+        agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::from(text.to_string()));
+    match channel {
+        AssistantChannel::Reasoning => SessionUpdate::AgentThoughtChunk(chunk),
+        AssistantChannel::Message | AssistantChannel::Plan => {
+            SessionUpdate::AgentMessageChunk(chunk)
+        }
+    }
+}
+
+/// Frozen intent: answer only interactions selected for this ACP attachment,
+/// then submit the typed answer through the broker's interaction-id selector;
+/// any bridge, decode, or commit failure cancels the owning operation closed.
+fn project_surface_event(
+    prepared: &mut PreparedSurfacePrompt,
+    session_id: &SessionId,
+    note_tx: &AcpNotificationSender,
+    event: &SurfaceEvent,
+    kept_turns: &[&SurfaceTurnId],
+) -> Result<(), String> {
+    if let SurfaceEvent::Interaction(crate::surface::InteractionPatch::Requested { interaction }) =
+        event
+        && standard_acp_routes_interaction(
+            prepared.client.attachment_id(),
+            interaction.kind,
+            &interaction.route,
+        )
+    {
+        let Some(bridge) = prepared.client_bridge.as_ref() else {
+            cancel_surface_operation(prepared)?;
+            return Err("ACP interaction requires a connected client bridge".to_string());
+        };
+        let (request, target) = match build_interaction_request(session_id, interaction) {
+            Ok(value) => value,
+            Err(error) => {
+                cancel_surface_operation(prepared)?;
+                return Err(error);
+            }
+        };
+        let response = match bridge.request_interaction(request) {
+            Ok(response) => response,
+            Err(AcpInteractionWaitError::Cancelled) => {
+                let _ = cancel_surface_operation(prepared);
+                return Ok(());
+            }
+            Err(error) => {
+                cancel_surface_operation(prepared)?;
+                return Err(format!("ACP interaction request failed: {error:?}"));
+            }
+        };
+        let answer = match interaction_answer(response, target) {
+            Ok(answer) => answer,
+            Err(error) => {
+                let _ = cancel_surface_operation(prepared);
+                return Err(error);
+            }
+        };
+        match prepared.client.respond_interaction_by_id(
+            SurfaceRequestId::new(),
+            interaction.interaction_id.clone(),
+            answer,
+        ) {
+            Ok(MutationReply::Committed { .. }) => {}
+            Ok(MutationReply::Deferred { .. }) => {
+                let _ = cancel_surface_operation(prepared);
+                return Err("ACP interaction response was deferred".to_string());
+            }
+            Ok(MutationReply::Uncommitted { .. }) => {
+                let _ = cancel_surface_operation(prepared);
+                return Err("ACP interaction response did not commit".to_string());
+            }
+            Err(error) => {
+                let _ = cancel_surface_operation(prepared);
+                return Err(format!("ACP interaction response failed: {error:?}"));
+            }
+        }
+    }
+    if let SurfaceEvent::Assistant(patch) = event {
+        emit_assistant_patch(
+            session_id,
+            note_tx,
+            patch,
+            &mut prepared.assistant_streams,
+            kept_turns,
+        );
+        return Ok(());
+    }
+    emit_surface_event(session_id, note_tx, event, &mut prepared.tool_outputs);
+    Ok(())
+}
+
+fn tool_call_title(request: &crate::runtime_surface::SurfaceToolRequest) -> String {
+    request
+        .target
+        .as_ref()
+        .map(|target| format!("{}: {}", request.name.as_str(), target.as_str()))
+        .unwrap_or_else(|| request.name.as_str().to_string())
+}
+
+fn tool_kind(action: SurfaceToolAction) -> ToolKind {
+    match action {
+        SurfaceToolAction::Read => ToolKind::Read,
+        SurfaceToolAction::Write => ToolKind::Edit,
+        SurfaceToolAction::Network => ToolKind::Fetch,
+        SurfaceToolAction::Agent => ToolKind::Think,
+        SurfaceToolAction::Shell => ToolKind::Execute,
+        SurfaceToolAction::Computer => ToolKind::Other,
+    }
+}
+
+fn cancel_surface_operation(prepared: &PreparedSurfacePrompt) -> Result<(), String> {
+    match prepared
+        .client
+        .cancel_operation(SurfaceRequestId::new(), prepared.operation_id.clone())
+        .map_err(|error| format!("ACP surface cancellation failed: {error:?}"))?
+    {
+        MutationReply::Committed { .. } | MutationReply::Deferred { .. } => Ok(()),
+        MutationReply::Uncommitted { .. } => {
+            Err("ACP surface cancellation did not commit".to_string())
+        }
+    }
+}
+
+impl DeepAnvilAcpAgent {
+    pub async fn initialize(&self, args: InitializeRequest) -> Result<InitializeResponse, Error> {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.client_capabilities.is_some() || !state.sessions.is_empty() {
+                return Err(Error::invalid_request().data("ACP session is already initialized"));
+            }
+            state.client_capabilities =
+                Some(AcpClientCapabilityProfile::from(&args.client_capabilities));
+            state.projection_extension = self.is_shared()
+                && args
+                    .client_capabilities
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(super::observer::PROJECTION_META))
+                    .is_some_and(|value| value["version"].as_u64() == Some(1));
+        }
+        let mut session_capabilities = SessionCapabilities::new()
+            .list(agent_client_protocol::schema::v1::SessionListCapabilities::new());
+        if !self.is_shared() {
+            session_capabilities = session_capabilities
+                .additional_directories(SessionAdditionalDirectoriesCapabilities::new());
+        }
+        Ok(InitializeResponse::new(ProtocolVersion::V1)
+            .agent_capabilities(
+                AgentCapabilities::new()
+                    .load_session(true)
+                    .mcp_capabilities(McpCapabilities::new().sse(true))
+                    .session_capabilities(session_capabilities),
+            )
+            .meta(
+                self.is_shared()
+                    .then(|| super::observer::metadata(serde_json::json!({"version": 1}))),
+            )
+            .agent_info(
+                Implementation::new("deepanvil", self.base_config.app_version.clone())
+                    .title("DeepAnvil".to_string()),
+            ))
+    }
+
+    pub async fn authenticate(
+        &self,
+        _args: AuthenticateRequest,
+    ) -> Result<AuthenticateResponse, Error> {
+        Ok(AuthenticateResponse::new())
+    }
+
+    pub async fn new_session(&self, args: NewSessionRequest) -> Result<NewSessionResponse, Error> {
+        Ok(self.new_session_with_models(args).await?.response)
+    }
+
+    /// `session/new` as it goes on the wire: a daemon session also reports the
+    /// legacy `models`.
+    pub(super) async fn new_session_with_models(
+        &self,
+        args: NewSessionRequest,
+    ) -> Result<WithModels<NewSessionResponse>, Error> {
+        self.negotiated_client_capabilities()?;
+        let config = self
+            .build_session_config(args.cwd, args.mcp_servers, args.additional_directories)
+            .map_err(|message| Error::invalid_params().data(message))?;
+        let readiness_config = config.clone();
+        if self.is_shared() {
+            let id = self.open_shared_session(config, None).await?;
+            let settings = self.session_settings(&id, None).await?;
+            let startup_warnings = settings_startup_warnings(&readiness_config, &settings);
+            return Ok(WithModels {
+                response: NewSessionResponse::new(id)
+                    .modes(super::settings::modes(
+                        &settings,
+                        self.base_config.approval_mode,
+                    ))
+                    .config_options(super::settings::options(
+                        &settings,
+                        self.base_config.approval_mode,
+                    ))
+                    .meta(startup_warnings_meta(&startup_warnings)),
+                models: Some(super::settings::models(&settings)),
+            });
+        }
+        let surface_host = self.surface_host.clone();
+        let thread =
+            tokio::task::spawn_blocking(move || surface_host.start_thread(config, "ACP session"))
+                .await
+                .map_err(Error::into_internal_error)?
+                .map_err(Error::into_internal_error)?;
+        let surface = thread
+            .acp_surface()
+            .ok_or_else(|| Error::internal_error().data("ACP surface unavailable"))?;
+
+        let session_id: SessionId = match thread.session_id() {
+            Some(id) => SessionId::new(id),
+            None => SessionId::new(uuid::Uuid::new_v4().to_string()),
+        };
+
+        self.state.borrow_mut().sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                thread,
+                surface,
+                prompt_binding: None,
+                next_prompt_seq: 1,
+                shared: None,
+                _observer: None,
+            },
+        );
+        let settings = self.session_settings(&session_id, None).await?;
+        let startup_warnings = settings_startup_warnings(&readiness_config, &settings);
+        Ok(WithModels {
+            response: NewSessionResponse::new(session_id)
+                .meta(startup_warnings_meta(&startup_warnings)),
+            models: None,
+        })
+    }
+
+    pub async fn load_session(
+        &self,
+        args: LoadSessionRequest,
+    ) -> Result<LoadSessionResponse, Error> {
+        Ok(self.load_session_with_models(args).await?.response)
+    }
+
+    /// `session/load` as it goes on the wire: a daemon session also reports
+    /// the legacy `models`.
+    pub(super) async fn load_session_with_models(
+        &self,
+        args: LoadSessionRequest,
+    ) -> Result<WithModels<LoadSessionResponse>, Error> {
+        self.negotiated_client_capabilities()?;
+        if self.state.borrow().sessions.contains_key(&args.session_id) {
+            return Err(Error::invalid_params().data("ACP session is already loaded"));
+        }
+        let selector = args.session_id.to_string();
+        let config = self
+            .build_session_config(args.cwd, args.mcp_servers, args.additional_directories)
+            .map_err(|message| Error::invalid_params().data(message))?;
+        let readiness_config = config.clone();
+        if self.is_shared() {
+            let id = self.open_shared_session(config, Some(selector)).await?;
+            let settings = self.session_settings(&id, None).await?;
+            let startup_warnings = settings_startup_warnings(&readiness_config, &settings);
+            return Ok(WithModels {
+                response: LoadSessionResponse::new()
+                    .modes(super::settings::modes(
+                        &settings,
+                        self.base_config.approval_mode,
+                    ))
+                    .config_options(super::settings::options(
+                        &settings,
+                        self.base_config.approval_mode,
+                    ))
+                    .meta(startup_warnings_meta(&startup_warnings)),
+                models: Some(super::settings::models(&settings)),
+            });
+        }
+        let surface_host = self.surface_host.clone();
+        let thread = tokio::task::spawn_blocking(move || {
+            surface_host.load_recorded_thread(config, "ACP session", &selector)
+        })
+        .await
+        .map_err(Error::into_internal_error)?
+        .map_err(|error| match error {
+            RuntimeSurfaceRecordedThreadLoadError::CwdMismatch => {
+                Error::invalid_params().data("ACP load cwd does not match saved session")
+            }
+            RuntimeSurfaceRecordedThreadLoadError::Runtime(error) => {
+                Error::into_internal_error(error)
+            }
+        })?;
+        let surface = thread
+            .acp_surface()
+            .ok_or_else(|| Error::internal_error().data("ACP surface unavailable"))?;
+        let replay_surface = surface.clone();
+        let session_id = args.session_id.clone();
+        let note_tx = self.note_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            replay_surface_snapshot(&replay_surface, &session_id, &note_tx)
+        })
+        .await
+        .map_err(Error::into_internal_error)?
+        .map_err(|message| Error::internal_error().data(message))?;
+
+        self.state.borrow_mut().sessions.insert(
+            args.session_id.clone(),
+            SessionEntry {
+                thread,
+                surface,
+                prompt_binding: None,
+                next_prompt_seq: 1,
+                shared: None,
+                _observer: None,
+            },
+        );
+        let settings = self.session_settings(&args.session_id, None).await?;
+        let startup_warnings = settings_startup_warnings(&readiness_config, &settings);
+        Ok(WithModels {
+            response: LoadSessionResponse::new().meta(startup_warnings_meta(&startup_warnings)),
+            models: None,
+        })
+    }
+
+    pub async fn prompt(&self, args: PromptRequest) -> Result<PromptResponse, Error> {
+        let admitted = self.admit_prompt(args, None).await?;
+        self.complete_prompt(admitted).await
+    }
+
+    pub async fn set_session_model(
+        &self,
+        args: SetSessionModelRequest,
+    ) -> Result<SetSessionModelResponse, Error> {
+        let model = args.model_id.to_string();
+        deepanvil_core::model::validate_model(&model)
+            .map_err(|message| Error::invalid_params().data(message))?;
+        let model = deepanvil_core::model::canonical_model_name(&model).to_string();
+        self.session_settings(
+            &args.session_id,
+            Some(crate::surface::RuntimeSettingsPatch::SetModel {
+                model: NonEmptyText::try_new(model).map_err(Error::into_internal_error)?,
+            }),
+        )
+        .await?;
+        Ok(SetSessionModelResponse::default())
+    }
+
+    pub async fn set_session_mode(
+        &self,
+        args: agent_client_protocol::schema::v1::SetSessionModeRequest,
+    ) -> Result<agent_client_protocol::schema::v1::SetSessionModeResponse, Error> {
+        let patch =
+            super::settings::mode_patch(&args.mode_id.to_string(), self.base_config.approval_mode)?;
+        let settings = self.session_settings(&args.session_id, Some(patch)).await?;
+        let warnings = settings_startup_warnings(&self.base_config, &settings);
+        Ok(
+            agent_client_protocol::schema::v1::SetSessionModeResponse::new()
+                .meta(startup_warnings_meta(&warnings)),
+        )
+    }
+
+    pub async fn set_session_config_option(
+        &self,
+        args: agent_client_protocol::schema::v1::SetSessionConfigOptionRequest,
+    ) -> Result<agent_client_protocol::schema::v1::SetSessionConfigOptionResponse, Error> {
+        let agent_client_protocol::schema::v1::SessionConfigOptionValue::ValueId { value } =
+            args.value
+        else {
+            return Err(Error::invalid_params().data("setting requires a select value"));
+        };
+        let value = value.to_string();
+        let patch = match args.config_id.to_string().as_str() {
+            "model" => {
+                deepanvil_core::model::validate_model(&value)
+                    .map_err(|message| Error::invalid_params().data(message))?;
+                let value = deepanvil_core::model::canonical_model_name(&value).to_string();
+                crate::surface::RuntimeSettingsPatch::SetModel {
+                    model: NonEmptyText::try_new(value).map_err(Error::into_internal_error)?,
+                }
+            }
+            "mode" => super::settings::mode_patch(&value, self.base_config.approval_mode)?,
+            "reasoning" => crate::surface::RuntimeSettingsPatch::SetReasoning {
+                effort: match value.as_str() {
+                    "low" => crate::surface::SurfaceReasoningEffort::Low,
+                    "high" => crate::surface::SurfaceReasoningEffort::High,
+                    "max" => crate::surface::SurfaceReasoningEffort::Max,
+                    _ => return Err(Error::invalid_params().data("unknown reasoning effort")),
+                },
+            },
+            _ => return Err(Error::invalid_params().data("unknown config option")),
+        };
+        let settings = self.session_settings(&args.session_id, Some(patch)).await?;
+        let warnings = settings_startup_warnings(&self.base_config, &settings);
+        Ok(
+            agent_client_protocol::schema::v1::SetSessionConfigOptionResponse::new(
+                super::settings::options(&settings, self.base_config.approval_mode),
+            )
+            .meta(startup_warnings_meta(&warnings)),
+        )
+    }
+
+    pub async fn list_sessions(
+        &self,
+        args: agent_client_protocol::schema::v1::ListSessionsRequest,
+        additional_directories: Vec<PathBuf>,
+    ) -> Result<agent_client_protocol::schema::v1::ListSessionsResponse, Error> {
+        self.negotiated_client_capabilities()?;
+        let cwd = args.cwd.or_else(|| {
+            self.is_shared()
+                .then(|| self.base_config.cwd.clone())
+                .flatten()
+        });
+        if self.is_shared() {
+            super::shared::validate_workspace(
+                &self.base_config,
+                cwd.as_deref().ok_or_else(Error::invalid_params)?,
+            )
+            .map_err(|message| Error::invalid_params().data(message))?;
+        }
+        if !additional_directories.is_empty() {
+            return Err(
+                Error::invalid_params().data("additional directory filtering is unsupported")
+            );
+        }
+        let offset = args
+            .cursor
+            .as_deref()
+            .map(str::parse::<usize>)
+            .transpose()
+            .map_err(|_| Error::invalid_params().data("invalid session list cursor"))?
+            .unwrap_or(0);
+        // Filter while paging, or a page could come back empty ahead of the
+        // sessions asked for. Saved sessions keep a lexically normal cwd.
+        let filter = cwd
+            .as_deref()
+            .map(|cwd| cwd.components().collect::<PathBuf>())
+            .map(|cwd| cwd.to_string_lossy().into_owned());
+        let page = tokio::task::spawn_blocking(move || match filter {
+            Some(cwd) => {
+                RuntimeSurfaceHostHandle::list_saved_session_page_in_cwd(offset, 100, &cwd)
+            }
+            None => RuntimeSurfaceHostHandle::list_saved_session_page(offset, 100, None),
+        })
+        .await
+        .map_err(Error::into_internal_error)?
+        .map_err(Error::into_internal_error)?;
+        let sessions = page
+            .sessions
+            .into_iter()
+            .filter(|session| {
