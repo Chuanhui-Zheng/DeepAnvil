@@ -640,3 +640,645 @@ fn terminal_audit(
     }
     Err(fail(format!(
         "Goal Mode {} terminal audit failed: {audit:?}",
+        scenario.name()
+    )))
+}
+
+fn retry_terminal_scenario(
+    scenario: TerminalScenario,
+    retried_scenario: &mut Option<TerminalScenario>,
+    mut run: impl FnMut() -> Result<ScenarioAudit, Box<dyn Error>>,
+) -> Result<ScenarioAudit, Box<dyn Error>> {
+    let first = run()?;
+    if terminal_audit(&first, scenario)? == AttemptVerdict::Pass {
+        return Ok(first);
+    }
+    if let Some(previous) = retried_scenario {
+        return Err(fail(format!(
+            "Goal Mode {} verifier returned indeterminate after the run-wide retry was already used by {}: {first:?}",
+            scenario.name(),
+            previous.name()
+        )));
+    }
+    *retried_scenario = Some(scenario);
+    println!(
+        "Goal Mode verifier retry: scenario={} session_id={} verdict=indeterminate {first:?}",
+        scenario.name(),
+        first.session_id
+    );
+    let second = run()?;
+    if terminal_audit(&second, scenario)? == AttemptVerdict::Retry {
+        return Err(fail(format!(
+            "Goal Mode {} verifier returned indeterminate twice: {first:?}; {second:?}",
+            scenario.name()
+        )));
+    }
+    Ok(second)
+}
+
+fn terminal_scenario_timeout(outer_turns: u32) -> Duration {
+    // Each outer turn has time for provider and tool work. Allow one additional
+    // provider wait for terminal verification. Plan Mode and cancellation
+    // settlement are one-turn scenarios, so they use the same one-turn bound.
+    Duration::from_secs(45 * (u64::from(outer_turns) + 1))
+}
+
+fn wait_for_goal_run(
+    operation: deepanvil_runtime::runtime_host::OperationHandle,
+    observer: &RecordingObserver,
+    max_outer_turns: usize,
+    timeout: Duration,
+) -> Result<deepanvil_runtime::runtime_host::OperationTerminal, Box<dyn Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let terminal = operation.wait_timeout(Duration::from_millis(25));
+        let outer_turns = observer
+            .events
+            .lock()
+            .expect("goal event observer")
+            .iter()
+            .filter(|event| event.event_type == EventType::GoalTurnStarted)
+            .count();
+        if outer_turns > max_outer_turns || Instant::now() >= deadline {
+            if terminal.is_none() {
+                let _ = operation.pause_goal();
+                let _ = operation.wait_timeout(Duration::from_secs(5));
+            }
+            return Err(fail(format!(
+                "Goal run exceeded its execution bound (outer_turns={outer_turns}, max_outer_turns={max_outer_turns}, timeout={timeout:?}, terminal={terminal:?})"
+            )));
+        }
+        if let Some(terminal) = terminal {
+            return Ok(terminal);
+        }
+    }
+}
+
+fn scenario_failure(
+    session_id: &str,
+    observer: &RecordingObserver,
+    result: Result<ScenarioAudit, Box<dyn Error>>,
+) -> Result<ScenarioAudit, Box<dyn Error>> {
+    result.map_err(|error| {
+        let events = observer.events();
+        let goal_events = events
+            .iter()
+            .filter(|event| is_goal_event(event))
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        fail(format!(
+            "Goal Mode session_id={session_id}, goal events={goal_events:?}: {error}"
+        ))
+    })
+}
+
+fn run_attempt(
+    host: &RuntimeHost,
+    config: RunConfig,
+    scenario: &str,
+    objective: &str,
+    execute: impl FnOnce(
+        &RuntimeThreadHandle,
+        &str,
+        Arc<RecordingObserver>,
+    ) -> Result<(), Box<dyn Error>>,
+) -> Result<ScenarioAudit, Box<dyn Error>> {
+    let thread = host
+        .start_thread(config, format!("Goal real API: {scenario}"))
+        .map_err(|error| fail(error.to_string()))?;
+    let (session_id, goal_id) = create_goal(&thread, objective)?;
+    let observer = Arc::new(RecordingObserver::default());
+    let started = Instant::now();
+    let execution = execute(&thread, &session_id, observer.clone());
+    println!(
+        "Goal Mode attempt: scenario={scenario} session_id={session_id} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let shutdown = thread.shutdown_with_timeout(Duration::from_secs(10));
+    let audit = collect_audit(&session_id, &goal_id, &observer);
+    let result = match (execution, shutdown) {
+        (Ok(()), Ok(())) => audit,
+        (execution, shutdown) => Err(fail(format!(
+            "execution={execution:?} shutdown={shutdown:?} audit={audit:?}"
+        ))),
+    };
+    scenario_failure(&session_id, &observer, result)
+}
+
+fn run_terminal_scenario(
+    host: &RuntimeHost,
+    config: RunConfig,
+    scenario: TerminalScenario,
+) -> Result<ScenarioAudit, Box<dyn Error>> {
+    let (objective, prompt, tools): (_, _, &[_]) = match scenario {
+        TerminalScenario::Blocked => (BLOCKED_OBJECTIVE, BLOCKED_PROMPT, &["bash", "update_goal"]),
+        TerminalScenario::Completion | TerminalScenario::Resume => (
+            COMPLETION_OBJECTIVE,
+            COMPLETION_PROMPT,
+            &["task_list", "update_goal"],
+        ),
+    };
+    run_attempt(
+        host,
+        config,
+        scenario.name(),
+        objective,
+        |thread, session_id, observer| {
+            let origin = if matches!(scenario, TerminalScenario::Resume) {
+                run_cancelled_phase(
+                    thread,
+                    observer.clone(),
+                    "resume setup",
+                    RESUME_SETUP_PROMPT,
+                )?;
+                thread
+                    .goal_runtime()
+                    .map_err(|error| fail(error.to_string()))?
+                    .resume(
+                        session_id,
+                        GoalTurnOrigin::Resume,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .map_err(|error| fail(error.to_string()))?;
+                GoalTurnOrigin::Resume
+            } else {
+                GoalTurnOrigin::User
+            };
+            let operation = start_goal_run(thread, prompt, observer.clone(), origin)?;
+            let max_outer_turns = scenario.turn_counts().0 as usize;
+            let remaining_turns = if matches!(scenario, TerminalScenario::Resume) {
+                1
+            } else {
+                max_outer_turns as u32
+            };
+            let terminal = wait_for_goal_run(
+                operation,
+                &observer,
+                max_outer_turns,
+                terminal_scenario_timeout(remaining_turns),
+            )?;
+            require_outcome(terminal.outcome(), RunStatus::Success, scenario.name())?;
+            require_tools(thread, scenario.name(), tools)
+        },
+    )
+}
+
+fn run_plan_mode_read_only(
+    host: &RuntimeHost,
+    mut config: RunConfig,
+) -> Result<ScenarioAudit, Box<dyn Error>> {
+    config.approval_mode = ApprovalMode::Plan;
+    let audit = run_attempt(
+        host,
+        config,
+        "plan_mode_read_only",
+        PLAN_MODE_OBJECTIVE,
+        |thread, _, observer| {
+            let operation = start_goal_run(
+                thread,
+                PLAN_MODE_PROMPT,
+                observer.clone(),
+                GoalTurnOrigin::User,
+            )?;
+            let terminal =
+                wait_for_goal_run(operation, &observer, 1, terminal_scenario_timeout(1))?;
+            require_outcome(
+                terminal.outcome(),
+                RunStatus::Success,
+                "plan_mode_read_only",
+            )?;
+            require_tools(thread, "plan_mode_read_only", &["task_list"])
+        },
+    )?;
+    require_plan_mode_audit(&audit)?;
+    Ok(audit)
+}
+
+fn require_plan_mode_audit(audit: &ScenarioAudit) -> Result<(), Box<dyn Error>> {
+    require_common_audit(audit, "plan_mode_read_only", 0)?;
+    if audit.state != "paused"
+        || audit.reason != "paused"
+        || audit.rejection_code.as_deref() != Some("plan_mode")
+        || audit.pause_reason != Some("user")
+        || audit.outer_turns != 1
+        || audit.update_goal_requests != 0
+        || audit.update_goal_acks != 0
+        || audit.persisted_intents != 0
+        || audit.verifier_outcomes != 0
+        || audit.verifier_tokens != 0
+    {
+        return Err(fail(format!(
+            "Goal Mode Plan-mode read-only audit failed: {audit:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn run_cancelled_phase(
+    thread: &RuntimeThreadHandle,
+    observer: Arc<RecordingObserver>,
+    scenario: &str,
+    prompt: &str,
+) -> Result<(), Box<dyn Error>> {
+    let operation = start_goal_run(thread, prompt, observer.clone(), GoalTurnOrigin::User)?;
+    if !observer.wait_for_tool("bash", CANCELLATION_TOOL_WAIT) {
+        return Err(fail(format!(
+            "Goal Mode {scenario} did not reach the bash cancellation point"
+        )));
+    }
+    if !matches!(
+        operation
+            .pause_goal()
+            .map_err(|error| fail(error.to_string()))?,
+        PauseGoalRunResult::Requested { .. } | PauseGoalRunResult::AlreadyRequested { .. }
+    ) {
+        return Err(fail(format!("Goal Mode {scenario} pause was not accepted")));
+    }
+    let terminal = wait_for_goal_run(operation, &observer, 1, terminal_scenario_timeout(1))?;
+    require_outcome(terminal.outcome(), RunStatus::Cancelled, scenario)?;
+    let events = observer.events();
+    let mut calls = events
+        .iter()
+        .filter(|event| event.event_type == EventType::ToolCallRequested);
+    let shell_check = calls.next().is_some_and(|event| {
+        event.payload["name"] == "bash"
+            && event.payload["raw_arguments"]
+                .as_str()
+                .and_then(|arguments| serde_json::from_str::<serde_json::Value>(arguments).ok())
+                .is_some_and(|arguments| arguments["command"] == "sleep 30")
+    });
+    if !shell_check || calls.next().is_some() {
+        return Err(fail(format!(
+            "Goal Mode {scenario} expected one sleep 30 request"
+        )));
+    }
+    Ok(())
+}
+
+fn run_cancellation(
+    host: &RuntimeHost,
+    config: RunConfig,
+) -> Result<ScenarioAudit, Box<dyn Error>> {
+    let audit = run_attempt(
+        host,
+        config,
+        "cancellation",
+        CANCELLATION_OBJECTIVE,
+        |thread, _, observer| {
+            run_cancelled_phase(thread, observer, "cancellation", CANCELLATION_PROMPT)
+        },
+    )?;
+    require_common_audit(&audit, "cancellation", 0)?;
+    if audit.state != "paused"
+        || audit.reason != "paused"
+        || audit.outer_turns != 1
+        || audit.pause_reason != Some("user")
+        || audit.update_goal_requests != 0
+        || audit.verifier_outcomes != 0
+    {
+        return Err(fail(format!(
+            "Goal Mode cancellation audit failed: {audit:?}"
+        )));
+    }
+    Ok(audit)
+}
+
+fn print_audit(scenario: &str, audit: &ScenarioAudit) {
+    let specific = match scenario {
+        "plan_mode_read_only" => format!(
+            " rejection_code={} pause_reason={}",
+            audit.rejection_code.as_deref().unwrap_or("none"),
+            audit.pause_reason.unwrap_or("none")
+        ),
+        "cancellation" => format!(" pause_reason={}", audit.pause_reason.unwrap_or("none")),
+        "resume" => format!(" resume_turns={}", audit.resume_turns),
+        _ => String::new(),
+    };
+    println!(
+        "Goal Mode real API scenario verified: scenario={scenario} state={} reason={}{} {} session_id={}",
+        audit.state,
+        audit.reason,
+        specific,
+        audit.common_metrics(),
+        audit.session_id,
+    );
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let max_budget = parse_max_budget().map_err(fail)?;
+    if std::env::var_os("DEEPANVIL_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST").is_some() {
+        return Err(fail(
+            "Unset DEEPANVIL_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST before running the Goal Mode fixture",
+        ));
+    }
+    let api_key = goal_realapi::load_api_key().ok_or_else(|| {
+        fail("API key not found in the environment or the DeepAnvil home's auth.json")
+    })?;
+    let config = real_api_config(api_key, max_budget).map_err(fail)?;
+    let host = RuntimeHost::start().map_err(|error| fail(error.to_string()))?;
+
+    let mut retried_scenario = None;
+    let completion =
+        retry_terminal_scenario(TerminalScenario::Completion, &mut retried_scenario, || {
+            run_terminal_scenario(&host, config.clone(), TerminalScenario::Completion)
+        })?;
+    print_audit("completion", &completion);
+    let plan_mode = run_plan_mode_read_only(&host, config.clone())?;
+    print_audit("plan_mode_read_only", &plan_mode);
+    let blocked =
+        retry_terminal_scenario(TerminalScenario::Blocked, &mut retried_scenario, || {
+            run_terminal_scenario(&host, config.clone(), TerminalScenario::Blocked)
+        })?;
+    print_audit("blocked", &blocked);
+    let cancellation = run_cancellation(&host, config.clone())?;
+    print_audit("cancellation", &cancellation);
+    let resume = retry_terminal_scenario(TerminalScenario::Resume, &mut retried_scenario, || {
+        run_terminal_scenario(&host, config.clone(), TerminalScenario::Resume)
+    })?;
+    print_audit("resume", &resume);
+
+    host.shutdown().map_err(|error| fail(error.to_string()))?;
+    let stale_continuations = completion.stale_continuations
+        + plan_mode.stale_continuations
+        + blocked.stale_continuations
+        + cancellation.stale_continuations
+        + resume.stale_continuations;
+    let in_flight_runs = completion.in_flight_runs
+        + plan_mode.in_flight_runs
+        + blocked.in_flight_runs
+        + cancellation.in_flight_runs
+        + resume.in_flight_runs;
+    println!(
+        "Goal Mode real API e2e verified: scenarios=5 stale_continuations={stale_continuations} in_flight_runs={in_flight_runs}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocked_audit(continuations: usize) -> ScenarioAudit {
+        ScenarioAudit {
+            session_id: "fixture-session".into(),
+            state: "blocked",
+            reason: "verified_blocked".into(),
+            pause_reason: None,
+            rejection_code: Some("goal_inactive".into()),
+            outer_turns: i64::try_from(continuations + 1).unwrap(),
+            update_goal_requests: 1,
+            update_goal_acks: 1,
+            accepted_acks: 1,
+            rejected_acks: 0,
+            persisted_intents: 1,
+            verifier_outcomes: 1,
+            verifier_tokens: 320,
+            usage_events: i64::try_from(continuations + 2).unwrap(),
+            charged_tokens: 1000,
+            cost_micros: 3,
+            journal_goal_events: 14,
+            continuations,
+            continuation_turns: continuations,
+            stale_continuations: 0,
+            in_flight_runs: 0,
+            resume_turns: 0,
+            verification: Some("blocked".into()),
+            verification_failed: false,
+            verified_requested_state: Some("blocked".into()),
+            consistent_verifier_pause: false,
+        }
+    }
+
+    #[test]
+    fn run_timeout_scales_with_the_scenario_outer_turn_limit() {
+        assert_eq!(terminal_scenario_timeout(1), Duration::from_secs(90));
+        assert_eq!(terminal_scenario_timeout(3), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn cancellation_prompts_forbid_other_tool_calls() {
+        for prompt in [RESUME_SETUP_PROMPT, CANCELLATION_PROMPT] {
+            assert!(
+                prompt.contains("make no other tool calls"),
+                "the cancellation audit allows only the bash request: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_prompt_allows_only_the_task_list_call_and_a_plan() {
+        for clause in [
+            "Call task_list exactly once with {}",
+            "make no other tool calls",
+            "exactly one <proposed_plan> block and no other output",
+            "Do not attempt to write the file, run commands, or call update_goal",
+            "approval has not arrived",
+        ] {
+            assert!(
+                PLAN_MODE_PROMPT.contains(clause),
+                "missing {clause:?} in the Plan Mode prompt: {PLAN_MODE_PROMPT}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_passes_when_the_model_leaves_the_goal_incomplete() {
+        let read_only = ScenarioAudit {
+            state: "paused",
+            reason: "paused".into(),
+            pause_reason: Some("user"),
+            rejection_code: Some("plan_mode".into()),
+            update_goal_requests: 0,
+            update_goal_acks: 0,
+            accepted_acks: 0,
+            persisted_intents: 0,
+            verifier_outcomes: 0,
+            verifier_tokens: 0,
+            verification: None,
+            verified_requested_state: None,
+            ..blocked_audit(0)
+        };
+        require_plan_mode_audit(&read_only).expect("a read-only Plan-mode turn must pass");
+        for audit in [
+            ScenarioAudit {
+                rejection_code: None,
+                ..read_only.clone()
+            },
+            ScenarioAudit {
+                persisted_intents: 1,
+                ..read_only.clone()
+            },
+            ScenarioAudit {
+                verifier_outcomes: 1,
+                ..read_only.clone()
+            },
+            ScenarioAudit {
+                continuations: 1,
+                ..read_only
+            },
+        ] {
+            assert!(require_plan_mode_audit(&audit).is_err());
+        }
+    }
+
+    #[test]
+    fn blocked_audit_accepts_three_turns_with_two_continuations() {
+        assert_eq!(
+            terminal_audit(&blocked_audit(2), TerminalScenario::Blocked).unwrap(),
+            AttemptVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn blocked_audit_rejects_early_stale_and_runaway_runs() {
+        let mut stale_admission = blocked_audit(2);
+        stale_admission.stale_continuations = 1;
+        let mut extra_continuation_turn = blocked_audit(2);
+        extra_continuation_turn.continuation_turns = 3;
+        for audit in [
+            blocked_audit(0),
+            stale_admission,
+            extra_continuation_turn,
+            blocked_audit(3),
+        ] {
+            assert!(
+                terminal_audit(&audit, TerminalScenario::Blocked).is_err(),
+                "bad blocked audit passed: {audit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_audit_rejects_wrong_state_requests_or_unsettled_runs() {
+        for audit in [
+            ScenarioAudit {
+                reason: "paused".into(),
+                ..blocked_audit(2)
+            },
+            ScenarioAudit {
+                state: "complete",
+                ..blocked_audit(2)
+            },
+            ScenarioAudit {
+                update_goal_acks: 0,
+                ..blocked_audit(2)
+            },
+            ScenarioAudit {
+                persisted_intents: 0,
+                ..blocked_audit(2)
+            },
+            ScenarioAudit {
+                in_flight_runs: 1,
+                ..blocked_audit(2)
+            },
+            ScenarioAudit {
+                verified_requested_state: Some("complete".into()),
+                ..blocked_audit(2)
+            },
+        ] {
+            assert!(
+                terminal_audit(&audit, TerminalScenario::Blocked).is_err(),
+                "bad host audit passed: {audit:?}"
+            );
+        }
+    }
+
+    fn indeterminate_audit() -> ScenarioAudit {
+        ScenarioAudit {
+            state: "paused",
+            reason: "verification_paused".into(),
+            pause_reason: Some("infrastructure"),
+            verification: Some("indeterminate".into()),
+            consistent_verifier_pause: true,
+            ..blocked_audit(2)
+        }
+    }
+
+    #[test]
+    fn terminal_scenario_retries_one_clean_indeterminate_and_then_passes() {
+        let mut attempts = 0;
+        retry_terminal_scenario(TerminalScenario::Blocked, &mut None, || {
+            attempts += 1;
+            Ok(if attempts == 1 {
+                indeterminate_audit()
+            } else {
+                blocked_audit(2)
+            })
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn terminal_scenarios_share_one_retry_for_the_whole_run() {
+        let mut retried_scenario = None;
+        let mut first_attempts = 0;
+        retry_terminal_scenario(TerminalScenario::Blocked, &mut retried_scenario, || {
+            first_attempts += 1;
+            Ok(if first_attempts == 1 {
+                indeterminate_audit()
+            } else {
+                blocked_audit(2)
+            })
+        })
+        .unwrap();
+        let mut second_attempts = 0;
+        let error =
+            retry_terminal_scenario(TerminalScenario::Completion, &mut retried_scenario, || {
+                second_attempts += 1;
+                Ok(ScenarioAudit {
+                    outer_turns: 1,
+                    continuations: 0,
+                    continuation_turns: 0,
+                    verified_requested_state: Some("complete".into()),
+                    ..indeterminate_audit()
+                })
+            })
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("run-wide retry was already used")
+        );
+        assert_eq!(first_attempts, 2);
+        assert_eq!(second_attempts, 1);
+    }
+
+    #[test]
+    fn terminal_scenario_fails_when_indeterminate_repeats() {
+        let mut attempts = 0;
+        let result = retry_terminal_scenario(TerminalScenario::Blocked, &mut None, || {
+            attempts += 1;
+            Ok(indeterminate_audit())
+        });
+        assert!(result.unwrap_err().to_string().contains("twice"));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn terminal_scenario_never_retries_invalid_replies_or_host_failures() {
+        for audit in [
+            ScenarioAudit {
+                verification_failed: true,
+                ..indeterminate_audit()
+            },
+            ScenarioAudit {
+                consistent_verifier_pause: false,
+                ..indeterminate_audit()
+            },
+            ScenarioAudit {
+                stale_continuations: 1,
+                ..indeterminate_audit()
+            },
+        ] {
+            let mut attempts = 0;
+            let error = retry_terminal_scenario(TerminalScenario::Blocked, &mut None, || {
+                attempts += 1;
+                Ok(audit.clone())
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("fixture-session"));
+            assert_eq!(attempts, 1, "an invalid run must fail immediately");
+        }
+    }
+}
