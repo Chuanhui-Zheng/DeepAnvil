@@ -871,3 +871,875 @@ struct SessionTurn {
 impl Drop for SessionTurn {
     fn drop(&mut self) {
         self.gate.next.fetch_add(1, Ordering::AcqRel);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+pub(crate) fn spawn_rpc_facade<R, W>(
+    reader: R,
+    writer: W,
+    handler: InboundHandler,
+    config: RpcFacadeConfig,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_rpc_facade_seeded(
+        reader,
+        writer,
+        handler,
+        config,
+        SequenceSeeds::default(),
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Starts the same bounded facade on a [`tokio::task::LocalSet`].
+///
+/// The ACP agent keeps its state in `Rc<RefCell<_>>`, so its handler futures
+/// are not `Send`; the production adapter uses this entry point while
+/// retaining the same reader, writer, budgets, acknowledgements and joined
+/// shutdown as the `Send` test facade.
+pub(crate) fn spawn_local_rpc_facade<R, W>(
+    reader: R,
+    writer: W,
+    handler: LocalInboundHandler,
+    config: RpcFacadeConfig,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_local_rpc_facade_inner(reader, writer, handler, None, config)
+}
+
+pub(crate) fn spawn_local_rpc_facade_with_response_session_resolver<R, W>(
+    reader: R,
+    writer: W,
+    handler: LocalInboundHandler,
+    response_session_resolver: ResponseSessionResolver,
+    config: RpcFacadeConfig,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_local_rpc_facade_inner(
+        reader,
+        writer,
+        handler,
+        Some(response_session_resolver),
+        config,
+    )
+}
+
+fn spawn_local_rpc_facade_inner<R, W>(
+    reader: R,
+    writer: W,
+    handler: LocalInboundHandler,
+    response_session_resolver: Option<ResponseSessionResolver>,
+    config: RpcFacadeConfig,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (ingress_tx, ingress_rx) = bounded_lane(
+        LaneKind::Ingress,
+        ACP_INGRESS_MESSAGE_LIMIT,
+        ACP_INGRESS_BYTE_LIMIT,
+    );
+    let (outgoing_tx, outgoing_rx) = bounded_lane(
+        LaneKind::Outgoing,
+        ACP_OUTGOING_MESSAGE_LIMIT,
+        ACP_OUTGOING_BYTE_LIMIT,
+    );
+    let (transport_failure_tx, transport_failure_rx) = mpsc::channel(1);
+    let ingress_control = ingress_tx.control();
+    let state = Arc::new(ConnectionState {
+        sealed: AtomicBool::new(false),
+        outbound_sequence: SequenceCounter::new(0),
+        transport_failure: Mutex::new(None),
+        transport_failure_tx,
+        cleanup_complete: AtomicBool::new(false),
+        cleanup_notify: Notify::new(),
+    });
+    let shutdown = CancellationToken::new();
+    let reader_cancel = CancellationToken::new();
+    let writer_cancel = CancellationToken::new();
+    let handler_cancel = CancellationToken::new();
+
+    let reader_join = tokio::spawn(reader_loop(
+        reader,
+        ingress_tx.clone(),
+        state.clone(),
+        reader_cancel.clone(),
+        0,
+        0,
+        response_session_resolver,
+        #[cfg(test)]
+        None,
+    ));
+    let scheduler_join = tokio::task::spawn_local(local_scheduler_loop(
+        ingress_rx,
+        handler,
+        handler_cancel.clone(),
+    ));
+    let writer_join = tokio::spawn(writer_loop(
+        writer,
+        outgoing_rx,
+        writer_cancel.clone(),
+        config.write_flush_deadline,
+    ));
+
+    let coordinator_state = state.clone();
+    let coordinator_outgoing = outgoing_tx.clone();
+    let coordinator_shutdown = shutdown.clone();
+    let join = tokio::task::spawn_local(async move {
+        let _cleanup_complete = CleanupCompleteGuard(coordinator_state.clone());
+        supervise(
+            reader_join,
+            scheduler_join,
+            writer_join,
+            ingress_tx,
+            coordinator_outgoing,
+            coordinator_state,
+            coordinator_shutdown,
+            transport_failure_rx,
+            reader_cancel,
+            writer_cancel,
+            handler_cancel,
+            config.supervisor_join_deadline,
+        )
+        .await
+    });
+
+    (
+        RpcFacadeHandle {
+            ingress: ingress_control,
+            outgoing: outgoing_tx,
+            state,
+            #[cfg(test)]
+            outbound_reservation_barrier: None,
+        },
+        RpcSupervisor {
+            shutdown,
+            join: Some(join),
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_rpc_facade_with_sequence_seeds<R, W>(
+    reader: R,
+    writer: W,
+    handler: InboundHandler,
+    config: RpcFacadeConfig,
+    seeds: SequenceSeeds,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_rpc_facade_seeded(reader, writer, handler, config, seeds, None, None)
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_rpc_facade_with_sequence_seeds_and_reader_admission_barrier<R, W>(
+    reader: R,
+    writer: W,
+    handler: InboundHandler,
+    config: RpcFacadeConfig,
+    seeds: SequenceSeeds,
+    reader_admission_barrier: ReaderAdmissionBarrier,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_rpc_facade_seeded(
+        reader,
+        writer,
+        handler,
+        config,
+        seeds,
+        Some(reader_admission_barrier),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_rpc_facade_with_sequence_seeds_and_outbound_reservation_barrier<R, W>(
+    reader: R,
+    writer: W,
+    handler: InboundHandler,
+    config: RpcFacadeConfig,
+    seeds: SequenceSeeds,
+    outbound_reservation_barrier: OutboundReservationBarrier,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_rpc_facade_seeded(
+        reader,
+        writer,
+        handler,
+        config,
+        seeds,
+        None,
+        Some(outbound_reservation_barrier),
+    )
+}
+
+fn spawn_rpc_facade_seeded<R, W>(
+    reader: R,
+    writer: W,
+    handler: InboundHandler,
+    config: RpcFacadeConfig,
+    seeds: SequenceSeeds,
+    #[cfg(test)] reader_admission_barrier: Option<ReaderAdmissionBarrier>,
+    #[cfg(test)] outbound_reservation_barrier: Option<OutboundReservationBarrier>,
+) -> (RpcFacadeHandle, RpcSupervisor)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (ingress_tx, ingress_rx) = bounded_lane(
+        LaneKind::Ingress,
+        ACP_INGRESS_MESSAGE_LIMIT,
+        ACP_INGRESS_BYTE_LIMIT,
+    );
+    let (outgoing_tx, outgoing_rx) = bounded_lane(
+        LaneKind::Outgoing,
+        ACP_OUTGOING_MESSAGE_LIMIT,
+        ACP_OUTGOING_BYTE_LIMIT,
+    );
+    let (transport_failure_tx, transport_failure_rx) = mpsc::channel(1);
+    let ingress_control = ingress_tx.control();
+    let state = Arc::new(ConnectionState {
+        sealed: AtomicBool::new(false),
+        outbound_sequence: SequenceCounter::new(seeds.outbound),
+        transport_failure: Mutex::new(None),
+        transport_failure_tx,
+        cleanup_complete: AtomicBool::new(false),
+        cleanup_notify: Notify::new(),
+    });
+    let shutdown = CancellationToken::new();
+    let reader_cancel = CancellationToken::new();
+    let writer_cancel = CancellationToken::new();
+    let handler_cancel = CancellationToken::new();
+
+    let reader_join = tokio::spawn(reader_loop(
+        reader,
+        ingress_tx.clone(),
+        state.clone(),
+        reader_cancel.clone(),
+        seeds.inbound_global,
+        seeds.inbound_session,
+        None,
+        #[cfg(test)]
+        reader_admission_barrier,
+    ));
+    let scheduler_join = tokio::spawn(scheduler_loop(ingress_rx, handler, handler_cancel.clone()));
+    let writer_join = tokio::spawn(writer_loop(
+        writer,
+        outgoing_rx,
+        writer_cancel.clone(),
+        config.write_flush_deadline,
+    ));
+
+    let coordinator_state = state.clone();
+    let coordinator_outgoing = outgoing_tx.clone();
+    let coordinator_shutdown = shutdown.clone();
+    let join = tokio::spawn(async move {
+        let _cleanup_complete = CleanupCompleteGuard(coordinator_state.clone());
+        supervise(
+            reader_join,
+            scheduler_join,
+            writer_join,
+            ingress_tx,
+            coordinator_outgoing,
+            coordinator_state,
+            coordinator_shutdown,
+            transport_failure_rx,
+            reader_cancel,
+            writer_cancel,
+            handler_cancel,
+            config.supervisor_join_deadline,
+        )
+        .await
+    });
+
+    (
+        RpcFacadeHandle {
+            ingress: ingress_control,
+            outgoing: outgoing_tx,
+            state,
+            #[cfg(test)]
+            outbound_reservation_barrier,
+        },
+        RpcSupervisor {
+            shutdown,
+            join: Some(join),
+        },
+    )
+}
+
+async fn reader_loop<R>(
+    reader: R,
+    ingress: BoundedSender<InboundFrame>,
+    state: Arc<ConnectionState>,
+    cancel: CancellationToken,
+    global_sequence_seed: u64,
+    session_sequence_seed: u64,
+    response_session_resolver: Option<ResponseSessionResolver>,
+    #[cfg(test)] reader_admission_barrier: Option<ReaderAdmissionBarrier>,
+) -> ReaderExit
+where
+    R: AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let global_sequence = SequenceCounter::new(global_sequence_seed);
+    let mut session_sequences = HashMap::<String, SequenceCounter>::new();
+    loop {
+        let read = tokio::select! {
+            _ = cancel.cancelled() => {
+                state.sealed.store(true, Ordering::Release);
+                ingress.seal();
+                return ReaderExit { eof: false, error: None };
+            }
+            read = read_bounded_line(&mut reader) => read,
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                state.sealed.store(true, Ordering::Release);
+                ingress.seal();
+                return ReaderExit {
+                    eof: false,
+                    error: Some(RpcFacadeError::Read {
+                        kind: error.kind(),
+                        message: error.to_string(),
+                    }),
+                };
+            }
+        };
+        let encoded = match read {
+            BoundedLine::Eof => {
+                state.sealed.store(true, Ordering::Release);
+                ingress.seal();
+                return ReaderExit {
+                    eof: true,
+                    error: None,
+                };
+            }
+            BoundedLine::Frame(encoded) => encoded,
+            BoundedLine::Oversize(encoded_bytes) => {
+                state.sealed.store(true, Ordering::Release);
+                ingress.seal();
+                return ReaderExit {
+                    eof: false,
+                    error: Some(RpcFacadeError::Oversize {
+                        direction: FrameDirection::ClientToAgent,
+                        encoded_bytes,
+                        limit: ACP_MAX_INBOUND_LINE_BYTES,
+                    }),
+                };
+            }
+        };
+        let parsed = match parse_inbound_frame(
+            encoded,
+            &global_sequence,
+            session_sequence_seed,
+            &mut session_sequences,
+            response_session_resolver.as_deref(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                state.sealed.store(true, Ordering::Release);
+                ingress.seal();
+                return ReaderExit {
+                    eof: false,
+                    error: Some(error),
+                };
+            }
+        };
+        let encoded_bytes = parsed.encoded.len();
+        #[cfg(test)]
+        if let Some(barrier) = &reader_admission_barrier {
+            barrier.before_admission(parsed.sequence()).await;
+        }
+        if let Err(error) = ingress.try_send(parsed, encoded_bytes) {
+            state.sealed.store(true, Ordering::Release);
+            ingress.seal();
+            let error = (error != RpcFacadeError::Sealed).then_some(error);
+            return ReaderExit { eof: false, error };
+        }
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Frame(Vec<u8>),
+    Oversize(usize),
+}
+
+async fn read_bounded_line<R>(reader: &mut R) -> io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut encoded = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return if encoded.is_empty() {
+                Ok(BoundedLine::Eof)
+            } else {
+                Ok(BoundedLine::Frame(encoded))
+            };
+        }
+        let delimiter = available.iter().position(|byte| *byte == b'\n');
+        let take = delimiter.map_or(available.len(), |position| position + 1);
+        let observed_bytes = encoded.len().saturating_add(take);
+        if observed_bytes > ACP_MAX_INBOUND_LINE_BYTES {
+            return Ok(BoundedLine::Oversize(observed_bytes));
+        }
+        encoded.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if delimiter.is_some() {
+            return Ok(BoundedLine::Frame(encoded));
+        }
+    }
+}
+
+fn parse_inbound_frame(
+    encoded: Vec<u8>,
+    global_sequence: &SequenceCounter,
+    session_sequence_seed: u64,
+    session_sequences: &mut HashMap<String, SequenceCounter>,
+    response_session_resolver: Option<&(dyn Fn(i64) -> Option<String> + Send + Sync)>,
+) -> Result<InboundFrame, RpcFacadeError> {
+    let value = validate_jsonrpc_frame(&encoded)?;
+    let sequence = global_sequence.reserve(SequenceScope::InboundGlobal)?;
+    let method = value
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let session_id = value
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("sessionId").or_else(|| params.get("session_id")))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            method
+                .is_none()
+                .then(|| value.get("id").and_then(Value::as_i64))
+                .flatten()
+                .and_then(|request_id| {
+                    response_session_resolver.and_then(|resolver| resolver(request_id))
+                })
+        });
+    let session_sequence = session_id
+        .as_ref()
+        .map(|session_id| {
+            session_sequences
+                .entry(session_id.clone())
+                .or_insert_with(|| SequenceCounter::new(session_sequence_seed))
+                .reserve(SequenceScope::InboundSession)
+        })
+        .transpose()?;
+    Ok(InboundFrame {
+        sequence,
+        session_sequence,
+        session_id,
+        method,
+        encoded: encoded.into(),
+    })
+}
+
+fn validate_jsonrpc_frame(encoded: &[u8]) -> Result<Value, RpcFacadeError> {
+    if encoded.last() != Some(&b'\n') {
+        return Err(RpcFacadeError::Protocol {
+            message: "frame is not newline terminated".to_owned(),
+        });
+    }
+    let value: Value = serde_json::from_slice(&encoded[..encoded.len() - 1]).map_err(|error| {
+        RpcFacadeError::Protocol {
+            message: error.to_string(),
+        }
+    })?;
+    let object = value.as_object().ok_or_else(|| RpcFacadeError::Protocol {
+        message: "JSON-RPC frame must be an object".to_owned(),
+    })?;
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(RpcFacadeError::Protocol {
+            message: "JSON-RPC version must be 2.0".to_owned(),
+        });
+    }
+    let request_or_notification = object.get("method").and_then(Value::as_str).is_some();
+    let response =
+        object.contains_key("id") && (object.contains_key("result") ^ object.contains_key("error"));
+    if !request_or_notification && !response {
+        return Err(RpcFacadeError::Protocol {
+            message: "frame is neither a request, notification, nor response".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
+async fn scheduler_loop(
+    mut ingress: BoundedReceiver<InboundFrame>,
+    handler: InboundHandler,
+    cancel: CancellationToken,
+) -> Result<(), RpcFacadeError> {
+    let mut gates = HashMap::<String, Arc<SessionGate>>::new();
+    let mut handlers =
+        FuturesUnordered::<Pin<Box<dyn Future<Output = Result<(), RpcFacadeError>> + Send>>>::new();
+    let mut ingress_open = true;
+    loop {
+        if !ingress_open && handlers.is_empty() {
+            return Ok(());
+        }
+        tokio::select! {
+            held = ingress.recv_held(), if ingress_open => {
+                let Some(mut held) = held else {
+                    ingress_open = false;
+                    continue;
+                };
+                let frame = held.take_value();
+                let gate = frame.session_id.as_ref().map(|session_id| {
+                    let first_sequence = frame.session_sequence.unwrap_or(0);
+                    gates
+                        .entry(session_id.clone())
+                        .or_insert_with(|| Arc::new(SessionGate::new(first_sequence)))
+                        .clone()
+                });
+                let handler = handler.clone();
+                let handler_cancel = cancel.clone();
+                handlers.push(Box::pin(async move {
+                    let turn = match (gate, frame.session_sequence) {
+                        (Some(gate), Some(sequence)) => Some(gate.enter(sequence).await),
+                        _ => None,
+                    };
+                    let completion = tokio::select! {
+                        _ = handler_cancel.cancelled() => return Ok(()),
+                        admission = handler(frame) => admission?,
+                    };
+                    drop(turn);
+                    tokio::select! {
+                        _ = handler_cancel.cancelled() => {}
+                        _ = completion => {}
+                    }
+                    drop(held);
+                    Ok(())
+                }));
+            }
+            result = handlers.next(), if !handlers.is_empty() => {
+                result.expect("handler future present")?;
+            }
+        }
+    }
+}
+
+async fn local_scheduler_loop(
+    mut ingress: BoundedReceiver<InboundFrame>,
+    handler: LocalInboundHandler,
+    cancel: CancellationToken,
+) -> Result<(), RpcFacadeError> {
+    let mut gates = HashMap::<String, Arc<SessionGate>>::new();
+    let mut handlers =
+        FuturesUnordered::<Pin<Box<dyn Future<Output = Result<(), RpcFacadeError>>>>>::new();
+    let mut ingress_open = true;
+    loop {
+        if !ingress_open && handlers.is_empty() {
+            return Ok(());
+        }
+        tokio::select! {
+            held = ingress.recv_held(), if ingress_open => {
+                let Some(mut held) = held else {
+                    ingress_open = false;
+                    continue;
+                };
+                let frame = held.take_value();
+                let gate = frame.session_id.as_ref().map(|session_id| {
+                    let first_sequence = frame.session_sequence.unwrap_or(0);
+                    gates
+                        .entry(session_id.clone())
+                        .or_insert_with(|| Arc::new(SessionGate::new(first_sequence)))
+                        .clone()
+                });
+                let handler = handler.clone();
+                let handler_cancel = cancel.clone();
+                handlers.push(Box::pin(async move {
+                    let turn = match (gate, frame.session_sequence) {
+                        (Some(gate), Some(sequence)) => Some(gate.enter(sequence).await),
+                        _ => None,
+                    };
+                    let completion = tokio::select! {
+                        _ = handler_cancel.cancelled() => return Ok(()),
+                        admission = handler(frame) => admission?,
+                    };
+                    drop(turn);
+                    tokio::select! {
+                        _ = handler_cancel.cancelled() => {}
+                        _ = completion => {}
+                    }
+                    drop(held);
+                    Ok(())
+                }));
+            }
+            result = handlers.next(), if !handlers.is_empty() => {
+                result.expect("handler future present")?;
+            }
+        }
+    }
+}
+
+async fn writer_loop<W>(
+    mut writer: W,
+    mut outgoing: BoundedReceiver<OutboundRequest>,
+    cancel: CancellationToken,
+    write_flush_deadline: Duration,
+) -> Result<(), RpcFacadeError>
+where
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let request = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                fail_pending_outbound(&mut outgoing, RpcFacadeError::Sealed).await;
+                return Ok(());
+            }
+            request = outgoing.recv_held() => request,
+        };
+        let Some(mut held) = request else {
+            return Ok(());
+        };
+        let request = held.take_value();
+        let sequence = request.sequence;
+        let encoded_bytes = request.encoded.len();
+        let write_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(RpcFacadeError::Sealed),
+            result = timeout(write_flush_deadline, write_and_flush(&mut writer, sequence, &request.encoded)) => {
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(RpcFacadeError::Timeout {
+                        phase: TimeoutPhase::WriteFlush,
+                        sequence: Some(sequence),
+                    }),
+                }
+            }
+        };
+        match write_result {
+            Ok(()) => {
+                let _ = request.acknowledgement.send(Ok(WriteAck {
+                    sequence,
+                    encoded_bytes,
+                }));
+                drop(held);
+            }
+            Err(error) => {
+                let _ = request.acknowledgement.send(Err(error.clone()));
+                drop(held);
+                fail_pending_outbound(&mut outgoing, RpcFacadeError::Sealed).await;
+                if error != RpcFacadeError::Sealed {
+                    return Err(error);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn write_and_flush<W>(
+    writer: &mut W,
+    sequence: u64,
+    encoded: &[u8],
+) -> Result<(), RpcFacadeError>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer
+        .write_all(encoded)
+        .await
+        .map_err(|error| RpcFacadeError::Write {
+            sequence,
+            kind: error.kind(),
+            message: error.to_string(),
+        })?;
+    writer.flush().await.map_err(|error| RpcFacadeError::Flush {
+        sequence,
+        kind: error.kind(),
+        message: error.to_string(),
+    })
+}
+
+async fn fail_pending_outbound(
+    outgoing: &mut BoundedReceiver<OutboundRequest>,
+    error: RpcFacadeError,
+) {
+    outgoing.close();
+    while let Some(mut held) = outgoing.recv_held().await {
+        let request = held.take_value();
+        let _ = request.acknowledgement.send(Err(error.clone()));
+        drop(held);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise(
+    reader: JoinHandle<ReaderExit>,
+    scheduler: JoinHandle<Result<(), RpcFacadeError>>,
+    writer: JoinHandle<Result<(), RpcFacadeError>>,
+    ingress: BoundedSender<InboundFrame>,
+    outgoing: BoundedSender<OutboundRequest>,
+    state: Arc<ConnectionState>,
+    shutdown: CancellationToken,
+    mut transport_failure: mpsc::Receiver<RpcFacadeError>,
+    reader_cancel: CancellationToken,
+    writer_cancel: CancellationToken,
+    handler_cancel: CancellationToken,
+    join_deadline: Duration,
+) -> Result<ShutdownReport, RpcFacadeError> {
+    enum Trigger {
+        Reader,
+        Scheduler,
+        Writer,
+        Shutdown,
+        TransportFailure(RpcFacadeError),
+    }
+
+    let mut reader = Some(reader);
+    let mut scheduler = Some(scheduler);
+    let mut writer = Some(writer);
+    let mut reader_observed = None;
+    let mut scheduler_observed = None;
+    let mut writer_observed = None;
+    let trigger = tokio::select! {
+        result = reader.as_mut().expect("reader task present") => {
+            reader_observed = Some(result);
+            Trigger::Reader
+        },
+        result = scheduler.as_mut().expect("scheduler task present") => {
+            scheduler_observed = Some(result);
+            Trigger::Scheduler
+        },
+        result = writer.as_mut().expect("writer task present") => {
+            writer_observed = Some(result);
+            Trigger::Writer
+        },
+        error = transport_failure.recv() => {
+            Trigger::TransportFailure(error.expect("transport failure sender present"))
+        },
+        _ = shutdown.cancelled() => Trigger::Shutdown,
+    };
+    if reader_observed.is_some() {
+        drop(reader.take());
+    }
+    if scheduler_observed.is_some() {
+        drop(scheduler.take());
+    }
+    if writer_observed.is_some() {
+        drop(writer.take());
+    }
+    state.sealed.store(true, Ordering::Release);
+    ingress.seal();
+    outgoing.seal();
+    reader_cancel.cancel();
+    handler_cancel.cancel();
+    writer_cancel.cancel();
+    drop(ingress);
+    let deadline = Instant::now() + join_deadline;
+
+    let (reader_result, scheduler_result, writer_result) = tokio::join!(
+        settle_task(reader, reader_observed, "reader", deadline),
+        settle_task(scheduler, scheduler_observed, "scheduler", deadline),
+        settle_task(writer, writer_observed, "writer", deadline),
+    );
+    let reader_error = match &reader_result {
+        Ok(exit) => exit.error.clone(),
+        Err(error) => Some(error.clone()),
+    };
+    let scheduler_error = scheduler_result.as_ref().err().cloned().or_else(|| {
+        scheduler_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.as_ref().err().cloned())
+    });
+    let writer_error = writer_result.as_ref().err().cloned().or_else(|| {
+        writer_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.as_ref().err().cloned())
+    });
+    let transport_failure_error = state.transport_failure();
+    let trigger_error = match trigger {
+        Trigger::Reader => reader_error.clone(),
+        Trigger::Scheduler => scheduler_error.clone(),
+        Trigger::Writer => writer_error.clone(),
+        Trigger::Shutdown => None,
+        Trigger::TransportFailure(error) => Some(error),
+    };
+    if let Some(error) = trigger_error
+        .or(transport_failure_error)
+        .or(reader_error)
+        .or(scheduler_error)
+        .or(writer_error)
+    {
+        return Err(error);
+    }
+    Ok(ShutdownReport {
+        eof: reader_result.as_ref().is_ok_and(|exit| exit.eof),
+        reader_joined: true,
+        scheduler_joined: true,
+        writer_joined: true,
+    })
+}
+
+async fn settle_task<T>(
+    join: Option<JoinHandle<T>>,
+    observed: Option<Result<T, tokio::task::JoinError>>,
+    task: &'static str,
+    deadline: Instant,
+) -> Result<T, RpcFacadeError> {
+    if let Some(result) = observed {
+        return map_task_result(result, task);
+    }
+    let mut join = join.expect("unobserved task handle present");
+    match timeout_at(deadline, &mut join).await {
+        Ok(result) => map_task_result(result, task),
+        Err(_) => {
+            join.abort();
+            let _ = join.await;
+            Err(RpcFacadeError::Timeout {
+                phase: TimeoutPhase::SupervisorJoin,
+                sequence: None,
+            })
+        }
+    }
+}
+
+fn map_task_result<T>(
+    result: Result<T, tokio::task::JoinError>,
+    task: &'static str,
+) -> Result<T, RpcFacadeError> {
+    result.map_err(|error| RpcFacadeError::Task {
+        task,
+        message: error.to_string(),
+    })
+}
+
+async fn join_result<T>(join: JoinHandle<T>, task: &'static str) -> Result<T, RpcFacadeError> {
+    join.await.map_err(|error| RpcFacadeError::Task {
+        task,
+        message: error.to_string(),
+    })
+}
