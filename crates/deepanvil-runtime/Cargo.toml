@@ -1,0 +1,60 @@
+[package]
+name = "deepanvil-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-utils = ["deepanvil-computer-use/test-utils"]
+
+[dependencies]
+deepanvil-computer-use = { path = "../deepanvil-computer-use" }
+deepanvil-core = { path = "../deepanvil-core" }
+deepanvil-file-search = { path = "../deepanvil-file-search" }
+deepanvil-mcp = { path = "../deepanvil-mcp" }
+deepanvil-tools = { path = "../deepanvil-tools" }
+deepanvil-provider = { path = "../deepanvil-provider" }
+deepanvil-approval = { path = "../deepanvil-approval" }
+deepanvil-platform = { path = "../deepanvil-platform" }
+deepanvil-rewind = { path = "../deepanvil-rewind" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+toml = { workspace = true }
+dirs = { workspace = true }
+rquickjs = { workspace = true }
+flate2 = { workspace = true }
+zstd = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+hickory-resolver = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+sha2 = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+globset = { workspace = true }
+nucleo = { workspace = true }
+walkdir = { workspace = true }
+crossbeam-channel = { workspace = true }
+libc = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+agent-client-protocol = { workspace = true }
+futures = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+deepanvil-computer-use = { path = "../deepanvil-computer-use", features = ["test-utils"] }
+# toml 0.8 is the TOML library of the releases up to v0.5.7. An older DeepAnvil on the same
+# machine reads the files this one writes, so the `with_toml_0_8` tests parse them with it.
+toml_v08 = { package = "toml", version = "0.8" }
+deepanvil-core = { path = "../deepanvil-core", features = ["test-utils"] }
+deepanvil-mcp = { path = "../deepanvil-mcp", features = ["test-utils"] }
+deepanvil-tools = { path = "../deepanvil-tools", features = ["test-utils"] }
+
+[target.'cfg(windows)'.dependencies]
+deepanvil-windows-sandbox = { path = "../deepanvil-windows-sandbox" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
