@@ -854,3 +854,859 @@ impl DeepAnvilAcpAgent {
         Self {
             surface_host: host.bind_new_connection(),
             base_config,
+            note_tx: AcpNotificationSender::Buffered(note_tx),
+            state: Rc::new(RefCell::new(AgentState::default())),
+            client_bridge: None,
+            shared: None,
+        }
+    }
+
+    pub(crate) fn new_supervised(
+        host: RuntimeSurfaceHostHandle,
+        base_config: RunConfig,
+        note_tx: mpsc::Sender<AcpNotificationDelivery>,
+    ) -> Self {
+        Self {
+            surface_host: host.bind_new_connection(),
+            base_config,
+            note_tx: AcpNotificationSender::Acknowledged(note_tx),
+            state: Rc::new(RefCell::new(AgentState::default())),
+            client_bridge: None,
+            shared: None,
+        }
+    }
+
+    pub(crate) fn with_client_bridge(mut self, bridge: Arc<AcpClientBridge>) -> Self {
+        self.client_bridge = Some(bridge);
+        self
+    }
+
+    pub(super) fn with_shared_sessions(mut self, shared: super::shared::SharedSessions) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    pub(crate) fn prompt_queue(
+        &self,
+        session_id: &SessionId,
+        action: crate::prompt_queue::PromptQueueAction,
+    ) -> Result<crate::prompt_queue::PromptQueueSnapshot, Error> {
+        if self.is_shared() {
+            return Err(
+                Error::method_not_found().data("queue control is unavailable on daemon ACP")
+            );
+        }
+        let state = self.state.borrow();
+        let entry = state
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| Error::invalid_params().data("unknown ACP session"))?;
+        entry
+            .thread
+            .prompt_queue(action)
+            .map_err(|error| Error::invalid_params().data(error.to_string()))
+    }
+
+    /// Builds a per-session config from the base config with the session cwd
+    /// applied. Events flow through the observer, not the writer, so the
+    /// output format is irrelevant.
+    fn build_session_config(
+        &self,
+        cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
+        additional_directories: Vec<PathBuf>,
+    ) -> Result<RunConfig, String> {
+        if self.is_shared() {
+            super::shared::validate_workspace(&self.base_config, &cwd)?;
+            if !mcp_servers.is_empty() || !additional_directories.is_empty() {
+                return Err(
+                    "daemon attachments cannot supply MCP servers or additional roots".into(),
+                );
+            }
+        }
+        let mut config = build_acp_session_config(
+            self.base_config.clone(),
+            cwd,
+            mcp_servers,
+            additional_directories,
+        )?;
+        config.prompt = String::new();
+        config.show_session_picker = false;
+        config.desktop_notifications = false;
+        config.history_mode = HistoryMode::Record;
+        // Only a client that declared the user-input extension can answer
+        // `ask_user_question`; for any other client the tool is not offered.
+        // A daemon thread outlives the client that opened it, so each of its
+        // turns checks the clients attached when it starts instead.
+        config.tools.headless_exec = !self.is_shared()
+            && !self
+                .state
+                .borrow()
+                .client_capabilities
+                .is_some_and(|capabilities| capabilities.user_input);
+        Ok(config)
+    }
+
+    pub(crate) async fn admit_prompt(
+        &self,
+        args: PromptRequest,
+        inbound_seq: Option<u64>,
+    ) -> Result<AdmittedAcpPrompt, Error> {
+        let client_capabilities = self.negotiated_client_capabilities()?;
+        let ready = Rc::new(Notify::new());
+        let (surface, inbound_seq, lease) = {
+            let mut state = self.state.borrow_mut();
+            let entry = state
+                .sessions
+                .get_mut(&args.session_id)
+                .ok_or_else(Error::invalid_params)?;
+            if entry.prompt_binding.is_some() {
+                return Err(Error::invalid_params().data("session already has an active prompt"));
+            }
+            let lease = entry
+                .shared
+                .as_ref()
+                .map(|shared| super::shared::TurnLease::acquire(&shared.busy))
+                .transpose()?;
+            let sequence = match inbound_seq {
+                Some(sequence) => sequence,
+                None => {
+                    let sequence = entry.next_prompt_seq;
+                    entry.next_prompt_seq =
+                        entry.next_prompt_seq.checked_add(1).ok_or_else(|| {
+                            Error::internal_error().data("ACP prompt sequence exhausted")
+                        })?;
+                    sequence
+                }
+            };
+            entry.prompt_binding = Some(AcpPromptBinding::Decoded {
+                ready: ready.clone(),
+            });
+            (entry.surface.clone(), sequence, lease)
+        };
+        if let Some(bridge) = self.client_bridge.as_ref() {
+            bridge.begin_session(&args.session_id);
+        }
+        let input = match decode_prompt_content(&args.prompt, client_capabilities) {
+            Ok(input) => input,
+            Err(message) => {
+                self.clear_prompt_binding(&args.session_id, &ready);
+                return Err(Error::invalid_params().data(message));
+            }
+        };
+        let session_id = args.session_id.clone();
+        let client_bridge = self.client_bridge.clone();
+        let prepared = match tokio::task::spawn_blocking(move || {
+            let mut prepared = prepare_surface_prompt(
+                &surface,
+                &session_id,
+                input,
+                inbound_seq,
+                client_capabilities,
+                client_bridge,
+            )?;
+            prepared._turn_lease = lease;
+            Ok::<_, AcpPromptPrepareError>(prepared)
+        })
+        .await
+        {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => {
+                self.clear_prompt_binding(&args.session_id, &ready);
+                return Err(error.into_protocol_error());
+            }
+            Err(error) => {
+                self.clear_prompt_binding(&args.session_id, &ready);
+                return Err(Error::into_internal_error(error));
+            }
+        };
+
+        {
+            let mut state = self.state.borrow_mut();
+            let entry = state
+                .sessions
+                .get_mut(&args.session_id)
+                .ok_or_else(Error::invalid_params)?;
+            entry.prompt_binding = Some(AcpPromptBinding::Bound {
+                ready: ready.clone(),
+                client: prepared.client.clone(),
+                inbound_seq: SequenceNumber::new(inbound_seq),
+            });
+        }
+        ready.notify_waiters();
+        Ok(AdmittedAcpPrompt {
+            session_id: args.session_id,
+            ready,
+            prepared,
+        })
+    }
+
+    pub(crate) async fn complete_prompt(
+        &self,
+        admitted: AdmittedAcpPrompt,
+    ) -> Result<PromptResponse, Error> {
+        let note_tx = if self.is_shared() {
+            AcpNotificationSender::Silent
+        } else {
+            self.note_tx.clone()
+        };
+        let session_id = admitted.session_id.clone();
+        let operation_id = admitted.prepared.operation_id.clone();
+        let delivery = self
+            .state
+            .borrow()
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| {
+                entry
+                    ._observer
+                    .as_ref()
+                    .map(super::observer::Observer::delivery)
+            });
+        let result = tokio::task::spawn_blocking(move || {
+            drain_surface_prompt(admitted.prepared, session_id, note_tx)
+        })
+        .await;
+
+        self.clear_prompt_binding(&admitted.session_id, &admitted.ready);
+        let result = result
+            .map_err(Error::into_internal_error)?
+            .map_err(|message| Error::internal_error().data(message))?;
+        if let Some(delivery) = delivery {
+            delivery.wait_terminal(&operation_id).await?;
+        }
+        Ok(PromptResponse::new(result))
+    }
+
+    fn clear_prompt_binding(&self, session_id: &SessionId, ready: &Rc<Notify>) {
+        let mut state = self.state.borrow_mut();
+        if let Some(entry) = state.sessions.get_mut(session_id) {
+            let matches_prompt = match entry.prompt_binding.as_ref() {
+                Some(AcpPromptBinding::Decoded { ready: current })
+                | Some(AcpPromptBinding::Bound { ready: current, .. }) => {
+                    Rc::ptr_eq(current, ready)
+                }
+                None => false,
+            };
+            if matches_prompt {
+                entry.prompt_binding = None;
+            }
+        }
+        ready.notify_waiters();
+    }
+
+    async fn open_shared_session(
+        &self,
+        config: RunConfig,
+        selector: Option<String>,
+    ) -> Result<SessionId, Error> {
+        if self.state.borrow().sessions.len() >= 4 {
+            return Err(Error::invalid_request().data("ACP connection attachment limit reached"));
+        }
+        let readiness_config = config.clone();
+        let (id, shared, surface) = self
+            .shared
+            .as_ref()
+            .expect("shared agent")
+            .open(self.surface_host.clone(), config, selector)
+            .await?;
+        let session_id = SessionId::new(id);
+        if self.state.borrow().sessions.contains_key(&session_id) {
+            return Err(
+                Error::invalid_request().data("session already attached; reconnect to reload")
+            );
+        }
+        let observer = super::observer::Observer::start(
+            surface.clone(),
+            session_id.clone(),
+            if self.state.borrow().projection_extension {
+                self.note_tx.clone()
+            } else {
+                AcpNotificationSender::Standard(Box::new(self.note_tx.clone()))
+            },
+            self.base_config.approval_mode,
+            readiness_config,
+        )
+        .await?;
+        self.state.borrow_mut().sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                thread: shared.thread.clone(),
+                surface,
+                prompt_binding: None,
+                next_prompt_seq: 1,
+                shared: Some(shared),
+                _observer: Some(observer),
+            },
+        );
+        Ok(session_id)
+    }
+
+    async fn session_settings(
+        &self,
+        id: &SessionId,
+        patch: Option<crate::surface::RuntimeSettingsPatch>,
+    ) -> Result<crate::surface::SurfaceRuntimeSettings, Error> {
+        self.negotiated_client_capabilities()?;
+        let (surface, lease) = {
+            let state = self.state.borrow();
+            let entry = state.sessions.get(id).ok_or_else(Error::invalid_params)?;
+            let lease = if patch.is_some() {
+                let shared = entry.shared.as_ref().ok_or_else(Error::method_not_found)?;
+                Some(super::shared::TurnLease::acquire(&shared.busy)?)
+            } else {
+                None
+            };
+            (entry.surface.clone(), lease)
+        };
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            if let Some(patch) = patch {
+                super::settings::change(&surface, Some(patch))?;
+            }
+            super::settings::read(&surface)
+        })
+        .await
+        .map_err(Error::into_internal_error)?
+    }
+}
+
+fn build_acp_session_config(
+    mut config: RunConfig,
+    cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
+    additional_directories: Vec<PathBuf>,
+) -> Result<RunConfig, String> {
+    CanonicalPath::try_new(cwd.clone())
+        .map_err(|error| format!("invalid ACP session cwd: {error:?}"))?;
+    config.cwd = Some(cwd.clone());
+
+    let mut roots = vec![cwd.clone()];
+    let mut root_set = BTreeSet::from([cwd]);
+    for root in config.runtime_workspace_roots.take().unwrap_or_default() {
+        CanonicalPath::try_new(root.clone())
+            .map_err(|error| format!("invalid ACP base workspace root: {error:?}"))?;
+        if root_set.insert(root.clone()) {
+            roots.push(root);
+        }
+    }
+    for directory in &config.additional_working_directories {
+        CanonicalPath::try_new(directory.path.clone())
+            .map_err(|error| format!("invalid ACP base additional directory: {error:?}"))?;
+        if root_set.insert(directory.path.clone()) {
+            roots.push(directory.path.clone());
+        }
+    }
+    for directory in additional_directories {
+        CanonicalPath::try_new(directory.clone())
+            .map_err(|error| format!("invalid ACP additional directory: {error:?}"))?;
+        if !root_set.insert(directory.clone()) {
+            return Err("duplicate ACP additional directory".to_string());
+        }
+        roots.push(directory.clone());
+        config
+            .additional_working_directories
+            .push(AdditionalWorkingDirectory::new(directory, "acp"));
+    }
+    config.runtime_workspace_roots = Some(roots);
+
+    let mut server_names = config
+        .mcp_servers
+        .iter()
+        .map(|server| deepanvil_mcp::canonical_server_name(&server.name))
+        .collect::<HashSet<_>>();
+    for server in mcp_servers {
+        let mapped = map_acp_mcp_server(server)?;
+        let canonical_name = deepanvil_mcp::canonical_server_name(&mapped.name);
+        if canonical_name.is_empty() || !server_names.insert(canonical_name) {
+            return Err(format!("duplicate ACP MCP server '{}'", mapped.name));
+        }
+        config.mcp_servers.push(mapped);
+    }
+    Ok(config)
+}
+
+fn map_acp_mcp_server(server: McpServer) -> Result<McpServerConfig, String> {
+    match server {
+        McpServer::Stdio(server) => {
+            validate_mcp_name(&server.name)?;
+            CanonicalPath::try_new(server.command.clone()).map_err(|error| {
+                format!(
+                    "ACP MCP server '{}' has invalid absolute command: {error:?}",
+                    server.name
+                )
+            })?;
+            let command = server
+                .command
+                .to_str()
+                .filter(|command| !command.is_empty())
+                .ok_or_else(|| format!("ACP MCP server '{}' has invalid command", server.name))?
+                .to_string();
+            let mut env = HashMap::new();
+            for variable in server.env {
+                if variable.name.is_empty()
+                    || env.insert(variable.name.clone(), variable.value).is_some()
+                {
+                    return Err(format!(
+                        "ACP MCP server '{}' has invalid or duplicate environment name",
+                        server.name
+                    ));
+                }
+            }
+            Ok(McpServerConfig {
+                name: server.name,
+                transport: McpTransportKind::Stdio,
+                command: Some(command),
+                args: server.args,
+                url: None,
+                env,
+                headers: HashMap::new(),
+                disabled: false,
+                capabilities: Default::default(),
+                startup_timeout_ms: None,
+                tool_timeout_ms: None,
+                bearer_token_env_var: None,
+                oauth_client_id: None,
+                oauth_callback_port: None,
+                enabled_tools: None,
+                disabled_tools: None,
+                tool_loading: Default::default(),
+            })
+        }
+        McpServer::Sse(server) => {
+            validate_mcp_name(&server.name)?;
+            CanonicalUri::try_new(server.url.clone()).map_err(|error| {
+                format!(
+                    "ACP MCP server '{}' has invalid SSE URL: {error:?}",
+                    server.name
+                )
+            })?;
+            if !matches!(
+                server.url.split_once(':').map(|(scheme, _)| scheme),
+                Some("http" | "https")
+            ) {
+                return Err(format!(
+                    "ACP MCP server '{}' SSE URL must use http or https",
+                    server.name
+                ));
+            }
+            let mut headers = HashMap::new();
+            for header in server.headers {
+                let name = reqwest::header::HeaderName::from_bytes(header.name.as_bytes())
+                    .map_err(|_| {
+                        format!("ACP MCP server '{}' has invalid header name", server.name)
+                    })?
+                    .as_str()
+                    .to_string();
+                reqwest::header::HeaderValue::from_bytes(header.value.as_bytes()).map_err(
+                    |_| format!("ACP MCP server '{}' has invalid header value", server.name),
+                )?;
+                if headers.insert(name, header.value).is_some() {
+                    return Err(format!(
+                        "ACP MCP server '{}' has duplicate header name",
+                        server.name
+                    ));
+                }
+            }
+            Ok(McpServerConfig {
+                name: server.name,
+                transport: McpTransportKind::Sse,
+                command: None,
+                args: Vec::new(),
+                url: Some(server.url),
+                env: HashMap::new(),
+                headers,
+                disabled: false,
+                capabilities: Default::default(),
+                startup_timeout_ms: None,
+                tool_timeout_ms: None,
+                bearer_token_env_var: None,
+                oauth_client_id: None,
+                oauth_callback_port: None,
+                enabled_tools: None,
+                disabled_tools: None,
+                tool_loading: Default::default(),
+            })
+        }
+        McpServer::Http(server) => Err(format!(
+            "HTTP MCP transport is not supported for ACP server '{}'",
+            server.name
+        )),
+        _ => Err("unsupported ACP MCP transport".to_string()),
+    }
+}
+
+fn validate_mcp_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        Err("ACP MCP server name cannot be empty".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) struct AdmittedAcpPrompt {
+    session_id: SessionId,
+    ready: Rc<Notify>,
+    prepared: PreparedSurfacePrompt,
+}
+
+struct PreparedSurfacePrompt {
+    surface: RuntimeSurfaceHandle,
+    client: RuntimeSurfaceClientHandle,
+    operation_id: SurfaceOperationId,
+    subscription: crate::surface::SurfaceSubscriptionReceiver,
+    read_text_file_dispatch: Option<crate::runtime_surface::AcpReadTextFileDispatchReceiver>,
+    write_text_file_dispatch: Option<crate::runtime_surface::AcpWriteTextFileDispatchReceiver>,
+    terminal_create_dispatch: Option<crate::runtime_surface::AcpTerminalCreateDispatchReceiver>,
+    terminal_observation_dispatch:
+        Option<crate::runtime_surface::AcpTerminalObservationDispatchReceiver>,
+    terminal_cleanup_dispatch: Option<crate::runtime_surface::AcpTerminalCleanupDispatchReceiver>,
+    client_bridge: Option<Arc<AcpClientBridge>>,
+    tool_outputs: HashMap<String, ToolOutputAccumulator>,
+    assistant_streams: HashMap<SurfaceStreamId, StreamedItem>,
+    detached: bool,
+    _turn_lease: Option<super::shared::TurnLease>,
+}
+
+#[derive(Default)]
+pub(super) struct ToolOutputAccumulator {
+    text: String,
+    next_offset: u64,
+}
+
+struct StreamedItem {
+    item_id: SurfaceItemId,
+    turn_id: SurfaceTurnId,
+    channel: AssistantChannel,
+    text: String,
+}
+
+impl PreparedSurfacePrompt {
+    fn detach_once(&mut self) {
+        if self.detached {
+            return;
+        }
+        let _ = self.surface.detach(
+            &self.client,
+            crate::surface::DetachRequest {
+                request_id: SurfaceRequestId::new(),
+            },
+        );
+        self.detached = true;
+    }
+}
+
+impl Drop for PreparedSurfacePrompt {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        self.detach_once();
+    }
+}
+
+struct SurfaceAttachmentGuard<'a> {
+    surface: &'a RuntimeSurfaceHandle,
+    client: RuntimeSurfaceClientHandle,
+    operation_id: Option<SurfaceOperationId>,
+    armed: bool,
+}
+
+impl<'a> SurfaceAttachmentGuard<'a> {
+    fn new(surface: &'a RuntimeSurfaceHandle, client: RuntimeSurfaceClientHandle) -> Self {
+        Self {
+            surface,
+            client,
+            operation_id: None,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SurfaceAttachmentGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(operation_id) = self.operation_id.take() {
+            let _ = self
+                .client
+                .cancel_operation(SurfaceRequestId::new(), operation_id);
+        }
+        let _ = self.surface.detach(
+            &self.client,
+            crate::surface::DetachRequest {
+                request_id: SurfaceRequestId::new(),
+            },
+        );
+    }
+}
+
+/// Decodes ACP prompt content into the closed runtime input algebra without
+/// flattening away block identity or order.
+fn decode_prompt_content(
+    blocks: &[ContentBlock],
+    client_capabilities: AcpClientCapabilityProfile,
+) -> Result<SurfaceInputRequest, String> {
+    let mut decoded = Vec::with_capacity(blocks.len());
+    let mut image_count = 0usize;
+    let mut inline_image_bytes = 0usize;
+    for block in blocks {
+        match block {
+            ContentBlock::Text(text) => {
+                decoded.push(SurfaceInputRequestBlock::Text {
+                    text: DisplayText::new(text.text.clone()),
+                });
+            }
+            ContentBlock::Image(image) => {
+                image_count = image_count.saturating_add(1);
+                if image_count > ACP_MAX_IMAGE_COUNT {
+                    return Err(format!(
+                        "ACP prompt exceeds the {ACP_MAX_IMAGE_COUNT}-image limit"
+                    ));
+                }
+                let media_type = CanonicalMime::try_new(image.mime_type.clone())
+                    .map_err(|error| format!("invalid ACP image MIME: {error}"))?;
+                if !matches!(
+                    media_type.as_str(),
+                    "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+                ) {
+                    return Err(format!(
+                        "unsupported ACP image MIME: {}",
+                        media_type.as_str()
+                    ));
+                }
+                let source = if let Some(uri) = image.uri.as_ref() {
+                    if !uri.starts_with("https://") && !uri.starts_with("http://") {
+                        return Err("ACP image URI must use http or https".to_string());
+                    }
+                    if uri.len() > ACP_MAX_IMAGE_URL_BYTES {
+                        return Err(format!(
+                            "ACP image URI exceeds {ACP_MAX_IMAGE_URL_BYTES} bytes"
+                        ));
+                    }
+                    SurfaceImageSource::Url {
+                        url: CanonicalUri::try_new(uri.clone())
+                            .map_err(|error| format!("invalid ACP image URI: {error}"))?,
+                    }
+                } else {
+                    let decoded_image = base64::engine::general_purpose::STANDARD
+                        .decode(image.data.as_bytes())
+                        .map_err(|_| "ACP image data is not valid base64".to_string())?;
+                    inline_image_bytes = inline_image_bytes.saturating_add(decoded_image.len());
+                    if inline_image_bytes > ACP_MAX_INLINE_IMAGE_BYTES {
+                        return Err(format!(
+                            "ACP image input exceeds DeepAnvil's {} MiB inline limit",
+                            ACP_MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    SurfaceImageSource::Base64 {
+                        media_type,
+                        data: image.data.clone(),
+                        digest: Sha256Digest::new(Sha256::digest(&decoded_image).into()),
+                    }
+                };
+                decoded.push(SurfaceInputRequestBlock::Image {
+                    source,
+                    detail: SurfaceImageDetail::High,
+                });
+            }
+            ContentBlock::ResourceLink(link) => {
+                if !client_capabilities.read_text_file {
+                    return Err(
+                        "ACP client did not advertise fs/read_text_file for resource links"
+                            .to_string(),
+                    );
+                }
+                let uri = CanonicalUri::try_new(link.uri.clone())
+                    .map_err(|error| format!("invalid ACP resource link URI: {error}"))?;
+                let name = NonEmptyText::try_new(link.name.clone())
+                    .map_err(|error| format!("invalid ACP resource link name: {error}"))?;
+                let mime = link
+                    .mime_type
+                    .as_ref()
+                    .map(|mime| {
+                        CanonicalMime::try_new(mime.clone())
+                            .map_err(|error| format!("invalid ACP resource link MIME: {error}"))
+                    })
+                    .transpose()?;
+                decoded.push(SurfaceInputRequestBlock::ResourceLink {
+                    uri,
+                    name,
+                    description: link.description.clone().map(DisplayText::new),
+                    mime,
+                });
+            }
+            ContentBlock::Resource(resource) => match &resource.resource {
+                EmbeddedResourceResource::TextResourceContents(resource) => {
+                    let mime = resource.mime_type.as_deref().unwrap_or("text/plain");
+                    if !mime.starts_with("text/") {
+                        return Err(format!("unsupported ACP embedded text MIME: {mime}"));
+                    }
+                    let uri = CanonicalUri::try_new(resource.uri.clone())
+                        .map_err(|error| format!("invalid ACP embedded resource URI: {error}"))?;
+                    let mime = CanonicalMime::try_new(mime.to_string())
+                        .map_err(|error| format!("invalid ACP embedded resource MIME: {error}"))?;
+                    let digest = Sha256Digest::new(Sha256::digest(resource.text.as_bytes()).into());
+                    decoded.push(SurfaceInputRequestBlock::EmbeddedText {
+                        uri,
+                        mime,
+                        text: DisplayText::new(resource.text.clone()),
+                        digest,
+                    });
+                }
+                EmbeddedResourceResource::BlobResourceContents(_) => {
+                    return Err("unsupported ACP prompt content block: embedded_blob".to_string());
+                }
+                _ => {
+                    return Err(
+                        "unsupported ACP prompt content block: embedded_resource".to_string()
+                    );
+                }
+            },
+            ContentBlock::Audio(_) => {
+                return Err(format!(
+                    "unsupported ACP prompt content block: {}",
+                    content_block_name(block)
+                ));
+            }
+            _ => return Err("unsupported ACP prompt content block: unknown".to_string()),
+        }
+    }
+    let blocks = NonEmptyVec::try_new(decoded)
+        .map_err(|error| format!("invalid ACP prompt content: {error}"))?;
+    Ok(SurfaceInputRequest {
+        blocks,
+        typed: None,
+    })
+}
+
+fn content_block_name(block: &ContentBlock) -> &'static str {
+    match block {
+        ContentBlock::Text(_) => "text",
+        ContentBlock::Image(_) => "image",
+        ContentBlock::Audio(_) => "audio",
+        ContentBlock::ResourceLink(_) => "resource_link",
+        ContentBlock::Resource(_) => "resource",
+        _ => "unknown",
+    }
+}
+
+fn replay_surface_snapshot(
+    surface: &RuntimeSurfaceHandle,
+    session_id: &SessionId,
+    note_tx: &AcpNotificationSender,
+) -> Result<(), String> {
+    let attachment = match surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Acp,
+        requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        AttachResult::FreshAttached { attachment } => attachment,
+        AttachResult::Denied { .. } => return Err("ACP history attachment denied".to_string()),
+        AttachResult::CursorAttached { .. }
+        | AttachResult::SnapshotRequired { .. }
+        | AttachResult::InvalidCursor { .. }
+        | AttachResult::ThreadClosed { .. }
+        | AttachResult::Unavailable { .. } => {
+            return Err("ACP history snapshot unavailable".to_string());
+        }
+    };
+    let cleanup = SurfaceAttachmentGuard::new(surface, attachment.client.clone());
+    replay_snapshot(
+        &attachment.baseline.snapshot,
+        session_id,
+        &AcpNotificationSender::Standard(Box::new(note_tx.clone())),
+    );
+    drop(cleanup);
+    Ok(())
+}
+
+/// The snapshot's items in the order a client shows them. The surface keeps
+/// a response's message before its reasoning; a turn's run of assistant items
+/// replays its reasoning first, the order they streamed in and the TUI's
+/// restored history shows.
+fn replay_order(items: &[SurfaceItem]) -> Vec<&SurfaceItem> {
+    fn assistant_turn(item: &SurfaceItem) -> Option<&crate::runtime_surface::SurfaceTurnId> {
+        match item {
+            SurfaceItem::AssistantMessage { turn_id, .. }
+            | SurfaceItem::AssistantReasoning { turn_id, .. }
+            | SurfaceItem::AssistantPlan { turn_id, .. } => Some(turn_id),
+            _ => None,
+        }
+    }
+    let reasoning = |item: &&SurfaceItem| matches!(item, SurfaceItem::AssistantReasoning { .. });
+    let mut ordered = Vec::with_capacity(items.len());
+    let mut index = 0;
+    while index < items.len() {
+        let Some(turn_id) = assistant_turn(&items[index]) else {
+            ordered.push(&items[index]);
+            index += 1;
+            continue;
+        };
+        let start = index;
+        while index < items.len() && assistant_turn(&items[index]) == Some(turn_id) {
+            index += 1;
+        }
+        let run = &items[start..index];
+        ordered.extend(run.iter().filter(reasoning));
+        ordered.extend(run.iter().filter(|item| !reasoning(item)));
+    }
+    ordered
+}
+
+pub(super) fn replay_snapshot(
+    snapshot: &crate::runtime_surface::SurfaceSnapshot,
+    session_id: &SessionId,
+    note_tx: &AcpNotificationSender,
+) {
+    for item in replay_order(&snapshot.items) {
+        let update = match item {
+            SurfaceItem::UserMessage { input, .. } => replay_user_update(input),
+            SurfaceItem::AssistantMessage { text, .. } => Some(SessionUpdate::AgentMessageChunk(
+                agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::from(
+                    text.as_str().to_string(),
+                )),
+            )),
+            SurfaceItem::AssistantReasoning { content, .. } => {
+                Some(SessionUpdate::AgentThoughtChunk(
+                    agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::from(
+                        content.as_str().to_string(),
+                    )),
+                ))
+            }
+            SurfaceItem::AssistantPlan { .. } => None,
+            SurfaceItem::ToolResultMessage { .. } => None,
+            SurfaceItem::SystemMessage { .. } => None,
+        };
+        if let Some(update) = update {
+            let _ = note_tx.send(
+                SessionNotification::new(session_id.clone(), update)
+                    .meta(super::observer::item_meta(item, 0)),
+            );
+        }
+        if let SurfaceItem::UserMessage {
+            id,
+            input: crate::surface::SurfaceUserInputState::Resolved { fact },
+            ..
+        } = item
+        {
+            let _ = super::observer::emit_user_images(note_tx, session_id, id.as_str(), fact);
+        }
+    }
+    let known_tool_ids = snapshot
+        .tools
+        .iter()
+        .map(|tool| tool.request.tool_call_id.clone())
+        .collect::<HashSet<_>>();
+    for tool in snapshot.tools.iter() {
+        let call = ToolCall::new(
