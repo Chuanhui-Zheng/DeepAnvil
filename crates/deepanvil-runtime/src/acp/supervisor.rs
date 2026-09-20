@@ -904,3 +904,908 @@ async fn dispatch_interactions(
             "params": params,
         });
         if let Err(error) = enqueue_json(&facade, value).await {
+            fail_interaction_route(
+                &client_bridge,
+                &routes,
+                request_id,
+                AcpInteractionWaitError::Client(error.to_string()),
+            );
+            break;
+        }
+        if tokio::time::timeout(ACP_REVERSE_REQUEST_DEADLINE, completion)
+            .await
+            .is_err()
+        {
+            fail_interaction_route(
+                &client_bridge,
+                &routes,
+                request_id,
+                AcpInteractionWaitError::Client("ACP interaction response timed out".to_string()),
+            );
+        }
+    }
+}
+
+fn fail_interaction_route(
+    bridge: &AcpClientBridge,
+    routes: &InteractionRoutes,
+    request_id: i64,
+    error: AcpInteractionWaitError,
+) {
+    let route = routes
+        .pending
+        .lock()
+        .expect("ACP interaction route mutex is not poisoned")
+        .remove(&request_id);
+    if let Some(route) = route {
+        bridge.complete_interaction(&route.key, Err(error));
+        let _ = route.completed.send(());
+    }
+}
+
+async fn dispatch_read_text_files(
+    facade: RpcFacadeHandle,
+    client_bridge: Arc<AcpClientBridge>,
+    routes: Rc<ReadTextFileRoutes>,
+    request_ids: Rc<CapabilityRequestIds>,
+    mut requests: tokio::sync::mpsc::Receiver<super::agent::AcpReadTextFileRequest>,
+) {
+    while let Some(request) = requests.recv().await {
+        let Some(request_id) = request_ids.reserve() else {
+            let _ = request.client.settle_acp_read_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpReadTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP read reverse request id exhausted".to_string(),
+                },
+            );
+            break;
+        };
+        let session_id = SessionId::new(request.dispatch.acp_session_id.as_str().to_string());
+        let params = ReadTextFileRequest::new(
+            session_id.clone(),
+            request.dispatch.path.as_path().to_path_buf(),
+        )
+        .line(request.dispatch.line)
+        .limit(request.dispatch.limit);
+        let (completed, mut completion) = oneshot::channel();
+        routes
+            .pending
+            .lock()
+            .expect("ACP read route mutex is not poisoned")
+            .insert(
+                request_id,
+                PendingReadTextFileRoute {
+                    session_id: session_id.clone(),
+                    call_id: request.dispatch.call_id.clone(),
+                    capability_revision: request.dispatch.capability_revision,
+                    client: request.client.clone(),
+                    physically_written: false,
+                    completed,
+                },
+            );
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "fs/read_text_file",
+            "params": params,
+        });
+        let mut encoded = match serde_json::to_vec(&value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP read route mutex is not poisoned")
+                    .remove(&request_id);
+                let _ = request.client.settle_acp_read_text_file(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpReadTextFileSettlement::FailedBeforeWrite {
+                        message: format!("ACP read request could not be encoded: {error}"),
+                    },
+                );
+                break;
+            }
+        };
+        encoded.push(b'\n');
+        if !client_bridge.begin_capability_write(&session_id) {
+            routes
+                .pending
+                .lock()
+                .expect("ACP read route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_read_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpReadTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP read request was cancelled before write".to_string(),
+                },
+            );
+            continue;
+        }
+        if request
+            .client
+            .claim_acp_read_text_file_write(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            client_bridge.finish_capability_write(&session_id);
+            routes
+                .pending
+                .lock()
+                .expect("ACP read route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_read_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpReadTextFileSettlement::ObservationUnavailable {
+                    message: "ACP read durable write claim could not be confirmed".to_string(),
+                },
+            );
+            continue;
+        }
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP read route mutex is not poisoned")
+            .get_mut(&request_id)
+        {
+            // The durable claim is the conservative delivery-possible barrier.
+            route.physically_written = true;
+        }
+        let write_receipt =
+            match facade.enqueue(TransportFrame::new(FrameDirection::AgentToClient, encoded)) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    client_bridge.finish_capability_write(&session_id);
+                    routes
+                        .pending
+                        .lock()
+                        .expect("ACP read route mutex is not poisoned")
+                        .remove(&request_id);
+                    let _ = request.client.settle_acp_read_text_file(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpReadTextFileSettlement::ObservationUnavailable {
+                        message: format!(
+                            "ACP read request was rejected after delivery became possible: {error}"
+                        ),
+                    },
+                );
+                    break;
+                }
+            };
+        if let Err(error) = write_receipt.ack().await {
+            routes
+                .pending
+                .lock()
+                .expect("ACP read route mutex is not poisoned")
+                .remove(&request_id);
+            let settlement = completion.try_recv().unwrap_or_else(|_| {
+                AcpReadTextFileSettlement::ObservationUnavailable {
+                    message: format!(
+                        "ACP read request may have been written but acknowledgement failed: {error}"
+                    ),
+                }
+            });
+            let _ = request.client.settle_acp_read_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                settlement,
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        if request
+            .client
+            .mark_acp_read_text_file_written(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            routes
+                .pending
+                .lock()
+                .expect("ACP read route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_read_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpReadTextFileSettlement::ObservationUnavailable {
+                    message:
+                        "ACP read request was written but its durable write acknowledgement failed"
+                            .to_string(),
+                },
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        client_bridge.finish_capability_write(&session_id);
+        let settlement = match tokio::time::timeout(ACP_REVERSE_REQUEST_DEADLINE, completion).await
+        {
+            Ok(Ok(settlement)) => settlement,
+            Ok(Err(_)) => AcpReadTextFileSettlement::ObservationUnavailable {
+                message: "ACP read response route was dropped".to_string(),
+            },
+            Err(_) => {
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP read route mutex is not poisoned")
+                    .remove(&request_id);
+                AcpReadTextFileSettlement::ObservationUnavailable {
+                    message: "ACP read response timed out".to_string(),
+                }
+            }
+        };
+        let _ = request.client.settle_acp_read_text_file(
+            request.dispatch.call_id,
+            request.dispatch.capability_revision,
+            settlement,
+        );
+    }
+}
+
+async fn dispatch_write_text_files(
+    facade: RpcFacadeHandle,
+    client_bridge: Arc<AcpClientBridge>,
+    routes: Rc<WriteTextFileRoutes>,
+    request_ids: Rc<CapabilityRequestIds>,
+    mut requests: tokio::sync::mpsc::Receiver<super::agent::AcpWriteTextFileRequest>,
+) {
+    while let Some(request) = requests.recv().await {
+        let Some(request_id) = request_ids.reserve() else {
+            let _ = request.client.settle_acp_write_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpWriteTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP write reverse request id exhausted".to_string(),
+                },
+            );
+            break;
+        };
+        let session_id = SessionId::new(request.dispatch.acp_session_id.as_str().to_string());
+        let params = WriteTextFileRequest::new(
+            session_id.clone(),
+            request.dispatch.path.as_path().to_path_buf(),
+            request.dispatch.content,
+        );
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "fs/write_text_file",
+            "params": params,
+        });
+        let mut encoded = match serde_json::to_vec(&value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = request.client.settle_acp_write_text_file(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpWriteTextFileSettlement::FailedBeforeWrite {
+                        message: format!("ACP write request could not be encoded: {error}"),
+                    },
+                );
+                continue;
+            }
+        };
+        encoded.push(b'\n');
+        let (completed, mut completion) = oneshot::channel();
+        routes
+            .pending
+            .lock()
+            .expect("ACP write route mutex is not poisoned")
+            .insert(
+                request_id,
+                PendingWriteTextFileRoute {
+                    session_id: session_id.clone(),
+                    call_id: request.dispatch.call_id.clone(),
+                    capability_revision: request.dispatch.capability_revision,
+                    client: request.client.clone(),
+                    delivery_possible: false,
+                    completed,
+                },
+            );
+        if !client_bridge.begin_capability_write(&session_id) {
+            routes
+                .pending
+                .lock()
+                .expect("ACP write route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_write_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpWriteTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP write request was cancelled before delivery".to_string(),
+                },
+            );
+            continue;
+        }
+        if request
+            .client
+            .permit_acp_write_text_file_delivery(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            client_bridge.finish_capability_write(&session_id);
+            routes
+                .pending
+                .lock()
+                .expect("ACP write route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_write_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                    message:
+                        "ACP write delivery barrier could not be observed after runtime admission"
+                            .to_string(),
+                },
+            );
+            continue;
+        }
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP write route mutex is not poisoned")
+            .get_mut(&request_id)
+        {
+            route.delivery_possible = true;
+        }
+        let write_receipt =
+            match facade.enqueue(TransportFrame::new(FrameDirection::AgentToClient, encoded)) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    client_bridge.finish_capability_write(&session_id);
+                    routes
+                        .pending
+                        .lock()
+                        .expect("ACP write route mutex is not poisoned")
+                        .remove(&request_id);
+                    let _ = request.client.settle_acp_write_text_file(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP write request was rejected after delivery became possible: {error}"
+                        ),
+                    },
+                );
+                    break;
+                }
+            };
+        if let Err(error) = write_receipt.ack().await {
+            routes
+                .pending
+                .lock()
+                .expect("ACP write route mutex is not poisoned")
+                .remove(&request_id);
+            if let Ok(settlement) = completion.try_recv() {
+                // A decoded response proves that the request reached the peer
+                // even when the local write/flush acknowledgement failed.
+                // Establish (or retain) Written before forwarding that exact
+                // response so the runtime owner cannot reject and lose it.
+                let _ = request.client.mark_acp_write_text_file_written(
+                    request.dispatch.call_id.clone(),
+                    request.dispatch.capability_revision,
+                );
+                let _ = request.client.settle_acp_write_text_file(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    settlement,
+                );
+            } else {
+                let _ = request.client.settle_acp_write_text_file(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP file write may have occurred but acknowledgement failed: {error}"
+                        ),
+                    },
+                );
+            }
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        if request
+            .client
+            .mark_acp_write_text_file_written(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            routes
+                .pending
+                .lock()
+                .expect("ACP write route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_write_text_file(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                    message:
+                        "ACP file write completed but its durable acknowledgement was unavailable"
+                            .to_string(),
+                },
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        if let Some(observer) = &routes.written_observer {
+            observer.notify_one();
+        }
+        client_bridge.finish_capability_write(&session_id);
+        let settlement = match tokio::time::timeout(ACP_REVERSE_REQUEST_DEADLINE, completion).await
+        {
+            Ok(Ok(settlement)) => settlement,
+            Ok(Err(_)) => AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                message: "ACP write response route was dropped".to_string(),
+            },
+            Err(_) => {
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP write route mutex is not poisoned")
+                    .remove(&request_id);
+                AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                    message: "ACP write response timed out".to_string(),
+                }
+            }
+        };
+        let _ = request.client.settle_acp_write_text_file(
+            request.dispatch.call_id,
+            request.dispatch.capability_revision,
+            settlement,
+        );
+    }
+}
+
+async fn dispatch_terminal_creates(
+    facade: RpcFacadeHandle,
+    client_bridge: Arc<AcpClientBridge>,
+    routes: Rc<TerminalCreateRoutes>,
+    request_ids: Rc<CapabilityRequestIds>,
+    mut requests: tokio::sync::mpsc::Receiver<super::agent::AcpTerminalCreateRequest>,
+) {
+    while let Some(request) = requests.recv().await {
+        let Some(request_id) = request_ids.reserve() else {
+            let _ = request.client.settle_acp_terminal_create(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCreateSettlement::FailedBeforeWrite {
+                    message: "ACP terminal create reverse request id exhausted".to_string(),
+                },
+            );
+            break;
+        };
+        let session_id = SessionId::new(request.dispatch.acp_session_id.as_str().to_string());
+        let mut params =
+            CreateTerminalRequest::new(session_id.clone(), request.dispatch.command.clone())
+                .args(request.dispatch.args.clone())
+                .env(
+                    request
+                        .dispatch
+                        .env
+                        .iter()
+                        .map(|(name, value)| EnvVariable::new(name.clone(), value.clone()))
+                        .collect(),
+                )
+                .output_byte_limit(request.dispatch.output_byte_limit);
+        if let Some(cwd) = request.dispatch.cwd.as_ref() {
+            params = params.cwd(cwd.as_path().to_path_buf());
+        }
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "terminal/create",
+            "params": params,
+        });
+        let mut encoded = match serde_json::to_vec(&value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = request.client.settle_acp_terminal_create(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCreateSettlement::FailedBeforeWrite {
+                        message: format!(
+                            "ACP terminal create request could not be encoded: {error}"
+                        ),
+                    },
+                );
+                continue;
+            }
+        };
+        encoded.push(b'\n');
+        let (completed, mut completion) = oneshot::channel();
+        routes
+            .pending
+            .lock()
+            .expect("ACP terminal create route mutex is not poisoned")
+            .insert(
+                request_id,
+                PendingTerminalCreateRoute {
+                    session_id: session_id.clone(),
+                    call_id: request.dispatch.call_id.clone(),
+                    capability_revision: request.dispatch.capability_revision,
+                    client: request.client.clone(),
+                    delivery_possible: false,
+                    completed,
+                },
+            );
+        if !client_bridge.begin_capability_write(&session_id) {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal create route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_create(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCreateSettlement::FailedBeforeWrite {
+                    message: "ACP terminal create was cancelled before delivery".to_string(),
+                },
+            );
+            continue;
+        }
+        if request
+            .client
+            .permit_acp_terminal_create_delivery(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            client_bridge.finish_capability_write(&session_id);
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal create route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_create(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal create delivery barrier was unavailable after admission"
+                        .to_string(),
+                },
+            );
+            continue;
+        }
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP terminal create route mutex is not poisoned")
+            .get_mut(&request_id)
+        {
+            route.delivery_possible = true;
+        }
+        let write_receipt =
+            match facade.enqueue(TransportFrame::new(FrameDirection::AgentToClient, encoded)) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    client_bridge.finish_capability_write(&session_id);
+                    routes
+                        .pending
+                        .lock()
+                        .expect("ACP terminal create route mutex is not poisoned")
+                        .remove(&request_id);
+                    let _ = request.client.settle_acp_terminal_create(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP terminal create may have occurred after enqueue failed: {error}"
+                        ),
+                    },
+                );
+                    break;
+                }
+            };
+        if let Err(error) = write_receipt.ack().await {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal create route mutex is not poisoned")
+                .remove(&request_id);
+            if let Ok(settlement) = completion.try_recv() {
+                let _ = request.client.mark_acp_terminal_create_written(
+                    request.dispatch.call_id.clone(),
+                    request.dispatch.capability_revision,
+                );
+                let _ = request.client.settle_acp_terminal_create(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    settlement,
+                );
+            } else {
+                let _ = request.client.settle_acp_terminal_create(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP terminal may exist but create acknowledgement failed: {error}"
+                        ),
+                    },
+                );
+            }
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        if request
+            .client
+            .mark_acp_terminal_create_written(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal create route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_create(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                    message:
+                        "ACP terminal create completed but durable write acknowledgement was unavailable"
+                            .to_string(),
+                },
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        client_bridge.finish_capability_write(&session_id);
+        let settlement = match tokio::time::timeout(ACP_REVERSE_REQUEST_DEADLINE, completion).await
+        {
+            Ok(Ok(settlement)) => settlement,
+            Ok(Err(_)) => AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                message: "ACP terminal create response route was dropped".to_string(),
+            },
+            Err(_) => {
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP terminal create route mutex is not poisoned")
+                    .remove(&request_id);
+                AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal create response timed out".to_string(),
+                }
+            }
+        };
+        let _ = request.client.settle_acp_terminal_create(
+            request.dispatch.call_id,
+            request.dispatch.capability_revision,
+            settlement,
+        );
+    }
+}
+
+async fn dispatch_terminal_observations(
+    facade: RpcFacadeHandle,
+    client_bridge: Arc<AcpClientBridge>,
+    routes: Rc<TerminalObservationRoutes>,
+    request_ids: Rc<CapabilityRequestIds>,
+    mut requests: tokio::sync::mpsc::Receiver<super::agent::AcpTerminalObservationRequest>,
+) {
+    while let Some(request) = requests.recv().await {
+        let Some(request_id) = request_ids.reserve() else {
+            let _ = request.client.settle_acp_terminal_observation(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalObservationSettlement::FailedBeforeWrite {
+                    message: "ACP terminal observation reverse request id exhausted".to_string(),
+                },
+            );
+            break;
+        };
+        let session_id = SessionId::new(request.dispatch.acp_session_id.as_str().to_string());
+        let terminal_id = request.dispatch.terminal_id.as_str().to_string();
+        let (method, params) = match request.dispatch.kind {
+            SurfaceCapabilityCallKind::TerminalOutput => (
+                "terminal/output",
+                serde_json::to_value(TerminalOutputRequest::new(session_id.clone(), terminal_id)),
+            ),
+            SurfaceCapabilityCallKind::TerminalWaitForExit => (
+                "terminal/wait_for_exit",
+                serde_json::to_value(WaitForTerminalExitRequest::new(
+                    session_id.clone(),
+                    terminal_id,
+                )),
+            ),
+            _ => {
+                let _ = request.client.settle_acp_terminal_observation(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalObservationSettlement::FailedBeforeWrite {
+                        message: "runtime dispatched an invalid terminal observation method"
+                            .to_string(),
+                    },
+                );
+                continue;
+            }
+        };
+        let params = match params {
+            Ok(params) => params,
+            Err(error) => {
+                let _ = request.client.settle_acp_terminal_observation(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalObservationSettlement::FailedBeforeWrite {
+                        message: format!(
+                            "ACP terminal observation request could not be encoded: {error}"
+                        ),
+                    },
+                );
+                continue;
+            }
+        };
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        });
+        let mut encoded = match serde_json::to_vec(&value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = request.client.settle_acp_terminal_observation(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalObservationSettlement::FailedBeforeWrite {
+                        message: format!(
+                            "ACP terminal observation request could not be encoded: {error}"
+                        ),
+                    },
+                );
+                continue;
+            }
+        };
+        encoded.push(b'\n');
+        let (completed, mut completion) = oneshot::channel();
+        routes
+            .pending
+            .lock()
+            .expect("ACP terminal observation route mutex is not poisoned")
+            .insert(
+                request_id,
+                PendingTerminalObservationRoute {
+                    session_id: session_id.clone(),
+                    call_id: request.dispatch.call_id.clone(),
+                    capability_revision: request.dispatch.capability_revision,
+                    client: request.client.clone(),
+                    kind: request.dispatch.kind,
+                    physically_written: false,
+                    completed,
+                },
+            );
+        if !client_bridge.begin_capability_write(&session_id) {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal observation route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_observation(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalObservationSettlement::FailedBeforeWrite {
+                    message: "ACP terminal observation was cancelled before write".to_string(),
+                },
+            );
+            continue;
+        }
+        if request
+            .client
+            .claim_acp_terminal_observation_write(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            client_bridge.finish_capability_write(&session_id);
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal observation route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_observation(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalObservationSettlement::ObservationUnavailable {
+                    message: "ACP terminal observation durable write claim could not be confirmed"
+                        .to_string(),
+                },
+            );
+            continue;
+        }
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP terminal observation route mutex is not poisoned")
+            .get_mut(&request_id)
+        {
+            // The durable claim is the conservative delivery-possible barrier.
+            route.physically_written = true;
+        }
+        let write_receipt = match facade
+            .enqueue(TransportFrame::new(FrameDirection::AgentToClient, encoded))
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                client_bridge.finish_capability_write(&session_id);
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP terminal observation route mutex is not poisoned")
+                    .remove(&request_id);
+                let _ = request.client.settle_acp_terminal_observation(
+                        request.dispatch.call_id,
+                        request.dispatch.capability_revision,
+                        AcpTerminalObservationSettlement::ObservationUnavailable {
+                            message: format!(
+                                "ACP terminal observation was rejected after delivery became possible: {error}"
+                            ),
+                        },
+                    );
+                break;
+            }
+        };
+        if let Err(error) = write_receipt.ack().await {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal observation route mutex is not poisoned")
+                .remove(&request_id);
+            let settlement = completion.try_recv().unwrap_or_else(|_| {
+                AcpTerminalObservationSettlement::ObservationUnavailable {
+                    message: format!(
+                        "ACP terminal observation may have been written but acknowledgement failed: {error}"
+                    ),
+                }
+            });
+            let _ = request.client.settle_acp_terminal_observation(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                settlement,
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        if request
+            .client
+            .mark_acp_terminal_observation_written(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal observation route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_observation(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalObservationSettlement::ObservationUnavailable {
+                    message: "ACP terminal observation was written but its durable acknowledgement failed"
+                        .to_string(),
+                },
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        client_bridge.finish_capability_write(&session_id);
+        let settlement = match tokio::time::timeout(ACP_REVERSE_REQUEST_DEADLINE, completion).await
+        {
+            Ok(Ok(settlement)) => settlement,
+            Ok(Err(_)) => AcpTerminalObservationSettlement::ObservationUnavailable {
