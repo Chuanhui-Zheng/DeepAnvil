@@ -1809,3 +1809,908 @@ async fn dispatch_terminal_observations(
         {
             Ok(Ok(settlement)) => settlement,
             Ok(Err(_)) => AcpTerminalObservationSettlement::ObservationUnavailable {
+                message: "ACP terminal observation response route was dropped".to_string(),
+            },
+            Err(_) => {
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP terminal observation route mutex is not poisoned")
+                    .remove(&request_id);
+                AcpTerminalObservationSettlement::ObservationUnavailable {
+                    message: "ACP terminal observation response timed out".to_string(),
+                }
+            }
+        };
+        let _ = request.client.settle_acp_terminal_observation(
+            request.dispatch.call_id,
+            request.dispatch.capability_revision,
+            settlement,
+        );
+    }
+}
+
+async fn dispatch_terminal_cleanups(
+    facade: RpcFacadeHandle,
+    client_bridge: Arc<AcpClientBridge>,
+    routes: Rc<TerminalCleanupRoutes>,
+    request_ids: Rc<CapabilityRequestIds>,
+    mut requests: tokio::sync::mpsc::Receiver<super::agent::AcpTerminalCleanupRequest>,
+) {
+    while let Some(request) = requests.recv().await {
+        let Some(request_id) = request_ids.reserve() else {
+            let _ = request.client.settle_acp_terminal_cleanup(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal cleanup reverse request id exhausted".to_string(),
+                },
+            );
+            break;
+        };
+        let session_id = SessionId::new(request.dispatch.acp_session_id.as_str().to_string());
+        let terminal_id = request.dispatch.terminal_id.as_str().to_string();
+        let (method, params) = match request.dispatch.kind {
+            SurfaceCapabilityCallKind::TerminalKill => (
+                "terminal/kill",
+                serde_json::to_value(KillTerminalRequest::new(
+                    session_id.clone(),
+                    terminal_id.clone(),
+                )),
+            ),
+            SurfaceCapabilityCallKind::TerminalRelease => (
+                "terminal/release",
+                serde_json::to_value(ReleaseTerminalRequest::new(
+                    session_id.clone(),
+                    terminal_id.clone(),
+                )),
+            ),
+            _ => {
+                let _ = request.client.settle_acp_terminal_cleanup(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                        message: "runtime dispatched an invalid terminal cleanup method"
+                            .to_string(),
+                    },
+                );
+                continue;
+            }
+        };
+        let params = match params {
+            Ok(params) => params,
+            Err(error) => {
+                let _ = request.client.settle_acp_terminal_cleanup(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP terminal cleanup request could not be encoded: {error}"
+                        ),
+                    },
+                );
+                continue;
+            }
+        };
+        let value = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        });
+        let mut encoded = match serde_json::to_vec(&value) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = request.client.settle_acp_terminal_cleanup(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP terminal cleanup frame could not be encoded: {error}"
+                        ),
+                    },
+                );
+                continue;
+            }
+        };
+        encoded.push(b'\n');
+        let (completed, mut completion) = oneshot::channel();
+        routes
+            .pending
+            .lock()
+            .expect("ACP terminal cleanup route mutex is not poisoned")
+            .insert(
+                request_id,
+                PendingTerminalCleanupRoute {
+                    session_id: session_id.clone(),
+                    call_id: request.dispatch.call_id.clone(),
+                    capability_revision: request.dispatch.capability_revision,
+                    kind: request.dispatch.kind,
+                    client: request.client.clone(),
+                    completed,
+                },
+            );
+        if !client_bridge.begin_capability_write(&session_id) {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal cleanup route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_cleanup(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal cleanup transport closed after durable admission"
+                        .to_string(),
+                },
+            );
+            continue;
+        }
+        #[cfg(test)]
+        crate::acp_stall_trace::record(
+            "client_frame_enqueued",
+            &format!("{:?}", request.dispatch.call_id),
+        );
+        let write_receipt =
+            match facade.enqueue(TransportFrame::new(FrameDirection::AgentToClient, encoded)) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    client_bridge.finish_capability_write(&session_id);
+                    routes
+                        .pending
+                        .lock()
+                        .expect("ACP terminal cleanup route mutex is not poisoned")
+                        .remove(&request_id);
+                    let _ = request.client.settle_acp_terminal_cleanup(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP terminal cleanup may have occurred after enqueue failed: {error}"
+                        ),
+                    },
+                );
+                    break;
+                }
+            };
+        let ack_result = write_receipt.ack().await;
+        #[cfg(test)]
+        crate::acp_stall_trace::record(
+            "client_frame_acked",
+            if ack_result.is_ok() { "ok" } else { "err" },
+        );
+        if let Err(error) = ack_result {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal cleanup route mutex is not poisoned")
+                .remove(&request_id);
+            if let Ok(settlement) = completion.try_recv() {
+                let _ = request.client.mark_acp_terminal_cleanup_written(
+                    request.dispatch.call_id.clone(),
+                    request.dispatch.capability_revision,
+                );
+                let _ = request.client.settle_acp_terminal_cleanup(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    settlement,
+                );
+            } else {
+                let _ = request.client.settle_acp_terminal_cleanup(
+                    request.dispatch.call_id,
+                    request.dispatch.capability_revision,
+                    AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                        message: format!(
+                            "ACP terminal cleanup may have occurred but write acknowledgement failed: {error}"
+                        ),
+                    },
+                );
+            }
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        if request
+            .client
+            .mark_acp_terminal_cleanup_written(
+                request.dispatch.call_id.clone(),
+                request.dispatch.capability_revision,
+            )
+            .is_err()
+        {
+            routes
+                .pending
+                .lock()
+                .expect("ACP terminal cleanup route mutex is not poisoned")
+                .remove(&request_id);
+            let _ = request.client.settle_acp_terminal_cleanup(
+                request.dispatch.call_id,
+                request.dispatch.capability_revision,
+                AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal cleanup write acknowledgement could not be persisted"
+                        .to_string(),
+                },
+            );
+            client_bridge.finish_capability_write(&session_id);
+            break;
+        }
+        client_bridge.finish_capability_write(&session_id);
+        let settlement = match tokio::time::timeout(ACP_REVERSE_REQUEST_DEADLINE, completion).await
+        {
+            Ok(Ok(settlement)) => settlement,
+            Ok(Err(_)) => AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                message: "ACP terminal cleanup response route was dropped".to_string(),
+            },
+            Err(_) => {
+                routes
+                    .pending
+                    .lock()
+                    .expect("ACP terminal cleanup route mutex is not poisoned")
+                    .remove(&request_id);
+                AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                    message: "ACP terminal cleanup response timed out".to_string(),
+                }
+            }
+        };
+        let _ = request.client.settle_acp_terminal_cleanup(
+            request.dispatch.call_id,
+            request.dispatch.capability_revision,
+            settlement,
+        );
+    }
+    requests.close();
+    while let Some(request) = requests.recv().await {
+        let _ = request.client.settle_acp_terminal_cleanup(
+            request.dispatch.call_id,
+            request.dispatch.capability_revision,
+            AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                message: "ACP terminal cleanup transport closed before queued cleanup completed"
+                    .to_string(),
+            },
+        );
+    }
+}
+
+fn handle_read_text_file_response(routes: &ReadTextFileRoutes, value: &Value) -> bool {
+    let Some(request_id) = value.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(route) = routes
+        .pending
+        .lock()
+        .expect("ACP read route mutex is not poisoned")
+        .remove(&request_id)
+    else {
+        return false;
+    };
+    let settlement = if let Some(result) = value.get("result") {
+        match serde_json::from_value::<ReadTextFileResponse>(result.clone()) {
+            Ok(response) => AcpReadTextFileSettlement::Completed {
+                content: response.content,
+            },
+            Err(error) => AcpReadTextFileSettlement::ObservationUnavailable {
+                message: format!("invalid ACP read response: {error}"),
+            },
+        }
+    } else {
+        let code = value
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .map(Value::to_string)
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ACP read request failed")
+            .to_string();
+        AcpReadTextFileSettlement::RemoteError { code, message }
+    };
+    let _ = route.completed.send(settlement);
+    true
+}
+
+fn handle_write_text_file_response(routes: &WriteTextFileRoutes, value: &Value) -> bool {
+    let Some(request_id) = value.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(route) = routes
+        .pending
+        .lock()
+        .expect("ACP write route mutex is not poisoned")
+        .remove(&request_id)
+    else {
+        return false;
+    };
+    let settlement = if let Some(result) = value.get("result") {
+        match serde_json::from_value::<WriteTextFileResponse>(result.clone()) {
+            Ok(_) => AcpWriteTextFileSettlement::Completed,
+            Err(error) => AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                message: format!("invalid ACP write response: {error}"),
+            },
+        }
+    } else {
+        let code = value
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .map(Value::to_string)
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ACP write request failed")
+            .to_string();
+        AcpWriteTextFileSettlement::RemoteError { code, message }
+    };
+    let _ = route.completed.send(settlement);
+    if let Some(observer) = &routes.response_observer {
+        observer.notify_one();
+    }
+    true
+}
+
+fn handle_terminal_create_response(routes: &TerminalCreateRoutes, value: &Value) -> bool {
+    let Some(request_id) = value.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(route) = routes
+        .pending
+        .lock()
+        .expect("ACP terminal create route mutex is not poisoned")
+        .remove(&request_id)
+    else {
+        return false;
+    };
+    let settlement = if let Some(result) = value.get("result") {
+        match serde_json::from_value::<CreateTerminalResponse>(result.clone()) {
+            Ok(response) => AcpTerminalCreateSettlement::Completed {
+                terminal_id: response.terminal_id.to_string(),
+            },
+            Err(error) => AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                message: format!("invalid ACP terminal create response: {error}"),
+            },
+        }
+    } else {
+        let code = value
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .map(Value::to_string)
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ACP terminal create request failed")
+            .to_string();
+        AcpTerminalCreateSettlement::RemoteError { code, message }
+    };
+    let _ = route.completed.send(settlement);
+    true
+}
+
+fn handle_terminal_observation_response(routes: &TerminalObservationRoutes, value: &Value) -> bool {
+    let Some(request_id) = value.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(route) = routes
+        .pending
+        .lock()
+        .expect("ACP terminal observation route mutex is not poisoned")
+        .remove(&request_id)
+    else {
+        return false;
+    };
+    let settlement = if let Some(result) = value.get("result") {
+        match route.kind {
+            SurfaceCapabilityCallKind::TerminalOutput => {
+                match serde_json::from_value::<TerminalOutputResponse>(result.clone())
+                    .map_err(|error| error.to_string())
+                    .and_then(|response| {
+                        let exit_status = response
+                            .exit_status
+                            .map(surface_terminal_exit_status)
+                            .transpose()?;
+                        Ok((response.output, response.truncated, exit_status))
+                    }) {
+                    Ok((output, truncated, exit_status)) => {
+                        AcpTerminalObservationSettlement::Output {
+                            output,
+                            truncated,
+                            exit_status,
+                        }
+                    }
+                    Err(error) => AcpTerminalObservationSettlement::ObservationUnavailable {
+                        message: format!("invalid ACP terminal output response: {error}"),
+                    },
+                }
+            }
+            SurfaceCapabilityCallKind::TerminalWaitForExit => {
+                match serde_json::from_value::<WaitForTerminalExitResponse>(result.clone())
+                    .map_err(|error| error.to_string())
+                    .and_then(|response| surface_terminal_exit_status(response.exit_status))
+                {
+                    Ok(exit_status) => AcpTerminalObservationSettlement::Exit { exit_status },
+                    Err(error) => AcpTerminalObservationSettlement::ObservationUnavailable {
+                        message: format!("invalid ACP terminal wait response: {error}"),
+                    },
+                }
+            }
+            _ => AcpTerminalObservationSettlement::ObservationUnavailable {
+                message: "runtime routed an invalid terminal observation response".to_string(),
+            },
+        }
+    } else {
+        let code = value
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .map(Value::to_string)
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ACP terminal observation request failed")
+            .to_string();
+        AcpTerminalObservationSettlement::RemoteError { code, message }
+    };
+    let _ = route.completed.send(settlement);
+    true
+}
+
+fn surface_terminal_exit_status(
+    status: agent_client_protocol::schema::v1::TerminalExitStatus,
+) -> Result<SurfaceTerminalExitStatus, String> {
+    let signal = status
+        .signal
+        .map(NonEmptyText::try_new)
+        .transpose()
+        .map_err(|error| format!("invalid terminal exit signal: {error}"))?;
+    Ok(SurfaceTerminalExitStatus {
+        exit_code: status.exit_code,
+        signal,
+    })
+}
+
+fn handle_terminal_cleanup_response(routes: &TerminalCleanupRoutes, value: &Value) -> bool {
+    let Some(request_id) = value.get("id").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(route) = routes
+        .pending
+        .lock()
+        .expect("ACP terminal cleanup route mutex is not poisoned")
+        .remove(&request_id)
+    else {
+        return false;
+    };
+    #[cfg(test)]
+    crate::acp_stall_trace::record("client_response", &request_id.to_string());
+    let settlement = if let Some(result) = value.get("result") {
+        let valid = match route.kind {
+            SurfaceCapabilityCallKind::TerminalKill => {
+                serde_json::from_value::<KillTerminalResponse>(result.clone()).is_ok()
+            }
+            SurfaceCapabilityCallKind::TerminalRelease => {
+                serde_json::from_value::<ReleaseTerminalResponse>(result.clone()).is_ok()
+            }
+            _ => false,
+        };
+        if valid {
+            AcpTerminalCleanupSettlement::Completed
+        } else {
+            AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                message: "invalid ACP terminal cleanup response".to_string(),
+            }
+        }
+    } else {
+        let code = value
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .map(Value::to_string)
+            .unwrap_or_else(|| "unknown".to_string());
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ACP terminal cleanup request failed")
+            .to_string();
+        AcpTerminalCleanupSettlement::RemoteError { code, message }
+    };
+    if let Some(observer) = &routes.response_observer {
+        observer.notify_waiters();
+    }
+    let _ = route.completed.send(settlement);
+    true
+}
+
+/// Frozen intent: consume at most one registered reverse-response route,
+/// decode its result according to the request's frozen response kind, and wake
+/// the broker waiter exactly once; malformed or remote-error responses remain
+/// fail-closed client errors.
+fn handle_interaction_response(
+    bridge: &AcpClientBridge,
+    routes: &InteractionRoutes,
+    value: &Value,
+) {
+    let Some(request_id) = value.get("id").and_then(Value::as_i64) else {
+        return;
+    };
+    let Some(route) = routes
+        .pending
+        .lock()
+        .expect("ACP interaction route mutex is not poisoned")
+        .remove(&request_id)
+    else {
+        return;
+    };
+    let result = if let Some(result) = value.get("result") {
+        AcpInteractionWireResponse::decode(route.response_kind, result.clone()).map_err(|error| {
+            AcpInteractionWaitError::Client(format!("invalid ACP interaction response: {error}"))
+        })
+    } else {
+        let message = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("ACP interaction request failed")
+            .to_string();
+        Err(AcpInteractionWaitError::Client(message))
+    };
+    bridge.complete_interaction(&route.key, result);
+    let _ = route.completed.send(());
+}
+
+/// Frozen intent: session cancellation removes every matching reverse route
+/// before waking broker waiters with cancellation, preventing late responses
+/// from being applied to a cancelled session.
+fn retire_session_interaction_routes(
+    bridge: &AcpClientBridge,
+    routes: &InteractionRoutes,
+    session_id: &SessionId,
+) {
+    let request_ids = routes
+        .pending
+        .lock()
+        .expect("ACP interaction route mutex is not poisoned")
+        .iter()
+        .filter_map(|(request_id, route)| (route.session_id == *session_id).then_some(*request_id))
+        .collect::<Vec<_>>();
+    for request_id in request_ids {
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP interaction route mutex is not poisoned")
+            .remove(&request_id)
+        {
+            bridge.complete_interaction(&route.key, Err(AcpInteractionWaitError::Cancelled));
+            let _ = route.completed.send(());
+        }
+    }
+}
+
+fn retire_session_read_text_file_routes(routes: &ReadTextFileRoutes, session_id: &SessionId) {
+    let request_ids = routes
+        .pending
+        .lock()
+        .expect("ACP read route mutex is not poisoned")
+        .iter()
+        .filter_map(|(request_id, route)| (route.session_id == *session_id).then_some(*request_id))
+        .collect::<Vec<_>>();
+    for request_id in request_ids {
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP read route mutex is not poisoned")
+            .remove(&request_id)
+        {
+            let _ = route
+                .completed
+                .send(AcpReadTextFileSettlement::ObservationUnavailable {
+                    message: "ACP read response route was cancelled".to_string(),
+                });
+        }
+    }
+}
+
+fn retire_session_write_text_file_routes(routes: &WriteTextFileRoutes, session_id: &SessionId) {
+    let request_ids = routes
+        .pending
+        .lock()
+        .expect("ACP write route mutex is not poisoned")
+        .iter()
+        .filter_map(|(request_id, route)| (route.session_id == *session_id).then_some(*request_id))
+        .collect::<Vec<_>>();
+    for request_id in request_ids {
+        if let Some(route) = routes
+            .pending
+            .lock()
+            .expect("ACP write route mutex is not poisoned")
+            .remove(&request_id)
+        {
+            let settlement = if route.delivery_possible {
+                AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                    message:
+                        "ACP write response route was cancelled after delivery became possible"
+                            .to_string(),
+                }
+            } else {
+                AcpWriteTextFileSettlement::FailedBeforeWrite {
+                    message: "ACP write response route was cancelled before delivery".to_string(),
+                }
+            };
+            let _ = route.completed.send(settlement);
+        }
+    }
+}
+
+fn retire_session_terminal_create_routes(routes: &TerminalCreateRoutes, session_id: &SessionId) {
+    let retired = {
+        let mut pending = routes
+            .pending
+            .lock()
+            .expect("ACP terminal create route mutex is not poisoned");
+        let ids = pending
+            .iter()
+            .filter(|(_, route)| &route.session_id == session_id)
+            .map(|(request_id, _)| *request_id)
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|request_id| pending.remove(&request_id))
+            .collect::<Vec<_>>()
+    };
+    for route in retired {
+        let settlement = if route.delivery_possible {
+            AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                message: "ACP terminal create was cancelled after delivery became possible"
+                    .to_string(),
+            }
+        } else {
+            AcpTerminalCreateSettlement::FailedBeforeWrite {
+                message: "ACP terminal create was cancelled before delivery".to_string(),
+            }
+        };
+        let _ = route.client.settle_acp_terminal_create(
+            route.call_id,
+            route.capability_revision,
+            settlement,
+        );
+    }
+}
+
+fn retire_session_terminal_observation_routes(
+    routes: &TerminalObservationRoutes,
+    session_id: &SessionId,
+) {
+    let retired = {
+        let mut pending = routes
+            .pending
+            .lock()
+            .expect("ACP terminal observation route mutex is not poisoned");
+        let ids = pending
+            .iter()
+            .filter(|(_, route)| &route.session_id == session_id)
+            .map(|(request_id, _)| *request_id)
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|request_id| pending.remove(&request_id))
+            .collect::<Vec<_>>()
+    };
+    for route in retired {
+        let settlement = if route.physically_written {
+            AcpTerminalObservationSettlement::ObservationUnavailable {
+                message: "ACP terminal observation was cancelled after write".to_string(),
+            }
+        } else {
+            AcpTerminalObservationSettlement::FailedBeforeWrite {
+                message: "ACP terminal observation was cancelled before write".to_string(),
+            }
+        };
+        let _ = route.client.settle_acp_terminal_observation(
+            route.call_id,
+            route.capability_revision,
+            settlement,
+        );
+    }
+}
+
+fn retire_session_terminal_cleanup_routes(routes: &TerminalCleanupRoutes, session_id: &SessionId) {
+    let retired = {
+        let mut pending = routes
+            .pending
+            .lock()
+            .expect("ACP terminal cleanup route mutex is not poisoned");
+        let ids = pending
+            .iter()
+            .filter(|(_, route)| &route.session_id == session_id)
+            .map(|(request_id, _)| *request_id)
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|request_id| pending.remove(&request_id))
+            .collect::<Vec<_>>()
+    };
+    for route in retired {
+        let settlement = AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+            message: "ACP terminal cleanup was cancelled before response".to_string(),
+        };
+        let _ = route.client.settle_acp_terminal_cleanup(
+            route.call_id,
+            route.capability_revision,
+            settlement,
+        );
+    }
+}
+
+fn retire_all_interaction_routes(routes: &InteractionRoutes) {
+    let pending = routes
+        .pending
+        .lock()
+        .expect("ACP interaction route mutex is not poisoned")
+        .drain()
+        .map(|(_, route)| route)
+        .collect::<Vec<_>>();
+    for route in pending {
+        let _ = route.completed.send(());
+    }
+}
+
+fn retire_all_read_text_file_routes(routes: &ReadTextFileRoutes) {
+    let pending = routes
+        .pending
+        .lock()
+        .expect("ACP read route mutex is not poisoned")
+        .drain()
+        .map(|(_, route)| route)
+        .collect::<Vec<_>>();
+    for route in pending {
+        let durable_settlement = if route.physically_written {
+            AcpReadTextFileSettlement::ObservationUnavailable {
+                message: "ACP read response route was retired after write".to_string(),
+            }
+        } else {
+            AcpReadTextFileSettlement::FailedBeforeWrite {
+                message: "ACP read response route was retired before write".to_string(),
+            }
+        };
+        // The dispatcher task is aborted immediately after connection teardown.
+        // Settle through the runtime owner first so the durable call cannot be
+        // stranded merely because this adapter task loses its final timeslice.
+        let _ = route.client.settle_acp_read_text_file(
+            route.call_id,
+            route.capability_revision,
+            durable_settlement,
+        );
+        let _ = route.completed.send(if route.physically_written {
+            AcpReadTextFileSettlement::ObservationUnavailable {
+                message: "ACP read response route was retired after write".to_string(),
+            }
+        } else {
+            AcpReadTextFileSettlement::FailedBeforeWrite {
+                message: "ACP read response route was retired before write".to_string(),
+            }
+        });
+    }
+}
+
+fn retire_all_write_text_file_routes(routes: &WriteTextFileRoutes) {
+    let pending = routes
+        .pending
+        .lock()
+        .expect("ACP write route mutex is not poisoned")
+        .drain()
+        .map(|(_, route)| route)
+        .collect::<Vec<_>>();
+    for route in pending {
+        let durable_settlement = if route.delivery_possible {
+            AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                message: "ACP write response route was retired after delivery became possible"
+                    .to_string(),
+            }
+        } else {
+            AcpWriteTextFileSettlement::FailedBeforeWrite {
+                message: "ACP write response route was retired before delivery".to_string(),
+            }
+        };
+        let _ = route.client.settle_acp_write_text_file(
+            route.call_id,
+            route.capability_revision,
+            durable_settlement,
+        );
+        let _ = route.completed.send(if route.delivery_possible {
+            AcpWriteTextFileSettlement::ExternalEffectAmbiguous {
+                message: "ACP write response route was retired after delivery became possible"
+                    .to_string(),
+            }
+        } else {
+            AcpWriteTextFileSettlement::FailedBeforeWrite {
+                message: "ACP write response route was retired before delivery".to_string(),
+            }
+        });
+    }
+}
+
+fn retire_all_terminal_create_routes(routes: &TerminalCreateRoutes) {
+    let retired = routes
+        .pending
+        .lock()
+        .expect("ACP terminal create route mutex is not poisoned")
+        .drain()
+        .map(|(_, route)| route)
+        .collect::<Vec<_>>();
+    for route in retired {
+        let settlement = if route.delivery_possible {
+            AcpTerminalCreateSettlement::ExternalEffectAmbiguous {
+                message: "ACP terminal create connection closed after delivery became possible"
+                    .to_string(),
+            }
+        } else {
+            AcpTerminalCreateSettlement::FailedBeforeWrite {
+                message: "ACP terminal create connection closed before delivery".to_string(),
+            }
+        };
+        let _ = route.client.settle_acp_terminal_create(
+            route.call_id,
+            route.capability_revision,
+            settlement,
+        );
+    }
+}
+
+fn retire_all_terminal_observation_routes(routes: &TerminalObservationRoutes) {
+    let retired = routes
+        .pending
+        .lock()
+        .expect("ACP terminal observation route mutex is not poisoned")
+        .drain()
+        .map(|(_, route)| route)
+        .collect::<Vec<_>>();
+    for route in retired {
+        let settlement = if route.physically_written {
+            AcpTerminalObservationSettlement::ObservationUnavailable {
+                message: "ACP terminal observation connection closed after write".to_string(),
+            }
+        } else {
+            AcpTerminalObservationSettlement::FailedBeforeWrite {
+                message: "ACP terminal observation connection closed before write".to_string(),
+            }
+        };
+        let _ = route.client.settle_acp_terminal_observation(
+            route.call_id,
+            route.capability_revision,
+            settlement,
+        );
+    }
+}
+
+fn retire_all_terminal_cleanup_routes(routes: &TerminalCleanupRoutes) {
+    let retired = routes
+        .pending
+        .lock()
+        .expect("ACP terminal cleanup route mutex is not poisoned")
+        .drain()
+        .map(|(_, route)| route)
+        .collect::<Vec<_>>();
+    for route in retired {
+        let _ = route.client.settle_acp_terminal_cleanup(
+            route.call_id,
+            route.capability_revision,
+            AcpTerminalCleanupSettlement::ExternalEffectAmbiguous {
+                message: "ACP terminal cleanup connection closed before response".to_string(),
+            },
+        );
+    }
+}
+
+async fn enqueue_json(facade: &RpcFacadeHandle, value: Value) -> Result<(), RpcFacadeError> {
+    let mut encoded = serde_json::to_vec(&value).map_err(|error| RpcFacadeError::Protocol {
+        message: error.to_string(),
+    })?;
+    encoded.push(b'\n');
+    facade
+        .enqueue(TransportFrame::new(FrameDirection::AgentToClient, encoded))?
+        .ack()
+        .await
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests;
