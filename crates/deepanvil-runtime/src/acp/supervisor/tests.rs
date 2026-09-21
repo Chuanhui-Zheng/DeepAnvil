@@ -3083,3 +3083,774 @@ fn concurrent_terminals_from_one_tool_keep_cleanup_identity_exact() {
                 .to_string();
             let terminal_id = cleanup_request["params"]["terminalId"]
                 .as_str()
+                .expect("cleanup terminal id")
+                .to_string();
+            cleanups.push((method, terminal_id));
+            write_raw_response(
+                &mut client_write,
+                cleanup_request["id"].as_i64().expect("terminal cleanup id"),
+                json!({}),
+            )
+            .await;
+        }
+        let killed_terminals = cleanups
+            .iter()
+            .filter(|(method, _)| method == "terminal/kill")
+            .map(|(_, terminal_id)| terminal_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let released_terminals = cleanups
+            .iter()
+            .filter(|(method, _)| method == "terminal/release")
+            .map(|(_, terminal_id)| terminal_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            killed_terminals,
+            BTreeSet::from(["terminal-a", "terminal-b"]),
+            "both exact terminal identities must be killed: {cleanups:?}"
+        );
+        assert_eq!(
+            released_terminals.len(),
+            1,
+            "exactly one terminal release must complete: {cleanups:?}"
+        );
+        let released_terminal = released_terminals[0];
+        assert!(
+            killed_terminals.contains(released_terminal),
+            "release must preserve one of the exact killed terminal identities: {cleanups:?}"
+        );
+        let unresolved_terminal = killed_terminals
+            .iter()
+            .find_map(|terminal_id| {
+                (*terminal_id != released_terminal).then_some((*terminal_id).to_string())
+            })
+            .expect("one killed terminal remains unreleased");
+        let outcome_deadline = Instant::now() + TEST_TIMEOUT;
+        let mut client_write_closed = false;
+        let outcome_result = loop {
+            match outcome_rx.try_recv() {
+                Ok(result) => break result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("multi-terminal outcome channel disconnected")
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if Instant::now() >= outcome_deadline {
+                crate::acp_stall_trace::flush_and_print();
+                panic!("multi-terminal outcome timed out");
+            }
+            if client_write_closed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            if let Ok(cleanup_request) =
+                tokio::time::timeout(Duration::from_millis(10), read_value(&mut client_read))
+                    .await
+            {
+                assert_eq!(cleanup_request["method"], "terminal/release");
+                assert_eq!(cleanup_request["params"]["terminalId"], unresolved_terminal);
+                let _ = client_write.shutdown().await;
+                client_write_closed = true;
+            }
+        };
+        assert_eq!(outcome_result, Err(io::ErrorKind::Other));
+        assert_persisted_terminal_cleanup_ambiguous(
+            &transcript_path,
+            crate::surface::ExternalEffectKind::TerminalRelease,
+            &unresolved_terminal,
+        );
+        if !client_write_closed {
+            let _ = client_write.shutdown().await;
+        }
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn host_shutdown_settles_two_resident_cleanup_calls_before_one_tool_completion() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(MultiTerminalCreateExecutor {
+            outcome_tx,
+            created_tx: None,
+            continue_rx: None,
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().terminal(true)),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id),
+                vec![ContentBlock::from("create two terminals".to_string())],
+            ),
+        )
+        .await;
+        for terminal_id in ["terminal-resident-a", "terminal-resident-b"] {
+            let create_request = loop {
+                let value = read_value(&mut client_read).await;
+                if value["method"] == "terminal/create" {
+                    break value;
+                }
+            };
+            write_raw_response(
+                &mut client_write,
+                create_request["id"].as_i64().expect("terminal create id"),
+                json!({"terminalId": terminal_id}),
+            )
+            .await;
+        }
+        let first_cleanup = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "terminal/kill" {
+                break value;
+            }
+        };
+        assert!(matches!(
+            first_cleanup["params"]["terminalId"].as_str(),
+            Some("terminal-resident-a" | "terminal-resident-b")
+        ));
+
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let resident_cleanup_calls = persisted_surface_events(&transcript_path)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        crate::surface::SurfaceEvent::Tool(
+                            crate::surface::ToolPatch::CapabilityCallChanged {
+                                call:
+                                    crate::surface::SurfaceCapabilityCall {
+                                        call_id,
+                                        kind:
+                                            crate::surface::SurfaceCapabilityCallKind::TerminalKill,
+                                        state:
+                                            crate::surface::SurfaceCapabilityCallState::Prepared
+                                            | crate::surface::SurfaceCapabilityCallState::DeliveryPossible
+                                            | crate::surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                                        ..
+                                    },
+                            },
+                        ) => Some(call_id),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                if resident_cleanup_calls.len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both cleanup calls became runtime-resident");
+
+        let mut shutdown = tokio::task::spawn_blocking(move || host.shutdown());
+        let shutdown_result = tokio::time::timeout(TEST_TIMEOUT, &mut shutdown).await;
+        if shutdown_result.is_err() {
+            let _ = client_write.shutdown().await;
+            drop(client_read);
+            let _ = tokio::time::timeout(TEST_TIMEOUT, &mut shutdown).await;
+            let diagnostics = persisted_surface_events(&transcript_path)
+                .into_iter()
+                .filter_map(|event| match event {
+                    crate::surface::SurfaceEvent::Tool(
+                        crate::surface::ToolPatch::CapabilityCallChanged { call },
+                    ) if matches!(
+                        call.kind,
+                        crate::surface::SurfaceCapabilityCallKind::TerminalKill
+                            | crate::surface::SurfaceCapabilityCallKind::TerminalRelease
+                    ) =>
+                    {
+                        Some(format!("call:{:?}:{:?}", call.call_id, call.state))
+                    }
+                    crate::surface::SurfaceEvent::Tool(
+                        crate::surface::ToolPatch::RemoteTerminalLeaseChanged { lease },
+                    ) => Some(format!("lease:{:?}:{:?}", lease.lease_id, lease.state)),
+                    crate::surface::SurfaceEvent::Operation(
+                        crate::surface::OperationPatch::ControlIntentCommitted { .. },
+                    ) => Some("control-intent".to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            panic!(
+                "host shutdown did not settle both resident cleanup calls: {diagnostics:#?}"
+            );
+        }
+        shutdown_result
+            .expect("host shutdown timeout")
+            .expect("host shutdown task")
+            .expect("host shutdown");
+        assert!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap().is_err(),
+            "shutdown must not resume the shared tool as successful"
+        );
+
+        let events = persisted_surface_events(&transcript_path);
+        let ambiguous_terminal_ids = events
+            .iter()
+            .filter_map(|event| match event {
+                crate::surface::SurfaceEvent::Tool(
+                    crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                        lease:
+                            crate::surface::SurfaceRemoteTerminalLease {
+                                state:
+                                    crate::surface::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                        terminal_id: Some(terminal_id),
+                                        ..
+                                    },
+                                ..
+                            },
+                    },
+                ) => Some(terminal_id.as_str().to_string()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(ambiguous_terminal_ids.contains("terminal-resident-a"));
+        assert!(ambiguous_terminal_ids.contains("terminal-resident-b"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    crate::surface::SurfaceEvent::Tool(
+                        crate::surface::ToolPatch::Completed {
+                            result:
+                                crate::surface::SurfaceToolResult {
+                                    tool_call_id,
+                                    ..
+                                },
+                        },
+                    ) if tool_call_id.as_str() == "terminal-create-shared-tool"
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    crate::surface::SurfaceEvent::Item(
+                        crate::surface::ItemPatch::Added {
+                            item:
+                                crate::surface::SurfaceItem::ToolResultMessage {
+                                    tool_call_id,
+                                    ..
+                                },
+                        },
+                    ) if tool_call_id.as_str() == "terminal-create-shared-tool"
+                ))
+                .count(),
+            1
+        );
+
+        let _ = client_write.shutdown().await;
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+    });
+}
+
+#[test]
+fn terminal_kill_connection_loss_persists_cleanup_ambiguity() {
+    terminal_cleanup_connection_loss_is_durable(false);
+}
+
+#[test]
+fn terminal_release_connection_loss_persists_cleanup_ambiguity() {
+    terminal_cleanup_connection_loss_is_durable(true);
+}
+
+#[test]
+fn host_shutdown_terminalizes_live_terminal_cleanup_as_ambiguous() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(TerminalCreateExecutor {
+            outcome_tx,
+            created_tx: None,
+            continue_rx: None,
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().terminal(true)),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id),
+                vec![ContentBlock::from("create terminal".to_string())],
+            ),
+        )
+        .await;
+        let create_request = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "terminal/create" {
+                break value;
+            }
+        };
+        let create_id = create_request["id"].as_i64().expect("terminal create id");
+        write_raw_response(
+            &mut client_write,
+            create_id,
+            json!({"terminalId":"terminal-shutdown"}),
+        )
+        .await;
+        loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "terminal/kill" {
+                break;
+            }
+        }
+
+        tokio::task::spawn_blocking(move || host.shutdown())
+            .await
+            .expect("host shutdown task")
+            .expect("host shutdown");
+        assert_eq!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Err(io::ErrorKind::Interrupted)
+        );
+        assert_persisted_terminal_cleanup_ambiguous(
+            &transcript_path,
+            crate::surface::ExternalEffectKind::TerminalKill,
+            "terminal-shutdown",
+        );
+        let _ = client_write.shutdown().await;
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+    });
+}
+
+#[test]
+fn host_shutdown_terminalizes_live_lease_before_cleanup_admission() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let (created_tx, created_rx) = std::sync::mpsc::sync_channel(1);
+        let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(TerminalCreateExecutor {
+            outcome_tx,
+            created_tx: Some(created_tx),
+            continue_rx: Some(Mutex::new(continue_rx)),
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().terminal(true)),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id),
+                vec![ContentBlock::from("create terminal".to_string())],
+            ),
+        )
+        .await;
+        let create_request = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "terminal/create" {
+                break value;
+            }
+        };
+        write_raw_response(
+            &mut client_write,
+            create_request["id"].as_i64().expect("terminal create id"),
+            json!({"terminalId":"terminal-live-shutdown"}),
+        )
+        .await;
+        tokio::task::spawn_blocking(move || created_rx.recv_timeout(TEST_TIMEOUT))
+            .await
+            .expect("created barrier task")
+            .expect("executor observed durable live lease");
+
+        let shutdown = tokio::task::spawn_blocking(move || host.shutdown());
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if persisted_surface_events(&transcript_path)
+                    .iter()
+                    .any(|event| matches!(
+                        event,
+                        crate::surface::SurfaceEvent::Tool(
+                            crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                                lease:
+                                    crate::surface::SurfaceRemoteTerminalLease {
+                                        state:
+                                            crate::surface::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                                terminal_id: Some(terminal_id),
+                                                ..
+                                            },
+                                        ..
+                                    },
+                            },
+                        ) if terminal_id.as_str() == "terminal-live-shutdown"
+                    ))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown persisted live lease terminalization");
+        continue_tx.send(()).unwrap();
+        shutdown
+            .await
+            .expect("host shutdown task")
+            .expect("host shutdown");
+        assert!(matches!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Err(io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe)
+        ));
+        assert_persisted_terminal_cleanup_ambiguous(
+            &transcript_path,
+            crate::surface::ExternalEffectKind::TerminalKill,
+            "terminal-live-shutdown",
+        );
+        let _ = client_write.shutdown().await;
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+    });
+}
+
+#[test]
+fn host_shutdown_terminalizes_two_live_leases_with_one_tool_completion() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let (created_tx, created_rx) = std::sync::mpsc::sync_channel(1);
+        let (continue_tx, continue_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(MultiTerminalCreateExecutor {
+            outcome_tx,
+            created_tx: Some(created_tx),
+            continue_rx: Some(Mutex::new(continue_rx)),
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().terminal(true)),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id),
+                vec![ContentBlock::from("create two terminals".to_string())],
+            ),
+        )
+        .await;
+
+        for terminal_id in ["terminal-live-a", "terminal-live-b"] {
+            let create_request = loop {
+                let value = read_value(&mut client_read).await;
+                if value["method"] == "terminal/create" {
+                    break value;
+                }
+            };
+            write_raw_response(
+                &mut client_write,
+                create_request["id"].as_i64().expect("terminal create id"),
+                json!({"terminalId": terminal_id}),
+            )
+            .await;
+        }
+        tokio::task::spawn_blocking(move || created_rx.recv_timeout(TEST_TIMEOUT))
+            .await
+            .expect("created barrier task")
+            .expect("executor observed both durable live leases");
+
+        let shutdown = tokio::task::spawn_blocking(move || host.shutdown());
+        let terminalized = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let terminal_ids = persisted_surface_events(&transcript_path)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        crate::surface::SurfaceEvent::Tool(
+                            crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                                lease:
+                                    crate::surface::SurfaceRemoteTerminalLease {
+                                        state:
+                                            crate::surface::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                                terminal_id: Some(terminal_id),
+                                                ..
+                                            },
+                                        ..
+                                    },
+                            },
+                        ) => Some(terminal_id.as_str().to_string()),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                if terminal_ids.contains("terminal-live-a")
+                    && terminal_ids.contains("terminal-live-b")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        continue_tx.send(()).unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, shutdown)
+            .await
+            .expect("host shutdown timeout")
+            .expect("host shutdown task")
+            .expect("host shutdown");
+
+        assert!(
+            terminalized,
+            "host shutdown did not durably terminalize both live leases"
+        );
+        let events = persisted_surface_events(&transcript_path);
+        let completed_count = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::surface::SurfaceEvent::Tool(
+                        crate::surface::ToolPatch::Completed {
+                            result:
+                                crate::surface::SurfaceToolResult {
+                                    tool_call_id,
+                                    ..
+                                },
+                        },
+                    ) if tool_call_id.as_str() == "terminal-create-shared-tool"
+                )
+            })
+            .count();
+        let result_message_count = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::surface::SurfaceEvent::Item(
+                        crate::surface::ItemPatch::Added {
+                            item:
+                                crate::surface::SurfaceItem::ToolResultMessage {
+                                    tool_call_id,
+                                    ..
+                                },
+                        },
+                    ) if tool_call_id.as_str() == "terminal-create-shared-tool"
+                )
+            })
+            .count();
+        assert_eq!(completed_count, 1);
+        assert_eq!(result_message_count, 1);
+        assert!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap().is_err(),
+            "host shutdown must not resume the tool as successful"
+        );
+
+        let _ = client_write.shutdown().await;
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+    });
+}
+
+fn terminal_cleanup_connection_loss_is_durable(kill_succeeds: bool) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(TerminalCreateExecutor {
+            outcome_tx,
+            created_tx: None,
+            continue_rx: None,
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().terminal(true)),
+        )
