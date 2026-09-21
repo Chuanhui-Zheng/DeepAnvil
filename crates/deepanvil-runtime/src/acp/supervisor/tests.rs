@@ -770,3 +770,774 @@ impl ThreadOperationExecutor for StandardInteractionExecutor {
                         })
                         .map_err(io::Error::other)?,
                 )
+            }
+        };
+        self.outcome_tx.send(outcome).unwrap();
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for TerminalOutputCancelExecutor {
+    fn run_turn(
+        &self,
+        _thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let tool = ToolRequest {
+            id: "terminal-output-cancel".to_string(),
+            name: ToolName::Bash,
+            action: deepanvil_core::approval_types::ActionKind::Shell,
+            target: Some("sleep".to_string()),
+            raw_arguments: Some(r#"{"command":"sleep","args":["30"]}"#.to_string()),
+        };
+        let turn_request = request.thread_turn_request(generation);
+        let ingress = turn_request
+            .provider_response_ingress()
+            .expect("typed ACP operation provides response ingress");
+        ingress.commit_response(&mut RuntimeModelResponse::new(
+            ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool.clone())],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![RawToolCall {
+                    id: tool.id.clone(),
+                    function_name: tool.name.as_str().to_string(),
+                    arguments: tool.raw_arguments.clone().unwrap(),
+                }],
+                usage: None,
+            },
+            request.turn_id().clone(),
+        ))?;
+        let terminal = generation.create_terminal_on_acp_client(
+            &tool,
+            "sleep".to_string(),
+            vec!["30".to_string()],
+            Vec::new(),
+            Some(test_absolute_path("deepanvil-acp-workspace")),
+            Some(4096),
+        )?;
+        match terminal.output() {
+            Err(_) if cancel.is_cancelled() => Ok(RunStatus::Cancelled.into()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "terminal output unexpectedly completed before cancellation",
+            )),
+        }
+    }
+}
+
+impl ThreadOperationExecutor for MultiTerminalCreateExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let tool = ToolRequest {
+            id: "terminal-create-shared-tool".to_string(),
+            name: ToolName::Bash,
+            action: deepanvil_core::approval_types::ActionKind::Shell,
+            target: Some("printf".to_string()),
+            raw_arguments: Some(r#"{"command":"printf","args":["hello"]}"#.to_string()),
+        };
+        let turn_request = request.thread_turn_request(generation);
+        let ingress = turn_request
+            .provider_response_ingress()
+            .expect("typed ACP operation provides response ingress");
+        ingress.commit_response(&mut RuntimeModelResponse::new(
+            ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool.clone())],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![RawToolCall {
+                    id: tool.id.clone(),
+                    function_name: tool.name.as_str().to_string(),
+                    arguments: tool.raw_arguments.clone().unwrap(),
+                }],
+                usage: None,
+            },
+            request.turn_id().clone(),
+        ))?;
+        let first = generation.create_terminal_on_acp_client(
+            &tool,
+            "printf".to_string(),
+            vec!["first".to_string()],
+            Vec::new(),
+            Some(test_absolute_path("deepanvil-acp-workspace")),
+            Some(4096),
+        )?;
+        let second = generation.create_terminal_on_acp_client(
+            &tool,
+            "printf".to_string(),
+            vec!["second".to_string()],
+            Vec::new(),
+            Some(test_absolute_path("deepanvil-acp-workspace")),
+            Some(4096),
+        )?;
+        let terminal_ids = vec![
+            first.terminal_id().to_string(),
+            second.terminal_id().to_string(),
+        ];
+        if let Some(created_tx) = &self.created_tx {
+            created_tx.send(()).unwrap();
+        }
+        if let Some(continue_rx) = &self.continue_rx {
+            continue_rx.lock().unwrap().recv().unwrap();
+        }
+        let (first_result, second_result) = std::thread::scope(|scope| {
+            let first_cleanup = scope.spawn(move || first.close());
+            let second_cleanup = scope.spawn(move || second.close());
+            (
+                first_cleanup.join().expect("first cleanup thread"),
+                second_cleanup.join().expect("second cleanup thread"),
+            )
+        });
+        let cleanup = first_result.and(second_result);
+        crate::acp_stall_trace::record("outcome_send", "executor");
+        self.outcome_tx
+            .send(
+                cleanup
+                    .as_ref()
+                    .map(|_| terminal_ids.clone())
+                    .map_err(io::Error::kind),
+            )
+            .unwrap();
+        cleanup?;
+        ingress.commit_tool_result(&ToolResult::completed(
+            &tool,
+            "created and released two terminals".to_string(),
+            false,
+        ))?;
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for WaitForCancelExecutor {
+    fn run_turn(
+        &self,
+        _thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !cancel.is_cancelled() {
+            assert!(
+                Instant::now() < deadline,
+                "ACP cancel did not reach runtime"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+#[test]
+fn bounded_production_connection_binds_prompt_before_later_wire_cancel() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host = RuntimeHost::start_with_executor(Arc::new(WaitForCancelExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0")),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id.clone()),
+                vec![ContentBlock::from("wait".to_string())],
+            ),
+        )
+        .await;
+        write_notification(
+            &mut client_write,
+            "session/cancel",
+            CancelNotification::new(SessionId::new(session_id)),
+        )
+        .await;
+
+        let prompt = read_response(&mut client_read, 3).await;
+        assert_eq!(prompt["result"]["stopReason"], "cancelled");
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn production_connection_flushes_typed_updates_before_prompt_response() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(CompleteWithMessageExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0")),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id),
+                vec![ContentBlock::from("complete".to_string())],
+            ),
+        )
+        .await;
+
+        let first = read_value(&mut client_read).await;
+        assert_eq!(first["method"], "session/update");
+        assert_eq!(first["params"]["update"]["content"]["text"], "typed update");
+        let prompt = read_response(&mut client_read, 3).await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn");
+
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_wrong_typed_optional_field_reads_as_absent() {
+    // ACP schema 1.x reads an optional field of the wrong type as absent:
+    // `clientCapabilities: 42` is a client with no capabilities, where
+    // schema 0.11 refused the request.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(CompleteWithMessageExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": 42}),
+        )
+        .await;
+        let initialized = read_response(&mut client_read, 1).await;
+        assert_eq!(initialized["result"]["protocolVersion"], 1, "{initialized}");
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+/// Collects the attach client's agent message text.
+#[derive(Default)]
+struct AttachTexts(RefCell<Vec<String>>, std::cell::Cell<bool>);
+
+#[async_trait::async_trait(?Send)]
+impl crate::acp::client::ClientHandler for AttachTexts {
+    async fn request_permission(
+        &self,
+        _request: RequestPermissionRequest,
+    ) -> agent_client_protocol::Result<RequestPermissionResponse> {
+        Ok(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ))
+    }
+
+    async fn session_notification(
+        &self,
+        notification: agent_client_protocol::schema::v1::SessionNotification,
+    ) -> agent_client_protocol::Result<()> {
+        if notification.meta.as_ref().is_some_and(|meta| {
+            meta[super::super::observer::PROJECTION_META]["phase"] == "terminal"
+        }) {
+            self.1.set(true);
+        }
+        if let agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(chunk) =
+            notification.update
+            && let ContentBlock::Text(text) = chunk.content
+        {
+            self.0.borrow_mut().push(text.text);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn the_attach_client_round_trips_a_prompt_with_the_daemon_connection() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(CompleteWithMessageExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let daemon = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let texts = Rc::new(AttachTexts::default());
+        let connection = crate::acp::client::Connection::connect_streams(
+            client_read,
+            client_write,
+            texts.clone(),
+            ClientCapabilities::new(),
+        )
+        .await
+        .expect("attach client connects");
+        let session = connection
+            .attach(cwd.path(), "new")
+            .await
+            .expect("session/new");
+        let response = connection
+            .agent
+            .prompt(PromptRequest::new(
+                session,
+                vec![ContentBlock::from("complete".to_string())],
+            ))
+            .await
+            .expect("prompt");
+        assert_eq!(
+            response.stop_reason,
+            agent_client_protocol::schema::v1::StopReason::EndTurn
+        );
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while texts.0.borrow().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the update reaches the client");
+        assert_eq!(*texts.0.borrow(), ["typed update"]);
+        drop(connection);
+        tokio::time::timeout(TEST_TIMEOUT, daemon)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn acp_follows_and_replays_a_completed_background_reply_once() {
+    background_reply_over_acp(false);
+}
+
+#[test]
+fn the_attach_client_follows_and_replays_a_completed_background_reply_once() {
+    background_reply_over_acp(true);
+}
+
+fn background_reply_over_acp(use_attach_client: bool) {
+    use crate::surface::{
+        AdmissionOutput, AttachResult, BackgroundTarget, FreshAttachRequest, MutationReply,
+        OperationIngressCorrelation, OperationKind, OperationRequestIntent,
+        OperationSettingsPreparation, ReplayabilityRequest, SurfaceAttachmentRole,
+        SurfaceCapability, SurfaceInputRequest, SurfaceRequestId, SurfaceSubscriptionItem,
+        TransferBackgroundOutput,
+    };
+
+    const PREFIX: &str = "Mock release-marker stream started.";
+    const REPLY: &str = "Mock release-marker stream started.Mock release-marker stream completed.";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host = RuntimeHost::start().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = test_config(cwd.path().canonicalize().unwrap());
+        config.history_mode = HistoryMode::Record;
+        let shared = super::super::shared::SharedSessions::default();
+        let (session, thread, _) = shared
+            .open(host.surface_handle().bind_new_connection(), config.clone(), None)
+            .await
+            .unwrap();
+        let connect = || {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server);
+            let daemon = tokio::task::spawn_local(run_shared_connection(
+                host.surface_handle(), config.clone(), server_read, server_write, shared.clone(),
+            ));
+            (client, daemon)
+        };
+        let projection = super::super::observer::PROJECTION_META;
+        let observer_capabilities = || {
+            ClientCapabilities::new().meta(super::super::observer::metadata(json!({"version": 1})))
+        };
+        let load = || async {
+            let (client, daemon) = connect();
+            let (read, mut write) = tokio::io::split(client);
+            let mut read = BufReader::new(read);
+            write_request(&mut write, 1, "initialize",
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    observer_capabilities(),
+                )).await;
+            assert_eq!(read_response(&mut read, 1).await["result"]["protocolVersion"], 1);
+            write_request(&mut write, 2, "session/load",
+                LoadSessionRequest::new(SessionId::new(session.clone()), config.cwd.clone().unwrap())).await;
+            (read, write, daemon)
+        };
+        let wait_for_phase = |mut read: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>, phase, mut text: String| async move {
+            loop {
+                let frame = read_value(&mut read).await;
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    text.push_str(update["content"]["text"].as_str().unwrap());
+                }
+                if frame["params"]["_meta"][projection]["phase"] == phase {
+                    return (read, text);
+                }
+            }
+        };
+        let attach = || async {
+            let (client, daemon) = connect();
+            let (read, write) = tokio::io::split(client);
+            let texts = Rc::new(AttachTexts::default());
+            let connection = crate::acp::client::Connection::connect_streams(
+                read, write, texts.clone(), observer_capabilities(),
+            ).await.unwrap();
+            connection.attach(config.cwd.as_deref().unwrap(), &session).await.unwrap();
+            (connection, texts, daemon)
+        };
+
+        let mut acp = None;
+        let mut attached = None;
+        if use_attach_client {
+            attached = Some(attach().await);
+        } else {
+            let (read, write, daemon) = load().await;
+            let (read, text) = wait_for_phase(read, "ready", String::new()).await;
+            assert!(text.is_empty());
+            acp = Some((read, write, daemon));
+        }
+
+        let marker = cwd.path().join("release");
+        let runtime_thread = host.handle().resolve_live_thread(thread.thread.thread_id()).unwrap();
+        let surface = runtime_thread.surface();
+        let marker_for_turn = marker.clone();
+        tokio::task::spawn_blocking(move || {
+            let AttachResult::FreshAttached { attachment } = surface.attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: [SurfaceCapability::ReadSnapshot, SurfaceCapability::SubmitOperation,
+                    SurfaceCapability::ControlBoundOperation].into(),
+                interaction_capabilities: Default::default(),
+            }) else { panic!("operator attachment") };
+            let settings = &attachment.baseline.snapshot.settings;
+            let prompt = format!("mock_stream_release_marker {}", marker_for_turn.display());
+            let MutationReply::Committed { value: reserved, .. } = attachment.client.reserve_operation(
+                SurfaceRequestId::new(), OperationRequestIntent {
+                    correlation: OperationIngressCorrelation::TuiUser,
+                    kind: OperationKind::UserTurn,
+                    input: Some(SurfaceInputRequest::prompt(&prompt, None, [])),
+                    replayability: ReplayabilityRequest::CaptureReplayableCapsule,
+                    settings_preparation: OperationSettingsPreparation::UseCurrent {
+                        expected_settings_revision: settings.thread_revision,
+                        expected_policy_epoch: settings.effective.policy_epoch,
+                    },
+                }).unwrap() else { panic!("reserve the turn") };
+            let operation = reserved.operation_id;
+            let MutationReply::Committed { value: AdmissionOutput::Admitted { first_generation, .. }, .. } =
+                attachment.client.admit_reserved(SurfaceRequestId::new(), operation.clone(), reserved.lease.lease_id).unwrap()
+                else { panic!("admit the turn") };
+            let mut subscription = surface.claim_subscription(&attachment.subscription).unwrap();
+            let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+            loop {
+                let Some(SurfaceSubscriptionItem::Batch { batch }) = subscription.recv_timeout(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                ) else { panic!("foreground prefix") };
+                if batch.events.as_slice().iter().any(|entry| matches!(&entry.event,
+                    crate::surface::SurfaceEvent::Assistant(crate::surface::AssistantPatch::Delta { text, .. })
+                        if text.as_str() == PREFIX)) {
+                    break;
+                }
+            }
+            assert!(matches!(attachment.client.transfer_background(SurfaceRequestId::new(),
+                BackgroundTarget::ActiveGeneration { fence: first_generation }).unwrap(),
+                MutationReply::Committed { value: TransferBackgroundOutput::HandedOff { .. }, .. }));
+        }).await.unwrap();
+        std::fs::write(marker, "").unwrap();
+
+        if let Some((read, live_write, live_daemon)) = acp {
+            let (_, live) = wait_for_phase(read, "terminal", String::new()).await;
+            let (read, replay_write, replay_daemon) = load().await;
+            let (_, replay) = wait_for_phase(read, "ready", String::new()).await;
+            assert_eq!(live, REPLY);
+            assert_eq!(replay, REPLY);
+            drop((live_write, replay_write));
+            for daemon in [live_daemon, replay_daemon] {
+                tokio::time::timeout(TEST_TIMEOUT, daemon).await.unwrap().unwrap().unwrap();
+            }
+        }
+        if let Some((live_connection, live, live_daemon)) = attached {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                while !live.1.get() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("attach observed the background turn end");
+            let (replay_connection, replay, replay_daemon) = attach().await;
+            assert_eq!(live.0.borrow().concat(), REPLY);
+            assert_eq!(*replay.0.borrow(), [REPLY]);
+            drop((live_connection, replay_connection));
+            for daemon in [live_daemon, replay_daemon] {
+                tokio::time::timeout(TEST_TIMEOUT, daemon).await.unwrap().unwrap().unwrap();
+            }
+        }
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn production_connection_routes_standard_interactions_and_fails_unnegotiated_extensions_closed()
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(StandardInteractionExecutor {
+            behaviors: Mutex::new(vec![
+                StandardInteractionBehavior::ToolApproval,
+                StandardInteractionBehavior::PermissionRequest,
+                StandardInteractionBehavior::UserInput,
+                StandardInteractionBehavior::McpElicitation,
+            ]),
+            outcome_tx,
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0")),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id.clone()),
+                vec![ContentBlock::from("standard tool approval".to_string())],
+            ),
+        )
+        .await;
+        let mut permission_requests = 0;
+        let approval_prompt = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "session/request_permission" {
+                permission_requests += 1;
+                assert_eq!(
+                    value["params"]["options"]
+                        .as_array()
+                        .expect("permission options")
+                        .len(),
+                    2
+                );
+                write_raw_response(
+                    &mut client_write,
+                    value["id"].as_i64().expect("permission request id"),
+                    serde_json::to_value(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ))
+                    .unwrap(),
+                )
+                .await;
+            } else if value.get("id").and_then(Value::as_i64) == Some(3) {
+                break value;
+            }
+        };
+        assert_eq!(approval_prompt["result"]["stopReason"], "end_turn");
+        assert_eq!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            StandardInteractionOutcome::ToolApproval(ApprovalDecision::Deny)
+        );
+
+        write_request(
+            &mut client_write,
+            20,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let permission_session =
+            read_response(&mut client_read, 20).await["result"]["sessionId"]
+                .as_str()
+                .expect("permission session id")
+                .to_string();
+        write_request(
+            &mut client_write,
+            4,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(permission_session),
+                vec![ContentBlock::from(
+                    "standard permission request".to_string(),
+                )],
+            ),
+        )
+        .await;
+        let permission_prompt = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "session/request_permission" {
+                permission_requests += 1;
+                assert_eq!(
+                    value["params"]["options"]
+                        .as_array()
+                        .expect("permission options")
+                        .len(),
+                    5
+                );
+                assert!(value["params"]["toolCall"]["rawInput"].is_object());
+                write_raw_response(
+                    &mut client_write,
+                    value["id"].as_i64().expect("permission request id"),
+                    serde_json::to_value(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(
+                            agent_client_protocol::schema::v1::SelectedPermissionOutcome::new(
+                                "reject_once",
+                            ),
+                        ),
+                    ))
+                    .unwrap(),
+                )
