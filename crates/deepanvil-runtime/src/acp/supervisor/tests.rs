@@ -1541,3 +1541,774 @@ fn production_connection_routes_standard_interactions_and_fails_unnegotiated_ext
                     ))
                     .unwrap(),
                 )
+                .await;
+            } else if value.get("id").and_then(Value::as_i64) == Some(4) {
+                break value;
+            }
+        };
+        assert_eq!(permission_prompt["result"]["stopReason"], "end_turn");
+        assert_eq!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            StandardInteractionOutcome::PermissionRequest(PermissionResponseDecision::Deny)
+        );
+
+        // A question nobody can answer is refused and the turn goes on; an
+        // MCP elicitation nobody can answer still fails the turn closed.
+        for (index, (request_id, prompt, expected, turn_fails)) in [
+            (
+                5,
+                "extensionless user input",
+                StandardInteractionOutcome::UserInputRefused,
+                false,
+            ),
+            (
+                6,
+                "extensionless MCP elicitation",
+                StandardInteractionOutcome::McpElicitation(McpElicitationResponse::Decline),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session_request_id = 21 + index as i64;
+            write_request(
+                &mut client_write,
+                session_request_id,
+                "session/new",
+                NewSessionRequest::new(cwd.path().to_path_buf()),
+            )
+            .await;
+            let new_session = read_response(&mut client_read, session_request_id).await;
+            let interaction_session_id = new_session["result"]["sessionId"]
+                .as_str()
+                .expect("interaction session id")
+                .to_string();
+            write_request(
+                &mut client_write,
+                request_id,
+                "session/prompt",
+                PromptRequest::new(
+                    SessionId::new(interaction_session_id),
+                    vec![ContentBlock::from(prompt.to_string())],
+                ),
+            )
+            .await;
+            let response = loop {
+                let value = read_value(&mut client_read).await;
+                assert_ne!(
+                    value["method"], "session/request_permission",
+                    "extension-only interaction reached standard ACP wire: {prompt}"
+                );
+                assert_ne!(
+                    value["method"],
+                    format!("_{}", crate::acp::agent::DEEPANVIL_ACP_USER_INPUT_METHOD),
+                    "unnegotiated user input extension reached ACP wire"
+                );
+                assert_ne!(
+                    value["method"],
+                    format!("_{}", crate::acp::agent::DEEPANVIL_ACP_MCP_ELICITATION_METHOD),
+                    "unnegotiated MCP extension reached ACP wire"
+                );
+                if value.get("id").and_then(Value::as_i64) == Some(request_id) {
+                    break value;
+                }
+            };
+            if turn_fails {
+                assert!(
+                    response.get("error").is_some(),
+                    "unexpected prompt: {response}"
+                );
+            } else {
+                assert_eq!(
+                    response["result"]["stopReason"], "end_turn",
+                    "unexpected prompt: {response}"
+                );
+            }
+            assert_eq!(
+                outcome_rx
+                    .recv_timeout(TEST_TIMEOUT)
+                    .unwrap_or_else(|error| panic!("missing {prompt} outcome: {error:?}")),
+                expected
+            );
+        }
+        assert_eq!(permission_requests, 2);
+
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn production_connection_routes_negotiated_user_input_and_mcp_extensions() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(StandardInteractionExecutor {
+            behaviors: Mutex::new(vec![
+                StandardInteractionBehavior::UserInput,
+                StandardInteractionBehavior::McpElicitation,
+            ]),
+            outcome_tx,
+        }))
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            crate::acp::agent::DEEPANVIL_ACP_INTERACTION_CAPABILITIES_META_KEY.to_string(),
+            json!({
+                "version": 1,
+                "userInput": true,
+                "mcpElicitation": true,
+            }),
+        );
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("extension-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().meta(meta)),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+
+        for (index, (prompt, expected_method)) in [
+            (
+                "negotiated user input",
+                format!("_{}", crate::acp::agent::DEEPANVIL_ACP_USER_INPUT_METHOD),
+            ),
+            (
+                "negotiated MCP elicitation",
+                format!("_{}", crate::acp::agent::DEEPANVIL_ACP_MCP_ELICITATION_METHOD),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let new_session_id = 10 + index as i64;
+            let prompt_id = 20 + index as i64;
+            write_request(
+                &mut client_write,
+                new_session_id,
+                "session/new",
+                NewSessionRequest::new(cwd.path().to_path_buf()),
+            )
+            .await;
+            let session_id =
+                read_response(&mut client_read, new_session_id).await["result"]["sessionId"]
+                    .as_str()
+                    .expect("extension session id")
+                    .to_string();
+            write_request(
+                &mut client_write,
+                prompt_id,
+                "session/prompt",
+                PromptRequest::new(
+                    SessionId::new(session_id.clone()),
+                    vec![ContentBlock::from(prompt.to_string())],
+                ),
+            )
+            .await;
+            let extension_request = loop {
+                let value = read_value(&mut client_read).await;
+                if value["method"] == expected_method {
+                    break value;
+                }
+            };
+            assert_eq!(extension_request["params"]["version"], 1);
+            assert_eq!(extension_request["params"]["sessionId"], session_id);
+            let interaction_id = extension_request["params"]["interactionId"]
+                .as_str()
+                .expect("extension interaction id")
+                .to_string();
+            let response = if index == 0 {
+                assert_eq!(
+                    extension_request["params"]["request"]["question"],
+                    "Continue?"
+                );
+                assert_eq!(
+                    extension_request["params"]["request"]["suggestions"],
+                    json!(["yes", "no"])
+                );
+                json!({
+                    "version": 1,
+                    "sessionId": session_id,
+                    "interactionId": interaction_id,
+                    "response": { "outcome": "answer", "value": "yes" },
+                })
+            } else {
+                assert_eq!(extension_request["params"]["serverName"], "docs");
+                assert_eq!(extension_request["params"]["request"]["mode"], "url");
+                json!({
+                    "version": 1,
+                    "sessionId": session_id,
+                    "interactionId": interaction_id,
+                    "response": { "outcome": "decline" },
+                })
+            };
+            write_raw_response(
+                &mut client_write,
+                extension_request["id"]
+                    .as_i64()
+                    .expect("extension request id"),
+                response,
+            )
+            .await;
+            let prompt_response = read_response(&mut client_read, prompt_id).await;
+            assert_eq!(prompt_response["result"]["stopReason"], "end_turn");
+            let outcome = outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+            if index == 0 {
+                assert_eq!(
+                    outcome,
+                    StandardInteractionOutcome::UserInput(Some("yes".to_string()))
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    StandardInteractionOutcome::McpElicitation(McpElicitationResponse::Decline)
+                );
+            }
+        }
+
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn production_connection_routes_read_text_file_through_runtime_owned_capability_call() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (content_tx, content_rx) = std::sync::mpsc::sync_channel(1);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(ReadTextFileExecutor { content_tx }))
+                .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(
+                    ClientCapabilities::new()
+                        .fs(FileSystemCapabilities::new().read_text_file(true)),
+                ),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id.clone()),
+                vec![ContentBlock::from("read notes".to_string())],
+            ),
+        )
+        .await;
+
+        let read_request = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "fs/read_text_file" {
+                break value;
+            }
+        };
+        assert_eq!(read_request["params"]["sessionId"], session_id);
+        assert_eq!(
+            read_request["params"]["path"],
+            test_absolute_path("deepanvil-acp-notes.txt")
+                .display()
+                .to_string()
+        );
+        assert_eq!(read_request["params"]["line"], 2);
+        assert_eq!(read_request["params"]["limit"], 3);
+        let written_before_response = persisted_capability_is_written(
+            &transcript_path,
+            crate::surface::SurfaceCapabilityCallKind::ReadTextFile,
+        );
+        let read_id = read_request["id"].as_i64().expect("reverse request id");
+        write_raw_response(
+            &mut client_write,
+            read_id,
+            json!({ "content": "line two\nline three\nline four\n" }),
+        )
+        .await;
+
+        let prompt = read_response(&mut client_read, 3).await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn");
+        assert_eq!(
+            content_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            "line two\nline three\nline four\n"
+        );
+
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+        assert!(
+            written_before_response,
+            "read request reached the client before WrittenAwaitingResponse was durable"
+        );
+    });
+}
+
+#[test]
+fn shared_connections_scope_read_text_file_responses_and_fail_closed() {
+    use crate::surface::{SurfaceCapabilityCallState, SurfaceEvent, ToolPatch};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Completion {
+        OwnerResponse,
+        Cancel,
+        Disconnect,
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        for completion in [
+            Completion::OwnerResponse,
+            Completion::Cancel,
+            Completion::Disconnect,
+        ] {
+            let (content_tx, content_rx) = std::sync::mpsc::sync_channel(1);
+            let host =
+                RuntimeHost::start_with_executor(Arc::new(ReadTextFileExecutor { content_tx }))
+                    .unwrap();
+            let cwd = tempfile::tempdir().unwrap();
+            let config = test_config(cwd.path().canonicalize().unwrap());
+            let shared = super::super::shared::SharedSessions::default();
+            let (owner, server) = tokio::io::duplex(64 * 1024);
+            let (owner_read, mut owner_write) = tokio::io::split(owner);
+            let (server_read, server_write) = tokio::io::split(server);
+            let mut owner_connection = tokio::task::spawn_local(run_shared_connection(
+                host.surface_handle(),
+                config.clone(),
+                server_read,
+                server_write,
+                shared.clone(),
+            ));
+            let mut owner_read = BufReader::new(owner_read);
+            let (observer, server) = tokio::io::duplex(64 * 1024);
+            let (observer_read, mut observer_write) = tokio::io::split(observer);
+            let (server_read, server_write) = tokio::io::split(server);
+            let mut observer_connection = tokio::task::spawn_local(run_shared_connection(
+                host.surface_handle(),
+                config.clone(),
+                server_read,
+                server_write,
+                shared,
+            ));
+            let mut observer_read = BufReader::new(observer_read);
+            for writer in [&mut owner_write, &mut observer_write] {
+                write_request(
+                    writer,
+                    1,
+                    "initialize",
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                        ClientCapabilities::new()
+                            .fs(FileSystemCapabilities::new().read_text_file(true))
+                            .meta(super::super::observer::metadata(json!({"version": 1}))),
+                    ),
+                )
+                .await;
+            }
+            for reader in [&mut owner_read, &mut observer_read] {
+                let initialized = read_response(reader, 1).await;
+                assert_eq!(initialized["result"]["protocolVersion"], 1);
+            }
+
+            // Session creation does not confer ownership of a later client's turn.
+            write_request(
+                &mut observer_write,
+                2,
+                "session/new",
+                NewSessionRequest::new(config.cwd.clone().unwrap()),
+            )
+            .await;
+            let created = read_response(&mut observer_read, 2).await;
+            let session_id = created["result"]["sessionId"]
+                .as_str()
+                .expect("shared session id")
+                .to_string();
+            write_request(
+                &mut owner_write,
+                2,
+                "session/load",
+                LoadSessionRequest::new(
+                    SessionId::new(session_id.clone()),
+                    config.cwd.clone().unwrap(),
+                ),
+            )
+            .await;
+            let loaded = read_response(&mut owner_read, 2).await;
+            assert!(loaded.get("result").is_some(), "{loaded}");
+            let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+                .unwrap()
+                .expect("recording shared ACP session path");
+            let read_call_states = || {
+                persisted_surface_events(&transcript_path)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call })
+                            if call.kind == SurfaceCapabilityCallKind::ReadTextFile =>
+                        {
+                            Some(call.state)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let assert_observer_frame = |frame: &Value| {
+                assert_ne!(
+                    frame["method"], "fs/read_text_file",
+                    "{completion:?}: reverse request leaked to observer: {frame}"
+                );
+                assert_ne!(
+                    frame["id"], 3,
+                    "{completion:?}: prompt response leaked to observer: {frame}"
+                );
+            };
+            write_request(
+                &mut owner_write,
+                3,
+                "session/prompt",
+                PromptRequest::new(
+                    SessionId::new(session_id.clone()),
+                    vec![ContentBlock::from("read notes".to_string())],
+                ),
+            )
+            .await;
+            let read_request = loop {
+                let frame = read_value(&mut owner_read).await;
+                assert_ne!(
+                    frame["id"], 3,
+                    "prompt ended before reverse request: {frame}"
+                );
+                if frame["method"] == "fs/read_text_file" {
+                    break frame;
+                }
+            };
+            assert_eq!(read_request["params"]["sessionId"], session_id);
+            assert_eq!(
+                read_request["params"]["path"],
+                test_absolute_path("deepanvil-acp-notes.txt")
+                    .display()
+                    .to_string()
+            );
+            assert_eq!(read_request["params"]["line"], 2);
+            assert_eq!(read_request["params"]["limit"], 3);
+            let read_id = read_request["id"]
+                .as_i64()
+                .expect("numeric reverse request id");
+            write_raw_response(
+                &mut observer_write,
+                read_id,
+                json!({"content": "spoofed observer content"}),
+            )
+            .await;
+
+            // Round-trip both connections before inspecting the outstanding runtime call.
+            write_request(
+                &mut observer_write,
+                4,
+                "session/list",
+                json!({"cwd": config.cwd}),
+            )
+            .await;
+            loop {
+                let frame = read_value(&mut observer_read).await;
+                assert_observer_frame(&frame);
+                if frame["id"] == 4 {
+                    assert!(frame.get("result").is_some(), "{frame}");
+                    break;
+                }
+            }
+            write_request(
+                &mut owner_write,
+                4,
+                "session/list",
+                json!({"cwd": config.cwd}),
+            )
+            .await;
+            loop {
+                let frame = read_value(&mut owner_read).await;
+                assert_ne!(
+                    frame["id"], 3,
+                    "observer completed the owner's prompt: {frame}"
+                );
+                if frame["id"] == 4 {
+                    assert!(frame.get("result").is_some(), "{frame}");
+                    break;
+                }
+            }
+            assert_eq!(
+                content_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty),
+                "{completion:?}: observer supplied content to the runtime"
+            );
+            assert_eq!(
+                read_call_states().last(),
+                Some(&SurfaceCapabilityCallState::WrittenAwaitingResponse),
+                "{completion:?}: observer settled the outstanding capability"
+            );
+
+            match completion {
+                Completion::OwnerResponse => {
+                    write_raw_response(
+                        &mut owner_write,
+                        read_id,
+                        json!({"content": "owner-supplied content"}),
+                    )
+                    .await;
+                    let prompt = read_response(&mut owner_read, 3).await;
+                    assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+                    assert_eq!(
+                        content_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+                        "owner-supplied content"
+                    );
+                }
+                Completion::Cancel => {
+                    write_notification(
+                        &mut owner_write,
+                        "session/cancel",
+                        CancelNotification::new(SessionId::new(session_id.clone())),
+                    )
+                    .await;
+                    let prompt = read_response(&mut owner_read, 3).await;
+                    assert_eq!(prompt["result"]["stopReason"], "cancelled", "{prompt}");
+                    write_raw_response(
+                        &mut owner_write,
+                        read_id,
+                        json!({"content": "late owner content"}),
+                    )
+                    .await;
+                    write_request(
+                        &mut owner_write,
+                        5,
+                        "session/list",
+                        json!({"cwd": config.cwd}),
+                    )
+                    .await;
+                    let barrier = read_response(&mut owner_read, 5).await;
+                    assert!(barrier.get("result").is_some(), "{barrier}");
+                }
+                Completion::Disconnect => {}
+            }
+            owner_write.shutdown().await.unwrap();
+            drop(owner_write);
+            drop(owner_read);
+
+            let terminal = loop {
+                let frame = read_value(&mut observer_read).await;
+                assert_observer_frame(&frame);
+                if frame["params"]["_meta"]["deepanvil.dev/projection"]["phase"] == "terminal" {
+                    break frame;
+                }
+            };
+            assert_eq!(terminal["params"]["sessionId"], session_id);
+            let outcome = &terminal["params"]["_meta"]["deepanvil.dev/projection"];
+            match completion {
+                Completion::OwnerResponse => assert_eq!(outcome["stopReason"], "end_turn"),
+                Completion::Cancel => assert_eq!(outcome["stopReason"], "cancelled"),
+                // The same standard error the owner's prompt gets.
+                Completion::Disconnect => {
+                    assert_eq!(outcome["error"]["code"], -32603, "{terminal}");
+                    assert!(
+                        outcome["error"]["data"]
+                            .as_str()
+                            .is_some_and(|error| !error.is_empty()),
+                        "owner disconnect must fail the pending read: {terminal}"
+                    );
+                }
+            }
+            write_raw_response(
+                &mut observer_write,
+                read_id,
+                json!({"content": "late observer content"}),
+            )
+            .await;
+            write_request(
+                &mut observer_write,
+                5,
+                "session/list",
+                json!({"cwd": config.cwd}),
+            )
+            .await;
+            loop {
+                let frame = read_value(&mut observer_read).await;
+                assert_observer_frame(&frame);
+                if frame["id"] == 5 {
+                    assert!(frame.get("result").is_some(), "{frame}");
+                    break;
+                }
+            }
+            let states = read_call_states();
+            if matches!(completion, Completion::OwnerResponse) {
+                assert!(matches!(
+                    states.last(),
+                    Some(SurfaceCapabilityCallState::Completed { .. })
+                ));
+            } else {
+                assert!(
+                    matches!(
+                        states.last(),
+                        Some(SurfaceCapabilityCallState::ObservationUnavailable { .. })
+                    ),
+                    "{completion:?}: {states:?}"
+                );
+                assert!(
+                    !states.iter().any(|state| matches!(
+                        state,
+                        SurfaceCapabilityCallState::Completed { .. }
+                    )),
+                    "{completion:?}: interrupted read accepted content"
+                );
+            }
+            assert_eq!(
+                content_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty),
+                "{completion:?}: late response supplied content"
+            );
+            observer_write.shutdown().await.unwrap();
+            for (is_owner, connection) in [
+                (true, &mut owner_connection),
+                (false, &mut observer_connection),
+            ] {
+                let result = tokio::time::timeout(TEST_TIMEOUT, &mut *connection).await;
+                if result.is_err() {
+                    connection.abort();
+                    let _ = connection.await;
+                    panic!("{completion:?}: shared connection shutdown timed out");
+                }
+                let result = result
+                    .expect("bounded connection shutdown")
+                    .expect("shared connection task");
+                if is_owner && matches!(completion, Completion::Disconnect) {
+                    assert!(
+                        matches!(
+                            result,
+                            Ok(())
+                                | Err(RpcFacadeError::Write {
+                                    kind: io::ErrorKind::BrokenPipe,
+                                    ..
+                                })
+                                | Err(RpcFacadeError::Flush {
+                                    kind: io::ErrorKind::BrokenPipe,
+                                    ..
+                                })
+                        ),
+                        "unexpected owner disconnect error: {result:?}"
+                    );
+                } else {
+                    result.expect("clean shared connection");
+                }
+            }
+            host.shutdown().unwrap();
+        }
+    });
+}
+
+/// Reports whether each turn's tool list offers `ask_user_question`.
+struct QuestionOfferExecutor {
+    offered_tx: std::sync::mpsc::SyncSender<bool>,
+}
+
+impl ThreadOperationExecutor for QuestionOfferExecutor {
+    fn run_turn(
+        &self,
+        _thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let config = generation.config();
+        let provider = crate::tool_invocation::provider_config_for_agent_loop(
+            config,
+            config.cwd.as_deref().expect("session cwd"),
+            0,
+            &deepanvil_core::subagent_types::SubagentType::General,
+            crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+            &deepanvil_mcp::McpRegistry::default(),
+            &crate::extension::ExtensionData::new("acp-daemon-question-tool"),
+        );
+        let offered = provider
+            .tools_override
+            .expect("tool list")
+            .iter()
+            .any(|tool| tool.name == "ask_user_question");
+        self.offered_tx.send(offered).unwrap();
+        Ok(RunStatus::Success.into())
+    }
+}
+
+#[test]
+fn a_daemon_turn_offers_ask_user_question_only_when_its_client_can_answer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
