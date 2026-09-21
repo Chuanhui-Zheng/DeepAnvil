@@ -4625,3 +4625,774 @@ fn host_shutdown_preserves_delivered_write_external_effect_ambiguity() {
                 vec![ContentBlock::from("write output".to_string())],
             ),
         )
+        .await;
+        loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "fs/write_text_file" {
+                break;
+            }
+        }
+        tokio::time::timeout(TEST_TIMEOUT, written.notified())
+            .await
+            .expect("write delivery acknowledgement");
+
+        tokio::task::spawn_blocking(move || host.shutdown())
+            .await
+            .expect("host shutdown task")
+            .expect("host shutdown");
+        assert_eq!(
+            outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Err(io::ErrorKind::Interrupted)
+        );
+        assert_persisted_external_effect_ambiguity(&transcript_path);
+
+        let _ = client_write.shutdown().await;
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+    });
+}
+
+#[test]
+fn failed_delivery_checkpoint_prevents_write_request_from_reaching_wire() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(1);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(WriteTextFileExecutor { outcome_tx }))
+                .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(
+                    ClientCapabilities::new()
+                        .fs(FileSystemCapabilities::new().write_text_file(true)),
+                ),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+        crate::runtime_surface::JsonlSurfaceCommitLedger::
+            inject_capability_delivery_checkpoint_failures(transcript_path, 3);
+
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id),
+                vec![ContentBlock::from("write output".to_string())],
+            ),
+        )
+        .await;
+        let mut outcome_task =
+            tokio::task::spawn_blocking(move || outcome_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut outcome_task => break outcome.expect("outcome task"),
+                value = read_value(&mut client_read) => {
+                    assert_ne!(
+                        value["method"], "fs/write_text_file",
+                        "wire write occurred before the durable delivery barrier"
+                    );
+                }
+            }
+        };
+        assert_eq!(outcome, Err(io::ErrorKind::Other));
+
+        client_write.shutdown().await.unwrap();
+        drop(client_read);
+        let _ = tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cancelling_prompt_terminalizes_outstanding_read_text_file_call() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (content_tx, _content_rx) = std::sync::mpsc::sync_channel(1);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(ReadTextFileExecutor { content_tx }))
+                .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(
+                    ClientCapabilities::new()
+                        .fs(FileSystemCapabilities::new().read_text_file(true)),
+                ),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id.clone()),
+                vec![ContentBlock::from("read notes".to_string())],
+            ),
+        )
+        .await;
+        loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "fs/read_text_file" {
+                break;
+            }
+        }
+
+        write_notification(
+            &mut client_write,
+            "session/cancel",
+            CancelNotification::new(SessionId::new(session_id)),
+        )
+        .await;
+        let prompt = read_response(&mut client_read, 3).await;
+        assert_eq!(
+            prompt["result"]["stopReason"], "cancelled",
+            "unexpected prompt response: {prompt}"
+        );
+
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cancelling_prompt_terminalizes_outstanding_terminal_output_call() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(TerminalOutputCancelExecutor)).unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        let connection = tokio::task::spawn_local(run_connection(
+            host.surface_handle(),
+            test_config(cwd.path().to_path_buf()),
+            server_read,
+            server_write,
+        ));
+        let mut client_read = BufReader::new(client_read);
+
+        write_request(
+            &mut client_write,
+            1,
+            "initialize",
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(Implementation::new("bounded-test", "0.0.0"))
+                .client_capabilities(ClientCapabilities::new().terminal(true)),
+        )
+        .await;
+        let _ = read_response(&mut client_read, 1).await;
+        write_request(
+            &mut client_write,
+            2,
+            "session/new",
+            NewSessionRequest::new(cwd.path().to_path_buf()),
+        )
+        .await;
+        let new_session = read_response(&mut client_read, 2).await;
+        let session_id = new_session["result"]["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let transcript_path = crate::thread_store::find_session_path(&session_id, true)
+            .unwrap()
+            .expect("recording ACP session path");
+        write_request(
+            &mut client_write,
+            3,
+            "session/prompt",
+            PromptRequest::new(
+                SessionId::new(session_id.clone()),
+                vec![ContentBlock::from("observe until cancelled".to_string())],
+            ),
+        )
+        .await;
+        let create = loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "terminal/create" {
+                break value;
+            }
+        };
+        write_raw_response(
+            &mut client_write,
+            create["id"].as_i64().expect("terminal create id"),
+            json!({"terminalId":"terminal-cancel-output"}),
+        )
+        .await;
+        loop {
+            let value = read_value(&mut client_read).await;
+            if value["method"] == "terminal/output" {
+                break;
+            }
+        }
+        write_notification(
+            &mut client_write,
+            "session/cancel",
+            CancelNotification::new(SessionId::new(session_id)),
+        )
+        .await;
+        let prompt = read_response(&mut client_read, 3).await;
+        assert!(
+            prompt["error"]["data"]
+                .as_str()
+                .is_some_and(|message| message.contains("ambiguous")),
+            "terminal cleanup ambiguity must remain visible after cancel: {prompt}"
+        );
+        assert_persisted_terminal_observation(
+            &transcript_path,
+            crate::surface::SurfaceCapabilityCallKind::TerminalOutput,
+        );
+
+        client_write.shutdown().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, connection)
+            .await
+            .expect("connection shutdown")
+            .expect("connection task")
+            .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+async fn write_request(
+    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    id: i64,
+    method: &str,
+    params: impl Serialize,
+) {
+    let mut encoded = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await.unwrap();
+}
+
+async fn write_notification(
+    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    method: &str,
+    params: impl Serialize,
+) {
+    let mut encoded = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await.unwrap();
+}
+
+async fn write_raw_response(
+    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    id: i64,
+    result: Value,
+) {
+    let mut encoded = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }))
+    .unwrap();
+    encoded.push(b'\n');
+    writer.write_all(&encoded).await.unwrap();
+}
+
+async fn read_response<R>(reader: &mut BufReader<R>, id: i64) -> Value
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let value = read_value(reader).await;
+        if value.get("id").and_then(Value::as_i64) == Some(id) {
+            return value;
+        }
+    }
+}
+
+async fn read_value<R>(reader: &mut BufReader<R>) -> Value
+where
+    R: AsyncRead + Unpin,
+{
+    let mut line = String::new();
+    tokio::time::timeout(TEST_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .unwrap_or_else(|_| {
+            crate::acp_stall_trace::flush_and_print();
+            #[cfg(target_os = "macos")]
+            {
+                let pid = std::process::id();
+                let path = format!(
+                    "/tmp/acp-stall-{}-{}.txt",
+                    pid,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+                let _ = std::process::Command::new("sample")
+                    .arg(pid.to_string())
+                    .arg("1")
+                    .arg("-file")
+                    .arg(&path)
+                    .output();
+            }
+            panic!("ACP frame timeout")
+        })
+        .expect("ACP frame read");
+    assert!(!line.is_empty(), "ACP connection closed before next frame");
+    serde_json::from_str(&line).unwrap()
+}
+
+fn persisted_surface_events(path: &std::path::Path) -> Vec<crate::surface::SurfaceEvent> {
+    let records = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>();
+    let committed_ids = records
+        .iter()
+        .filter(|record| record["type"] == "runtime.surface_commit.committed")
+        .filter_map(|record| record.get("commit_id").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .collect::<BTreeSet<_>>();
+
+    records
+        .into_iter()
+        .filter(|record| record["type"] == "runtime.surface_commit.prepared")
+        .filter(|record| {
+            record
+                .get("commit_id")
+                .and_then(Value::as_str)
+                .is_some_and(|commit_id| committed_ids.contains(commit_id))
+        })
+        .filter_map(|record| record.get("batch").cloned())
+        .filter_map(|batch| {
+            serde_json::from_value::<crate::runtime_surface::StoredSurfaceCommitBatchV1>(batch)
+                .ok()
+        })
+        .filter_map(|batch| batch.into_live().ok())
+        .flat_map(|batch| {
+            batch
+                .events
+                .as_slice()
+                .iter()
+                .map(|event| event.event.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn assert_persisted_external_effect_ambiguity(path: &std::path::Path) {
+    let events = persisted_surface_events(path);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(crate::surface::ToolPatch::Completed {
+                result: crate::surface::SurfaceToolResult {
+                    terminal: crate::surface::SurfaceToolTerminal {
+                        kind: crate::surface::SurfaceToolResultKind::ExternalEffectAmbiguous,
+                        ..
+                    },
+                    ..
+                },
+            })
+        )
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Operation(
+                crate::surface::OperationPatch::GenerationStopped {
+                    reason:
+                        crate::surface::GenerationStopReason::ExecutionFailed {
+                            class: crate::surface::GenerationExecutionFailureClass::ExternalEffectAmbiguous,
+                            ..
+                        },
+                    ..
+                }
+            )
+        )
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Operation(crate::surface::OperationPatch::Terminal {
+                record: crate::surface::OperationTerminalRecord {
+                    terminal: crate::surface::OperationTerminal::Failed {
+                        class: crate::surface::FailureClass::ExternalEffectAmbiguous,
+                        ..
+                    },
+                    ..
+                },
+            })
+        )
+    }));
+}
+
+fn assert_persisted_terminal_create_identity_unknown(path: &std::path::Path) {
+    let events = persisted_surface_events(path);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::CapabilityCallChanged {
+                    call: crate::surface::SurfaceCapabilityCall {
+                        kind:
+                            crate::surface::SurfaceCapabilityCallKind::TerminalCreate,
+                        state:
+                            crate::surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                effect_kind:
+                                    crate::surface::ExternalEffectKind::TerminalCreate,
+                                ..
+                            },
+                        ..
+                    },
+                },
+            )
+        )
+    }));
+    assert!(
+        events.iter().any(|event| {
+            matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                    lease: crate::surface::SurfaceRemoteTerminalLease {
+                        state:
+                            crate::surface::SurfaceRemoteTerminalLeaseState::IdentityUnknown {
+                                ..
+                            },
+                        ..
+                    },
+                },
+            )
+        )
+        })
+    );
+    assert_persisted_external_effect_ambiguity(path);
+}
+
+fn assert_persisted_terminal_observation(
+    path: &std::path::Path,
+    expected_kind: crate::surface::SurfaceCapabilityCallKind,
+) {
+    let events = persisted_surface_events(path);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::CapabilityCallChanged {
+                    call: crate::surface::SurfaceCapabilityCall {
+                        kind,
+                        state:
+                            crate::surface::SurfaceCapabilityCallState::Completed {
+                                ..
+                            }
+                            | crate::surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                                ..
+                            },
+                        ..
+                    },
+                },
+            ) if kind == &expected_kind
+        )
+    }));
+}
+
+fn assert_persisted_terminal_wait_limit_state(path: &std::path::Path, expect_completed: bool) {
+    let events = persisted_surface_events(path);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::CapabilityCallChanged {
+                    call: crate::surface::SurfaceCapabilityCall {
+                        kind: crate::surface::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                        state: crate::surface::SurfaceCapabilityCallState::Completed { .. },
+                        ..
+                    },
+                },
+            )
+        ) == expect_completed
+            && matches!(
+                event,
+                crate::surface::SurfaceEvent::Tool(
+                    crate::surface::ToolPatch::CapabilityCallChanged {
+                        call: crate::surface::SurfaceCapabilityCall {
+                            kind: crate::surface::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                            state:
+                                crate::surface::SurfaceCapabilityCallState::Completed { .. }
+                                | crate::surface::SurfaceCapabilityCallState::ObservationUnavailable { .. },
+                            ..
+                        },
+                    },
+                )
+            )
+    }));
+}
+
+fn assert_persisted_capability_written(
+    path: &std::path::Path,
+    expected_kind: crate::surface::SurfaceCapabilityCallKind,
+) {
+    assert!(persisted_capability_is_written(path, expected_kind));
+}
+
+fn persisted_capability_is_written(
+    path: &std::path::Path,
+    expected_kind: crate::surface::SurfaceCapabilityCallKind,
+) -> bool {
+    let events = persisted_surface_events(path);
+    events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::CapabilityCallChanged {
+                    call: crate::surface::SurfaceCapabilityCall {
+                        kind,
+                        state:
+                            crate::surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                        ..
+                    },
+                },
+            ) if kind == &expected_kind
+        )
+    })
+}
+
+fn assert_persisted_terminal_released(path: &std::path::Path, expected_terminal_id: &str) {
+    let events = persisted_surface_events(path);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::CapabilityCallChanged {
+                    call: crate::surface::SurfaceCapabilityCall {
+                        kind:
+                            crate::surface::SurfaceCapabilityCallKind::TerminalCreate,
+                        state:
+                            crate::surface::SurfaceCapabilityCallState::Completed {
+                                result:
+                                    crate::surface::CapabilityCallResult::TerminalCreated {
+                                        terminal_id,
+                                    },
+                                ..
+                            },
+                        ..
+                    },
+                },
+            ) if terminal_id.as_str() == expected_terminal_id
+        )
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                    lease: crate::surface::SurfaceRemoteTerminalLease {
+                        state:
+                            crate::surface::SurfaceRemoteTerminalLeaseState::Live {
+                                terminal_id,
+                                ..
+                            },
+                        ..
+                    },
+                },
+            ) if terminal_id.as_str() == expected_terminal_id
+        )
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                    lease: crate::surface::SurfaceRemoteTerminalLease {
+                        state: crate::surface::SurfaceRemoteTerminalLeaseState::Released,
+                        ..
+                    },
+                },
+            )
+        )
+    }));
+}
+
+fn assert_persisted_terminal_cleanup_ambiguous(
+    path: &std::path::Path,
+    expected_effect: crate::surface::ExternalEffectKind,
+    expected_terminal_id: &str,
+) {
+    let events = persisted_surface_events(path);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::CapabilityCallChanged {
+                    call: crate::surface::SurfaceCapabilityCall {
+                        state:
+                            crate::surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                effect_kind,
+                                ..
+                            },
+                        ..
+                    },
+                },
+            ) if *effect_kind == expected_effect
+        )
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            crate::surface::SurfaceEvent::Tool(
+                crate::surface::ToolPatch::RemoteTerminalLeaseChanged {
+                    lease: crate::surface::SurfaceRemoteTerminalLease {
+                        state:
+                            crate::surface::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                terminal_id: Some(terminal_id),
+                                ..
+                            },
+                        ..
+                    },
+                },
+            ) if terminal_id.as_str() == expected_terminal_id
+        )
+    }));
+}
+
+fn test_config(cwd: PathBuf) -> RunConfig {
+    // Every test resolves DEEPANVIL_HOME to the process-wide isolated home so
+    // parallel tests never contend with live `deepanvil` processes or each
+    // other's deleted temp dirs; an explicitly provided home (recovery
+    // child fixture) is preserved.
+    let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+    RunConfig {
+        app_version: "test".to_string(),
+        prompt: String::new(),
+        cwd: Some(cwd),
+        output_format: OutputFormat::Jsonl,
+        approval_mode: deepanvil_core::approval_types::ApprovalMode::FullAuto,
+        startup_approval_mode: None,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        provider: ProviderKind::Mock,
+        verifier: None,
+        model: ModelSelection::parse(None).unwrap(),
+        model_runtime: ModelRuntimeConfig::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        hooks: Vec::new(),
+        external_tools: Vec::new(),
+        history_mode: HistoryMode::Disabled,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: HashMap::new(),
+        runtime_workspace_roots: None,
+        permission_rules: Default::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        subagents: SubagentConfig::default(),
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig::default(),
+        workflows: WorkflowConfig::default(),
+        theme: ThemeName::default(),
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
