@@ -787,3 +787,792 @@ pub(crate) enum ChildTranscriptItem {
     ToolCall {
         id: String,
         name: String,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        status: ToolStatus,
+    },
+}
+
+const TRANSCRIPT_ITEM_TEXT_LIMIT: usize = 64 * 1024;
+const TRANSCRIPT_ITEM_COUNT_LIMIT: usize = 16 * 1024;
+
+/// Projects one digest-verified checkpoint into bounded, display-safe items.
+///
+/// The function performs its own boundary validation instead of trusting the
+/// serialized checkpoint fields.  A checkpoint containing an open call,
+/// missing/indeterminate terminal, or malformed tool identity is therefore
+/// unavailable to surface clients even if it was written by an older runtime.
+pub(crate) fn project_checkpoint_transcript(
+    checkpoint: &AgentCheckpoint,
+) -> Result<Vec<ChildTranscriptItem>, AgentContinuationError> {
+    checkpoint.verify_digest()?;
+    if checkpoint.conversation.schema_version != CHILD_CONVERSATION_SNAPSHOT_SCHEMA_VERSION {
+        return Err(AgentContinuationError::UnsupportedSchemaVersion {
+            found: checkpoint.conversation.schema_version,
+        });
+    }
+    ensure_checkpoint_boundary_safe(checkpoint)?;
+
+    let mut open_tool_calls = HashSet::new();
+    let mut items = Vec::new();
+    for message in &checkpoint.conversation.messages {
+        if items.len() >= TRANSCRIPT_ITEM_COUNT_LIMIT {
+            return Err(corrupt_record("child transcript item limit exceeded"));
+        }
+        match message {
+            StoredChildMessage::User { content, .. } => {
+                items.push(ChildTranscriptItem::User {
+                    content: bound_transcript_text(content),
+                });
+            }
+            StoredChildMessage::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                if let Some(content) = content {
+                    items.push(ChildTranscriptItem::Assistant {
+                        content: bound_transcript_text(content),
+                    });
+                }
+                for tool_call in tool_calls {
+                    if items.len() >= TRANSCRIPT_ITEM_COUNT_LIMIT {
+                        return Err(corrupt_record("child transcript item limit exceeded"));
+                    }
+                    if tool_call.id.trim().is_empty() || tool_call.function_name.trim().is_empty() {
+                        return Err(corrupt_record(
+                            "child transcript has an empty tool identity",
+                        ));
+                    }
+                    if !open_tool_calls.insert(tool_call.id.clone()) {
+                        return Err(corrupt_record("child transcript repeats an open tool call"));
+                    }
+                    items.push(ChildTranscriptItem::ToolCall {
+                        id: tool_call.id.clone(),
+                        name: bound_transcript_text(&tool_call.function_name),
+                    });
+                }
+            }
+            StoredChildMessage::Tool {
+                tool_call_id,
+                content,
+                terminal,
+                ..
+            } => {
+                if tool_call_id.trim().is_empty() || !open_tool_calls.remove(tool_call_id) {
+                    return Err(corrupt_record(
+                        "child transcript has a tool result without its call",
+                    ));
+                }
+                let Some(terminal) = terminal else {
+                    return Err(AgentContinuationError::Indeterminate);
+                };
+                if terminal.source != ToolTerminalSource::Observed
+                    || terminal.status == ToolStatus::Indeterminate
+                    || terminal.kind == ToolResultKind::Indeterminate
+                {
+                    return Err(AgentContinuationError::Indeterminate);
+                }
+                items.push(ChildTranscriptItem::ToolResult {
+                    id: tool_call_id.clone(),
+                    content: bound_transcript_text(content),
+                    status: terminal.status,
+                });
+            }
+        }
+    }
+    if !open_tool_calls.is_empty() {
+        return Err(AgentContinuationError::Indeterminate);
+    }
+    Ok(items)
+}
+
+pub fn is_delegated_child_context(content: &str) -> bool {
+    content.starts_with(crate::agent_controller::DELEGATED_CHILD_CONTEXT)
+}
+
+/// Projects the recorded conversation of an agent that ran on its own child
+/// thread without a continuation (a sync agent) into bounded display items.
+/// Its session is the only record of what it did.
+pub(crate) fn project_conversation_transcript(messages: &[Message]) -> Vec<ChildTranscriptItem> {
+    let mut items = Vec::new();
+    for message in messages {
+        match message {
+            Message::System { .. } => {}
+            Message::User { content, .. } if is_delegated_child_context(content) => {}
+            Message::User { content, .. } => items.push(ChildTranscriptItem::User {
+                content: bound_transcript_text(content),
+            }),
+            Message::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                if let Some(content) = content {
+                    items.push(ChildTranscriptItem::Assistant {
+                        content: bound_transcript_text(content),
+                    });
+                }
+                items.extend(
+                    tool_calls
+                        .iter()
+                        .map(|tool_call| ChildTranscriptItem::ToolCall {
+                            id: tool_call.id.clone(),
+                            name: bound_transcript_text(&tool_call.function_name),
+                        }),
+                );
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+                terminal,
+                ..
+            } => items.push(ChildTranscriptItem::ToolResult {
+                id: tool_call_id.clone(),
+                content: bound_transcript_text(content),
+                status: terminal
+                    .as_ref()
+                    .map_or(ToolStatus::Indeterminate, |terminal| terminal.status),
+            }),
+        }
+        if items.len() >= TRANSCRIPT_ITEM_COUNT_LIMIT {
+            items.truncate(TRANSCRIPT_ITEM_COUNT_LIMIT);
+            break;
+        }
+    }
+    items
+}
+
+fn bound_transcript_text(value: &str) -> String {
+    if value.len() <= TRANSCRIPT_ITEM_TEXT_LIMIT {
+        return value.to_string();
+    }
+    const MARKER: &str = "\n[transcript output truncated]\n";
+    let prefix_limit = TRANSCRIPT_ITEM_TEXT_LIMIT.saturating_sub(MARKER.len());
+    let mut end = prefix_limit.min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(TRANSCRIPT_ITEM_TEXT_LIMIT);
+    bounded.push_str(&value[..end]);
+    bounded.push_str(MARKER);
+    bounded
+}
+
+/// Serde wire for the child conversation summary state.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct StoredChildSummaryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deltas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_output_spills: Vec<deepanvil_core::tool_types::ToolOutputSpill>,
+}
+
+impl From<&SummaryState> for StoredChildSummaryState {
+    fn from(summary: &SummaryState) -> Self {
+        Self {
+            baseline: summary.baseline.clone(),
+            deltas: summary.deltas.clone(),
+            tool_output_spills: summary.tool_output_spills.clone(),
+        }
+    }
+}
+
+impl From<&StoredChildSummaryState> for SummaryState {
+    fn from(summary: &StoredChildSummaryState) -> Self {
+        Self {
+            baseline: summary.baseline.clone(),
+            deltas: summary.deltas.clone(),
+            tool_output_spills: summary.tool_output_spills.clone(),
+        }
+    }
+}
+
+/// Restricted internal context fragments eligible for child continuation persistence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub(crate) enum StoredChildInternalContextFragment {
+    Date {
+        content: String,
+    },
+    Runtime {
+        content: String,
+    },
+    Mode {
+        content: String,
+    },
+    Goal {
+        content: String,
+    },
+    Plan {
+        content: String,
+    },
+    Skill {
+        content: String,
+    },
+    SkillCatalog {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<InstructionScope>,
+    },
+    Memory {
+        content: String,
+    },
+}
+
+impl StoredChildInternalContextFragment {
+    fn is_legacy_kind(&self) -> bool {
+        !matches!(self, Self::Date { .. } | Self::SkillCatalog { .. })
+    }
+
+    fn from_fragment(fragment: &InternalContextFragment) -> Option<Self> {
+        let content = fragment.content.clone();
+        match fragment.id.as_str() {
+            DATE_CONTEXT_FRAGMENT_ID => Some(Self::Date { content }),
+            RUNTIME_CONTEXT_FRAGMENT_ID => Some(Self::Runtime { content }),
+            MODE_CONTEXT_FRAGMENT_ID => Some(Self::Mode { content }),
+            GOAL_CONTEXT_FRAGMENT_ID => Some(Self::Goal { content }),
+            PLAN_CONTEXT_FRAGMENT_ID => Some(Self::Plan { content }),
+            SKILL_CONTEXT_FRAGMENT_ID => Some(Self::Skill { content }),
+            SKILLS_CONTEXT_FRAGMENT_ID => Some(Self::SkillCatalog {
+                content,
+                scope: fragment.instruction_scope.clone(),
+            }),
+            MEMORY_CONTEXT_FRAGMENT_ID => Some(Self::Memory { content }),
+            _ => None,
+        }
+    }
+
+    fn to_fragment(&self) -> InternalContextFragment {
+        let (id, kind, origin, content, max_tokens) = match self {
+            Self::Date { content } => (
+                DATE_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Runtime,
+                InternalContextOrigin::System,
+                content,
+                DATE_CONTEXT_MAX_TOKENS,
+            ),
+            Self::Runtime { content } => (
+                RUNTIME_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Runtime,
+                InternalContextOrigin::System,
+                content,
+                RUNTIME_CONTEXT_MAX_TOKENS,
+            ),
+            Self::Mode { content } => (
+                MODE_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Runtime,
+                InternalContextOrigin::System,
+                content,
+                MODE_CONTEXT_MAX_TOKENS,
+            ),
+            Self::Goal { content } => (
+                GOAL_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Goal,
+                InternalContextOrigin::GoalRuntime,
+                content,
+                GOAL_CONTEXT_MAX_TOKENS,
+            ),
+            Self::Plan { content } => (
+                PLAN_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Plan,
+                InternalContextOrigin::Model,
+                content,
+                PLAN_CONTEXT_MAX_TOKENS,
+            ),
+            Self::Skill { content } => (
+                SKILL_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Skill,
+                InternalContextOrigin::User,
+                content,
+                SKILL_CONTEXT_MAX_TOKENS,
+            ),
+            Self::SkillCatalog { content, .. } => (
+                SKILLS_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Skill,
+                InternalContextOrigin::System,
+                content,
+                SKILL_CONTEXT_MAX_TOKENS,
+            ),
+            Self::Memory { content } => (
+                MEMORY_CONTEXT_FRAGMENT_ID,
+                InternalContextKind::Memory,
+                InternalContextOrigin::System,
+                content,
+                MEMORY_CONTEXT_MAX_TOKENS,
+            ),
+        };
+        InternalContextFragment {
+            id: id.to_string(),
+            kind,
+            origin,
+            content: content.clone(),
+            max_tokens,
+            instruction_scope: match self {
+                Self::SkillCatalog { scope, .. } => scope.clone(),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Replay disposition at the latest durable tool boundary.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum ToolBoundary {
+    /// A trustworthy terminal tool result is present and must be retained.
+    Completed {
+        /// Stable tool call identity, when one was assigned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
+    /// The tool did not start or explicitly permits safe retry.
+    SafeToRetry {
+        /// Stable tool call identity, when one was assigned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
+    /// Replay is allowed only with the same stable idempotency key.
+    IdempotentWithKey {
+        /// Stable tool call identity.
+        tool_call_id: String,
+        /// Key that must be reused for a replay or receipt lookup.
+        idempotency_key: String,
+    },
+    /// The tool may have started without a trustworthy terminal result.
+    Indeterminate {
+        /// Stable tool call identity, when one was assigned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Stable diagnostic reason for blocking automatic replay.
+        reason: String,
+    },
+}
+
+/// Metadata for the latest safe, durable child conversation checkpoint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct AgentCheckpoint {
+    /// Stable checkpoint identity.
+    pub(crate) checkpoint_id: AgentCheckpointId,
+    /// Attempt that produced this checkpoint.
+    pub(crate) attempt_id: AgentAttemptId,
+    /// Monotonically increasing checkpoint sequence within the continuation.
+    #[serde(default)]
+    pub(crate) sequence: u64,
+    /// Complete durable child conversation payload for this checkpoint.
+    pub(crate) conversation: ChildConversationSnapshot,
+    /// Number of completed child turns represented by the checkpoint.
+    #[serde(default)]
+    pub(crate) turn: u32,
+    /// Cumulative budget consumed through this checkpoint.
+    #[serde(default)]
+    pub(crate) usage: BudgetUsage,
+    /// Latest settled tool boundary relevant to safe recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_tool_boundary: Option<ToolBoundary>,
+    /// Checkpoint creation time in Unix milliseconds.
+    pub(crate) created_at_ms: i64,
+    /// Digest of the payload in the DeepAnvil 0.5.25 format.
+    pub(crate) digest: Sha256Digest,
+    /// Digest covering every field written by the current release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) full_digest: Option<Sha256Digest>,
+}
+
+impl AgentCheckpoint {
+    fn digest_payload(
+        &self,
+        conversation: &ChildConversationSnapshot,
+    ) -> Result<Sha256Digest, AgentContinuationError> {
+        serde_json::to_vec(&CanonicalAgentCheckpointPayload {
+            schema_version: AGENT_CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
+            checkpoint_id: &self.checkpoint_id,
+            attempt_id: &self.attempt_id,
+            sequence: self.sequence,
+            conversation,
+            turn: self.turn,
+            usage: &self.usage,
+            last_tool_boundary: self.last_tool_boundary.as_ref(),
+            created_at_ms: self.created_at_ms,
+        })
+        .map(Sha256Digest::digest)
+        .map_err(|_| persistence_error("serialize checkpoint digest payload"))
+    }
+
+    /// DeepAnvil 0.5.25 drops these fields when it reads and reserializes a checkpoint.
+    fn legacy_conversation(&self) -> Cow<'_, ChildConversationSnapshot> {
+        let conversation = &self.conversation;
+        if conversation.summary.tool_output_spills.is_empty()
+            && conversation.additional_context.is_empty()
+            && conversation.fork_prompt_updates.is_empty()
+            && conversation.nested_instruction_sources.is_empty()
+            && conversation
+                .internal_context
+                .iter()
+                .all(StoredChildInternalContextFragment::is_legacy_kind)
+            && !conversation.messages.iter().any(|message| {
+                matches!(message,
+                StoredChildMessage::Tool { terminal: Some(terminal), .. }
+                if terminal.spill.is_some() || terminal.mcp_tool_load.is_some())
+            })
+        {
+            return Cow::Borrowed(conversation);
+        }
+        let mut legacy = conversation.clone();
+        legacy.summary.tool_output_spills.clear();
+        legacy.additional_context.clear();
+        legacy.fork_prompt_updates.clear();
+        legacy.nested_instruction_sources.clear();
+        legacy
+            .internal_context
+            .retain(StoredChildInternalContextFragment::is_legacy_kind);
+        for message in &mut legacy.messages {
+            if let StoredChildMessage::Tool {
+                terminal: Some(terminal),
+                ..
+            } = message
+            {
+                terminal.spill = None;
+                terminal.mcp_tool_load = None;
+            }
+        }
+        Cow::Owned(legacy)
+    }
+
+    pub(crate) fn seal(&mut self) -> Result<(), AgentContinuationError> {
+        let legacy = self.legacy_conversation();
+        let full_digest = self.digest_payload(&self.conversation)?;
+        self.digest = match legacy {
+            Cow::Borrowed(_) => full_digest,
+            Cow::Owned(legacy) => self.digest_payload(&legacy)?,
+        };
+        self.full_digest = Some(full_digest);
+        Ok(())
+    }
+
+    pub(crate) fn verify_digest(&self) -> Result<(), AgentContinuationError> {
+        let legacy = self.legacy_conversation();
+        // Checkpoints written before the dual digest sealed the entire snapshot.
+        let valid = if let Some(expected) = self.full_digest {
+            let legacy_digest = self.digest_payload(&legacy)?;
+            let full_digest = match legacy {
+                Cow::Borrowed(_) => legacy_digest,
+                Cow::Owned(_) => self.digest_payload(&self.conversation)?,
+            };
+            legacy_digest == self.digest && full_digest == expected
+        } else {
+            self.digest_payload(&self.conversation)? == self.digest
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(AgentContinuationError::DigestMismatch)
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalAgentCheckpointPayload<'a> {
+    schema_version: u32,
+    checkpoint_id: &'a AgentCheckpointId,
+    attempt_id: &'a AgentAttemptId,
+    sequence: u64,
+    conversation: &'a ChildConversationSnapshot,
+    turn: u32,
+    usage: &'a BudgetUsage,
+    last_tool_boundary: Option<&'a ToolBoundary>,
+    created_at_ms: i64,
+}
+
+/// Durable terminal outcome for the latest attempt in a continuation lineage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum AgentTerminal {
+    /// The attempt completed successfully.
+    Completed {
+        /// Optional final assistant result retained for projection or cache use.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+    },
+    /// The attempt failed with a known error.
+    Failed {
+        /// Stable user-facing failure message.
+        error: String,
+    },
+    /// The attempt was cancelled before natural completion.
+    Cancelled {
+        /// Optional stable cancellation reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The attempt stopped with an unknown external side-effect outcome.
+    Indeterminate {
+        /// Stable reason automatic replay is prohibited.
+        reason: String,
+    },
+}
+
+/// Complete durable continuation metadata owned by the runtime.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct AgentContinuationRecord {
+    /// Persistence schema version.
+    #[serde(default = "default_schema_version")]
+    pub(crate) schema_version: u32,
+    /// Stable continuation lineage identity.
+    pub(crate) continuation_id: AgentContinuationId,
+    /// Parent session that exclusively owns this lineage.
+    pub(crate) parent_session_id: String,
+    /// Parent task for the current attempt. The original owner remains bound
+    /// by source_task_id and its committed parent generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_task_id: Option<String>,
+    /// Task that first created the lineage.
+    pub(crate) source_task_id: String,
+    /// Task associated with the current attempt.
+    pub(crate) latest_task_id: String,
+    /// Stable child-agent type identity.
+    pub(crate) subagent_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frozen_agent: Option<FrozenAgentConfig>,
+    /// The effort frozen with a custom agent. Kept beside its definition,
+    /// which v0.6.5 reads with `deny_unknown_fields`, and out of the
+    /// compatibility hash, so v0.6.5 resumes the agent at its own effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    /// Reference to the shared provider request prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fork_prefix_ref: Option<Sha256Digest>,
+    /// Fixed or inherited model identity used for compatibility checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    /// Isolation policy used by the child agent.
+    pub(crate) isolation: SubagentIsolation,
+    /// Effective child working directory.
+    pub(crate) effective_cwd: String,
+    /// Durable worktree binding, when worktree isolation is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worktree: Option<WorktreeBinding>,
+    /// Compatibility digest for agent, model, policy, tools, and workspace identity.
+    pub(crate) compatibility_hash: Sha256Digest,
+    /// Compare-and-swap revision for all durable mutations.
+    #[serde(default)]
+    pub(crate) revision: ContinuationRevision,
+    /// Authoritative continuation lifecycle state.
+    #[serde(default)]
+    pub(crate) status: ContinuationStatus,
+    /// Current execution attempt and lease metadata.
+    pub(crate) current_attempt: AgentAttemptRecord,
+    /// Latest safe checkpoint metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint: Option<AgentCheckpoint>,
+    /// Tool invocation admitted after the latest checkpoint but not yet
+    /// covered by a newer safe conversation checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_tool_boundary: Option<ToolBoundary>,
+    /// Latest terminal lineage outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal: Option<AgentTerminal>,
+    /// Creation time in Unix milliseconds.
+    pub(crate) created_at_ms: i64,
+    /// Last durable update time in Unix milliseconds.
+    pub(crate) updated_at_ms: i64,
+}
+
+/// Compatibility and workspace identity that must remain stable across attempts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ContinuationCompatibility {
+    /// Stable child-agent type identity.
+    pub(crate) subagent_type: String,
+    pub(crate) frozen_agent: Option<FrozenAgentConfig>,
+    /// The effort frozen with a custom agent; `None` for any other.
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    /// Effective model identity after runtime inheritance is resolved.
+    pub(crate) model: Option<String>,
+    /// Isolation policy used by the child agent.
+    pub(crate) isolation: SubagentIsolation,
+    /// Effective child working directory.
+    pub(crate) effective_cwd: String,
+    /// Durable worktree binding, when worktree isolation is active.
+    pub(crate) worktree: Option<WorktreeBinding>,
+    /// Digest covering model, policy, tools, and workspace identity.
+    pub(crate) compatibility_hash: Sha256Digest,
+}
+
+/// Computes the stable child-runtime compatibility digest from the effective
+/// agent, model, policy, tool catalog, and workspace bindings. Inputs are
+/// serialized with sorted object keys and a fixed field order; serialization
+/// failures are returned without creating or mutating continuation state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_continuation_compatibility_hash(
+    subagent_type: &SubagentType,
+    model: Option<&str>,
+    isolation: SubagentIsolation,
+    effective_cwd: &str,
+    worktree: Option<&WorktreeBinding>,
+    delegation: &DelegationSnapshot,
+    mcp_registry: &McpRegistry,
+    external_tools: &[ExternalToolConfig],
+    frozen_agent: Option<&FrozenAgentConfig>,
+) -> Result<Sha256Digest, AgentContinuationError> {
+    continuation_compatibility_hash(
+        subagent_type,
+        model,
+        isolation,
+        effective_cwd,
+        worktree,
+        delegation,
+        mcp_registry,
+        external_tools,
+        frozen_agent,
+        None,
+    )
+}
+
+/// The compatibility digest, with `effort_in_definition` inside the frozen
+/// definition when given: the hash a build that froze the effort there
+/// computed. A frozen definition is never written with an effort, so
+/// otherwise none is hashed, as in v0.6.5.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn continuation_compatibility_hash(
+    subagent_type: &SubagentType,
+    model: Option<&str>,
+    isolation: SubagentIsolation,
+    effective_cwd: &str,
+    worktree: Option<&WorktreeBinding>,
+    delegation: &DelegationSnapshot,
+    mcp_registry: &McpRegistry,
+    external_tools: &[ExternalToolConfig],
+    frozen_agent: Option<&FrozenAgentConfig>,
+    effort_in_definition: Option<ReasoningEffort>,
+) -> Result<Sha256Digest, AgentContinuationError> {
+    let mut mcp_tools = mcp_registry.tools();
+    mcp_tools.sort_by(|left, right| {
+        (&left.server, &left.schema_name, &left.name).cmp(&(
+            &right.server,
+            &right.schema_name,
+            &right.name,
+        ))
+    });
+    let mut external_tools = external_tools
+        .iter()
+        .map(|tool| {
+            let identity = serde_json::json!({
+                "name": tool.name,
+                "action_kind": tool.action_kind,
+                "command": tool.command,
+                "description": tool.description,
+                "schema": tool.schema,
+            });
+            canonical_json_bytes(&identity).map(|stable_key| (stable_key, identity))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| AgentContinuationError::Persistence {
+            message: "failed to serialize external tool compatibility schema".to_string(),
+        })?;
+    external_tools.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let external_tools = external_tools
+        .into_iter()
+        .map(|(_, identity)| identity)
+        .collect::<Vec<_>>();
+    let mut payload = serde_json::json!({
+        "schema_version": 1,
+        "subagent_type": subagent_type,
+        "model": model,
+        "isolation": isolation,
+        "effective_cwd": effective_cwd,
+        "worktree": worktree,
+        "delegation": delegation,
+        "mcp_tools": mcp_tools,
+        "external_tools": external_tools,
+    });
+    if let Some(frozen_agent) = frozen_agent {
+        payload["frozen_agent"] = serde_json::to_value(frozen_agent).map_err(|error| {
+            AgentContinuationError::Persistence {
+                message: error.to_string(),
+            }
+        })?;
+        if let Some(effort) = effort_in_definition {
+            payload["frozen_agent"]["definition"]["reasoning_effort"] =
+                serde_json::to_value(effort).map_err(|error| {
+                    AgentContinuationError::Persistence {
+                        message: error.to_string(),
+                    }
+                })?;
+        }
+    }
+    canonical_json_bytes(&payload)
+        .map(Sha256Digest::digest)
+        .map_err(|_| AgentContinuationError::Persistence {
+            message: "failed to serialize continuation compatibility payload".to_string(),
+        })
+}
+
+/// Computes the compatibility identity for a new or resumed lineage.
+///
+/// New lineages always persist canonical model names. A lineage created before
+/// a model rename keeps its immutable legacy identity only when recomputing the
+/// complete legacy payload proves that no policy, tool, or workspace input
+/// changed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_resumable_model_compatibility(
+    source: Option<&PreparedContinuation>,
+    subagent_type: &SubagentType,
+    model: Option<&str>,
+    isolation: SubagentIsolation,
+    effective_cwd: &str,
+    worktree: Option<&WorktreeBinding>,
+    delegation: &DelegationSnapshot,
+    mcp_registry: &McpRegistry,
+    external_tools: &[ExternalToolConfig],
+    frozen_agent: Option<&FrozenAgentConfig>,
+) -> Result<(Option<String>, Sha256Digest), AgentContinuationError> {
+    let canonical_model = model
+        .map(deepanvil_core::model::canonical_model_name)
+        .map(str::to_string);
+    let mut canonical_delegation = delegation.clone();
+    canonical_delegation.model = canonical_delegation
+        .model
+        .as_deref()
+        .map(deepanvil_core::model::canonical_model_name)
+        .map(str::to_string);
+    let canonical_hash = compute_continuation_compatibility_hash(
+        subagent_type,
+        canonical_model.as_deref(),
+        isolation,
+        effective_cwd,
+        worktree,
+        &canonical_delegation,
+        mcp_registry,
+        external_tools,
+        frozen_agent,
+    )?;
+    let Some(source) = source else {
+        return Ok((canonical_model, canonical_hash));
+    };
+    // A build of this branch froze a custom agent's effort inside its
+    // definition and hashed it there; nothing else of it differs.
+    if canonical_hash != source.compatibility.compatibility_hash
+        && source.compatibility.model == canonical_model
+        && let (Some(effort), Some(frozen)) = (source.compatibility.reasoning_effort, frozen_agent)
+        && continuation_compatibility_hash(
+            subagent_type,
+            canonical_model.as_deref(),
+            isolation,
+            effective_cwd,
+            worktree,
+            &canonical_delegation,
+            mcp_registry,
+            external_tools,
+            Some(frozen),
+            Some(effort),
+        )? == source.compatibility.compatibility_hash
+    {
+        return Ok((canonical_model, source.compatibility.compatibility_hash));
+    }
+    let source_model = source.compatibility.model.as_deref();
+    if source_model.map(deepanvil_core::model::canonical_model_name) != canonical_model.as_deref()
+        || source_model == canonical_model.as_deref()
