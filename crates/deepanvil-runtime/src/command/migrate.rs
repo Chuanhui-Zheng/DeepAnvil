@@ -1358,3 +1358,683 @@ pub(crate) mod tests {
                 MigrationStep::RewriteTaskSessions,
                 MigrationStep::Finish,
             ],
+            next_step: 3,
+            step_number: None,
+            counts: (0, 0),
+            step_warned: false,
+            plan_warnings_remaining: 0,
+            stdout_is_terminal: terminal,
+            out: &mut out,
+            result: Ok(()),
+        };
+        for step in [
+            MigrationStep::RewriteSessionIndex,
+            MigrationStep::RewriteTaskSessions,
+        ] {
+            progress.on_event(MigrationEvent::StepStarted(step));
+            for done in 1..=3 {
+                progress.on_event(MigrationEvent::Progress {
+                    step,
+                    done,
+                    total: 3,
+                });
+            }
+            progress.on_event(MigrationEvent::StepFinished(step));
+        }
+        progress.result.unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn nonterminal_rewrite_progress_prints_only_completed_steps() {
+        assert_eq!(
+            rewrite_progress(false),
+            concat!(
+                "[4/6] Update session index… ok (3/3)\n",
+                "[5/6] Update task sessions… ok (3/3)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn terminal_rewrite_progress_keeps_per_item_updates() {
+        assert_eq!(
+            rewrite_progress(true),
+            concat!(
+                "[4/6] Update session index… 1/3\n",
+                "[4/6] Update session index… 2/3\n",
+                "[4/6] Update session index… ok (3/3)\n",
+                "[5/6] Update task sessions… 1/3\n",
+                "[5/6] Update task sessions… 2/3\n",
+                "[5/6] Update task sessions… ok (3/3)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn dry_run_prints_counts_without_moving_the_home() {
+        let home = account();
+        let paths = fixture(home.path());
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                dry_run: true,
+                ..Default::default()
+            },
+            unexpected_process_list,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            text,
+            "Move ~/.deepanvil to ~/.deepanvil (rename, no copy); rewrite 1 session index row and 1 task file; link ~/.deepanvil to ~/.deepanvil\n"
+        );
+        assert!(paths.from.is_dir());
+        assert!(!paths.to.exists());
+        println!("Dry run (exit {code})\n{text}");
+    }
+
+    #[test]
+    fn confirmation_requires_yes_or_a_terminal() {
+        let home = account();
+        let paths = fixture(home.path());
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest::default(),
+            unexpected_process_list,
+            false,
+            b"yes\n",
+        );
+        assert_eq!(code, 2);
+        assert!(text.contains("--yes"));
+        for answer in [b"\n".as_slice(), b"n\n", b""] {
+            let (code, text) = invoke(
+                home.path(),
+                MigrateRequest::default(),
+                unexpected_process_list,
+                true,
+                answer,
+            );
+            assert_eq!(code, 0);
+            assert!(text.contains("Proceed? [y/N]"));
+            assert!(text.contains("Cancelled."));
+        }
+        assert!(paths.from.is_dir());
+        assert!(!paths.to.exists());
+    }
+
+    #[test]
+    fn lists_running_processes_and_exits_three() {
+        let home = account();
+        let paths = fixture(home.path());
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            running_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 3);
+        assert!(
+            text.contains("Can't migrate while these are running:\n  4182  deepanvil\n  5120  deepanvil\n")
+        );
+        assert!(!text.contains("[1/6]"));
+        assert!(paths.from.is_dir());
+        assert!(!paths.to.exists());
+        println!("Running processes (exit {code})\n{text}");
+    }
+
+    #[test]
+    fn migrates_after_terminal_confirmation_and_then_has_nothing_to_do() {
+        let home = account();
+        let paths = fixture(home.path());
+        fs::write(paths.from.join(DISMISSED_FILE), b"").unwrap();
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest::default(),
+            no_processes,
+            true,
+            b"Yes\n",
+        );
+        assert_eq!(code, 0);
+        assert!(text.contains("Proceed? [y/N]"));
+        assert!(
+            text.contains(concat!(
+                "[1/6] Check processes… ok\n",
+                "[2/6] Move home… ok\n",
+                "[3/6] Link legacy home… ok\n",
+                "[4/6] Update session index… ok (1/1)\n",
+                "[5/6] Update task sessions… ok (1/1)\n",
+                "[6/6] Finish migration… ok\n",
+            )),
+            "{text}"
+        );
+        assert!(paths.to.join(MARKER_FILE).is_file());
+        println!("Success (exit {code})\n{text}");
+
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest::default(),
+            unexpected_process_list,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0);
+        let (nothing, date) = text.trim_end().split_once('\n').unwrap();
+        assert_eq!(nothing, "Nothing to migrate: DeepAnvil uses ~/.deepanvil.");
+        let date = date
+            .strip_prefix("Migrated from ~/.deepanvil on ")
+            .unwrap()
+            .strip_suffix('.')
+            .unwrap();
+        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        println!("Nothing to do (exit {code})\n{text}");
+    }
+
+    #[test]
+    fn rollback_previews_reverse_counts_and_restores_the_home() {
+        let home = account();
+        let paths = fixture(home.path());
+        crate::home_migration::migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let request = MigrateRequest {
+            rollback: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                dry_run: true,
+                ..request
+            },
+            unexpected_process_list,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0);
+        assert!(text.contains("Move ~/.deepanvil to ~/.deepanvil (rename, no copy); rewrite 1 session index row and 1 task file"));
+        assert_eq!(
+            invoke(home.path(), request, unexpected_process_list, false, b"").0,
+            2
+        );
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                yes: true,
+                ..request
+            },
+            no_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0);
+        assert!(text.contains("[2/5] Move home… ok"));
+        assert!(text.contains("[5/5] Finish migration… ok"));
+        assert!(!text.contains("Link legacy home"));
+        assert!(!paths.to.exists());
+        assert!(paths.from.join(DISMISSED_FILE).is_file());
+        println!("Rollback (exit {code})\n{text}");
+    }
+
+    #[test]
+    fn rollback_requires_a_marker_or_an_interrupted_rollback() {
+        let home = account();
+        let request = MigrateRequest {
+            rollback: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(home.path(), request, unexpected_process_list, false, b"");
+        assert_eq!(code, 1);
+        assert_eq!(
+            text,
+            "Nothing to roll back: ~/.deepanvil was not migrated from ~/.deepanvil.\n"
+        );
+        write_journal(home.path(), false);
+        let (code, text) = invoke(home.path(), request, unexpected_process_list, false, b"");
+        assert_eq!(code, 1);
+        assert!(text.contains(&format!(
+            "Run `{} migrate` to finish.",
+            deepanvil_core::brand::launched_command_name()
+        )));
+    }
+
+    #[test]
+    fn plain_migrate_finishes_the_journals_direction() {
+        for rollback in [false, true] {
+            let home = account();
+            write_journal(home.path(), rollback);
+            let (code, text) = invoke(
+                home.path(),
+                MigrateRequest {
+                    yes: true,
+                    ..Default::default()
+                },
+                no_processes,
+                false,
+                b"",
+            );
+            assert_eq!(code, 0, "{text}");
+            if rollback {
+                assert!(text.contains("[4/4] Finish migration… ok"));
+                assert!(home.path().join(".deepanvil").join(DISMISSED_FILE).is_file());
+            } else {
+                assert!(text.contains("[5/5] Finish migration… ok"));
+                assert!(home.path().join(".deepanvil").join(MARKER_FILE).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn repairs_a_migrated_home_after_confirmation() {
+        let home = account();
+        let paths = fixture(home.path());
+        crate::home_migration::migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        assert_eq!(
+            invoke(
+                home.path(),
+                MigrateRequest::default(),
+                unexpected_process_list,
+                false,
+                b""
+            )
+            .0,
+            2
+        );
+        assert!(!paths.from.exists());
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            no_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0);
+        assert!(text.contains("[2/4] Link legacy home… ok"));
+        assert!(text.contains("[4/4] Update task sessions… ok"));
+        assert!(text.contains("Legacy link is in place."));
+        assert!(paths.from.symlink_metadata().unwrap().is_symlink());
+    }
+
+    #[test]
+    fn repair_warning_is_printed_separately_and_is_non_fatal() {
+        let home = account();
+        let paths = fixture(home.path());
+        crate::home_migration::migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        fs::write(&paths.from, "an existing file").unwrap();
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            no_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0);
+        assert!(text.contains("\nWarning: could not link ~/.deepanvil to ~/.deepanvil:"));
+        assert!(text.contains("[2/4] Link legacy home… not done (see the warning above)\n"));
+        assert!(text.contains("[3/4] Update session index… ok"));
+        assert!(text.ends_with(&format!(
+            "{}\n",
+            link_missing_message(deepanvil_core::brand::launched_command_name())
+        )));
+    }
+
+    #[test]
+    fn failure_guides_pending_dismissed_and_interrupted_migrations() {
+        let cannot_check_processes = || Err(io::Error::other("process list unavailable"));
+        let command = deepanvil_core::brand::launched_command_name();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let rollback = MigrateRequest {
+            rollback: true,
+            ..request
+        };
+
+        for dismissed in [false, true] {
+            let home = account();
+            let paths = fixture(home.path());
+            if dismissed {
+                home_migration::dismiss(&paths).unwrap();
+            }
+            let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
+            assert_eq!(code, 1);
+            assert!(
+                text.contains("Close programs that use either home"),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("then run `{command} migrate`")),
+                "{text}"
+            );
+            assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
+        }
+
+        let home = account();
+        write_journal(home.path(), false);
+        let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
+        assert_eq!(code, 1);
+        assert!(
+            text.contains(&format!(
+                "Resolve the error above, then run `{command} migrate` to continue."
+            )),
+            "{text}"
+        );
+        assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
+        assert_eq!(invoke(home.path(), rollback, no_processes, false, b"").0, 0);
+
+        let home = account();
+        write_journal(home.path(), true);
+        let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
+        assert_eq!(code, 1);
+        assert!(
+            text.contains(&format!(
+                "Resolve the error above, then run `{command} migrate --rollback` to continue."
+            )),
+            "{text}"
+        );
+        assert_eq!(invoke(home.path(), rollback, no_processes, false, b"").0, 0);
+    }
+
+    #[test]
+    fn plan_permission_error_names_the_path_without_finish_loop() {
+        let home = account();
+        let paths = default_paths(home.path());
+        let status = MigrationStatus::Incomplete {
+            paths: paths.clone(),
+            direction: MigrationDirection::Forward,
+        };
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MergeHomes,
+            path: paths.to.clone(),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+        };
+        let text = failure_guidance(
+            "deepanvil",
+            home.path(),
+            &status,
+            MigrationDirection::Forward,
+            Some(&error),
+        );
+        assert!(text.contains("Fix the permissions of ~/.deepanvil"), "{text}");
+        assert!(!text.contains("to finish"), "{text}");
+    }
+
+    #[test]
+    fn journal_mismatch_guidance_names_the_journal_and_recorded_paths() {
+        let home = account();
+        let paths = default_paths(home.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(
+            paths.from.join(JOURNAL_FILE),
+            serde_json::json!({
+                "from": home.path().join("other").join(".deepanvil"),
+                "to": home.path().join("other").join(".deepanvil"),
+                "direction": "Forward",
+                "startedAtMs": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            unexpected_process_list,
+            false,
+            b"",
+        );
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.starts_with("Migration failed: Plan migration at ~/.deepanvil/.deepanvil-migration.json: records a migration from ~/other/.deepanvil to ~/other/.deepanvil for a different account\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("If no migration for this account is in progress, move ~/.deepanvil/.deepanvil-migration.json aside, then run `{} migrate`.", deepanvil_core::brand::launched_command_name())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn blank_deepanvil_home_ignores_the_legacy_override() {
+        for blank in ["", "  "] {
+            let home = account();
+            let paths = fixture(home.path());
+            let env = |name: &str| match name {
+                "DEEPANVIL_HOME" => Some(blank.into()),
+                "DEEPANVIL_HOME" => Some("/x".into()),
+                _ => None,
+            };
+            let mut out = Vec::new();
+            let code = run_in(
+                home.path(),
+                &env,
+                MigrateRequest {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                unexpected_process_list,
+                MigrateTerminals {
+                    stdin_is_terminal: false,
+                    stdout_is_terminal: false,
+                },
+                &mut &b""[..],
+                &mut out,
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(code, 0);
+            assert!(text.contains("Move ~/.deepanvil to ~/.deepanvil"), "{text}");
+            assert!(paths.from.is_dir());
+        }
+    }
+
+    #[test]
+    fn conflict_leaves_legacy_home_and_obstructing_file_in_place() {
+        let home = account();
+        let paths = fixture(home.path());
+        fs::write(&paths.to, b"obstruction").unwrap();
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest::default(),
+            unexpected_process_list,
+            false,
+            b"",
+        );
+        assert_eq!(code, 1);
+        assert!(text.contains("~/.deepanvil is blocked by a file"), "{text}");
+        assert!(text.contains("Your DeepAnvil data is in ~/.deepanvil"), "{text}");
+        assert!(paths.from.symlink_metadata().unwrap().is_dir());
+        let saved = home.path().join("saved-obstruction");
+        fs::rename(&paths.to, &saved).unwrap();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
+        assert_eq!(fs::read(saved).unwrap(), b"obstruction");
+    }
+
+    #[test]
+    fn rollback_refuses_case_b_until_the_older_deepanvil_is_merged() {
+        let home = account();
+        let paths = fixture(home.path());
+        fs::create_dir_all(&paths.to).unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        fs::write(paths.from.join("initial-clash"), b"older").unwrap();
+        fs::write(paths.to.join("initial-clash"), b"deepanvil").unwrap();
+        crate::home_migration::migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("older-session.jsonl"), b"older").unwrap();
+        let request = MigrateRequest {
+            rollback: true,
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(home.path(), request, unexpected_process_list, false, b"");
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("An older DeepAnvil left data in ~/.deepanvil"),
+            "{text}"
+        );
+        let command = deepanvil_core::brand::launched_command_name();
+        assert!(text.contains(&format!("`{command} migrate`")), "{text}");
+        assert!(
+            text.contains(&format!("`{command} migrate --rollback`")),
+            "{text}"
+        );
+        assert!(paths.from.join("older-session.jsonl").is_file());
+        assert!(paths.to.join(MARKER_FILE).is_file());
+
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(home.path(), request, no_processes, false, b"");
+        assert_eq!(
+            code, 0,
+            "forward migration should replace the old marker: {text}"
+        );
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.to.join(MARKER_FILE)).unwrap()).unwrap();
+        assert_eq!(marker["state"], "done", "{marker}");
+        assert_eq!(
+            marker["historicalMerges"].as_array().unwrap().len(),
+            1,
+            "the replacement marker must retain the earlier merge history: {marker}"
+        );
+        assert_eq!(marker["merges"].as_array().unwrap().len(), 1, "{marker}");
+        assert!(legacy_link_in_place(&paths));
+        assert_eq!(
+            fs::read(paths.to.join("older-session.jsonl")).unwrap(),
+            b"older"
+        );
+    }
+
+    #[test]
+    fn case_b_resume_counts_each_planned_step_once() {
+        let account = account();
+        write_journal(account.path(), false);
+        let paths = default_paths(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("older-data"), b"older").unwrap();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(account.path(), request, no_processes, false, b"");
+        assert_eq!(code, 0, "{text}");
+        let labels: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix('['))
+            .map(|line| line.split_once(']').unwrap().0)
+            .collect();
+        assert_eq!(
+            labels,
+            ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7"],
+            "{text}"
+        );
+        assert!(!text.contains("Move home"), "{text}");
+        assert!(paths.to.join("older-data").is_file());
+    }
+
+    #[test]
+    fn a_blocked_forward_journal_explains_the_obstruction() {
+        let home = account();
+        write_journal(home.path(), false);
+        let paths = default_paths(home.path());
+        let location = if paths.from.is_dir() {
+            &paths.from
+        } else {
+            &paths.to
+        };
+        let obstruction = if location == &paths.from {
+            &paths.to
+        } else {
+            &paths.from
+        };
+        fs::write(obstruction, b"blocked").unwrap();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(home.path(), request, no_processes, false, b"");
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("move the entry at ~/.deepanvil to a safe location"),
+            "{text}"
+        );
+        assert!(!text.contains("to finish"), "{text}");
+        fs::remove_file(obstruction).unwrap();
+        assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
+    }
+
+    #[test]
+    fn cli_previews_and_lists_all_clashes_and_names_backups_after_rollback() {
+        let home = account();
+        let paths = fixture(home.path());
+        fs::create_dir(&paths.to).unwrap();
+        for index in 0..22 {
+            for dir in [&paths.from, &paths.to] {
+                fs::write(dir.join(format!("clash-{index}")), b"data").unwrap();
+            }
+        }
+        fs::write(paths.to.join("stray-only"), b"data").unwrap();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let (code, output) = invoke(home.path(), request, no_processes, false, b"");
+        assert_eq!(code, 0, "{output}");
+        assert!(output.contains("1 entry moves in, 22 clashes"), "{output}");
+        let planned = output
+            .lines()
+            .find_map(|line| line.strip_prefix("Back up remaining entries in "))
+            .unwrap()
+            .trim_end_matches('.');
+        assert_eq!(output.matches("Clash:").count(), 22, "{output}");
+        for index in 0..22 {
+            assert!(
+                output.contains(&format!(
+                    "Clash: clash-{index} saved at ~/.deepanvil/merge-backups/{}/clash-{index}",
+                    planned.rsplit('/').next().unwrap()
+                )),
+                "{output}"
+            );
+        }
+        let (code, output) = invoke(
+            home.path(),
+            MigrateRequest {
+                rollback: true,
+                ..request
+            },
+            no_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0, "{output}");
+        assert!(output.contains("Merge backup left untouched"), "{output}");
+    }
+}
