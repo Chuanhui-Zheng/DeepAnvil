@@ -1358,3 +1358,683 @@ mod tests {
                 name: "docs".to_string(),
             },
         );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let path = config_path(temp.path()).display().to_string();
+        assert_eq!(
+            stdout.trim_end(),
+            format!("removed MCP server docs from {path}")
+        );
+
+        let config = read_config(temp.path());
+        assert!(config.mcp_servers.is_empty());
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Remove {
+                name: "docs".to_string(),
+            },
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            format!("deepanvil: no MCP server named 'docs' in {path}")
+        );
+    }
+
+    #[test]
+    fn an_unparsable_config_is_never_overwritten() {
+        let temp = tempdir().unwrap();
+        fs::write(config_path(temp.path()), "model = [").unwrap();
+
+        let (code, _stdout, stderr) = run(temp.path(), add_request("docs", &["true"]));
+        assert_eq!(code, 1);
+        assert!(stderr.contains("cannot be parsed"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(config_path(temp.path())).unwrap(),
+            "model = ["
+        );
+    }
+
+    #[test]
+    fn env_and_header_values_must_be_well_formed() {
+        let temp = tempdir().unwrap();
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                env: vec!["API_KEY".to_string()],
+                command: vec!["true".to_string()],
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: invalid --env value 'API_KEY': expected KEY=VALUE"
+        );
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "remote".to_string(),
+                url: Some("https://example.com/mcp".to_string()),
+                headers: vec!["NoColonHere".to_string()],
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: invalid --header value 'NoColonHere': expected 'Name: value'"
+        );
+    }
+
+    #[test]
+    fn add_rejects_an_invalid_transport() {
+        let temp = tempdir().unwrap();
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "remote".to_string(),
+                url: Some("https://example.com/mcp".to_string()),
+                transport: Some("carrier-pigeon".to_string()),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: invalid --transport value 'carrier-pigeon': expected 'http' or 'sse'"
+        );
+    }
+
+    #[test]
+    fn add_requires_a_command_or_url() {
+        let temp = tempdir().unwrap();
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "nothing".to_string(),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: either a command or --url is required"
+        );
+    }
+
+    #[test]
+    fn stdio_add_rejects_the_remote_only_options() {
+        let temp = tempdir().unwrap();
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                command: vec!["true".to_string()],
+                headers: vec!["X: y".to_string()],
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stderr.trim_end(), "deepanvil: --header requires --url");
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                command: vec!["true".to_string()],
+                bearer_token_env_var: Some("TOK".to_string()),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: --bearer-token-env-var requires --url"
+        );
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                command: vec!["true".to_string()],
+                client_id: Some("CID".to_string()),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stderr.trim_end(), "deepanvil: --client-id requires --url");
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                command: vec!["true".to_string()],
+                callback_port: Some(8080),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stderr.trim_end(), "deepanvil: --callback-port requires --url");
+
+        assert!(!config_path(temp.path()).exists());
+    }
+
+    #[test]
+    fn list_reports_when_no_servers_are_configured() {
+        let temp = tempdir().unwrap();
+        let (code, stdout, stderr) = run(temp.path(), McpCommandRequest::List { json: false });
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let path = config_path(temp.path()).display().to_string();
+        assert_eq!(
+            stdout.trim_end(),
+            format!("no MCP servers configured in {path}")
+        );
+    }
+
+    #[test]
+    fn deepanvil_mcp_list_reads_an_inline_array() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            config_path(temp.path()),
+            "mcp_servers = [{ name = \"a\", command = \"x\" }]\n",
+        )
+        .unwrap();
+
+        let (code, stdout, stderr) = run(temp.path(), McpCommandRequest::List { json: false });
+
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout.trim_end(), "a\tstdio\tx\t-");
+    }
+
+    #[test]
+    fn deepanvil_mcp_get_add_and_remove_work_on_an_inline_array() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            config_path(temp.path()),
+            "# keep me\nmcp_servers = [{ name = \"a\", command = \"x\" }]\n",
+        )
+        .unwrap();
+
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "a".to_string(),
+                json: false,
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stdout.contains("name: a\n"), "{stdout}");
+        assert!(stdout.contains("command: x\n"), "{stdout}");
+
+        // The new server joins the array the file already has, and the name
+        // checks see the server that is in it.
+        let (code, _stdout, stderr) = run(temp.path(), add_request("b", &["y", "--flag"]));
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let (code, _stdout, stderr) = run(temp.path(), add_request("A", &["z"]));
+        assert_eq!(code, 1);
+        assert!(stderr.contains("clashes with 'a'"), "{stderr}");
+        let content = fs::read_to_string(config_path(temp.path())).unwrap();
+        assert!(content.contains("# keep me"), "{content}");
+        assert!(!content.contains("[[mcp_servers]]"), "{content}");
+        let config = read_config(temp.path());
+        let names: Vec<_> = config.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(config.mcp_servers[1].args, vec!["--flag".to_string()]);
+
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Remove {
+                name: "a".to_string(),
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let path = config_path(temp.path()).display().to_string();
+        assert_eq!(
+            stdout.trim_end(),
+            format!("removed MCP server a from {path}")
+        );
+        let config = read_config(temp.path());
+        let names: Vec<_> = config.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["b"]);
+    }
+
+    #[test]
+    fn login_stores_a_credential_and_logout_removes_it() {
+        let temp = tempdir().unwrap();
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        seed_server(temp.path(), &server.config("docs"));
+
+        let (browser, _page) = test_browser();
+        let (code, stdout, stderr) = run_with_browser(
+            temp.path(),
+            McpCommandRequest::Login {
+                name: "docs".to_string(),
+            },
+            browser,
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout.trim_end(), "logged in to MCP server docs");
+
+        let credential =
+            load_mcp_credential(&credentials_path(temp.path()), "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .expect("a stored login");
+        assert_eq!(credential.access_token, "at-1");
+
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Logout {
+                name: "docs".to_string(),
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout.trim_end(), "logged out of MCP server docs");
+        assert!(
+            load_mcp_credential(&credentials_path(temp.path()), "docs", &server.mcp_url())
+                .expect("read the credentials")
+                .is_none(),
+            "logout must delete the stored credential"
+        );
+
+        // Logging out again, with no token left to remove, is its own error.
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Logout {
+                name: "docs".to_string(),
+            },
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: MCP server 'docs' is not logged in"
+        );
+    }
+
+    #[test]
+    fn login_refuses_servers_without_oauth() {
+        let temp = tempdir().unwrap();
+        let cases = [
+            McpServerConfig {
+                name: "stdio".to_string(),
+                transport: McpTransportKind::Stdio,
+                command: Some("true".to_string()),
+                ..McpServerConfig::default()
+            },
+            McpServerConfig {
+                name: "static-header".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://headered.example/mcp".to_string()),
+                headers: HashMap::from([("Authorization".to_string(), "Bearer t".to_string())]),
+                ..McpServerConfig::default()
+            },
+            McpServerConfig {
+                name: "lower-case-header".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://headered.example/mcp".to_string()),
+                headers: HashMap::from([("authorization".to_string(), "Bearer t".to_string())]),
+                ..McpServerConfig::default()
+            },
+            McpServerConfig {
+                name: "bearer-var".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://beared.example/mcp".to_string()),
+                bearer_token_env_var: Some("TOK".to_string()),
+                ..McpServerConfig::default()
+            },
+        ];
+        for server in &cases {
+            seed_server(temp.path(), server);
+        }
+
+        for server in &cases {
+            let (code, _stdout, stderr) = run(
+                temp.path(),
+                McpCommandRequest::Login {
+                    name: server.name.clone(),
+                },
+            );
+            assert_eq!(code, 1, "{}", server.name);
+            assert_eq!(
+                stderr.trim_end(),
+                format!(
+                    "deepanvil: MCP server '{}' does not use OAuth login",
+                    server.name
+                ),
+                "{}",
+                server.name
+            );
+        }
+    }
+
+    #[test]
+    fn login_and_logout_of_an_unconfigured_server_match_remove() {
+        let temp = tempdir().unwrap();
+        let path = config_path(temp.path()).display().to_string();
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Login {
+                name: "ghost".to_string(),
+            },
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            format!("deepanvil: no MCP server named 'ghost' in {path}")
+        );
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Logout {
+                name: "ghost".to_string(),
+            },
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            format!("deepanvil: no MCP server named 'ghost' in {path}")
+        );
+    }
+
+    fn credential(server_url: &str) -> McpCredential {
+        McpCredential {
+            server_url: server_url.to_string(),
+            access_token: "super-secret-access-token".to_string(),
+            refresh_token: Some("super-secret-refresh-token".to_string()),
+            expires_at: None,
+            token_endpoint: "https://auth.example/token".to_string(),
+            client_id: "client-1".to_string(),
+            resource: server_url.to_string(),
+            scope: None,
+        }
+    }
+
+    #[test]
+    fn status_output_never_contains_tokens() {
+        let temp = tempdir().unwrap();
+        let header_secret = "header-bearer-secret";
+
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "stdio".to_string(),
+                transport: McpTransportKind::Stdio,
+                command: Some("true".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "static-header".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://headered.example/mcp".to_string()),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    format!("Bearer {header_secret}"),
+                )]),
+                ..McpServerConfig::default()
+            },
+        );
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "bearer-var".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://beared.example/mcp".to_string()),
+                bearer_token_env_var: Some("BEARED_TOKEN".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "docs".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://mcp.example.test/mcp".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        let docs_credential = credential("https://mcp.example.test/mcp");
+        save_mcp_credential(&credentials_path(temp.path()), "docs", &docs_credential)
+            .expect("seed a credential");
+
+        let (list_code, list_text, list_stderr) =
+            run(temp.path(), McpCommandRequest::List { json: false });
+        let (list_json_code, list_json, list_json_stderr) =
+            run(temp.path(), McpCommandRequest::List { json: true });
+        let (docs_code, docs_text, docs_stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "docs".to_string(),
+                json: false,
+            },
+        );
+        let (docs_json_code, docs_json, docs_json_stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "docs".to_string(),
+                json: true,
+            },
+        );
+        let (headered_code, headered_text, headered_stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "static-header".to_string(),
+                json: false,
+            },
+        );
+
+        for (code, stderr) in [
+            (list_code, &list_stderr),
+            (list_json_code, &list_json_stderr),
+            (docs_code, &docs_stderr),
+            (docs_json_code, &docs_json_stderr),
+            (headered_code, &headered_stderr),
+        ] {
+            assert_eq!(code, 0, "stderr: {stderr}");
+        }
+        for text in [
+            &list_text,
+            &list_json,
+            &docs_text,
+            &docs_json,
+            &headered_text,
+        ] {
+            assert!(!text.contains(&docs_credential.access_token), "{text}");
+            assert!(
+                !text.contains(docs_credential.refresh_token.as_deref().unwrap()),
+                "{text}"
+            );
+            assert!(!text.contains(header_secret), "{text}");
+        }
+
+        assert!(
+            list_text
+                .lines()
+                .any(|line| line == "stdio\tstdio\ttrue\t-"),
+            "{list_text}"
+        );
+        assert!(
+            list_text
+                .lines()
+                .any(|line| line
+                    == "static-header\thttp\thttps://headered.example/mcp\tstatic header"),
+            "{list_text}"
+        );
+        assert!(
+            list_text.lines().any(|line| line
+                == "bearer-var\thttp\thttps://beared.example/mcp\tbearer: $BEARED_TOKEN"),
+            "{list_text}"
+        );
+        assert!(
+            list_text
+                .lines()
+                .any(|line| line == "docs\thttp\thttps://mcp.example.test/mcp\toauth: logged in"),
+            "{list_text}"
+        );
+
+        assert!(
+            list_json.contains("\"auth\": \"oauth: logged in\""),
+            "{list_json}"
+        );
+        assert!(
+            list_json.contains("\"auth\": \"static header\""),
+            "{list_json}"
+        );
+        assert!(
+            list_json.contains("\"auth\": \"bearer: $BEARED_TOKEN\""),
+            "{list_json}"
+        );
+        assert!(list_json.contains("\"auth\": \"-\""), "{list_json}");
+
+        assert!(
+            docs_text
+                .lines()
+                .any(|line| line == "auth: oauth: logged in"),
+            "{docs_text}"
+        );
+        assert!(
+            docs_json.contains("\"auth\": \"oauth: logged in\""),
+            "{docs_json}"
+        );
+        assert!(
+            headered_text
+                .lines()
+                .any(|line| line == "auth: static header"),
+            "{headered_text}"
+        );
+        assert!(
+            headered_text
+                .lines()
+                .any(|line| line == "headers: authorization"),
+            "{headered_text}"
+        );
+
+        // A server that has never logged in shows the other oauth status.
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "never-logged-in".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://never.example/mcp".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "never-logged-in".to_string(),
+                json: false,
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "auth: oauth: not logged in"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn remove_also_deletes_the_saved_token() {
+        let temp = tempdir().unwrap();
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "docs".to_string(),
+                transport: McpTransportKind::Http,
+                url: Some("https://mcp.example.test/mcp".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        save_mcp_credential(
+            &credentials_path(temp.path()),
+            "docs",
+            &credential("https://mcp.example.test/mcp"),
+        )
+        .expect("seed a credential");
+
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Remove {
+                name: "docs".to_string(),
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let path = config_path(temp.path()).display().to_string();
+        assert_eq!(
+            stdout.trim_end(),
+            format!("removed MCP server docs from {path}")
+        );
+        assert!(
+            load_mcp_credential(
+                &credentials_path(temp.path()),
+                "docs",
+                "https://mcp.example.test/mcp"
+            )
+            .expect("read the credentials")
+            .is_none(),
+            "remove must delete the saved token too"
+        );
+
+        // Removing a server with no saved token at all is not an error.
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "search".to_string(),
+                command: Some("true".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Remove {
+                name: "search".to_string(),
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
+    fn remove_reports_a_token_deletion_error_after_the_config_change() {
+        let temp = tempdir().unwrap();
+        seed_server(
+            temp.path(),
+            &McpServerConfig {
+                name: "docs".to_string(),
+                command: Some("true".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        // A credentials file that cannot be parsed makes deletion fail, but
+        // `remove` must already have removed the config entry by the time it
+        // tries.
+        fs::write(credentials_path(temp.path()), "not json").unwrap();
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Remove {
+                name: "docs".to_string(),
+            },
+        );
+        assert_eq!(code, 1);
+        assert!(
+            stderr.contains("removed MCP server 'docs'")
+                && stderr.contains("failed to delete its saved login"),
+            "{stderr}"
+        );
+
+        let config = read_config(temp.path());
+        assert!(
+            config.mcp_servers.is_empty(),
+            "the config change must not be undone by the token-deletion failure"
+        );
+    }
+}
