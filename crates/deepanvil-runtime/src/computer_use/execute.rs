@@ -1616,3 +1616,811 @@ mod tests {
                 .unwrap()
                 .contains("[1] button \"Bold\"")
         );
+        assert!(
+            result
+                .output
+                .as_deref()
+                .unwrap()
+                .ends_with("[1 image attached]")
+        );
+        assert_eq!(result.images.len(), 1);
+        assert!(thread_store.get::<ComputerUseService>().unwrap().is_secure(
+            "com.apple.TextEdit",
+            Some(1),
+            14
+        ));
+    }
+
+    #[test]
+    fn what_the_screen_shows_is_external_and_a_refusal_is_not() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let run = |request: &ToolRequest| {
+            execute(
+                request,
+                &flash_config(),
+                0,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+                Path::new("/"),
+                &CancelToken::new(),
+            )
+        };
+        let label = |result: &ToolResult| {
+            result
+                .external
+                .as_ref()
+                .map(|source| source.label().to_string())
+        };
+
+        let observed = run(&observe_request("com.apple.TextEdit"));
+        assert_eq!(observed.status, ToolStatus::Completed);
+        assert_eq!(
+            label(&observed).as_deref(),
+            Some("computer com.apple.TextEdit")
+        );
+        let apps = run(&request(json!({"action":"list_apps"}), None));
+        assert_eq!(apps.status, ToolStatus::Completed);
+        assert_eq!(label(&apps).as_deref(), Some("computer"));
+        let refused = run(&request(
+            json!({"action":"observe", "app":"TextEdit"}),
+            None,
+        ));
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert_eq!(label(&refused), None);
+    }
+
+    #[test]
+    fn deepanvil_s_warning_stays_outside_the_mark_and_listed_apps_are_marked() {
+        use crate::agent_common::format_tool_result_for_model;
+        use deepanvil_core::external_content::unmark;
+        let launcher = FakeLauncher::new(FakeDesktop::with_app("com.apple.finder", "Finder"));
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let service = thread_store.get::<ComputerUseService>().unwrap();
+        let call = request(json!({"action":"observe", "app":"Finder"}), None);
+        let mut invocation = crate::tool_invocation::ToolInvocation {
+            requested: call.clone(),
+            effective: call,
+            action: Some(ActionKind::Computer),
+            approval_preview: None,
+        };
+        crate::computer_use::prepare::prepare_invocation(
+            &mut invocation,
+            &flash_config(),
+            &service,
+        )
+        .unwrap();
+        let observed = execute(
+            &invocation.effective,
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(observed.status, ToolStatus::Completed);
+        let read = format_tool_result_for_model(&observed);
+        assert!(
+            read.starts_with("warning: Finder can read and write any file\n<external-data id=\""),
+            "{read}"
+        );
+        assert_eq!(unmark(&read), observed.output.unwrap());
+
+        // Two apps share the name: the failure lists them, with their windows.
+        let launcher = FakeLauncher::new(FakeDesktop::with_two_apps_named("Code"));
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let ambiguous = execute(
+            &request(json!({"action":"launch_app", "app":"Code"}), Some("Code")),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(ambiguous.status, ToolStatus::Failed);
+        assert_eq!(
+            ambiguous.external.as_ref().map(|source| source.label()),
+            Some("computer Code")
+        );
+        let read = format_tool_result_for_model(&ambiguous);
+        assert!(
+            read.starts_with("ERROR: <external-data id=\"")
+                && read.contains("com.todesktop.230313mzl4w4u92"),
+            "{read}"
+        );
+        assert_eq!(
+            unmark(&read),
+            format!("ERROR: {}", ambiguous.error.as_deref().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_see_images_gets_no_screenshot_request() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let mut config = flash_config();
+        config.model = ModelSelection::from_unchecked(Some("deepseek-v4-pro".into()));
+        let result = execute(
+            &observe_request("com.apple.TextEdit"),
+            &config,
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert!(!launcher.desktop(|d| d.last_observe.as_ref().unwrap().include_screenshot));
+        assert!(result.images.is_empty());
+    }
+
+    #[test]
+    fn the_foreground_note_reaches_the_result() {
+        let mut desktop = FakeDesktop::with_textedit();
+        desktop.background_fails = true;
+        let launcher = FakeLauncher::new(desktop);
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let result = execute(
+            &request(
+                json!({"action":"click", "app":"TextEdit", "target":{"element":1}}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert!(
+            result
+                .output
+                .as_deref()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .contains("used the foreground"),
+            "{:?}",
+            result.output
+        );
+    }
+
+    #[test]
+    fn a_timed_out_driver_is_restarted_with_a_note() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let cancel = CancelToken::new();
+        thread_store
+            .get::<ComputerUseService>()
+            .unwrap()
+            .hello()
+            .unwrap();
+        launcher.desktop(|d| d.answer_after = Some(Duration::from_millis(100)));
+        let result = execute_with_timeout(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &cancel,
+            Duration::from_millis(50),
+        );
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(
+            result.error.as_deref().unwrap().contains("was restarted"),
+            "{:?}",
+            result.error
+        );
+        launcher.desktop(|d| d.answer_after = None);
+        // Authorization calls hello before the next execution after a restart.
+        thread_store
+            .get::<ComputerUseService>()
+            .unwrap()
+            .hello()
+            .unwrap();
+        let result = execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &cancel,
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(launcher.launches(), 2);
+        assert!(
+            launcher.desktop(|d| d.turn_active),
+            "the replacement driver must listen for Esc in this turn"
+        );
+    }
+
+    #[test]
+    fn esc_cancels_the_turn_and_the_listener_ends_with_it() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let cancel = CancelToken::new();
+        let _ = execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &cancel,
+        );
+        assert!(launcher.desktop(|d| d.turn_active));
+        launcher.emit_esc();
+        wait_until(|| cancel.is_cancelled());
+        drop(turn_store);
+        wait_until(|| !launcher.desktop(|d| d.turn_active));
+        // Ending the guard clears the recorded token; a new turn gets its own token.
+        let next_turn = ExtensionData::new("next-turn");
+        let next_cancel = CancelToken::new();
+        let next_request = observe_request("com.apple.TextEdit");
+        let mut invocation = crate::tool_invocation::ToolInvocation {
+            requested: next_request.clone(),
+            effective: next_request,
+            action: Some(ActionKind::Computer),
+            approval_preview: None,
+        };
+        crate::computer_use::prepare::prepare_invocation(
+            &mut invocation,
+            &flash_config(),
+            &thread_store.get::<ComputerUseService>().unwrap(),
+        )
+        .unwrap();
+        let result = execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &next_turn),
+            Path::new("/"),
+            &next_cancel,
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        launcher.emit_esc();
+        wait_until(|| next_cancel.is_cancelled());
+    }
+    #[test]
+    fn esc_interrupts_an_observation_in_flight() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let thread_store = Arc::new(ExtensionData::new("thread"));
+        let turn_store = Arc::new(ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let cancel = CancelToken::new();
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        assert_eq!(
+            execute(
+                &observe_request("com.apple.TextEdit"),
+                &flash_config(),
+                0,
+                stores,
+                Path::new("/"),
+                &cancel
+            )
+            .status,
+            ToolStatus::Completed
+        );
+        let (started, received) = std::sync::mpsc::channel();
+        launcher.desktop(|d| {
+            d.request_started = Some(started);
+            d.answer_after = Some(Duration::from_millis(800));
+        });
+        let (finished, result) = std::sync::mpsc::channel();
+        let calling_cancel = cancel.clone();
+        let call = thread::spawn(move || {
+            let output = execute(
+                &observe_request("com.apple.TextEdit"),
+                &flash_config(),
+                0,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+                Path::new("/"),
+                &calling_cancel,
+            );
+            finished.send(output).unwrap();
+        });
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            deepanvil_computer_use::protocol::Request::Observe(_)
+        ));
+        launcher.emit_esc();
+        let output = result
+            .recv_timeout(Duration::from_millis(500))
+            .expect("Esc must release the in-flight call without waiting for its reply");
+        assert!(cancel.is_cancelled());
+        assert_eq!(output.status, ToolStatus::Cancelled);
+        assert_eq!(
+            output.error.as_deref(),
+            Some("computer use was stopped by the user (Esc)")
+        );
+        call.join().unwrap();
+    }
+
+    #[test]
+    fn actions_use_the_approved_bundle_id_and_secure_suffix() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit_and_calculator());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let result = execute(
+            &request(
+                json!({"action":"type", "app":"Calculator", "text":"secret", "target":{"element":14}}),
+                Some("com.apple.TextEdit#secure"),
+            ),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        assert_eq!(launcher.desktop(|d| d.actions_on("com.apple.TextEdit")), 1);
+        assert_eq!(
+            launcher.desktop(|d| d.actions_on("com.apple.calculator")),
+            0
+        );
+    }
+
+    #[test]
+    fn auto_receives_a_screenshot_and_a_normal_turn_removes_the_listener() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let thread_store = Arc::new(ExtensionData::new("thread"));
+        insert_service(&thread_store, &launcher);
+        let cancel = CancelToken::new();
+        let registry = crate::tasks::TaskRegistry::new("test".into());
+        let mut costs = crate::cost::CostTracker::new(None);
+        let turn = crate::lifecycle::RuntimeTurnState::new_with_thread_extensions(
+            &mut costs,
+            &cancel,
+            &registry,
+            thread_store.clone(),
+            "test:turn",
+        )
+        .into_loop_state();
+        let mut config = flash_config();
+        config.model = ModelSelection::from_unchecked(Some("auto".into()));
+        let stores = turn.runtime.extensions.extension_context().stores();
+        let result = execute(
+            &observe_request("com.apple.TextEdit"),
+            &config,
+            0,
+            stores,
+            Path::new("/"),
+            &cancel,
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.images.len(), 1);
+        assert!(launcher.desktop(|d| d.turn_active));
+        drop(turn);
+        wait_until(|| !launcher.desktop(|d| d.turn_active));
+        launcher.emit_esc();
+        // Flush the event reader through a subsequent reply before checking the old token.
+        thread_store
+            .get::<ComputerUseService>()
+            .unwrap()
+            .call(
+                deepanvil_computer_use::protocol::Request::ListApps,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(!cancel.is_cancelled());
+    }
+    #[test]
+    fn list_launch_scroll_and_foreground_errors_are_formatted() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let cancel = CancelToken::new();
+        let mut config = flash_config();
+        for (args, target, expected) in [
+            (
+                json!({"action":"list_apps"}),
+                None,
+                "TextEdit — com.apple.TextEdit (pid 42) · 1 window",
+            ),
+            (
+                json!({"action":"launch_app", "app":"TextEdit", "open":["probe.rtf"]}),
+                Some("com.apple.TextEdit"),
+                "launched TextEdit (com.apple.TextEdit)\n  window 1: \"probe.rtf\"",
+            ),
+            (
+                json!({"action":"list_apps"}),
+                None,
+                "TextEdit — com.apple.TextEdit (pid 42)\n  window 1: \"probe.rtf\"",
+            ),
+            (
+                json!({"action":"scroll", "app":"TextEdit", "target":{"point":[312,190]}, "direction":"down", "amount":3, "observe":false}),
+                Some("com.apple.TextEdit"),
+                "scroll (312,190): done; scrolled to 30%",
+            ),
+            (
+                json!({"action":"key", "app":"TextEdit", "keys":["cmd", "s"], "observe":false}),
+                Some("com.apple.TextEdit"),
+                "key focused element: done",
+            ),
+        ] {
+            let result = execute(
+                &request(args, target),
+                &config,
+                0,
+                stores,
+                Path::new("/"),
+                &cancel,
+            );
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            assert_eq!(result.output.as_deref(), Some(expected));
+            assert!(result.images.is_empty());
+        }
+        launcher.desktop(|d| d.background_fails = true);
+        let click = request(
+            json!({"action":"click", "app":"TextEdit", "target":{"element":1}}),
+            Some("com.apple.TextEdit"),
+        );
+        config.computer_use.foreground_fallback = false;
+        let result = execute(&click, &config, 0, stores, Path::new("/"), &cancel);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Background delivery failed; foreground fallback is disabled")
+        );
+        config.computer_use.foreground_fallback = true;
+        launcher.desktop(|d| d.user_active = true);
+        let result = execute(&click, &config, 0, stores, Path::new("/"), &cancel);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("The user is active; foreground fallback was abandoned")
+        );
+        let secure = request(
+            json!({"action":"type", "app":"TextEdit", "target":{"element":14}, "text":"secret"}),
+            Some("com.apple.TextEdit"),
+        );
+        // A new turn: a third failure in a row would carry the failure budget's hint.
+        let next_turn = ExtensionData::new("turn-2");
+        let stores = RuntimeExtensionStores::new(&thread_store, &next_turn);
+        let result = execute(&secure, &config, 0, stores, Path::new("/"), &cancel);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so DeepAnvil can ask for separate approval; no text was entered."
+            )
+        );
+    }
+    #[test]
+    fn esc_during_turn_start_prevents_the_observation() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let thread_store = ExtensionData::new("thread");
+        let turn_store = ExtensionData::new("turn");
+        insert_service(&thread_store, &launcher);
+        thread_store
+            .get::<ComputerUseService>()
+            .unwrap()
+            .hello()
+            .unwrap();
+        let (started, received) = std::sync::mpsc::channel();
+        launcher.desktop(|d| {
+            d.request_started = Some(started);
+            d.answer_after = Some(Duration::from_millis(100));
+        });
+        let cancel = CancelToken::new();
+        let executing_cancel = cancel.clone();
+        let call = thread::spawn(move || {
+            execute(
+                &observe_request("com.apple.TextEdit"),
+                &flash_config(),
+                0,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+                Path::new("/"),
+                &executing_cancel,
+            )
+        });
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            deepanvil_computer_use::protocol::Request::Turn { active: true }
+        );
+        launcher.emit_esc();
+        let result = call.join().unwrap();
+        assert!(cancel.is_cancelled());
+        assert_eq!(result.status, ToolStatus::Cancelled, "{:?}", result.output);
+        assert!(
+            launcher.desktop(|d| d.last_observe.is_none()),
+            "Esc at turn start must prevent the request"
+        );
+    }
+    #[test]
+    fn a_flash_model_with_images_disabled_gets_no_screenshot_request() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let mut config = flash_config();
+        config.model = ModelSelection::parse_with_models(
+            Some("deepseek-flash".into()),
+            std::collections::BTreeMap::from([(
+                "deepseek-flash".into(),
+                deepanvil_core::model::ModelDefinition {
+                    supports_images: Some(false),
+                    ..deepanvil_core::model::ModelDefinition::default()
+                },
+            )]),
+        )
+        .unwrap();
+        let result = execute(
+            &observe_request("com.apple.TextEdit"),
+            &config,
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert!(!launcher.desktop(|d| d.last_observe.as_ref().unwrap().include_screenshot));
+        assert!(result.images.is_empty());
+    }
+    #[test]
+    fn hidden_computer_execution_never_launches_the_driver() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let mut config = flash_config();
+        config
+            .permission_rules
+            .rules
+            .push(deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                "computer",
+                deepanvil_core::approval_types::Decision::Deny,
+            ));
+        let result = execute(
+            &request(json!({"action":"list_apps"}), None),
+            &config,
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(launcher.launches(), 0);
+    }
+
+    #[test]
+    fn an_explicit_action_window_wins_over_the_latest_observed_window() {
+        let mut desktop = FakeDesktop::with_textedit();
+        desktop.add_window(
+            "com.apple.TextEdit",
+            deepanvil_computer_use::protocol::WindowInfo {
+                id: 2,
+                title: "B".into(),
+                minimized: false,
+            },
+        );
+        let launcher = FakeLauncher::new(desktop);
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let cancel = CancelToken::new();
+        let result = execute(
+            &request(
+                json!({"action":"observe", "app":"TextEdit", "window":2}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &cancel,
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        let (started, received) = std::sync::mpsc::channel();
+        launcher.desktop(|d| d.request_started = Some(started));
+        let result = execute(
+            &request(
+                json!({"action":"click", "app":"TextEdit", "window":1, "target":{"element":1}, "observe":false}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &cancel,
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        let Request::Act(params) = received.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("act")
+        };
+        assert_eq!(params.window, Some(1));
+        // Omitting window still uses the last successfully observed window B.
+        let result = execute(
+            &request(
+                json!({"action":"click", "app":"TextEdit", "target":{"element":1}, "observe":false}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &cancel,
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        let Request::Act(params) = received.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("act")
+        };
+        assert_eq!(params.window, Some(2));
+    }
+
+    #[test]
+    fn successful_action_without_an_observation_keeps_its_note() {
+        struct ClosingDriver(FakeDesktop);
+        impl deepanvil_computer_use::serve::DriverHandler for ClosingDriver {
+            fn handle(
+                &mut self,
+                request: Request,
+                events: &deepanvil_computer_use::serve::LineWriter,
+            ) -> Result<Reply, deepanvil_computer_use::protocol::DriverError> {
+                if matches!(request, Request::Act(_)) {
+                    return Ok(Reply::Acted {
+                        outcome: deepanvil_computer_use::protocol::ActOutcome {
+                            foreground_used: false,
+                            note: Some("The window closed after the action; observe again.".into()),
+                            scroll_position: None,
+                            observation: None,
+                        },
+                    });
+                }
+                self.0.handle(request, events)
+            }
+            fn shutdown(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        thread_store.insert(ComputerUseService::new_for_test(Arc::new(
+            deepanvil_computer_use::inprocess::InProcessLauncher::new(ClosingDriver(
+                FakeDesktop::with_textedit(),
+            )),
+        )));
+        let result = execute(
+            &request(
+                json!({"action":"click", "app":"TextEdit", "target":{"element":1}}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert!(
+            result
+                .output
+                .as_deref()
+                .unwrap()
+                .contains("The window closed after the action; observe again."),
+            "{:?}",
+            result.output
+        );
+        assert!(result.images.is_empty());
+    }
+
+    #[test]
+    fn a_point_target_needing_secure_approval_gives_a_safe_retry_instruction() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let result = execute(
+            &request(
+                json!({"action":"key", "app":"TextEdit", "keys":["p"], "target":{"point":[30,160]}}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Observe the app again"),
+            "{:?}",
+            result.error
+        );
+        assert_eq!(launcher.desktop(|d| d.actions_on("com.apple.TextEdit")), 0);
+    }
+
+    #[test]
+    fn runtime_formats_truncated_and_title_bar_only_observations() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let service = ComputerUseService::new_for_test(Arc::new(launcher));
+        let Reply::Observed { mut observation } = service
+            .call(
+                Request::Observe(ObserveParams {
+                    app: "com.apple.TextEdit".into(),
+                    window: None,
+                    query: None,
+                    max_elements: 300,
+                    include_screenshot: false,
+                    user_windows: vec![],
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+        else {
+            panic!("observation")
+        };
+        observation.truncated = true;
+        observation.no_element_tree = true;
+        let mut images = vec![];
+        let text = observation_text(&service, observation, &mut images);
+        assert!(text.contains("[window 1]"));
+        assert!(text.contains("cut off after"));
+        assert!(text.contains("time limit"));
+        assert!(text.contains("no element tree; use point targets"));
+    }
+    #[test]
+    fn a_driver_error_after_turn_cancellation_is_reported_as_cancelled() {
+        struct CancellingDriver {
+            desktop: FakeDesktop,
+            cancel: CancelToken,
+        }
+        impl deepanvil_computer_use::serve::DriverHandler for CancellingDriver {
+            fn handle(
+                &mut self,
+                request: Request,
+                events: &deepanvil_computer_use::serve::LineWriter,
+            ) -> Result<Reply, deepanvil_computer_use::protocol::DriverError> {
+                if matches!(request, Request::Act(_)) {
+                    self.cancel.cancel();
+                    return Err(deepanvil_computer_use::protocol::DriverError {
+                        kind: ErrorKind::Failed,
+                        message: "The driver stopped the action; could not restore the pointer"
+                            .into(),
+                        candidates: vec![],
+                    });
+                }
+                self.desktop.handle(request, events)
+            }
+            fn shutdown(&mut self) {
+                self.desktop.shutdown();
+            }
+        }
+        let cancel = CancelToken::new();
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        thread_store.insert(ComputerUseService::new_for_test(Arc::new(
+            deepanvil_computer_use::inprocess::InProcessLauncher::new(CancellingDriver {
+                desktop: FakeDesktop::with_textedit(),
+                cancel: cancel.clone(),
+            }),
+        )));
+        let result = execute(
+            &request(
+                json!({"action":"click", "app":"TextEdit", "target":{"element":1}}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &cancel,
+        );
+        assert!(cancel.is_cancelled());
+        assert_eq!(result.status, ToolStatus::Cancelled, "{:?}", result.error);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "computer use was stopped by the user (Esc); The driver stopped the action; could not restore the pointer"
+            )
+        );
+        assert_eq!(
+            result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::Yes
+        );
+    }
+}
