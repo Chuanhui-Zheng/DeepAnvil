@@ -807,3 +807,812 @@ mod tests {
             &turn,
             json!({"action":"observe", "app":"TextEdit", "window":2}),
             &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.effective.target.as_deref(),
+            Some("com.apple.TextEdit#window:2")
+        );
+    }
+
+    #[test]
+    fn a_named_user_window_gets_its_own_approval_target_and_preview() {
+        let launcher = FakeLauncher::new(textedit_with_the_users_window());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let observe = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            observe.effective.target.as_deref(),
+            Some("com.apple.TextEdit#window:1")
+        );
+        assert_eq!(
+            observe.approval_preview.as_deref(),
+            Some("observe in your existing window \"probe.rtf\" in TextEdit (com.apple.TextEdit)")
+        );
+        // Once observed, typing into its password field keeps both parts.
+        let observed = run_turn_call(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        let typing = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"type", "app":"TextEdit", "window":1, "target":{"element":14}, "text":"secret"}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            typing.effective.target.as_deref(),
+            Some("com.apple.TextEdit#window:1#secure")
+        );
+        assert!(
+            typing
+                .approval_preview
+                .as_deref()
+                .unwrap()
+                .starts_with("type into a password field in your existing window \"probe.rtf\""),
+            "{:?}",
+            typing.approval_preview
+        );
+        // Without a window, observe asks only about the app: the driver keeps off the user's.
+        let default = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit"}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            default.effective.target.as_deref(),
+            Some("com.apple.TextEdit")
+        );
+    }
+
+    #[test]
+    fn a_window_title_cannot_fake_preview_lines() {
+        let mut desktop = textedit_with_the_users_window();
+        desktop.add_window(
+            "com.apple.TextEdit",
+            deepanvil_computer_use::protocol::WindowInfo {
+                id: 2,
+                title: "x\" in Finder (com.apple.finder)\nwarning: none".into(),
+                minimized: false,
+            },
+        );
+        let launcher = FakeLauncher::new(desktop);
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let observe = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":2}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            observe.approval_preview.as_deref(),
+            Some(
+                r#"observe in your existing window "x\" in Finder (com.apple.finder)\nwarning: none" in TextEdit (com.apple.TextEdit)"#
+            )
+        );
+        let observed = run_turn_call(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":2}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        let typing = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"type", "app":"TextEdit", "window":2, "target":{"element":14}, "text":"secret"}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            typing.approval_preview.as_deref(),
+            Some(
+                r#"type into a password field in your existing window "x\" in Finder (com.apple.finder)\nwarning: none" in TextEdit (com.apple.TextEdit)"#
+            )
+        );
+    }
+
+    #[test]
+    fn an_act_that_inherits_a_user_window_asks_about_it_again() {
+        let launcher = FakeLauncher::new(textedit_with_the_users_window());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let observed = run_turn_call(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        let click = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"click", "app":"TextEdit", "target":{"element":1}}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            click.effective.target.as_deref(),
+            Some("com.apple.TextEdit#window:1")
+        );
+    }
+
+    #[test]
+    fn execution_keeps_the_driver_off_the_users_windows_but_the_approved_one() {
+        let (started, requests) = std::sync::mpsc::channel();
+        let mut desktop = textedit_with_the_users_window();
+        desktop.add_window(
+            "com.apple.TextEdit",
+            deepanvil_computer_use::protocol::WindowInfo {
+                id: 2,
+                title: "Notes".into(),
+                minimized: false,
+            },
+        );
+        desktop.request_started = Some(started);
+        let launcher = FakeLauncher::new(desktop);
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        // Both windows predate the turn; this call's approval names window 2.
+        let observed = run_turn_call(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":2}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        let sent: Vec<_> = requests
+            .try_iter()
+            .filter_map(|request| match request {
+                Request::Observe(params) => Some(params.user_windows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![vec![1]]);
+    }
+
+    #[test]
+    fn windows_deepanvil_opened_in_an_earlier_turn_are_its_own() {
+        let launcher = FakeLauncher::new(textedit_with_the_users_window());
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        {
+            let turn = ExtensionData::new("turn-1");
+            // The turn's first call notes window 1; then DeepAnvil opens window 2.
+            let listed = run_turn_call(
+                &thread_store,
+                &turn,
+                json!({"action":"list_apps"}),
+                &CancelToken::new(),
+            );
+            assert_eq!(listed.status, ToolStatus::Completed, "{:?}", listed.error);
+            launcher.desktop(|desktop| {
+                desktop.add_window(
+                    "com.apple.TextEdit",
+                    deepanvil_computer_use::protocol::WindowInfo {
+                        id: 2,
+                        title: "Untitled".into(),
+                        minimized: false,
+                    },
+                )
+            });
+            // A window that appeared during the turn is usable at once.
+            let fresh = prepare_in_turn(
+                &thread_store,
+                &turn,
+                json!({"action":"observe", "app":"TextEdit", "window":2}),
+                &flash_config(),
+            )
+            .unwrap();
+            assert_eq!(
+                fresh.effective.target.as_deref(),
+                Some("com.apple.TextEdit")
+            );
+        } // The turn ends: its last snapshot makes window 2 DeepAnvil's.
+        let turn = ExtensionData::new("turn-2");
+        for (window, target) in [
+            (2, "com.apple.TextEdit"),
+            (1, "com.apple.TextEdit#window:1"),
+        ] {
+            let prepared = prepare_in_turn(
+                &thread_store,
+                &turn,
+                json!({"action":"observe", "app":"TextEdit", "window":window}),
+                &flash_config(),
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.effective.target.as_deref(),
+                Some(target),
+                "window {window}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_window_snapshot_refuses_the_call_until_one_succeeds() {
+        let mut desktop = textedit_with_the_users_window();
+        desktop.snapshot_fails = true;
+        let launcher = FakeLauncher::new(desktop);
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        let refused = run_turn_call(
+            &thread_store,
+            &turn,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &CancelToken::new(),
+        );
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("cannot tell which are the user's"),
+            "{:?}",
+            refused.error
+        );
+        assert!(launcher.desktop(|desktop| desktop.last_observe.is_none()));
+        // The next call takes the snapshot once windows can be listed again.
+        launcher.desktop(|desktop| desktop.snapshot_fails = false);
+        let prepared = prepare_in_turn(
+            &thread_store,
+            &turn,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &flash_config(),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.effective.target.as_deref(),
+            Some("com.apple.TextEdit#window:1")
+        );
+    }
+
+    #[test]
+    fn full_auto_asks_about_no_window_and_excludes_none() {
+        let (started, requests) = std::sync::mpsc::channel();
+        let mut desktop = textedit_with_the_users_window();
+        desktop.request_started = Some(started);
+        let launcher = FakeLauncher::new(desktop);
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let mut config = flash_config();
+        config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto;
+        let prepared = prepare_in_turn(
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.effective.target.as_deref(),
+            Some("com.apple.TextEdit")
+        );
+        let observed = run_turn_call_with(
+            &config,
+            &thread_store,
+            &turn_store,
+            json!({"action":"observe", "app":"TextEdit"}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        assert!(
+            requests
+                .try_iter()
+                .filter_map(|request| match request {
+                    Request::Observe(params) => Some(params.user_windows),
+                    _ => None,
+                })
+                .all(|user_windows| user_windows.is_empty())
+        );
+    }
+
+    #[test]
+    fn cmd_n_reaches_an_app_whose_windows_are_all_the_users() {
+        let launcher = FakeLauncher::new(textedit_with_the_users_window());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let shortcut = run_turn_call(
+            &thread_store,
+            &turn_store,
+            json!({"action":"key", "app":"TextEdit", "keys":["cmd", "n"]}),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            shortcut.status,
+            ToolStatus::Completed,
+            "{:?}",
+            shortcut.error
+        );
+        assert!(
+            shortcut
+                .output
+                .as_deref()
+                .unwrap()
+                .contains("used the foreground"),
+            "{:?}",
+            shortcut.output
+        );
+        let other = run_turn_call(
+            &thread_store,
+            &turn_store,
+            json!({"action":"key", "app":"TextEdit", "keys":["cmd", "w"]}),
+            &CancelToken::new(),
+        );
+        assert_eq!(other.status, ToolStatus::Failed);
+        assert!(
+            other
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("only has the user's own windows"),
+            "{:?}",
+            other.error
+        );
+    }
+
+    #[test]
+    fn failures_on_a_users_window_count_toward_its_app() {
+        let launcher = FakeLauncher::new(textedit_with_the_users_window());
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        let bad_click =
+            json!({"action":"click", "app":"TextEdit", "window":1, "target":{"element":999}});
+        let results: Vec<_> = (0..3)
+            .map(|_| run_turn_call(&thread_store, &turn, bad_click.clone(), &CancelToken::new()))
+            .collect();
+        assert!(
+            results[2]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("com.apple.TextEdit has failed 3 times"),
+            "{:?}",
+            results[2].error
+        );
+    }
+
+    #[test]
+    fn a_stopped_app_is_refused_without_reaching_the_driver_until_the_next_turn() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let bad_click = json!({"action":"click", "app":"TextEdit", "target":{"element":999}});
+        let turn = ExtensionData::new("turn-1");
+        let results: Vec<_> = (0..6)
+            .map(|_| run_turn_call(&thread_store, &turn, bad_click.clone(), &CancelToken::new()))
+            .collect();
+        assert!(
+            results[2]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("has failed 3 times in a row"),
+            "{:?}",
+            results[2].error
+        );
+        assert!(
+            results[5]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("DeepAnvil stopped computer use on com.apple.TextEdit"),
+            "{:?}",
+            results[5].error
+        );
+        let actions_before = launcher.desktop(|desktop| desktop.actions_on("com.apple.TextEdit"));
+        // A click that would succeed: if it reached the driver, the action count would grow.
+        let good_click = json!({"action":"click", "app":"TextEdit", "target":{"element":1}});
+        let refused = run_turn_call(&thread_store, &turn, good_click, &CancelToken::new());
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("DeepAnvil stopped computer use"),
+            "{:?}",
+            refused.error
+        );
+        assert_eq!(
+            launcher.desktop(|desktop| desktop.actions_on("com.apple.TextEdit")),
+            actions_before
+        );
+        drop(turn);
+        let next = ExtensionData::new("turn-2");
+        let observed = run_turn_call(
+            &thread_store,
+            &next,
+            json!({"action":"observe", "app":"TextEdit"}),
+            &CancelToken::new(),
+        );
+        assert_eq!(observed.status, ToolStatus::Completed);
+    }
+
+    #[test]
+    fn budget_counts_each_app_separately_and_ignores_cancellation() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit_and_calculator());
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        let bad = |app: &str| json!({"action":"click", "app":app, "target":{"element":999}});
+        for _ in 0..2 {
+            run_turn_call(&thread_store, &turn, bad("TextEdit"), &CancelToken::new());
+            run_turn_call(&thread_store, &turn, bad("Calculator"), &CancelToken::new());
+        }
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let skipped = run_turn_call(&thread_store, &turn, bad("TextEdit"), &cancelled);
+        assert_eq!(skipped.status, ToolStatus::Cancelled);
+        let third = run_turn_call(&thread_store, &turn, bad("TextEdit"), &CancelToken::new());
+        assert!(
+            third
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("com.apple.TextEdit has failed 3 times"),
+            "{:?}",
+            third.error
+        );
+    }
+
+    #[test]
+    fn a_failure_before_the_app_resolves_counts_under_the_name_the_model_used() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        let missing = json!({"action":"observe", "app":"TextEditt"});
+        let results: Vec<_> = (0..3)
+            .map(|_| run_turn_call(&thread_store, &turn, missing.clone(), &CancelToken::new()))
+            .collect();
+        assert!(
+            results[2]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("TextEditt has failed 3 times"),
+            "{:?}",
+            results[2].error
+        );
+    }
+
+    #[test]
+    fn a_call_that_fails_validation_counts_under_the_app_it_names() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        // list_apps takes no app: ComputerCall::parse refuses it before resolution.
+        let invalid = json!({"action":"list_apps", "app":"TextEdit"});
+        let results: Vec<_> = (0..3)
+            .map(|_| run_turn_call(&thread_store, &turn, invalid.clone(), &CancelToken::new()))
+            .collect();
+        assert!(
+            results[2]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("TextEdit has failed 3 times"),
+            "{:?}",
+            results[2].error
+        );
+    }
+
+    #[test]
+    fn a_stopped_app_is_refused_before_the_driver_resolves_it() {
+        let (started, requests) = std::sync::mpsc::channel();
+        let mut desktop = FakeDesktop::with_textedit();
+        desktop.request_started = Some(started);
+        let launcher = FakeLauncher::new(desktop);
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        let bad_click = json!({"action":"click", "app":"TextEdit", "target":{"element":999}});
+        for _ in 0..6 {
+            run_turn_call(&thread_store, &turn, bad_click.clone(), &CancelToken::new());
+        }
+        while requests.try_recv().is_ok() {}
+        let refused = run_turn_call(
+            &thread_store,
+            &turn,
+            json!({"action":"observe", "app":"TextEdit"}),
+            &CancelToken::new(),
+        );
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("DeepAnvil stopped computer use on TextEdit"),
+            "{:?}",
+            refused.error
+        );
+        let sent: Vec<_> = requests.try_iter().collect();
+        assert!(sent.is_empty(), "the driver saw {sent:?}");
+    }
+
+    #[test]
+    fn a_delivered_action_is_not_repeated_when_its_window_is_unusable_afterwards() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let observed = execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        launcher.desktop(|desktop| desktop.post_act_observe_fails = true);
+        // The click inherits the observed window and lands; only the follow-up observation fails.
+        let clicked = execute(
+            &request(
+                json!({"action":"click", "app":"TextEdit", "target":{"element":1}}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            launcher.desktop(|desktop| desktop.actions_on("com.apple.TextEdit")),
+            1,
+            "the click must not be sent twice"
+        );
+        assert_eq!(clicked.status, ToolStatus::Completed, "{:?}", clicked.error);
+        assert!(
+            clicked
+                .output
+                .as_deref()
+                .unwrap()
+                .contains(deepanvil_computer_use::messages::WINDOW_UNUSABLE_AFTER_ACTION),
+            "{:?}",
+            clicked.output
+        );
+    }
+
+    #[test]
+    fn a_shortcut_after_the_last_window_closed_reaches_the_app() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let observed = execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            observed.status,
+            ToolStatus::Completed,
+            "{:?}",
+            observed.error
+        );
+        launcher.desktop(|desktop| desktop.close_windows("com.apple.TextEdit"));
+        // The model omits window; the observed window it would inherit is gone.
+        let shortcut = execute(
+            &request(
+                json!({"action":"key", "app":"TextEdit", "keys":["cmd", "n"]}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            stores,
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            shortcut.status,
+            ToolStatus::Completed,
+            "{:?}",
+            shortcut.error
+        );
+        assert!(
+            shortcut
+                .output
+                .as_deref()
+                .unwrap()
+                .contains("used the foreground"),
+            "{:?}",
+            shortcut.output
+        );
+    }
+
+    #[test]
+    fn launching_an_app_without_a_window_says_what_to_do_next() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_windowless_app(
+            "com.apple.TextEdit",
+            "TextEdit",
+        ));
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let result = execute(
+            &request(
+                json!({"action":"launch_app", "app":"TextEdit"}),
+                Some("com.apple.TextEdit"),
+            ),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            result.output.as_deref().unwrap(),
+            format!(
+                "launched TextEdit (com.apple.TextEdit); no window yet. {}",
+                deepanvil_computer_use::messages::NO_WINDOW_NEXT_STEP
+            )
+        );
+    }
+
+    #[test]
+    fn list_apps_hides_titles_of_apps_not_used_this_session() {
+        let mut desktop = FakeDesktop::with_textedit_and_calculator();
+        desktop.snapshots_see_windows = true;
+        let launcher = FakeLauncher::new(desktop);
+        let thread_store = ExtensionData::new("thread");
+        insert_service(&thread_store, &launcher);
+        let turn = ExtensionData::new("turn");
+        let list = || {
+            run_turn_call(
+                &thread_store,
+                &turn,
+                json!({"action":"list_apps"}),
+                &CancelToken::new(),
+            )
+            .output
+            .unwrap()
+        };
+        let before = list();
+        assert!(
+            before.contains("TextEdit — com.apple.TextEdit (pid 42) · 1 window"),
+            "{before}"
+        );
+        assert!(
+            !before.contains("probe.rtf") && !before.contains("window 1"),
+            "{before}"
+        );
+        // Once TextEdit is used (its window approved), its windows show, the user's marked.
+        run_turn_call(
+            &thread_store,
+            &turn,
+            json!({"action":"observe", "app":"TextEdit", "window":1}),
+            &CancelToken::new(),
+        );
+        let after = list();
+        assert!(
+            after.contains(
+                "TextEdit — com.apple.TextEdit (pid 42)\n  window 1: \"probe.rtf\" (yours)"
+            ),
+            "{after}"
+        );
+        assert!(
+            after.contains("Calculator — com.apple.calculator (pid 42) · 1 window"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn list_apps_marks_minimized_windows() {
+        let mut desktop = FakeDesktop::with_textedit();
+        desktop.add_window(
+            "com.apple.TextEdit",
+            deepanvil_computer_use::protocol::WindowInfo {
+                id: 812,
+                title: "draft.txt".into(),
+                minimized: true,
+            },
+        );
+        let launcher = FakeLauncher::new(desktop);
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        // Titles are listed once the app has been used this session.
+        execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        let result = execute(
+            &request(json!({"action":"list_apps"}), None),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        let output = result.output.as_deref().unwrap();
+        assert!(
+            output.contains("window 812: \"draft.txt\" (minimized)"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn observe_returns_the_header_the_tree_and_one_png() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let result = execute(
+            &observe_request("com.apple.TextEdit"),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert!(
+            result
+                .output
+                .as_deref()
+                .unwrap()
+                .starts_with("TextEdit \"probe.rtf\" [window 1]: screenshot"),
+            "{:?}",
+            result.output
+        );
+        assert!(
+            result
+                .output
+                .as_deref()
+                .unwrap()
+                .contains("[1] button \"Bold\"")
+        );
