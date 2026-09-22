@@ -842,3 +842,847 @@ impl<'a, W: io::Write> RuntimeCompactionStep<'a, W> {
                 )?;
             }
             _ => {}
+        }
+
+        if self.turn_context.emit_deltas {
+            self.run_compaction_hook(HookEvent::PreCompact, before_messages, None)?;
+        }
+
+        let (outcome, adoption) = self.compact_and_persist(conversation, trigger)?;
+
+        // PostCompact reports a compaction; a result that did not shrink
+        // left the history as it was. The completion event still closes the
+        // compacting state the started event opened, saying nothing shrank.
+        if adoption.adopted && self.turn_context.emit_deltas {
+            self.run_compaction_hook(
+                HookEvent::PostCompact,
+                before_messages,
+                Some(outcome.after_messages()),
+            )?;
+        }
+        self.emit_compaction_completed(&outcome)?;
+
+        Ok(adoption)
+    }
+
+    fn compact_and_persist(
+        &mut self,
+        conversation: &mut Conversation,
+        trigger: RuntimeCompactionTrigger,
+    ) -> io::Result<(RuntimeCompactionOutcome, RuntimeCompactionAdoption)> {
+        self.start_deadline_cancellation();
+        let before_messages = conversation.messages.len();
+        let task = RuntimeCompactionTask::start(trigger, before_messages);
+        let before = context::measure_prompt(conversation, self.provider_config);
+        // An emergency must make room even when the local estimate says the
+        // prompt fits: force the compaction line under three quarters of the
+        // measured prompt so at least one real reduction happens.
+        let mut emergency_config;
+        let context_config = if trigger.is_emergency() {
+            emergency_config = self.context_config.clone();
+            // The line is on the measured scale, and so is compaction's
+            // trimming: it scales its estimate up to the provider's count. A
+            // line taken from the smaller raw estimate would cut the
+            // provider's excess twice.
+            emergency_config.soft_compact_token_limit = Some(
+                self.context_config
+                    .soft_limit()
+                    .min(before.tokens.saturating_mul(3) / 4)
+                    .max(1),
+            );
+            &emergency_config
+        } else {
+            self.context_config
+        };
+        let cancel = self.cancel_token().cloned();
+        let mut recorded = false;
+        let mut settlement_error = None;
+        let mut budget_stopped = false;
+        let mut settle = |model: &str, usage: Option<Usage>| {
+            let before = self
+                .cost_tracker
+                .as_deref()
+                .map(|tracker| crate::cost::usd_to_micros(tracker.totals().estimated_cost_usd))
+                .unwrap_or(0);
+            if let Some(tracker) = self.cost_tracker.as_deref_mut()
+                && let Some(usage) = usage.filter(|usage| !usage.is_empty())
+            {
+                tracker.add_model_usage(model, usage);
+                recorded = true;
+            }
+            let settled = (|| -> io::Result<bool> {
+                if let Some(operation) = self.operation.as_deref_mut() {
+                    if let Some(tracker) = self.cost_tracker.as_deref()
+                        && operation.record_compaction_cost(before, tracker)?.is_err()
+                    {
+                        return Ok(false);
+                    }
+                    if operation.sync_wall_time()?.is_err() {
+                        return Ok(false);
+                    }
+                }
+                let spent = self
+                    .cost_tracker
+                    .as_deref()
+                    .map(|tracker| crate::cost::usd_to_micros(tracker.totals().estimated_cost_usd))
+                    .unwrap_or(0);
+                Ok(self
+                    .deadline
+                    .is_none_or(|deadline| BudgetClock::now() < deadline)
+                    && self.max_cost_usd_micros.is_none_or(|limit| spent <= limit))
+            })();
+            match settled {
+                Ok(proceed) => {
+                    budget_stopped = !proceed;
+                    proceed
+                }
+                Err(error) => {
+                    settlement_error = Some(error);
+                    false
+                }
+            }
+        };
+        let mut compaction = context::compact_with_summary_settled(
+            self.provider,
+            conversation,
+            context_config,
+            self.provider_config,
+            cancel.as_ref(),
+            trigger.is_emergency(),
+            &mut settle,
+        );
+        if recorded
+            && self.turn_context.emit_deltas
+            && let Some(tracker) = self.cost_tracker.as_deref()
+        {
+            let totals = tracker.totals();
+            self.sink.emit(self.events.usage_updated(totals))?;
+            if let Some(writer) = self.history_writer.as_deref_mut() {
+                writer.append_usage(totals)?;
+            }
+        }
+        if let Some(error) = settlement_error {
+            return Err(error);
+        }
+        let after = context::measure_prompt(&compaction.conversation, self.provider_config);
+        if budget_stopped || !self.worth_adopting(trigger, before, after) {
+            // Nothing worth keeping: keep the history as it was, persist
+            // nothing, and hold pressure compaction until the prompt grows.
+            if !budget_stopped && !trigger.is_emergency() {
+                conversation.compaction_hold = Some(before.tokens);
+            }
+            compaction.observation.measure_retained_history(
+                conversation,
+                conversation,
+                self.provider_config,
+            );
+            let mut outcome = task.unchanged();
+            outcome.observation = Some(compaction_observation_payload(&compaction.observation));
+            return Ok((
+                outcome,
+                RuntimeCompactionAdoption {
+                    adopted: false,
+                    prompt_tokens: before.tokens,
+                },
+            ));
+        }
+        let after_messages = compaction.conversation.messages.len();
+        let mut outcome = task.finish(after_messages, &compaction.kind);
+        outcome.observation = Some(compaction_observation_payload(&compaction.observation));
+        let details = outcome.details();
+        if outcome.should_persist_summary_state(self.turn_context.emit_deltas)
+            && let Some(writer) = self.history_writer.as_deref_mut()
+        {
+            // Count-only replay cannot reconstruct suffix rewrites, images or
+            // pinned turns. Reuse the existing atomic context snapshot record.
+            let identity = crate::session::ManualCompactionPersistenceIdentity {
+                operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7"),
+                snapshot_id: uuid::Uuid::now_v7().to_string(),
+            };
+            writer.append_manual_compaction_snapshot(
+                &identity,
+                details.before_messages,
+                details.strategy.as_str(),
+                &compaction.conversation,
+            )?;
+        }
+        conversation.adopt(compaction.conversation);
+        conversation.clear_usage_anchor();
+        // The compacted copy may carry an earlier hold; a kept compaction
+        // starts afresh.
+        conversation.compaction_hold = None;
+        Ok((
+            outcome,
+            RuntimeCompactionAdoption {
+                adopted: true,
+                prompt_tokens: before.calibrate_compacted_estimate(after.estimated),
+            },
+        ))
+    }
+
+    /// An emergency keeps any reduction. A pressure compaction is kept when it
+    /// gets the prompt under the soft line or saves a real share of it (#175).
+    fn worth_adopting(
+        &self,
+        trigger: RuntimeCompactionTrigger,
+        before: context::PromptMeasurement,
+        after: context::PromptMeasurement,
+    ) -> bool {
+        context::worth_adopting_compaction(
+            before,
+            after.estimated,
+            self.context_config.soft_limit(),
+            trigger.is_emergency(),
+        )
+    }
+
+    fn emit_compaction_completed(&mut self, outcome: &RuntimeCompactionOutcome) -> io::Result<()> {
+        if self.turn_context.emit_deltas {
+            let details = outcome.details();
+            let mut draft = self.events.context_compacted(
+                details.reason.as_str(),
+                details.strategy.as_str(),
+                details.before_messages,
+                details.after_messages,
+                details.collapsed_messages,
+                details.status_text,
+            );
+            if let Some(observation) = &outcome.observation {
+                draft.payload["observation"] = observation.clone();
+            }
+            self.sink.emit(draft)?;
+        }
+        Ok(())
+    }
+
+    fn run_compaction_hook(
+        &mut self,
+        event: HookEvent,
+        before_messages: usize,
+        after_messages: Option<usize>,
+    ) -> io::Result<()> {
+        let context = HookContext {
+            cwd: &self.turn_context.cwd.display().to_string(),
+            session_status: None,
+            tool_request: None,
+            tool_result: None,
+            before_messages: Some(before_messages),
+            after_messages,
+            usage: None,
+        };
+        let result = if let Some(cancel) = self.cancel_token() {
+            self.hooks.run_with_cancel(event, context, cancel)
+        } else {
+            self.hooks.run(event, context)
+        };
+        if let Err(error) = result {
+            self.sink.emit(
+                self.events
+                    .error(&format!("{} hook failed: {error}", event.as_str())),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::config::ReasoningEffort;
+    use deepanvil_core::hook_types::HookConfig;
+    use std::fs;
+
+    #[test]
+    fn compaction_deadline_cancellation_propagates_source_without_cancelling_it_on_expiry() {
+        let source = CancelToken::new();
+        let scope = CompactionDeadlineCancellation::new(
+            Some(&source),
+            Instant::now() + Duration::from_secs(10),
+        );
+        source.cancel();
+        let timeout = Instant::now() + Duration::from_secs(1);
+        while !scope.token.is_cancelled() {
+            assert!(
+                Instant::now() < timeout,
+                "source cancellation was not propagated"
+            );
+            std::thread::yield_now();
+        }
+        drop(scope);
+        let fresh_source = CancelToken::new();
+        let expired = CompactionDeadlineCancellation::new(Some(&fresh_source), Instant::now());
+        assert!(expired.token.is_cancelled());
+        drop(expired);
+        assert!(
+            !fresh_source.is_cancelled(),
+            "deadline must not cancel the operation token"
+        );
+    }
+
+    #[test]
+    fn compaction_deadline_cancellation_drop_interrupts_long_wait() {
+        let started = Instant::now();
+        let scope = CompactionDeadlineCancellation::new(None, started + Duration::from_secs(60));
+        drop(scope);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "scope teardown waited for the compaction deadline"
+        );
+    }
+
+    #[test]
+    fn compaction_observation_aggregates_actual_usage_and_prices_auxiliary_model() {
+        use deepanvil_core::provider_types::Usage;
+        let usage = Usage {
+            input_tokens: 1000,
+            output_tokens: 25,
+            cache_tokens: 768,
+        };
+        let config = bare_provider_config();
+        let mut conversation = Conversation::new();
+        conversation.add_system("system".to_string());
+        conversation.add_user("evidence".to_string());
+        conversation.record_usage_anchor(100_000, 50_000, conversation.messages.len());
+        let mut observation = context::compact_with_summary(
+            deepanvil_core::config::ProviderKind::Mock,
+            &conversation,
+            &context::ContextConfig::default(),
+            &config,
+        )
+        .observation;
+        observation.summary_requests = vec![
+            context::SummaryRequestObservation {
+                purpose: "delta".to_string(),
+                provider: "deepseek".to_string(),
+                model: deepanvil_core::model::auxiliary_model().to_string(),
+                outcome: "succeeded",
+                summary_cache_hit: false,
+                usage: Some(usage),
+            },
+            context::SummaryRequestObservation {
+                purpose: "rebuild_baseline".to_string(),
+                provider: "deepseek".to_string(),
+                model: deepanvil_core::model::auxiliary_model().to_string(),
+                outcome: "cancelled",
+                summary_cache_hit: false,
+                usage: Some(usage),
+            },
+            context::SummaryRequestObservation {
+                purpose: "delta".to_string(),
+                provider: "deepseek".to_string(),
+                model: deepanvil_core::model::auxiliary_model().to_string(),
+                outcome: "cache_hit",
+                summary_cache_hit: true,
+                usage: None,
+            },
+        ];
+        let payload = compaction_observation_payload(&observation);
+        assert_eq!(
+            payload["before_tokens_est"],
+            context::wire_equivalent_tokens(&conversation, &config)
+        );
+        assert_ne!(payload["before_tokens_est"], 100_000);
+        assert_eq!(payload["summary_usage"]["input_tokens"], 2000);
+        assert_eq!(payload["summary_usage"]["output_tokens"], 50);
+        assert_eq!(payload["summary_usage"]["cache_tokens"], 1536);
+        assert_eq!(payload["summary_usage_complete"], true);
+        assert_eq!(payload["cache_hit_ratio"], 0.768);
+        let mut tracker = crate::cost::CostTracker::new(Some(deepanvil_core::model::auxiliary_model()));
+        let expected = tracker.add_usage(usage).estimated_cost_usd * 2.0;
+        assert_eq!(payload["estimated_cost_usd"], expected);
+        assert_eq!(payload["summary_requests"][2]["estimated_cost_usd"], 0.0);
+        assert!(payload["summary_requests"][2]["cache_hit_ratio"].is_null());
+        observation.summary_requests[1].usage = None;
+        let payload = compaction_observation_payload(&observation);
+        assert_eq!(payload["summary_usage"]["input_tokens"], 1000);
+        assert_eq!(payload["summary_usage_complete"], false);
+        assert!(payload["estimated_cost_usd"].is_null());
+        assert!(payload["cache_hit_ratio"].is_null());
+        assert!(payload["summary_requests"][1]["estimated_cost_usd"].is_null());
+        observation.summary_requests[0].usage = Some(Usage::default());
+        observation.summary_requests.truncate(1);
+        let payload = compaction_observation_payload(&observation);
+        assert_eq!(payload["summary_usage_complete"], true);
+        assert_eq!(payload["estimated_cost_usd"], 0.0);
+        assert!(
+            payload["cache_hit_ratio"].is_null(),
+            "zero input has no ratio"
+        );
+    }
+
+    struct CompactionLifecycleAuditWriter {
+        output: Vec<u8>,
+        history_path: std::path::PathBuf,
+        completed_marker: std::path::PathBuf,
+        completed_before_persistence: bool,
+    }
+
+    impl io::Write for CompactionLifecycleAuditWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            if !self.completed_marker.exists()
+                && String::from_utf8_lossy(&self.output).contains("\"type\":\"context.compacted\"")
+            {
+                let history = fs::read_to_string(&self.history_path)?;
+                self.completed_before_persistence =
+                    !history.contains("\"context.manual_compaction_snapshot\"");
+                fs::write(&self.completed_marker, "completed")?;
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn compaction_policy_maps_pressure_to_trigger() {
+        let below = context::ContextPressure {
+            wire_tokens: 8,
+            effective_limit: 20,
+            soft_limit: 10,
+            should_soft_compact: false,
+            should_hard_compact: false,
+        };
+        let soft = context::ContextPressure {
+            wire_tokens: 12,
+            effective_limit: 20,
+            soft_limit: 10,
+            should_soft_compact: true,
+            should_hard_compact: false,
+        };
+        let hard = context::ContextPressure {
+            wire_tokens: 24,
+            effective_limit: 20,
+            soft_limit: 10,
+            should_soft_compact: true,
+            should_hard_compact: true,
+        };
+
+        assert_eq!(RuntimeCompactionPolicy::decide_for_pressure(below), None);
+        assert_eq!(
+            RuntimeCompactionPolicy::decide_for_pressure(soft),
+            Some(RuntimeCompactionTrigger::SoftLimit)
+        );
+        assert_eq!(
+            RuntimeCompactionPolicy::decide_for_pressure(hard),
+            Some(RuntimeCompactionTrigger::HardLimit)
+        );
+    }
+
+    #[test]
+    fn compaction_task_records_trigger_and_message_counts() {
+        let task = RuntimeCompactionTask::start(RuntimeCompactionTrigger::PromptTooLong, 11);
+
+        assert_eq!(task.trigger(), RuntimeCompactionTrigger::PromptTooLong);
+        assert_eq!(task.before_messages(), 11);
+
+        let outcome = task.finish(4, &context::CompactionKind::LocalTruncation);
+
+        assert_eq!(outcome.trigger(), RuntimeCompactionTrigger::PromptTooLong);
+        assert_eq!(outcome.before_messages(), 11);
+        assert_eq!(outcome.after_messages(), 4);
+        assert_eq!(
+            outcome.strategy(),
+            RuntimeCompactionStrategy::LocalTruncation
+        );
+        assert!(outcome.should_persist_summary_state(true));
+        assert!(outcome.should_persist_summary_state(false));
+    }
+
+    #[test]
+    fn compaction_outcome_records_remote_summary_strategy() {
+        let task = RuntimeCompactionTask::start(RuntimeCompactionTrigger::HardLimit, 9);
+        let outcome = task.finish(
+            3,
+            &context::CompactionKind::RemoteSummary("summary".to_string()),
+        );
+
+        assert_eq!(outcome.trigger(), RuntimeCompactionTrigger::HardLimit);
+        assert_eq!(outcome.before_messages(), 9);
+        assert_eq!(outcome.after_messages(), 3);
+        assert_eq!(outcome.strategy(), RuntimeCompactionStrategy::RemoteSummary);
+    }
+
+    #[test]
+    fn compaction_outcome_exposes_reason_and_details() {
+        let task = RuntimeCompactionTask::start(RuntimeCompactionTrigger::PromptTooLong, 12);
+        let outcome = task.finish(
+            5,
+            &context::CompactionKind::RemoteSummary("summary".to_string()),
+        );
+
+        assert_eq!(
+            outcome.reason(),
+            RuntimeCompactionReason::PromptTooLongRecovery
+        );
+
+        let details = outcome.details();
+        assert_eq!(details.trigger, RuntimeCompactionTrigger::PromptTooLong);
+        assert_eq!(
+            details.reason,
+            RuntimeCompactionReason::PromptTooLongRecovery
+        );
+        assert_eq!(details.strategy, RuntimeCompactionStrategy::RemoteSummary);
+        assert_eq!(details.before_messages, 12);
+        assert_eq!(details.after_messages, 5);
+        assert_eq!(details.collapsed_messages, 7);
+        assert_eq!(
+            details.status_text,
+            "compacted context after prompt-too-long"
+        );
+    }
+
+    #[test]
+    fn compaction_policy_decides_prompt_too_long_retry_once() {
+        let mut retry_state = RuntimeCompactionRetryState::default();
+        let error = ProviderError::with_http(
+            ProviderErrorKind::ContextExceeded,
+            "DeepSeek provider error: prompt_too_long: context length exceeded",
+            Some(400),
+            None,
+        );
+        let decision = RuntimeCompactionPolicy::decide_for_provider_error(&error, &retry_state);
+
+        assert_eq!(
+            decision,
+            RuntimeCompactionRetryDecision::CompactAndRetry {
+                trigger: RuntimeCompactionTrigger::PromptTooLong,
+                reason: RuntimeCompactionReason::PromptTooLongRecovery,
+            }
+        );
+
+        retry_state.record_prompt_too_long_retry();
+        let decision = RuntimeCompactionPolicy::decide_for_provider_error(&error, &retry_state);
+
+        assert_eq!(decision, RuntimeCompactionRetryDecision::SurfaceError);
+    }
+
+    #[test]
+    fn compaction_policy_surfaces_non_context_errors() {
+        let retry_state = RuntimeCompactionRetryState::default();
+        for error in [
+            ProviderError::other("DeepSeek provider error: quota exhausted"),
+            ProviderError::with_http(
+                ProviderErrorKind::Other,
+                "context length exceeded",
+                Some(403),
+                None,
+            ),
+        ] {
+            let decision = RuntimeCompactionPolicy::decide_for_provider_error(&error, &retry_state);
+            assert_eq!(decision, RuntimeCompactionRetryDecision::SurfaceError);
+        }
+    }
+
+    #[test]
+    fn compaction_step_emits_started_before_compacted_event() {
+        let context_config = context::ContextConfig {
+            max_tokens: 100,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: Some(100),
+            soft_compact_token_limit: Some(40),
+        };
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let mut events = EventFactory::new("compaction-event-test".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, deepanvil_core::config::OutputFormat::Jsonl);
+        let cwd = std::path::Path::new(".");
+        let subagent_type = deepanvil_core::subagent_types::SubagentType::General;
+        let mut conversation = Conversation::new();
+        conversation.add_system("system".to_string());
+        for index in 0..20 {
+            conversation.add_user(format!("user message {index}: {}", "context ".repeat(8)));
+            conversation.add_assistant(
+                Some(format!(
+                    "assistant message {index}: {}",
+                    "details ".repeat(8)
+                )),
+                None,
+                vec![],
+            );
+        }
+        let before_messages = conversation.messages.len();
+        let before_tokens_est = context::wire_equivalent_tokens(&conversation, &provider_config);
+
+        RuntimeCompactionStep::new(
+            deepanvil_core::config::ProviderKind::Mock,
+            &context_config,
+            &provider_config,
+            RuntimeTurnContext::new(cwd, "", 0, true, &subagent_type),
+            &hooks,
+            &mut events,
+            &mut sink,
+            None,
+        )
+        .compact_after_provider_error_retry(
+            &mut conversation,
+            RuntimeCompactionTrigger::PromptTooLong,
+        )
+        .expect("compaction should emit event");
+
+        drop(sink);
+        let output = String::from_utf8(output).expect("jsonl is utf8");
+        let emitted = output
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("event should be json")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0]["type"], "context.compaction.started");
+        assert_eq!(emitted[1]["type"], "context.compacted");
+        assert_eq!(emitted[0]["payload"]["reason"], "prompt_too_long_recovery");
+        assert_eq!(emitted[0]["payload"]["before_messages"], before_messages);
+        let event = &emitted[1];
+        let observation = &event["payload"]["observation"];
+        assert!(
+            observation.is_object(),
+            "compaction must publish structured observation"
+        );
+        assert_eq!(observation["before_tokens_est"], before_tokens_est);
+        assert_eq!(
+            observation["after_tokens_est"],
+            context::wire_equivalent_tokens(&conversation, &provider_config)
+        );
+        assert!(observation["elapsed_ms"].is_u64());
+        assert!(observation["summary_requests"].is_array());
+        assert!(
+            observation["cache_hit_ratio"].is_null(),
+            "missing service usage is unknown, never a local prefix estimate"
+        );
+        assert!(observation["prefix_reuse_estimate"].is_object());
+
+        assert_eq!(event["payload"]["before_messages"], before_messages);
+        assert_eq!(
+            event["payload"]["after_messages"],
+            conversation.messages.len()
+        );
+        assert_eq!(event["payload"]["reason"], "prompt_too_long_recovery");
+        assert_eq!(event["payload"]["strategy"], "remote_summary");
+    }
+
+    #[test]
+    fn automatic_compaction_completes_after_persistence_and_post_hook() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let history_path = temp.path().join("session.jsonl");
+        let meta = crate::history::create_meta(temp.path(), "mock", None, "compaction order");
+        let mut meta_record = serde_json::to_value(meta)
+            .expect("serialize history metadata")
+            .as_object()
+            .cloned()
+            .expect("history metadata object");
+        meta_record.insert("type".to_string(), serde_json::json!("session.meta"));
+        fs::write(
+            &history_path,
+            format!("{}\n", serde_json::Value::Object(meta_record)),
+        )
+        .expect("seed history file");
+        let completed_marker = temp.path().join("completed.marker");
+        let hook_command = format!("test ! -e '{}'", completed_marker.display());
+        let hooks = HookRunner::new(vec![HookConfig {
+            event: HookEvent::PostCompact,
+            command: hook_command,
+            tool: None,
+        }]);
+        let context_config = context::ContextConfig {
+            max_tokens: 100,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: Some(100),
+            soft_compact_token_limit: Some(40),
+        };
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_system("system".to_string());
+        for index in 0..20 {
+            conversation.add_user(format!("user message {index}: {}", "context ".repeat(8)));
+            conversation.add_assistant(
+                Some(format!(
+                    "assistant message {index}: {}",
+                    "details ".repeat(8)
+                )),
+                None,
+                vec![],
+            );
+        }
+        let mut writer = CompactionLifecycleAuditWriter {
+            output: Vec::new(),
+            history_path: history_path.clone(),
+            completed_marker,
+            completed_before_persistence: false,
+        };
+        let mut sink = EventSink::new(&mut writer, deepanvil_core::config::OutputFormat::Jsonl);
+        let mut events = EventFactory::new("automatic-compaction-order".to_string());
+        let mut history_writer =
+            SessionWriter::append_to_existing(history_path).expect("history writer");
+        let subagent_type = deepanvil_core::subagent_types::SubagentType::General;
+
+        RuntimeCompactionStep::new(
+            deepanvil_core::config::ProviderKind::Mock,
+            &context_config,
+            &provider_config,
+            RuntimeTurnContext::new(std::path::Path::new("."), "", 0, true, &subagent_type),
+            &hooks,
+            &mut events,
+            &mut sink,
+            Some(&mut history_writer),
+        )
+        .compact_if_needed(&mut conversation)
+        .expect("automatic compaction");
+
+        drop(sink);
+        assert!(!writer.completed_before_persistence);
+        let output = String::from_utf8(writer.output).expect("jsonl is utf8");
+        let event_types = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event json"))
+            .map(|event| event["type"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            event_types,
+            vec!["context.compaction.started", "context.compacted"]
+        );
+    }
+
+    #[test]
+    fn automatic_compaction_recovers_exact_rewrites_without_event_output() {
+        use deepanvil_core::conversation::{Message, RawToolCall};
+        crate::history::with_redirected_deepanvil_home("automatic-context-recovery", |home| {
+            let temp = tempfile::tempdir().unwrap();
+            let sessions = home.join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let path = sessions.join("session-context-recovery.jsonl");
+            let meta =
+                crate::history::create_meta(temp.path(), "mock", None, "compaction recovery");
+            let mut record = serde_json::to_value(meta).unwrap();
+            record["type"] = serde_json::json!("session.meta");
+            fs::write(&path, format!("{record}\n")).unwrap();
+            let mut writer = SessionWriter::append_to_existing(path.clone()).unwrap();
+            let mut conversation = Conversation::new();
+            conversation.add_system("immutable instructions".to_string());
+            for index in 0..6 {
+                conversation.add_user(format!("inspect {index}"));
+                conversation.add_assistant(
+                    None,
+                    None,
+                    vec![RawToolCall {
+                        id: format!("call-{index}"),
+                        function_name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    }],
+                );
+                conversation.add_tool_result(format!("call-{index}"), "output ".repeat(1_000));
+            }
+            conversation.add_user("current request".to_string());
+            for message in &conversation.messages {
+                writer.append_legacy_message(message).unwrap();
+            }
+            let provider = ProviderConfig {
+                api_key: None,
+                base_url: None,
+                model: None,
+                reasoning_effort: Default::default(),
+                tools_override: Some(vec![]),
+                mcp_registry: None,
+                external_tools: vec![],
+                max_output_tokens: None,
+            };
+            let tokens = context::wire_equivalent_tokens(&conversation, &provider);
+            let config = context::ContextConfig {
+                max_tokens: tokens + 100,
+                compaction_threshold: 1.0,
+                reserved_for_response: 0,
+                auto_compact_token_limit: Some(tokens + 100),
+                soft_compact_token_limit: Some(tokens - 50),
+            };
+            let hooks = HookRunner::default();
+            let mut events = EventFactory::new("context-recovery".to_string());
+            let mut output = vec![];
+            let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+            let subagent = SubagentType::General;
+            let before = conversation.messages.len();
+            RuntimeCompactionStep::new(
+                deepanvil_core::config::ProviderKind::Mock,
+                &config,
+                &provider,
+                RuntimeTurnContext::new(temp.path(), "", 0, false, &subagent),
+                &hooks,
+                &mut events,
+                &mut sink,
+                Some(&mut writer),
+            )
+            .compact_if_needed(&mut conversation)
+            .unwrap();
+            assert_eq!(conversation.messages.len(), before);
+            assert!(conversation.messages.iter().any(|message| matches!(message,
+            Message::Tool { content, .. } if content.starts_with("[tool output micro-compact]"))));
+            drop(sink);
+            assert!(output.is_empty());
+            let transcript = crate::thread_store::JsonlThreadStore::new()
+                .load_session("context-recovery")
+                .unwrap();
+            let recovered = crate::history::resume_conversation(
+                &transcript,
+                "immutable instructions".to_string(),
+            );
+            let before_checkpoint = deepanvil_provider::prompt_cache::checkpoint_for_deepseek_request(
+                &conversation,
+                &provider,
+            )
+            .unwrap();
+            assert!(
+                before_checkpoint
+                    .matches_deepseek_prefix(&recovered, &provider)
+                    .unwrap()
+            );
+            let again = context::compact_with_summary(
+                deepanvil_core::config::ProviderKind::Mock,
+                &recovered,
+                &config,
+                &provider,
+            );
+            assert!(
+                before_checkpoint
+                    .matches_deepseek_prefix(&again.conversation, &provider)
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn delivered_notices_survive_compaction_and_resume_unpinned() {
+        use deepanvil_core::conversation::{Message, RawToolCall};
+        crate::history::with_redirected_deepanvil_home("delivered-notice-resume", |home| {
+            let temp = tempfile::tempdir().unwrap();
+            let sessions = home.join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let path = sessions.join("session-notice-resume.jsonl");
+            let meta = crate::history::create_meta(temp.path(), "mock", None, "notice resume");
+            let mut record = serde_json::to_value(meta).unwrap();
+            record["type"] = serde_json::json!("session.meta");
+            fs::write(&path, format!("{record}\n")).unwrap();
