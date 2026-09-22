@@ -760,3 +760,765 @@ impl AgentEventPublisher {
         result
     }
 
+    fn publish_surface_terminal(
+        &self,
+        status: RunStatus,
+        output: Option<String>,
+        error: Option<String>,
+        usage: deepanvil_core::cost_types::UsageTotals,
+    ) -> io::Result<()> {
+        if let AgentActivityDelivery::Surface(publisher) = &self.delivery {
+            return publisher.completed(status, output.as_deref(), error.as_deref(), usage);
+        }
+        let registry_usage = deepanvil_core::agent_event::AgentUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_tokens: usage.cache_tokens,
+            cost_micro_usd: (usage.estimated_cost_usd.max(0.0) * 1_000_000.0).round() as u64,
+        };
+        let event = match status {
+            RunStatus::Success => deepanvil_core::agent_event::AgentEvent::Completed {
+                result: output,
+                usage: registry_usage,
+            },
+            RunStatus::Cancelled => deepanvil_core::agent_event::AgentEvent::Cancelled {
+                reason: error.unwrap_or_else(|| "cancelled".to_string()),
+                usage: registry_usage,
+            },
+            _ => deepanvil_core::agent_event::AgentEvent::Failed {
+                reason: error.unwrap_or_else(|| "agent failed".to_string()),
+                usage: registry_usage,
+            },
+        };
+        self.append_registry_event(&self.thread_id, event)
+    }
+
+    fn publish_surface_bound(&self, thread_id: &str) -> io::Result<()> {
+        match &self.delivery {
+            AgentActivityDelivery::Surface(publisher) => publisher.child_thread_bound(thread_id),
+            AgentActivityDelivery::Registry(_) => Ok(()),
+        }
+    }
+}
+
+impl EventObserver for AgentEventPublisher {
+    fn observe(&self, event: &EventEnvelope) -> io::Result<()> {
+        if let AgentActivityDelivery::Surface(surface_activity) = &self.delivery {
+            return surface_activity.observe(event);
+        }
+        let activity = match event.event_type {
+            EventType::TurnStarted => Some(deepanvil_core::agent_event::AgentActivity::Thinking),
+            EventType::ToolCallRequested => Some(deepanvil_core::agent_event::AgentActivity::Tool {
+                name: event.payload["name"].as_str().unwrap_or("tool").to_string(),
+                target: event.payload["target"].as_str().map(str::to_string),
+            }),
+            EventType::AssistantReasoningDelta | EventType::AssistantMessageDelta => {
+                Some(deepanvil_core::agent_event::AgentActivity::Thinking)
+            }
+            _ => None,
+        };
+        if let Some(activity) = activity {
+            self.append_registry_event(
+                &self.thread_id,
+                deepanvil_core::agent_event::AgentEvent::Activity {
+                    activity,
+                    turn: event.payload["turn"].as_u64().map(|value| value as u32),
+                    usage: None,
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Preserve standalone child output as a canonical registry delta. A
+/// surface-backed publisher ignores these bytes because structured surface
+/// events and the terminal payload are its sole presentation path.
+struct AgentOutputWriter {
+    publisher: Arc<AgentEventPublisher>,
+    pending_output: Option<Vec<u8>>,
+}
+
+struct AgentPermissionHandler {
+    inner: Arc<dyn RuntimePermissionRequestHandler + Send + Sync>,
+    publisher: Arc<AgentEventPublisher>,
+}
+
+impl RuntimePermissionRequestHandler for AgentPermissionHandler {
+    fn request_permissions(
+        &self,
+        request: &crate::runtime_permission::RuntimePermissionRequest,
+    ) -> io::Result<crate::runtime_permission::RuntimePermissionResponse> {
+        self.publisher.append_registry_event(
+            &self.publisher.thread_id,
+            deepanvil_core::agent_event::AgentEvent::PermissionRequested {
+                description: request
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "permission requested".to_string()),
+            },
+        )?;
+        self.inner.request_permissions(request)
+    }
+
+    fn request_permissions_pre_side_effect(
+        &self,
+        request: &crate::runtime_permission::RuntimePermissionRequest,
+        overlay: &crate::runtime_permission::TurnPermissionOverlay,
+    ) -> io::Result<crate::runtime_permission::RuntimePermissionResponse> {
+        self.publisher.append_registry_event(
+            &self.publisher.thread_id,
+            deepanvil_core::agent_event::AgentEvent::PermissionRequested {
+                description: request
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "permission requested".to_string()),
+            },
+        )?;
+        self.inner
+            .request_permissions_pre_side_effect(request, overlay)
+    }
+}
+
+impl AgentOutputWriter {
+    fn new(publisher: Arc<AgentEventPublisher>, scheduled_run: bool) -> Self {
+        Self {
+            publisher,
+            pending_output: scheduled_run.then(Vec::new),
+        }
+    }
+
+    fn publish_delta(&self, text: String) -> io::Result<()> {
+        self.publisher.append_registry_event(
+            &self.publisher.thread_id,
+            deepanvil_core::agent_event::AgentEvent::OutputDelta { text },
+        )
+    }
+}
+
+impl Write for AgentOutputWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let Some(pending) = &mut self.pending_output {
+            pending.extend_from_slice(buffer);
+        } else if !buffer.is_empty() {
+            self.publish_delta(String::from_utf8_lossy(buffer).into_owned())?;
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // EventSink flushes each completed event. A scheduled run needs one
+        // durable append here for the entire event, including its newline.
+        if let Some(pending) = &mut self.pending_output
+            && !pending.is_empty()
+        {
+            let text = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            self.publish_delta(text)?;
+        }
+        Ok(())
+    }
+}
+
+impl crate::runtime_host::HostedOperationWriter for AgentOutputWriter {
+    fn finish_generation(&mut self, _commit_terminal: bool) -> io::Result<()> {
+        self.flush()
+    }
+}
+
+struct AgentSurfacePublisher {
+    emitter: Arc<ChildAgentActivityEmitter>,
+}
+
+impl AgentSurfacePublisher {
+    fn new(activity: AgentSurfaceActivity) -> Self {
+        Self {
+            emitter: activity.emitter,
+        }
+    }
+
+    fn child_thread_bound(&self, thread_id: &str) -> io::Result<()> {
+        let uuid = uuid::Uuid::parse_str(thread_id).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("child runtime returned invalid thread id: {error}"),
+            )
+        })?;
+        let thread_id =
+            crate::runtime_surface::SurfaceThreadId::try_from_bytes(*uuid.as_bytes())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        self.emitter
+            .publish_payload(SubagentActivityPayload::ChildThreadBound { thread_id })
+    }
+
+    fn observe(&self, event: &EventEnvelope) -> io::Result<()> {
+        let required_text = |field: &str| {
+            event.payload[field]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "threaded child event {:?} is missing string field '{field}'",
+                            event.event_type
+                        ),
+                    )
+                })
+        };
+        let activity = match event.event_type {
+            EventType::TurnStarted => Some(ChildAgentActivity::TurnStarted {
+                turn: event.payload["turn"].as_u64().unwrap_or_default() as u32,
+            }),
+            EventType::AssistantReasoningDelta | EventType::AssistantMessageDelta => {
+                Some(ChildAgentActivity::Streaming)
+            }
+            EventType::ToolCallRequested => Some(ChildAgentActivity::ToolStarted {
+                call_id: required_text("id")?,
+                name: required_text("name")?,
+                target: event.payload["target"].as_str().map(str::to_string),
+            }),
+            EventType::ToolCallCompleted => Some(ChildAgentActivity::ToolCompleted {
+                call_id: required_text("id")?,
+                name: required_text("name")?,
+                status: match event.payload["status"].as_str() {
+                    Some("completed") => RunStatus::Success,
+                    Some("cancelled") => RunStatus::Cancelled,
+                    _ => RunStatus::Failed,
+                },
+            }),
+            EventType::UsageUpdated => Some(ChildAgentActivity::Usage(
+                deepanvil_core::cost_types::UsageTotals::from_event_payload(&event.payload),
+            )),
+            _ => None,
+        };
+        if let Some(activity) = activity {
+            self.emitter.publish_activity(activity)?;
+        }
+        Ok(())
+    }
+
+    fn completed(
+        &self,
+        status: RunStatus,
+        output: Option<&str>,
+        error: Option<&str>,
+        usage: deepanvil_core::cost_types::UsageTotals,
+    ) -> io::Result<()> {
+        self.emitter
+            .publish_payload(SubagentActivityPayload::Completed {
+                status: match status {
+                    RunStatus::Success => {
+                        crate::runtime_surface::SurfaceSubagentTerminalStatus::Completed
+                    }
+                    RunStatus::Cancelled => {
+                        crate::runtime_surface::SurfaceSubagentTerminalStatus::Cancelled
+                    }
+                    RunStatus::Failed
+                    | RunStatus::ApprovalRequired
+                    | RunStatus::VerificationFailed => {
+                        crate::runtime_surface::SurfaceSubagentTerminalStatus::Failed
+                    }
+                    RunStatus::Blocked { .. } => {
+                        crate::runtime_surface::SurfaceSubagentTerminalStatus::Blocked
+                    }
+                },
+                output: output.map(DisplayText::new),
+                error: error.map(DisplayText::new),
+                usage: Some(usage),
+            })
+    }
+}
+
+fn publish_surface_terminal(
+    activity: &AgentSurfaceActivity,
+    status: RunStatus,
+    output: Option<&str>,
+    error: Option<&str>,
+    usage: deepanvil_core::cost_types::UsageTotals,
+) -> io::Result<()> {
+    let terminal_status = match status {
+        RunStatus::Success => crate::runtime_surface::SurfaceSubagentTerminalStatus::Completed,
+        RunStatus::Cancelled => crate::runtime_surface::SurfaceSubagentTerminalStatus::Cancelled,
+        RunStatus::Failed | RunStatus::ApprovalRequired | RunStatus::VerificationFailed => {
+            crate::runtime_surface::SurfaceSubagentTerminalStatus::Failed
+        }
+        RunStatus::Blocked { .. } => crate::runtime_surface::SurfaceSubagentTerminalStatus::Blocked,
+    };
+    activity
+        .emitter
+        .publish_payload(SubagentActivityPayload::Completed {
+            status: terminal_status,
+            output: output.map(DisplayText::new),
+            error: error.map(DisplayText::new),
+            usage: Some(usage),
+        })
+}
+
+fn settle_operation(
+    child: &RuntimeThreadHandle,
+    operation: OperationHandle,
+    cancel: Option<&CancelToken>,
+) -> AgentLaunchResult {
+    let terminal = loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            let _ = operation.interrupt();
+        }
+        if let Some(terminal) = operation.wait_timeout(Duration::from_millis(50)) {
+            break terminal;
+        }
+    };
+    let snapshot = child.snapshot().ok();
+    let usage = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.usage_totals())
+        .unwrap_or_default();
+    let final_message = snapshot.as_ref().and_then(|snapshot| {
+        snapshot.messages().iter().rev().find_map(|message| {
+            let Message::Assistant { content, .. } = message else {
+                return None;
+            };
+            content.clone()
+        })
+    });
+
+    let cancellation_requested = cancel.is_some_and(CancelToken::is_cancelled);
+    let (status, error) = agent_operation_result(
+        terminal.outcome(),
+        cancellation_requested,
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.completion_error()),
+    );
+    AgentLaunchResult {
+        thread_id: child.thread_id().to_string(),
+        status,
+        final_message,
+        error,
+        usage,
+        running: false,
+    }
+}
+
+pub(crate) fn agent_operation_result(
+    outcome: &OperationOutcome,
+    cancellation_requested: bool,
+    completion_error: Option<&str>,
+) -> (RunStatus, Option<String>) {
+    if cancellation_requested {
+        return (RunStatus::Cancelled, Some(AGENT_CANCELLED.to_string()));
+    }
+    match outcome {
+        OperationOutcome::Completed(RunStatus::Success) | OperationOutcome::Backgrounded { .. } => {
+            (RunStatus::Success, None)
+        }
+        OperationOutcome::Completed(RunStatus::Cancelled) | OperationOutcome::Stopped(_) => {
+            (RunStatus::Cancelled, Some(AGENT_CANCELLED.to_string()))
+        }
+        OperationOutcome::Completed(RunStatus::ApprovalRequired) => (
+            RunStatus::ApprovalRequired,
+            Some("agent requires permission".to_string()),
+        ),
+        OperationOutcome::Completed(status) => (
+            status.clone(),
+            Some(
+                completion_error
+                    .unwrap_or_else(|| status.as_str())
+                    .to_string(),
+            ),
+        ),
+        OperationOutcome::ExecutionFailed { message, .. }
+        | OperationOutcome::Panicked { message } => (RunStatus::Failed, Some(message.clone())),
+    }
+}
+
+fn settle_task_queue(
+    child: &RuntimeThreadHandle,
+    receipt: mpsc::Receiver<TaskQueueClosed>,
+) -> AgentLaunchResult {
+    let Ok(closed) = receipt.recv() else {
+        return AgentLaunchResult {
+            thread_id: child.thread_id().to_string(),
+            status: RunStatus::Failed,
+            final_message: None,
+            error: Some("the agent's prompt queue did not close".into()),
+            usage: Default::default(),
+            running: false,
+        };
+    };
+    debug_assert!(closed.reason != QueueCloseReason::Finished || closed.last_operation.is_some());
+    let (status, error) = match closed.reason {
+        QueueCloseReason::Finished => (RunStatus::Success, None),
+        QueueCloseReason::Stopped => (RunStatus::Cancelled, Some(AGENT_CANCELLED.into())),
+        QueueCloseReason::Failed => closed.failure.unwrap_or((RunStatus::Failed, None)),
+    };
+    AgentLaunchResult {
+        thread_id: child.thread_id().to_string(),
+        status,
+        final_message: closed.reply,
+        error,
+        usage: closed.usage,
+        running: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_continuation_rejects_a_still_active_task_with_a_stop_requested() {
+        let registry = crate::tasks::TaskRegistry::new("ui-stopped-attempt".into());
+        let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+        let scope = registry.execution_scope(&limits);
+        let original = scope
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        let task_id = original.task_id;
+        assert_eq!(
+            registry.get(&task_id).unwrap().status,
+            deepanvil_core::task_types::TaskStatus::Running
+        );
+        registry.request_stop(&task_id).unwrap();
+        let stopped = registry.get(&task_id).unwrap();
+        assert!(stopped.status.is_active());
+        assert!(stopped.stop_requested);
+
+        let policy = AgentThreadPolicy {
+            subagent_type: SubagentType::General,
+            depth: 1,
+            task_id: Some(task_id),
+            continued_task: Default::default(),
+            task_gated: false,
+        };
+        let error = AgentTurnAdmission::acquire(
+            &policy,
+            &registry,
+            limits,
+            "continue",
+            None,
+            &CancelToken::new(),
+        )
+        .err()
+        .expect("an unsettled task with a stop requested must not continue");
+        assert_eq!(
+            error.to_string(),
+            "agent continuation stopped before execution"
+        );
+        assert!(policy.continued_task.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ui_continuation_queues_in_shared_scope_and_creates_a_new_attempt() {
+        let registry = crate::tasks::TaskRegistry::new("ui-shared-scope".into());
+        let limits = deepanvil_core::subagent_config::SubagentLimits {
+            max_running: 1,
+            ..Default::default()
+        };
+        let scope = registry.execution_scope(&limits);
+        let first = scope
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        registry
+            .bind_subagent_thread(&first.task_id, "ui-child-thread")
+            .unwrap();
+        registry
+            .complete_with_usage(&first.task_id, "done".into(), None)
+            .unwrap();
+        let busy = scope.submit_subagent("busy".into(), None, None, 2).unwrap();
+        let policy = AgentThreadPolicy {
+            subagent_type: SubagentType::General,
+            depth: 1,
+            task_id: Some(first.task_id.clone()),
+            continued_task: Default::default(),
+            task_gated: false,
+        };
+        let worker_registry = registry.clone();
+        let worker_policy = policy.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(AgentTurnAdmission::acquire(
+                &worker_policy,
+                &worker_registry,
+                limits,
+                "continue",
+                None,
+                &CancelToken::new(),
+            ))
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while scope.queued().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "UI continuation did not enter queue"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(scope.running(), 1);
+        registry
+            .complete_with_usage(&busy.task_id, "done".into(), None)
+            .unwrap();
+        let mut admitted = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert_ne!(admitted.task_id, first.task_id);
+        assert_eq!(
+            registry
+                .get(&admitted.task_id)
+                .unwrap()
+                .subagent_child_thread_id
+                .as_deref(),
+            Some("ui-child-thread")
+        );
+        assert_eq!(scope.running(), 1);
+        admitted
+            .finish(
+                &crate::lifecycle::AgentLoopResult::success(Some("continued".into())),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(scope.running(), 0);
+        let next = AgentTurnAdmission::acquire(
+            &policy,
+            &registry,
+            limits,
+            "again",
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_ne!(next.task_id, admitted.task_id);
+        drop(next);
+        assert_eq!(scope.running(), 0);
+    }
+    use crate::agent_continuation::AgentAttemptId;
+    use crate::child_agent_types::{SubagentActivityIdentity, SubagentActivityReceipt};
+    use crate::runtime_subagent_call::RuntimeSubagentActivitySink;
+    use crate::runtime_surface::{
+        RuntimeSubagentActivityIngress, Sha256Digest, SurfaceSubagentId, SurfaceTaskId,
+        TaskRevision,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct RecordingActivityIngress {
+        events: Mutex<Vec<crate::child_agent_types::SubagentActivityEvent>>,
+    }
+
+    impl RuntimeSubagentActivityIngress for RecordingActivityIngress {
+        fn owner(&self) -> crate::child_agent_types::SubagentActivityOwner {
+            crate::child_agent_types::SubagentActivityOwner::DetachedTask {
+                task_id: SurfaceTaskId::try_new("threaded-sync-task").expect("task id"),
+                task_revision: TaskRevision::try_new(1).expect("task revision"),
+                authority_digest: Sha256Digest::new([3; 32]),
+            }
+        }
+
+        fn commit_activity(
+            &self,
+            event: crate::child_agent_types::SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
+            self.events
+                .lock()
+                .expect("recording ingress lock")
+                .push(event);
+            Ok(SubagentActivityReceipt::Committed)
+        }
+    }
+
+    fn event(event_type: EventType, payload: serde_json::Value) -> EventEnvelope {
+        EventEnvelope {
+            version: deepanvil_core::event_schema::EVENT_SCHEMA_VERSION.to_string(),
+            run_id: "threaded-sync-child".to_string(),
+            seq: 1,
+            timestamp_ms: 1,
+            event_type,
+            payload,
+        }
+    }
+
+    fn surface_activity(ingress: Arc<RecordingActivityIngress>) -> AgentSurfaceActivity {
+        AgentSurfaceActivity {
+            emitter: Arc::new(ChildAgentActivityEmitter::new(
+                SubagentActivityIdentity {
+                    task_id: SurfaceTaskId::try_new("threaded-sync-task").expect("task id"),
+                    subagent_id: SurfaceSubagentId::try_new("threaded-sync-child")
+                        .expect("subagent id"),
+                    attempt_id: AgentAttemptId::new(),
+                    turn_id: deepanvil_core::thread_identity::TurnId::new(),
+                    owner: ingress.owner(),
+                },
+                Arc::new(RuntimeSubagentActivitySink { ingress }),
+            )),
+            description: "inspect the threaded child".to_string(),
+            batch_id: "batch-threaded".to_string(),
+            batch_size: 1,
+        }
+    }
+
+    #[test]
+    fn threaded_sync_surface_publisher_emits_ordered_child_facts_through_parent_ingress() {
+        let ingress = Arc::new(RecordingActivityIngress::default());
+        let activity = surface_activity(ingress.clone());
+        let publisher = AgentSurfacePublisher::new(activity);
+
+        publisher
+            .emitter
+            .publish_payload(SubagentActivityPayload::Started {
+                description: DisplayText::new("inspect the threaded child"),
+                batch_id: "batch-threaded".to_string(),
+                batch_size: 1,
+            })
+            .expect("publish child start");
+        publisher
+            .observe(&event(
+                EventType::TurnStarted,
+                serde_json::json!({ "turn": 2 }),
+            ))
+            .expect("publish child phase");
+        publisher
+            .observe(&event(
+                EventType::ToolCallRequested,
+                serde_json::json!({ "id": "child-tool-1", "name": "shell", "target": "pwd" }),
+            ))
+            .expect("publish child tool");
+        publisher
+            .observe(&event(
+                EventType::UsageUpdated,
+                serde_json::json!({
+                    "input_tokens": 11,
+                    "output_tokens": 13,
+                    "cache_tokens": 17,
+                    "estimated_cost_usd": 0.000021,
+                }),
+            ))
+            .expect("publish child usage");
+        publisher
+            .completed(
+                RunStatus::Success,
+                Some("child completed"),
+                None,
+                deepanvil_core::cost_types::UsageTotals {
+                    input_tokens: 11,
+                    output_tokens: 13,
+                    cache_tokens: 17,
+                    estimated_cost_usd: 0.000021,
+                    service: Default::default(),
+                },
+            )
+            .expect("publish child terminal");
+
+        let events = ingress.events.lock().expect("recorded events");
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            events[0].payload,
+            SubagentActivityPayload::Started { .. }
+        ));
+        assert!(matches!(
+            events[1].payload,
+            SubagentActivityPayload::PhaseChanged { turn: Some(2), .. }
+        ));
+        assert!(matches!(
+            events[2].payload,
+            SubagentActivityPayload::ToolStarted { ref name, .. } if name == "shell"
+        ));
+        assert!(matches!(
+            events[3].payload,
+            SubagentActivityPayload::Usage { ref totals } if totals.input_tokens == 11
+        ));
+        assert!(matches!(
+            events[4].payload,
+            SubagentActivityPayload::Completed {
+                status: crate::runtime_surface::SurfaceSubagentTerminalStatus::Completed,
+                ..
+            }
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.payload, SubagentActivityPayload::Completed { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.source_sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn surface_backed_publisher_does_not_write_the_agent_registry() {
+        let ingress = Arc::new(RecordingActivityIngress::default());
+        let registry = Arc::new(crate::agent_registry::AgentRegistry::in_memory());
+        let publisher = AgentEventPublisher::new(
+            Some(surface_activity(ingress.clone())),
+            registry.clone(),
+            "root-thread".to_string(),
+            "parent-thread".to_string(),
+            "task-child".to_string(),
+            "inspect".to_string(),
+            "child-thread".to_string(),
+            "batch".to_string(),
+            1,
+        );
+
+        publisher
+            .publish_spawned("child-thread")
+            .expect("surface delivery should accept spawn");
+        publisher
+            .observe(&event(
+                EventType::TurnStarted,
+                serde_json::json!({ "turn": 1 }),
+            ))
+            .expect("surface delivery should publish activity");
+        publisher
+            .publish_surface_terminal(
+                RunStatus::Success,
+                Some("done".to_string()),
+                None,
+                Default::default(),
+            )
+            .expect("surface delivery should publish terminal");
+
+        assert!(registry.snapshot("root-thread").agents.is_empty());
+        let events = ingress.events.lock().expect("recorded events");
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0].payload,
+            SubagentActivityPayload::PhaseChanged { turn: Some(1), .. }
+        ));
+        assert!(matches!(
+            events[1].payload,
+            SubagentActivityPayload::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn standalone_publisher_uses_the_agent_registry() {
+        let registry = Arc::new(crate::agent_registry::AgentRegistry::in_memory());
+        let publisher = AgentEventPublisher::new(
+            None,
+            registry.clone(),
+            "root-thread".to_string(),
+            "parent-thread".to_string(),
+            "task-child".to_string(),
+            "inspect".to_string(),
+            "child-thread".to_string(),
+            "batch".to_string(),
+            1,
+        );
+
+        publisher
+            .publish_spawned("child-thread")
+            .expect("publish registry spawn");
+
+        let snapshot = registry.snapshot("root-thread");
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].agent_id, "task-child");
+        assert_eq!(snapshot.agents[0].thread_id, "child-thread");
+    }
+}
