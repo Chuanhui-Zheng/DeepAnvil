@@ -5516,3 +5516,791 @@ mod tests {
                 fork_child_path(root.path(), "parent", &child.continuation_id),
             ] {
                 fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+        }
+
+        let reopened = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        for (child, _) in children {
+            let projection = reopened
+                .continuation_projection(&child.latest_task_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(projection.continuation_id, child.continuation_id);
+        }
+    }
+
+    #[test]
+    fn a_missing_fork_prefix_leaves_the_continuation_resumable() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let child = create_test_fork(&registry);
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let lease = coordinator.acquire(&child).unwrap();
+        let saved = coordinator
+            .commit_checkpoint(
+                &lease,
+                lease.revision,
+                checkpoint(lease.attempt_id.clone(), 0, 0),
+            )
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &lease,
+                saved.revision,
+                AgentTerminal::Completed { result: None },
+            )
+            .unwrap();
+        let before = coordinator
+            .store
+            .load_record(&child.continuation_id)
+            .unwrap()
+            .unwrap();
+        let digest = before.fork_prefix_ref.unwrap();
+        fs::remove_file(fork_prefix_path(root.path(), "parent", digest)).unwrap();
+        let task = test_continuation_input(&registry);
+        let input = ResumeContinuationInput {
+            selector: child.continuation_id.to_string(),
+            parent_task_id: task.parent_task_id,
+            task_id: task.task_id,
+            prompt_id: task.prompt_id,
+            compatibility: child.compatibility,
+        };
+
+        assert_corrupt_fork_history(
+            coordinator.prepare_resume(input.clone()).unwrap_err(),
+            &child.continuation_id,
+            "referenced fork prefix is missing",
+        );
+        assert_eq!(
+            coordinator
+                .store
+                .load_record(&child.continuation_id)
+                .unwrap(),
+            Some(before)
+        );
+
+        assert_eq!(
+            coordinator
+                .store
+                .store_fork_prefix(test_fork_prefix())
+                .unwrap(),
+            digest
+        );
+        let resumed = coordinator
+            .prepare_resume(ResumeContinuationInput {
+                prompt_id: AgentPromptId::new(),
+                ..input
+            })
+            .unwrap();
+        assert_eq!(resumed.fork_prefix, child.fork_prefix);
+        assert_ne!(resumed.attempt_id, child.attempt_id);
+    }
+
+    #[test]
+    fn a_continuation_rewritten_by_an_older_release_keeps_the_fork_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let child = create_test_fork(&registry);
+        let path = continuation_record_path(root.path(), "parent", &child.continuation_id);
+        let older: legacy_v0_5_25::AgentContinuationRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(&older).unwrap()).unwrap();
+        drop(registry);
+        let reopened = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let restored = ChildAgentCoordinator::new(reopened)
+            .unwrap()
+            .prepared(child.continuation_id.as_str())
+            .unwrap();
+        assert_eq!(
+            restored
+                .fork_prefix
+                .as_ref()
+                .map(|prefix| prefix.messages.as_slice()),
+            Some(test_fork_prefix().messages.as_slice())
+        );
+    }
+
+    #[test]
+    fn resuming_a_legacy_fork_record_restores_its_inline_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let child = create_test_fork(&registry);
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let lease = coordinator.acquire(&child).unwrap();
+        let saved = coordinator
+            .commit_checkpoint(
+                &lease,
+                lease.revision,
+                checkpoint(lease.attempt_id.clone(), 0, 0),
+            )
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &lease,
+                saved.revision,
+                AgentTerminal::Completed { result: None },
+            )
+            .unwrap();
+
+        let id = &child.continuation_id;
+        let path = continuation_record_path(root.path(), "parent", id);
+        let association = fork_child_path(root.path(), "parent", id);
+        let associated_digest = fs::read(&association).unwrap();
+        let rewrite_as_older_release = || {
+            let older: legacy_v0_5_25::AgentContinuationRecord =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+        };
+        rewrite_as_older_release();
+        let task = test_continuation_input(&registry);
+        let resumed = coordinator
+            .prepare_resume(ResumeContinuationInput {
+                selector: id.to_string(),
+                parent_task_id: task.parent_task_id,
+                task_id: task.task_id,
+                prompt_id: task.prompt_id,
+                compatibility: child.compatibility,
+            })
+            .unwrap();
+        assert_eq!(resumed.fork_prefix, child.fork_prefix);
+        fs::remove_file(&association).unwrap();
+        let prepared = coordinator.prepared(id.as_str()).unwrap();
+        assert!(
+            prepared.fork_prefix.is_some(),
+            "resume lost the inline fork reference"
+        );
+        assert_eq!(prepared.fork_prefix, child.fork_prefix);
+
+        fs::write(&association, associated_digest).unwrap();
+        rewrite_as_older_release();
+        let prepared = coordinator.prepared(id.as_str()).unwrap();
+        coordinator.acquire(&prepared).unwrap();
+        fs::remove_file(&association).unwrap();
+        let prepared = coordinator.prepared(id.as_str()).unwrap();
+        assert!(
+            prepared.fork_prefix.is_some(),
+            "acquire lost the inline fork reference"
+        );
+        assert_eq!(prepared.fork_prefix, child.fork_prefix);
+    }
+
+    #[test]
+    fn delegated_child_context_matches_the_role_prefix_but_not_the_task() {
+        let prefix = crate::agent_controller::DELEGATED_CHILD_CONTEXT;
+        assert!(is_delegated_child_context(&format!(
+            "{prefix}## General Role"
+        )));
+        assert!(!is_delegated_child_context("subagent sync mock_usage"));
+        assert!(!is_delegated_child_context(&format!(
+            "Summarize this: {prefix}"
+        )));
+    }
+
+    #[test]
+    fn custom_agent_snapshot_does_not_change_legacy_builtin_hash_or_record_shape() {
+        let delegation = DelegationSnapshot::default();
+        let expected_payload = serde_json::json!({
+            "schema_version": 1,
+            "subagent_type": SubagentType::General,
+            "model": null,
+            "isolation": SubagentIsolation::None,
+            "effective_cwd": "/workspace",
+            "worktree": null,
+            "delegation": delegation,
+            "mcp_tools": [],
+            "external_tools": [],
+        });
+        let expected = Sha256Digest::digest(canonical_json_bytes(&expected_payload).unwrap());
+        let actual = compute_continuation_compatibility_hash(
+            &SubagentType::General,
+            None,
+            SubagentIsolation::None,
+            "/workspace",
+            None,
+            &delegation,
+            &McpRegistry::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        let (registry, _, prepared, _) = prepared_continuation("legacy-agent-record-shape");
+        let record = registry
+            .continuation_store()
+            .unwrap()
+            .load_record(&prepared.continuation_id)
+            .unwrap()
+            .unwrap();
+        let json = serde_json::to_value(&record).unwrap();
+        assert!(json.get("frozen_agent").is_none());
+        let restored: AgentContinuationRecord = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored.frozen_agent, None);
+        assert_eq!(serde_json::to_value(restored).unwrap(), json);
+    }
+
+    #[test]
+    fn retired_flash_alias_resume_preserves_verified_legacy_identity() {
+        let mut legacy_delegation = DelegationSnapshot {
+            model: Some(deepanvil_core::model::LEGACY_FLASH_MODEL.to_string()),
+            ..DelegationSnapshot::default()
+        };
+        let legacy_hash = compute_continuation_compatibility_hash(
+            &SubagentType::General,
+            Some(deepanvil_core::model::LEGACY_VISION_MODEL),
+            SubagentIsolation::None,
+            "/workspace",
+            None,
+            &legacy_delegation,
+            &McpRegistry::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        let source = PreparedContinuation {
+            continuation_id: AgentContinuationId::new(),
+            attempt_id: AgentAttemptId::new(),
+            prompt_id: AgentPromptId::new(),
+            compatibility: ContinuationCompatibility {
+                subagent_type: "general".to_string(),
+                frozen_agent: None,
+                reasoning_effort: None,
+                model: Some(deepanvil_core::model::LEGACY_VISION_MODEL.to_string()),
+                isolation: SubagentIsolation::None,
+                effective_cwd: "/workspace".to_string(),
+                worktree: None,
+                compatibility_hash: legacy_hash,
+            },
+            fork_prefix: None,
+            fork_prefix_ref: None,
+            checkpoint: None,
+            revision: ContinuationRevision::ZERO,
+            source_task_id: "task-source".to_string(),
+            latest_task_id: "task-current".to_string(),
+            parent_task_id: None,
+            terminal: None,
+        };
+        legacy_delegation.model = Some(deepanvil_core::model::FLASH_MODEL.to_string());
+
+        let (model, hash) = compute_resumable_model_compatibility(
+            Some(&source),
+            &SubagentType::General,
+            Some(deepanvil_core::model::FLASH_MODEL),
+            SubagentIsolation::None,
+            "/workspace",
+            None,
+            &legacy_delegation,
+            &McpRegistry::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            model.as_deref(),
+            Some(deepanvil_core::model::LEGACY_VISION_MODEL)
+        );
+        assert_eq!(hash, legacy_hash);
+
+        legacy_delegation.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto;
+        let (model, hash) = compute_resumable_model_compatibility(
+            Some(&source),
+            &SubagentType::General,
+            Some(deepanvil_core::model::FLASH_MODEL),
+            SubagentIsolation::None,
+            "/workspace",
+            None,
+            &legacy_delegation,
+            &McpRegistry::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(model.as_deref(), Some(deepanvil_core::model::FLASH_MODEL));
+        assert_ne!(hash, legacy_hash);
+    }
+
+    fn prepared_continuation(
+        session: &str,
+    ) -> (
+        TaskRegistry,
+        ChildAgentCoordinator,
+        PreparedContinuation,
+        ContinuationLease,
+    ) {
+        prepare_with_registry(TaskRegistry::new(session.to_string()))
+    }
+
+    fn prepare_with_registry(
+        registry: TaskRegistry,
+    ) -> (
+        TaskRegistry,
+        ChildAgentCoordinator,
+        PreparedContinuation,
+        ContinuationLease,
+    ) {
+        let session = registry.session_id();
+        let task = registry.create_subagent_with_parent(
+            "continuation test".to_string(),
+            Some("general".to_string()),
+            None,
+        );
+        let coordinator =
+            ChildAgentCoordinator::with_owner_id(registry.clone(), format!("test-owner-{session}"))
+                .expect("coordinator");
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: Some(AgentContinuationId::new()),
+                parent_task_id: None,
+                task_id: task.id,
+                prompt_id: AgentPromptId::new(),
+                compatibility: ContinuationCompatibility {
+                    subagent_type: "general".to_string(),
+                    frozen_agent: None,
+                    reasoning_effort: None,
+                    model: Some("test-model".to_string()),
+                    isolation: SubagentIsolation::None,
+                    effective_cwd: std::env::temp_dir().display().to_string(),
+                    worktree: None,
+                    compatibility_hash: Sha256Digest::new([7; 32]),
+                },
+            })
+            .expect("prepare continuation");
+        let lease = coordinator
+            .acquire(&prepared)
+            .expect("acquire continuation");
+        (registry, coordinator, prepared, lease)
+    }
+
+    fn checkpoint(attempt_id: AgentAttemptId, sequence: u64, turn: u32) -> AgentCheckpoint {
+        let conversation = Conversation::new();
+        let (conversation, last_tool_boundary) =
+            ChildConversationSnapshot::try_capture_safe(&conversation, turn + 1)
+                .expect("capture checkpoint");
+        let mut checkpoint = AgentCheckpoint {
+            checkpoint_id: AgentCheckpointId::new(),
+            attempt_id,
+            sequence,
+            conversation,
+            turn,
+            usage: BudgetUsage::default(),
+            last_tool_boundary,
+            created_at_ms: continuation_now_ms(),
+            digest: Sha256Digest::new([0; 32]),
+            full_digest: None,
+        };
+        checkpoint.seal().expect("checkpoint digest");
+        checkpoint
+    }
+
+    #[test]
+    fn custom_parent_recovery_requires_recorded_ownership_not_only_matching_session() {
+        use crate::runtime_surface::{
+            SurfaceGenerationId, SurfaceOperationFence, SurfaceOperationId, SurfaceThreadId,
+            ThreadOwnerEpoch,
+        };
+        use deepanvil_core::subagent_types::agent_definition::EffectiveAgentDefinition;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let session = uuid::Uuid::new_v4();
+        let registry = TaskRegistry::new(session.to_string());
+        let parent = registry.create_main_session("original parent".into());
+        let current = registry.create_main_session("another parent turn".into());
+        let task = registry.create_subagent_with_parent(
+            "original child".into(),
+            Some("audit".into()),
+            Some(parent.id.clone()),
+        );
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let compatibility = ContinuationCompatibility {
+            subagent_type: "audit".into(),
+            frozen_agent: Some(FrozenAgentConfig {
+                definition: EffectiveAgentDefinition {
+                    name: "audit".into(),
+                    description: "Audit".into(),
+                    system_prompt: "Original instructions.".into(),
+                    allowed_tools: Vec::new(),
+                    model: None,
+                    reasoning_effort: None,
+                },
+                delegation: DelegationSnapshot::default(),
+            }),
+            reasoning_effort: None,
+            model: None,
+            isolation: SubagentIsolation::None,
+            effective_cwd: home.path().display().to_string(),
+            worktree: None,
+            compatibility_hash: Sha256Digest::new([4; 32]),
+        };
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: None,
+                parent_task_id: Some(parent.id.clone()),
+                task_id: task.id,
+                prompt_id: AgentPromptId::new(),
+                compatibility: compatibility.clone(),
+            })
+            .unwrap();
+        let lease = coordinator.acquire(&prepared).unwrap();
+        let checkpoint = coordinator
+            .commit_checkpoint(
+                &lease,
+                lease.revision,
+                checkpoint(lease.attempt_id.clone(), 0, 0),
+            )
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &lease,
+                checkpoint.revision,
+                AgentTerminal::Completed { result: None },
+            )
+            .unwrap();
+        let before = coordinator
+            .store
+            .load_record(&prepared.continuation_id)
+            .unwrap()
+            .unwrap();
+        let next = registry.create_subagent_with_parent(
+            "resumed child".into(),
+            Some("audit".into()),
+            Some(current.id.clone()),
+        );
+        let input = ResumeContinuationInput {
+            selector: prepared.continuation_id.to_string(),
+            parent_task_id: Some(current.id),
+            task_id: next.id,
+            prompt_id: AgentPromptId::new(),
+            compatibility,
+        };
+        let fence = SurfaceOperationFence {
+            thread_id: SurfaceThreadId::try_from_bytes(*session.as_bytes()).unwrap(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap(),
+            generation_id: SurfaceGenerationId::new(1),
+        };
+        let wrong_thread = SurfaceOperationFence {
+            thread_id: SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
+            ..fence.clone()
+        };
+        for evidence in [None, Some(&wrong_thread), Some(&fence)] {
+            assert!(matches!(
+                coordinator.prepare_resume_with_parent_fence(input.clone(), evidence),
+                Err(AgentContinuationError::TaskBindingMismatch { .. })
+            ));
+            assert_eq!(
+                coordinator
+                    .store
+                    .load_record(&prepared.continuation_id)
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+        }
+        let mut exact_parent = input;
+        exact_parent.parent_task_id = Some(parent.id);
+        exact_parent.compatibility.compatibility_hash = Sha256Digest::new([5; 32]);
+        assert_eq!(
+            coordinator.prepare_resume(exact_parent).unwrap_err(),
+            AgentContinuationError::CompatibilityMismatch
+        );
+    }
+
+    #[test]
+    fn a_resumed_child_gets_its_fragments_once() {
+        use deepanvil_core::config::folder_trust::{TrustLevel, set_trust};
+        use deepanvil_provider::context::pending_context_message;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(
+            &crate::history::isolated_test_deepanvil_home_subdir("child-cache-context"),
+        );
+        set_trust(cwd.path(), TrustLevel::Trusted).unwrap();
+        let src = cwd.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("AGENTS.md"), "Child scoped runbook").unwrap();
+        let touched = src.join("sample.txt");
+        fs::write(&touched, "fixture").unwrap();
+
+        let mut conversation = Conversation::new();
+        conversation.add_system("original child prompt".into());
+        conversation.add_user("inspect sample".into());
+        conversation.set_today(chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+        conversation.replace_runtime_context(Some("child runtime hint".into()));
+        conversation.replace_skill_catalog(Some("child skill catalog".into()));
+        conversation.replace_memory_context(Some("old child memory".into()));
+        conversation
+            .nested_instructions
+            .pending_touches
+            .push((touched, false));
+        crate::instructions::load_for_cwd(cwd.path())
+            .unwrap()
+            .append_nested_for_touches(&mut conversation, None);
+        conversation
+            .messages
+            .extend(pending_context_message(&conversation));
+        conversation.replace_memory_context(Some("current child memory".into()));
+        conversation.replace_plan_state("current child plan".into());
+        let (snapshot, _) = ChildConversationSnapshot::try_capture_safe(&conversation, 2).unwrap();
+        let snapshot: ChildConversationSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut resumed = Conversation::new();
+        resumed.add_system("rebuilt child prompt".into());
+        assert_eq!(snapshot.restore_into(&mut resumed, cwd.path()).unwrap(), 2);
+        resumed.add_user("continue the inspection".into());
+        resumed.messages.extend(pending_context_message(&resumed));
+        let history = resumed
+            .messages
+            .iter()
+            .filter_map(Message::content_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "rebuilt child prompt",
+            "2026-11-27",
+            "child runtime hint",
+            "child skill catalog",
+            "current child memory",
+            "Child scoped runbook",
+        ] {
+            assert_eq!(history.matches(expected).count(), 1, "{expected}");
+        }
+        assert!(
+            !history.contains("old child memory") && !history.contains("original child prompt")
+        );
+        assert!(
+            resumed
+                .internal_context
+                .render()
+                .contains("current child plan")
+        );
+        assert!(pending_context_message(&resumed).is_none());
+    }
+
+    #[test]
+    fn a_restored_child_tool_message_notes_the_image_it_lost() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("capture the screen".to_string());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: "call-screenshot".to_string(),
+                function_name: "mcp__screen__capture".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        );
+        conversation.messages.push(Message::Tool {
+            tool_call_id: "call-screenshot".to_string(),
+            content: "screenshot taken\n[1 image attached]".to_string(),
+            images: vec![ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+                },
+                detail: deepanvil_core::conversation::ImageDetail::High,
+            }],
+            terminal: None,
+            pinned: false,
+        });
+
+        let snapshot = ChildConversationSnapshot::capture_unchecked(&conversation, 1);
+        let stored: ChildConversationSnapshot =
+            serde_json::from_value(serde_json::to_value(&snapshot).expect("store snapshot"))
+                .expect("load snapshot");
+        let mut restored = Conversation::new();
+        stored
+            .restore_into(&mut restored, Path::new("."))
+            .expect("restore snapshot");
+
+        let Some(Message::Tool {
+            content, images, ..
+        }) = restored.messages.last()
+        else {
+            panic!("the tool message must stay last");
+        };
+        assert!(images.is_empty());
+        assert_eq!(
+            content,
+            &format!("screenshot taken\n[1 image attached]\n{RESUMED_TOOL_IMAGE_NOTE}")
+        );
+    }
+
+    #[test]
+    fn safe_checkpoint_clears_indeterminate_active_tool_boundary() {
+        let (_registry, coordinator, _prepared, lease) =
+            prepared_continuation("continuation-tool-boundary");
+        let projection = coordinator
+            .commit_tool_boundary(
+                &lease,
+                lease.revision,
+                ToolBoundary::Indeterminate {
+                    tool_call_id: Some("tool-1".to_string()),
+                    reason: "external side effect may have started".to_string(),
+                },
+            )
+            .expect("persist tool boundary");
+        assert!(projection.indeterminate);
+
+        let projection = coordinator
+            .commit_checkpoint(
+                &lease,
+                projection.revision,
+                checkpoint(lease.attempt_id.clone(), 0, 0),
+            )
+            .expect("commit safe checkpoint");
+        assert!(!projection.indeterminate);
+        assert!(projection.checkpoint_id.is_some());
+    }
+
+    #[test]
+    fn task_transcript_read_survives_independent_task_registry_publication_update() {
+        let (registry, coordinator, prepared, lease) =
+            prepared_continuation("transcript-surface-fence");
+        coordinator
+            .commit_checkpoint(
+                &lease,
+                lease.revision,
+                checkpoint(lease.attempt_id.clone(), 0, 0),
+            )
+            .expect("commit transcript checkpoint");
+
+        // The registry's lease/status publication counter is a repairable
+        // mirror version, not the SurfaceTask revision used by the TUI fence.
+        let before = registry
+            .get(&prepared.latest_task_id)
+            .expect("task record")
+            .publication_revision;
+        registry
+            .mark_running(&prepared.latest_task_id)
+            .expect("publish independent task update");
+        let after = registry
+            .get(&prepared.latest_task_id)
+            .expect("updated task record")
+            .publication_revision;
+        assert!(after > before);
+
+        let transcript = registry
+            .read_task_transcript(&prepared.latest_task_id)
+            .expect("read checkpoint-backed transcript");
+        assert_eq!(transcript.task_id, prepared.latest_task_id);
+        assert_eq!(transcript.checkpoint_revision, 2);
+        assert!(transcript.items.is_empty());
+    }
+
+    #[test]
+    fn resume_preserves_an_ineligible_continuation_while_recovering_an_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(dir.path());
+        let session = "continuation-live-owner";
+        let gone = TaskRegistry::new_for_cwd(session.into(), dir.path());
+        let orphan = gone.create_subagent("orphan".into(), None);
+        gone.mark_running(&orphan.id).unwrap();
+        let live = TaskRegistry::attach_for_cwd(session.into(), dir.path());
+        let (_live, coordinator, prepared, lease) = prepare_with_registry(live);
+        drop(gone);
+        let (_, expired) = coordinator
+            .store
+            .mutate_record(&prepared.continuation_id, lease.revision, |record| {
+                record.current_attempt.lease_expires_at_ms = Some(0);
+                Ok(())
+            })
+            .unwrap();
+        let resumed = TaskRegistry::resume_for_cwd(session.into(), dir.path());
+        assert_eq!(
+            resumed.get(&orphan.id).unwrap().status,
+            deepanvil_core::task_types::TaskStatus::Failed
+        );
+        let after = resumed
+            .continuation_store()
+            .unwrap()
+            .load_record(&prepared.continuation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.revision, expired.revision);
+        assert_eq!(after.current_attempt.state, AttemptState::Running);
+    }
+
+    #[test]
+    fn expired_owner_without_checkpoint_reconciles_indeterminate() {
+        let (_registry, coordinator, prepared, _lease) =
+            prepared_continuation("continuation-orphan-unsafe");
+        let record = coordinator
+            .store
+            .load_record(&prepared.continuation_id)
+            .expect("load record")
+            .expect("continuation record");
+        coordinator
+            .store
+            .mutate_record(&prepared.continuation_id, record.revision, |record| {
+                record.current_attempt.lease_expires_at_ms = Some(0);
+                Ok(())
+            })
+            .expect("expire owner");
+
+        let projection = coordinator
+            .store
+            .reconcile_expired_owners()
+            .expect("reconcile owner")
+            .into_iter()
+            .find(|projection| projection.continuation_id == prepared.continuation_id)
+            .expect("projection");
+        assert!(projection.indeterminate);
+        assert!(!projection.resumable);
+        assert_eq!(projection.status, ContinuationStatus::Indeterminate);
+    }
+
+    #[test]
+    fn expired_owner_with_checkpoint_reconciles_suspended_and_resumable() {
+        let (_registry, coordinator, prepared, lease) =
+            prepared_continuation("continuation-orphan-safe");
+        let projection = coordinator
+            .commit_checkpoint(
+                &lease,
+                lease.revision,
+                checkpoint(lease.attempt_id.clone(), 0, 0),
+            )
+            .expect("checkpoint");
+        coordinator
+            .store
+            .mutate_record(&prepared.continuation_id, projection.revision, |record| {
+                record.current_attempt.lease_expires_at_ms = Some(0);
+                Ok(())
+            })
+            .expect("expire owner");
+
+        let projection = coordinator
+            .store
+            .reconcile_expired_owners()
+            .expect("reconcile owner")
+            .into_iter()
+            .find(|projection| projection.continuation_id == prepared.continuation_id)
+            .expect("projection");
+        assert_eq!(projection.status, ContinuationStatus::Suspended);
+        assert!(projection.resumable);
+        assert!(!projection.indeterminate);
+    }
+
+    #[test]
+    fn renewed_owner_can_commit_with_the_original_lease_identity() {
+        let (_registry, coordinator, _prepared, lease) =
+            prepared_continuation("continuation-renewed-owner");
+        let renewed = coordinator
+            .renew(&lease, lease.revision)
+            .expect("renew continuation lease");
+
+        let projection = coordinator
+            .commit_tool_boundary(
+                &lease,
+                renewed.revision,
+                ToolBoundary::SafeToRetry {
+                    tool_call_id: Some("tool-after-renew".to_string()),
+                },
+            )
+            .expect("commit with renewed owner fence");
+
+        assert_eq!(projection.revision.get(), renewed.revision.get() + 1);
+    }
+}
