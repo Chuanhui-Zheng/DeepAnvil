@@ -1,0 +1,576 @@
+use std::io;
+
+use crate::agent_child::{ChildAgentRequest, ChildAgentResult, ChildAgentRuntime};
+use crate::agent_common;
+use crate::child_agent_loop_setup::try_prepare_child_agent_conversation;
+use crate::cost::CostTracker;
+use crate::lifecycle::{
+    AgentLoopContext, AgentLoopOutcome, AgentLoopResult, RuntimeSessionLifecycle, RuntimeTaskActor,
+    RuntimeTurnContext, RuntimeTurnExecution, TurnEndReason,
+};
+use crate::runtime_conversation_bootstrap::{
+    AgentConversationContext, RuntimeConversationBootstrapStep,
+};
+use crate::runtime_turn_loop::{
+    RuntimeAgentTurnLoopInput, RuntimeTurnLoopExecutors, RuntimeTurnLoopStep,
+    RuntimeTurnOutputContext, RuntimeTurnPolicyContext, RuntimeTurnProviderContext,
+    RuntimeTurnRequestContext, RuntimeTurnWorkflowContext, run_agent_turn_loop,
+};
+use crate::runtime_turn_setup::RuntimeTurnSetupStep;
+use crate::tasks::TaskRegistry;
+use crate::tool_invocation::AgentToolPolicyContext;
+use crate::workflow_execution::observe_background_workflows;
+use deepanvil_core::budget::OperationTerminal;
+use deepanvil_core::config::{OutputFormat, RunConfig};
+use deepanvil_core::event_schema::{EventFactory, RunStatus};
+use deepanvil_core::event_sink::EventSink;
+use deepanvil_core::thread_identity::TurnId;
+
+#[cfg(test)]
+use crate::lifecycle::RuntimeTurnState;
+
+pub(crate) fn run_agent_loop(
+    config: &RunConfig,
+    loop_context: AgentLoopContext<'_>,
+    events: &mut EventFactory,
+    sink: &mut EventSink<impl io::Write>,
+    conversation_context: AgentConversationContext<'_>,
+    tool_policy: AgentToolPolicyContext<'_>,
+) -> io::Result<AgentLoopOutcome> {
+    let AgentLoopContext {
+        turn_context,
+        turn_deps,
+        turn_state,
+        turn_execution,
+    } = loop_context;
+    let RuntimeTurnContext {
+        turn_id,
+        cwd,
+        prompt,
+        subagent_depth,
+        subagent_type,
+        defer_cancel_terminal,
+        ..
+    } = turn_context.clone();
+    let turn_deps = turn_deps.expect("agent loop turn deps");
+    let turn_state = turn_state.expect("agent loop turn state");
+    let loop_state = turn_state.into_loop_state();
+    let cancel = loop_state.runtime.cancel;
+    let task_registry = loop_state.runtime.task_registry;
+    let own_task_id = turn_context.task_id.clone();
+    let RuntimeTurnExecution {
+        background_workflows,
+        workflow_ipc,
+        lifecycle,
+    } = turn_execution.expect("agent loop turn execution");
+    // One OperationContext per agent loop (root and each child) owns the
+    // BudgetController and the ExecutionJournal for this operation. Any
+    // history mode backed by a durable session (Record, Resume, ResumeAt,
+    // Fork) persists the journal under DEEPANVIL_HOME; only Disabled operations
+    // journal to the temp directory so stateless runs never create runtime
+    // artifacts in DEEPANVIL_HOME.
+    let mut operation = crate::operation_context::OperationContext::open(
+        config.budget.to_spec(),
+        turn_id.as_str(),
+        !matches!(
+            config.history_mode,
+            deepanvil_core::config::HistoryMode::Disabled
+        ),
+    )?;
+    operation.attach_task_scope(
+        loop_state.runtime.task_registry,
+        turn_context
+            .task_id
+            .as_deref()
+            .or(turn_context.root_task_id),
+    );
+    // The first model request offers the tools of the session's MCP
+    // servers, so wait for those still making their first connection; each
+    // request sent to a server while it connects is bounded by its startup
+    // timeout. A cancel stops the wait and ends the turn as one seen in the
+    // loop does.
+    if !turn_deps
+        .mcp_registry
+        .wait_for_startup(&|| cancel.is_cancelled())
+    {
+        return finish_agent_loop(
+            &mut operation,
+            &turn_id,
+            defer_cancel_terminal,
+            cancelled_agent_loop(),
+        );
+    }
+    let setup = RuntimeTurnSetupStep::new(
+        loop_state
+            .runtime
+            .extensions
+            .extension_context()
+            .stores()
+            .thread_store(),
+    )
+    .prepare(
+        config,
+        cwd,
+        subagent_depth,
+        subagent_type,
+        loop_state
+            .tool_policy(tool_policy)
+            .with_workflow_ipc(workflow_ipc.is_some()),
+        turn_deps.mcp_registry,
+    );
+    let ctx_config = setup.context_config;
+    let policy = setup.policy;
+    let provider_config = setup.provider_config;
+
+    let mut prepared_conversation = RuntimeConversationBootstrapStep::new().prepare(
+        conversation_context,
+        cwd,
+        prompt,
+        subagent_depth,
+        subagent_type,
+        turn_deps.instructions,
+        config,
+        turn_deps.memory,
+        loop_state.tool_policy(tool_policy).allowed_tools(),
+    );
+    crate::mcp_startup::refresh_request_instructions(
+        prepared_conversation.parts_mut().0,
+        turn_deps.mcp_registry,
+    );
+    let shell_readiness = crate::shell_readiness::ShellReadiness::for_config(config);
+    let shell_context = shell_readiness.model_context(config.approval_mode);
+    prepared_conversation.parts_mut().0.replace_mode_context(
+        agent_common::mode_context_with_shell_readiness(
+            config.approval_mode,
+            shell_context.as_deref(),
+        ),
+    );
+
+    let mut legacy_lifecycle = RuntimeSessionLifecycle::new(events.run_id().to_string());
+    let lifecycle = lifecycle.unwrap_or(&mut legacy_lifecycle);
+    let mut actor = RuntimeTaskActor::new(lifecycle);
+    let mut turn_loop_step = RuntimeTurnLoopStep::new();
+
+    let outcome = run_agent_turn_loop(
+        &mut turn_loop_step,
+        RuntimeAgentTurnLoopInput {
+            actor: &mut actor,
+            operation: &mut operation,
+            provider_context: RuntimeTurnProviderContext::new(
+                config.provider,
+                &ctx_config,
+                &provider_config,
+                &config.model,
+            ),
+            request: RuntimeTurnRequestContext::new(turn_context),
+            deps: turn_deps,
+            output: RuntimeTurnOutputContext::new(events, sink),
+            prepared_conversation: &mut prepared_conversation,
+            loop_state,
+            policy: RuntimeTurnPolicyContext::new(config, tool_policy, &policy),
+            workflow: RuntimeTurnWorkflowContext::new(background_workflows, workflow_ipc),
+        },
+        RuntimeTurnLoopExecutors::new(execute_child_agent_loop, execute_child_agent_loop),
+    );
+    // A child's report to its parent is marked when the child read content
+    // from outside the workspace; its task carries that to the parent.
+    if let Some(task_id) = own_task_id.as_deref()
+        && let Some(read) = prepared_conversation
+            .parts_mut()
+            .0
+            .external_read_to_pass_on()
+        && let Err(error) = task_registry.record_external_read(task_id, read.label())
+    {
+        tracing::warn!(%task_id, %error, "could not record the agent's external read");
+    }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        // Once it cancels a generation, the runtime refuses whatever the loop
+        // still tries to record -- a provider response that raced the cancel,
+        // say -- as interrupted. That refusal is the cancellation reaching the
+        // loop, not a failure of the turn: end the turn the way a cancel seen
+        // in time ends it.
+        Err(error) if error.kind() == io::ErrorKind::Interrupted && cancel.is_cancelled() => {
+            cancelled_agent_loop()
+        }
+        Err(error) => return Err(error),
+    };
+    finish_agent_loop(&mut operation, &turn_id, defer_cancel_terminal, outcome)
+}
+
+/// How a cancel seen in time ends the loop.
+fn cancelled_agent_loop() -> AgentLoopOutcome {
+    AgentLoopOutcome::Completed(AgentLoopResult::terminal(
+        RunStatus::Cancelled,
+        TurnEndReason::Cancelled,
+        Some("turn cancelled".to_string()),
+        None,
+    ))
+}
+
+/// Commits the typed terminal `outcome` ends `operation` with.
+fn finish_agent_loop(
+    operation: &mut crate::operation_context::OperationContext,
+    turn_id: &TurnId,
+    defer_cancel_terminal: bool,
+    mut outcome: AgentLoopOutcome,
+) -> io::Result<AgentLoopOutcome> {
+    // The loop always ends with a typed terminal: budget stops already
+    // committed `checkpoint.created` + `operation.terminal` durably before
+    // surfacing, so every other exit appends the terminal once here. The
+    // journal is the source of truth for the operation's terminal fact, and
+    // terminal usage is finalized from the controller after child settlement.
+    // ApprovalRequired is NOT a terminal: the operation is parked waiting
+    // for approval and may resume, so no terminal is committed for it.
+    if let AgentLoopOutcome::Completed(result) = &mut outcome {
+        if result.status == RunStatus::ApprovalRequired {
+            return Ok(outcome);
+        }
+        operation.refresh_child_budgets()?;
+        // Hosted resumable turns let the host decide whether a cancellation
+        // ends the logical turn or merely replaces its current generation.
+        if !(defer_cancel_terminal
+            && matches!(result.terminal, OperationTerminal::Cancelled { .. }))
+        {
+            operation.commit_terminal(turn_id.as_str(), result.terminal.clone())?;
+        }
+        if let OperationTerminal::Completed { usage } | OperationTerminal::Blocked { usage, .. } =
+            &mut result.terminal
+        {
+            *usage = operation.controller.usage();
+        }
+    }
+
+    Ok(outcome)
+}
+
+/// Executes the real production child kernel. Without a checkpoint observer it
+/// preserves the owned bootstrap path; with one it prepares an isolated fresh
+/// or resumed conversation, borrows that conversation into the kernel, and
+/// lets settled turn boundaries synchronously persist through the observer.
+/// Setup, checkpoint, and provider failures terminate the child with an I/O
+/// error; successful completion returns the child terminal and operation usage.
+pub(crate) fn execute_child_agent_loop<W: io::Write>(
+    config: &RunConfig,
+    request: &ChildAgentRequest,
+    runtime: &mut ChildAgentRuntime<'_, W>,
+    child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    let mut child_config = config.clone();
+    crate::command::config::inherit_workspace(&mut child_config, config, runtime.cwd)?;
+    let config = &child_config;
+    let fallback_task_registry;
+    let task_registry = if let Some(task_registry) = runtime.task_registry {
+        task_registry
+    } else {
+        fallback_task_registry =
+            TaskRegistry::new_for_cwd(runtime.events.run_id().to_string(), runtime.cwd);
+        &fallback_task_registry
+    };
+    let mut background_workflows = Vec::new();
+    let mut checkpoint_conversation = (runtime.checkpoint_observer.is_some()
+        || request.fork_prefix.is_some())
+    .then(|| {
+        try_prepare_child_agent_conversation(
+            config,
+            request,
+            runtime.cwd,
+            runtime.instructions,
+            runtime.memory,
+        )
+        .map(|prepared| prepared.conversation)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "child continuation setup failed [{}]: {error}",
+                    error.contract_code()
+                ),
+            )
+        })
+    })
+    .transpose()?;
+    let conversation_context = match (
+        checkpoint_conversation.as_mut(),
+        runtime.checkpoint_observer,
+    ) {
+        (Some(conversation), Some(observer)) => {
+            AgentConversationContext::borrowed_with_checkpoint_observer(conversation, observer)
+        }
+        (Some(conversation), None) => AgentConversationContext::borrowed(conversation, None, false),
+        _ => AgentConversationContext::owned(),
+    };
+    let child = run_agent_loop(
+        config,
+        AgentLoopContext::new(
+            runtime.cwd,
+            &request.prompt,
+            request.depth,
+            request.emit_deltas,
+            &request.subagent_type,
+        )
+        .with_turn_id(runtime.turn_id.clone().unwrap_or_else(TurnId::new))
+        .with_root_task_id(runtime.root_task_id)
+        .with_task_id(runtime.child_task_id)
+        .with_services(
+            runtime.instructions,
+            runtime.memory,
+            runtime.mcp_registry,
+            runtime.hooks,
+        )
+        .with_runtime(child_cost_tracker, runtime.cancel, task_registry)
+        .with_permission_handler(runtime.permission_handler.as_deref())
+        .with_provider_response_ingress(runtime.provider_response_ingress)
+        .with_execution(
+            &mut background_workflows,
+            request.workflow_ipc.as_ref(),
+            runtime.lifecycle.as_deref_mut(),
+        ),
+        runtime.events,
+        runtime.sink,
+        conversation_context,
+        AgentToolPolicyContext::new(
+            request.allowed_tools.as_deref(),
+            request.tool_policy_label.as_deref(),
+        )
+        .with_headless(request.headless_root)
+        .with_delegation(
+            config
+                .subagents
+                .delegation
+                .for_child(request.depth, config.subagents.max_depth),
+        ),
+    )?;
+    let AgentLoopOutcome::Completed(child) = child else {
+        return Err(io::Error::other(
+            "child agent provider suspension is not supported",
+        ));
+    };
+    observe_background_workflows(
+        config.output_format == OutputFormat::Jsonl,
+        runtime.events,
+        runtime.sink,
+        &mut background_workflows,
+        task_registry,
+        runtime.cancel,
+        None,
+    )?;
+    Ok(ChildAgentResult {
+        status: child.status,
+        final_message: child.final_message,
+        error: child.error,
+        // The child's consumed budget rides on the typed terminal usage so
+        // the parent can merge the exact receipt into its own operation.
+        budget_usage: child.terminal.usage(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hooks::HookRunner;
+    use crate::instructions::ProjectInstructions;
+    use crate::memory::MemoryBlock;
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::subagent_types::SubagentType;
+    use deepanvil_mcp::McpRegistry;
+
+    #[test]
+    fn an_owned_restricted_loop_prompt_matches_its_computer_tool_schema() {
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::Builder::new()
+            .prefix("deepanvil-cu-owned-loop-")
+            .tempdir()
+            .unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = RunConfig::default();
+        config.cwd = Some(home.path().to_path_buf());
+        config.provider = deepanvil_core::config::ProviderKind::Mock;
+        config.history_mode = deepanvil_core::config::HistoryMode::Disabled;
+        config.computer_use.interactive = true;
+        let allowed_tools = vec!["read_file".to_string(), "computer".to_string()];
+        let subagent_type = SubagentType::General;
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let task_registry = TaskRegistry::new("restricted-owned-loop".to_string());
+        let mut background_workflows = Vec::new();
+        let mut captured_prompt = None;
+        let observer =
+            crate::child_agent_types::ChildAgentCheckpointObserver::new_with_tool_boundary(
+                |observation| {
+                    captured_prompt = observation.conversation.messages[0]
+                        .content_str()
+                        .map(str::to_string);
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+        let outcome = run_agent_loop(
+            &config,
+            AgentLoopContext::new(home.path(), "mock_offered_tools", 0, false, &subagent_type)
+                .with_services(&instructions, &memory, &registry, &hooks)
+                .with_runtime(&mut cost_tracker, &cancel, &task_registry)
+                .with_execution(&mut background_workflows, None, None),
+            &mut EventFactory::new("restricted-owned-loop".to_string()),
+            &mut EventSink::new(Vec::new(), OutputFormat::Jsonl),
+            AgentConversationContext::Owned {
+                checkpoint_observer: Some(&observer),
+            },
+            AgentToolPolicyContext::new(Some(&allowed_tools), Some("restricted owned loop")),
+        )
+        .expect("owned loop");
+        let AgentLoopOutcome::Completed(result) = outcome else {
+            panic!("completed loop");
+        };
+        assert_eq!(result.status, RunStatus::Success);
+        assert_eq!(
+            result.final_message.as_deref(),
+            Some("Mock offered tools: read_file")
+        );
+        drop(observer);
+        let prompt = captured_prompt.expect("real loop checkpoint prompt");
+        assert!(prompt.contains("`read_file`, `glob`, and `grep`"));
+        assert!(!prompt.contains("### computer"));
+        assert!(!prompt.contains("### bash"));
+    }
+
+    #[test]
+    fn a_child_loop_that_read_a_page_leaves_the_read_on_its_task() {
+        use deepanvil_core::external_content::ExternalSource;
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::Builder::new()
+            .prefix("deepanvil-child-read-")
+            .tempdir()
+            .unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = RunConfig::default();
+        config.cwd = Some(home.path().to_path_buf());
+        config.provider = deepanvil_core::config::ProviderKind::Mock;
+        config.history_mode = deepanvil_core::config::HistoryMode::Disabled;
+        let subagent_type = SubagentType::General;
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let task_registry = TaskRegistry::new("child-read".to_string());
+        let root = task_registry.create_main_session("root".into());
+        let reader =
+            task_registry.create_subagent_with_parent("reader".into(), None, Some(root.id.clone()));
+        let quiet =
+            task_registry.create_subagent_with_parent("quiet".into(), None, Some(root.id.clone()));
+        let page = ExternalSource::new("web_fetch", Some("http://127.0.0.1/page"));
+        let passed_on = ExternalSource::new("subagent", Some("via web_search"));
+        for (task_id, reads) in [
+            (&reader.id, vec![page.clone(), passed_on.clone()]),
+            (&quiet.id, Vec::new()),
+        ] {
+            let mut conversation = deepanvil_core::conversation::Conversation::new();
+            conversation.add_user("Read the deploy notes.".into());
+            for read in &reads {
+                conversation.note_external_read(read);
+            }
+            let mut cost_tracker = CostTracker::new(None);
+            let cancel = CancelToken::new();
+            let mut background_workflows = Vec::new();
+            run_agent_loop(
+                &config,
+                AgentLoopContext::new(
+                    home.path(),
+                    "Read the deploy notes.",
+                    1,
+                    false,
+                    &subagent_type,
+                )
+                .with_services(&instructions, &memory, &registry, &hooks)
+                .with_runtime(&mut cost_tracker, &cancel, &task_registry)
+                .with_execution(&mut background_workflows, None, None)
+                .with_task_id(Some(task_id)),
+                &mut EventFactory::new("child-read".to_string()),
+                &mut EventSink::new(Vec::new(), OutputFormat::Jsonl),
+                AgentConversationContext::borrowed(&mut conversation, None, false),
+                AgentToolPolicyContext::new(None, None),
+            )
+            .expect("child loop");
+        }
+        // The page itself is named, not a read some child passed on.
+        assert_eq!(
+            task_registry.get(&reader.id).unwrap().external_read,
+            Some(page.label().to_string())
+        );
+        assert_eq!(task_registry.get(&quiet.id).unwrap().external_read, None);
+    }
+
+    #[test]
+    fn runtime_turn_state_applies_runtime_directives_in_order() {
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let task_registry = TaskRegistry::new("agent-loop-directives".to_string());
+        let mut state = RuntimeTurnState::new(&mut cost_tracker, &cancel, &task_registry);
+
+        state.apply_directive(crate::runtime_directive::RuntimeDirective::SwitchModel {
+            model: deepanvil_core::model::FLASH_MODEL.to_string(),
+            reason: "skill requested cheaper execution".to_string(),
+        });
+        state.apply_directive(
+            crate::runtime_directive::RuntimeDirective::ReplaceAllowedTools {
+                tool_names: vec!["read_file".to_string(), "grep".to_string()],
+                reason: "skill narrowed tool surface".to_string(),
+            },
+        );
+        state.apply_directive(
+            crate::runtime_directive::RuntimeDirective::InjectSystemMessage {
+                message: "Prefer focused repository evidence.".to_string(),
+                reason: "skill added runtime instruction".to_string(),
+            },
+        );
+
+        let directives = &state.directive_state;
+        assert_eq!(
+            directives.model_override(),
+            Some(deepanvil_core::model::FLASH_MODEL)
+        );
+        assert_eq!(
+            directives.allowed_tools(),
+            Some(&["read_file".to_string(), "grep".to_string()][..])
+        );
+        assert_eq!(
+            directives.pending_system_messages(),
+            &["Prefer focused repository evidence.".to_string()]
+        );
+        assert_eq!(
+            directives.transition_reasons(),
+            &[
+                "switch_model: skill requested cheaper execution".to_string(),
+                "replace_allowed_tools: skill narrowed tool surface".to_string(),
+                "inject_system_message: skill added runtime instruction".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_directives_replace_agent_loop_tool_policy() {
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let task_registry = TaskRegistry::new("agent-loop-tool-directives".to_string());
+        let mut state = RuntimeTurnState::new(&mut cost_tracker, &cancel, &task_registry);
+        state.apply_directive(
+            crate::runtime_directive::RuntimeDirective::ReplaceAllowedTools {
+                tool_names: vec!["read_file".to_string()],
+                reason: "narrow current turn".to_string(),
+            },
+        );
+
+        let loop_state = state.into_loop_state();
+        let policy = loop_state.tool_policy(AgentToolPolicyContext::unrestricted());
+
+        assert_eq!(
+            policy.allowed_tools().unwrap(),
+            &["read_file".to_string()][..]
+        );
+        assert_eq!(policy.label(), Some("runtime directive tool policy"));
+    }
+}
