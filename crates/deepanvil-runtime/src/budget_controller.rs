@@ -649,3 +649,653 @@ impl BudgetController {
 /// What calls admitted together may still use; `None` is a dimension
 /// without a limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BatchHeadroom {
+    /// The tool calls admission still accepts.
+    pub(crate) tool_calls: Option<u32>,
+    /// The cost left after usage and every outstanding reservation.
+    pub(crate) cost_usd_micros: Option<u64>,
+}
+
+/// Cost held in the reservation pool for calls that run together. Dropping
+/// it returns the cost to the pool, exactly once.
+#[derive(Debug)]
+#[must_use = "dropping the reservation returns its cost at once"]
+pub(crate) struct CostReservation {
+    cost_usd_micros: u64,
+    reservations: SharedReservations,
+}
+
+impl Drop for CostReservation {
+    fn drop(&mut self) {
+        let mut pool = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.reserved.cost_usd_micros = pool
+            .reserved
+            .cost_usd_micros
+            .saturating_sub(self.cost_usd_micros);
+    }
+}
+
+/// A reserved slice of the parent operation's budget, passed into child
+/// contexts. The reservation is held in the parent's shared pool for the
+/// lease's lifetime and returned exactly once — by [`BudgetLease::finish`]
+/// when the child settles normally, or by `Drop` when it is abandoned — so
+/// concurrent children never double-spend the parent and leaked leases never
+/// permanently drain it. Consumed usage reports upward via
+/// [`BudgetController::merge_child_usage`].
+#[derive(Debug)]
+pub struct BudgetLease {
+    effective_spec: BudgetSpec,
+    usage: BudgetUsage,
+    started_at: Instant,
+    reservations: Option<SharedReservations>,
+    settled: bool,
+    durable: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+}
+
+impl BudgetLease {
+    pub(crate) fn from_durable(
+        reservation: crate::child_budget_ledger::ChildBudgetReservation,
+    ) -> Self {
+        Self {
+            effective_spec: reservation.spec,
+            usage: BudgetUsage::default(),
+            started_at: BudgetClock::now(),
+            reservations: None,
+            settled: true,
+            durable: Some(reservation),
+        }
+    }
+    fn new(effective_spec: BudgetSpec, reservations: SharedReservations) -> Self {
+        Self {
+            effective_spec,
+            usage: BudgetUsage::default(),
+            started_at: BudgetClock::now(),
+            reservations: Some(reservations),
+            settled: false,
+            durable: None,
+        }
+    }
+
+    pub(crate) fn attach_durable(
+        &mut self,
+        reservation: crate::child_budget_ledger::ChildBudgetReservation,
+    ) {
+        self.settle_reservation();
+        self.durable = Some(reservation);
+    }
+    pub(crate) fn durable_reservation(
+        &self,
+    ) -> Option<&crate::child_budget_ledger::ChildBudgetReservation> {
+        self.durable.as_ref()
+    }
+
+    pub fn spec(&self) -> &BudgetSpec {
+        &self.effective_spec
+    }
+
+    pub fn usage(&self) -> BudgetUsage {
+        let mut usage = self.usage;
+        usage.wall_time_ms = usage.wall_time_ms.max(self.elapsed_wall_time_ms());
+        usage
+    }
+
+    pub fn admit_turn(&mut self) -> Result<(), BudgetStop> {
+        self.sync_wall_time_inner();
+        if let Some(stop) = self.stop_if_exhausted(false) {
+            return Err(stop);
+        }
+        self.usage.add_turn();
+        Ok(())
+    }
+
+    pub fn admit_tool_call(&mut self) -> Result<(), BudgetStop> {
+        self.sync_wall_time()?;
+        self.usage.add_tool_call();
+        Ok(())
+    }
+
+    pub fn record_cost_usd_micros(&mut self, cost_usd_micros: u64) -> Result<(), BudgetStop> {
+        self.sync_wall_time_inner();
+        self.usage.add_cost_usd_micros(cost_usd_micros);
+        self.stop_if_exhausted(true).map_or(Ok(()), Err)
+    }
+
+    /// Enforces the shared wall deadline even when a provider response has no
+    /// billable usage and no tool follows it.
+    pub(crate) fn sync_wall_time(&mut self) -> Result<(), BudgetStop> {
+        self.sync_wall_time_inner();
+        self.stop_if_exhausted(true).map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn wall_time_deadline(&self) -> Option<Instant> {
+        let limit = self.effective_spec.max_wall_time_ms?;
+        // The lease stops on the first elapsed millisecond above the limit.
+        self.started_at
+            .checked_add(Duration::from_millis(limit.checked_add(1)?))
+    }
+
+    /// Consumed usage receipt for the parent to merge. Settles the
+    /// reservation exactly once: the reserved ceiling returns to the parent's
+    /// pool (unused capacity is not reported; only consumed usage is), and
+    /// `Drop` afterwards is a no-op.
+    pub fn finish(mut self) -> BudgetUsage {
+        self.sync_wall_time_inner();
+        self.settle_reservation();
+        self.usage
+    }
+
+    /// Returns the reserved ceiling to the parent's pool. Idempotent: called
+    /// by both `finish` and `Drop`, but only the first call settles.
+    fn settle_reservation(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        if let Some(reservations) = self.reservations.take() {
+            let mut pool = reservations.lock().expect("lease reservation pool");
+            pool.reserved = BudgetUsage {
+                turns: pool
+                    .reserved
+                    .turns
+                    .saturating_sub(self.effective_spec.max_turns.unwrap_or(0)),
+                tool_calls: pool
+                    .reserved
+                    .tool_calls
+                    .saturating_sub(self.effective_spec.max_tool_calls.unwrap_or(0)),
+                cost_usd_micros: pool
+                    .reserved
+                    .cost_usd_micros
+                    .saturating_sub(self.effective_spec.max_cost_usd_micros.unwrap_or(0)),
+                wall_time_ms: pool.reserved.wall_time_ms,
+            };
+        }
+    }
+
+    fn stop_if_exhausted(&self, in_turn: bool) -> Option<BudgetStop> {
+        let usage = self.usage;
+        if !in_turn
+            && let Some(max_turns) = self.effective_spec.max_turns
+            && usage.turns >= max_turns
+        {
+            return Some(BudgetStop {
+                reason: StopReason::TurnBudget { max_turns },
+                usage,
+            });
+        }
+        if let Some(max_tool_calls) = self.effective_spec.max_tool_calls
+            && usage.tool_calls >= max_tool_calls
+        {
+            return Some(BudgetStop {
+                reason: StopReason::ToolCallBudget { max_tool_calls },
+                usage,
+            });
+        }
+        if let Some(max_cost_usd_micros) = self.effective_spec.max_cost_usd_micros
+            && usage.cost_usd_micros > max_cost_usd_micros
+        {
+            return Some(BudgetStop {
+                reason: StopReason::CostBudget {
+                    max_cost_usd_micros,
+                },
+                usage,
+            });
+        }
+        if let Some(max_wall_time_ms) = self.effective_spec.max_wall_time_ms
+            && usage.wall_time_ms > max_wall_time_ms
+        {
+            return Some(BudgetStop {
+                reason: StopReason::WallTimeBudget { max_wall_time_ms },
+                usage,
+            });
+        }
+        None
+    }
+
+    fn sync_wall_time_inner(&mut self) {
+        self.usage.wall_time_ms = self.usage.wall_time_ms.max(self.elapsed_wall_time_ms());
+    }
+
+    fn elapsed_wall_time_ms(&self) -> u64 {
+        BudgetClock::now()
+            .saturating_duration_since(self.started_at)
+            .as_millis() as u64
+    }
+}
+
+impl Drop for BudgetLease {
+    /// A lease that is abandoned (never `finish`ed) still returns its
+    /// reservation so the parent's pool is never permanently drained.
+    fn drop(&mut self) {
+        self.settle_reservation();
+        if let Some(reservation) = &self.durable {
+            // No task binding proves that execution never became eligible.
+            // Bound work must supply a receipt, including after a panic.
+            let _ = reservation.refund_unsubmitted();
+        }
+    }
+}
+
+fn intersect_limit_u64(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+fn reserved_additive_usage(spec: BudgetSpec) -> BudgetUsage {
+    BudgetUsage {
+        turns: spec.max_turns.unwrap_or(0),
+        tool_calls: spec.max_tool_calls.unwrap_or(0),
+        cost_usd_micros: spec.max_cost_usd_micros.unwrap_or(0),
+        wall_time_ms: 0,
+    }
+}
+
+/// The first dimension with nothing left to grant (`Some(0)` after consumed
+/// usage and outstanding reservations are deducted). The parent still has
+/// the dimension configured, so the reason reports the original limit.
+fn exhausted_dimension_of(remaining: &BudgetSpec, spec: &BudgetSpec) -> Option<StopReason> {
+    if remaining.max_turns == Some(0) {
+        return Some(StopReason::TurnBudget {
+            max_turns: spec.max_turns.unwrap_or(0),
+        });
+    }
+    if remaining.max_tool_calls == Some(0) {
+        return Some(StopReason::ToolCallBudget {
+            max_tool_calls: spec.max_tool_calls.unwrap_or(0),
+        });
+    }
+    if remaining.max_cost_usd_micros == Some(0) {
+        return Some(StopReason::CostBudget {
+            max_cost_usd_micros: spec.max_cost_usd_micros.unwrap_or(0),
+        });
+    }
+    if remaining.max_wall_time_ms == Some(0) {
+        return Some(StopReason::WallTimeBudget {
+            max_wall_time_ms: spec.max_wall_time_ms.unwrap_or(0),
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> BudgetSpec {
+        BudgetSpec::default()
+    }
+
+    #[test]
+    fn concurrent_child_leases_never_double_spend_remaining_budget() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_turns: Some(3),
+            ..spec()
+        });
+        parent.admit_turn().expect("parent turn 1");
+
+        // Two outstanding leases: the first reserves the remaining two turns,
+        // so the second finds nothing left and is refused — it never sees
+        // capacity the parent does not have.
+        let first = parent
+            .child_lease(BudgetSpec {
+                max_turns: Some(5),
+                ..spec()
+            })
+            .expect("first lease granted");
+        assert_eq!(first.spec().max_turns, Some(2));
+
+        let second = parent.child_lease(BudgetSpec {
+            max_turns: Some(5),
+            ..spec()
+        });
+        let stop = second.expect_err("second lease must be refused");
+        assert!(matches!(
+            stop.reason,
+            StopReason::TurnBudget { max_turns: 3 }
+        ));
+    }
+
+    #[test]
+    fn batch_child_leases_partition_current_remaining_capacity_atomically() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_turns: Some(10),
+            max_tool_calls: Some(9),
+            max_cost_usd_micros: Some(10_000),
+            max_wall_time_ms: Some(60_000),
+        });
+        parent.admit_turn().expect("parent turn");
+        parent.admit_tool_call().expect("batch tool 1");
+        parent.admit_tool_call().expect("batch tool 2");
+        parent.record_cost_usd_micros(1_000).expect("parent cost");
+
+        let leases = parent
+            .child_leases(
+                BudgetSpec {
+                    max_turns: Some(10),
+                    max_tool_calls: Some(9),
+                    max_cost_usd_micros: Some(10_000),
+                    max_wall_time_ms: Some(60_000),
+                },
+                2,
+            )
+            .expect("atomic batch leases");
+
+        assert_eq!(leases.len(), 2);
+        assert_eq!(leases[0].spec().max_turns, Some(5));
+        assert_eq!(leases[1].spec().max_turns, Some(4));
+        assert_eq!(leases[0].spec().max_tool_calls, Some(4));
+        assert_eq!(leases[1].spec().max_tool_calls, Some(3));
+        assert_eq!(leases[0].spec().max_cost_usd_micros, Some(4_500));
+        assert_eq!(leases[1].spec().max_cost_usd_micros, Some(4_500));
+        assert!(
+            leases
+                .iter()
+                .all(|lease| lease.spec().max_wall_time_ms.unwrap_or_default() > 59_000),
+            "each concurrent child shares the parent's remaining wall-clock deadline"
+        );
+    }
+
+    #[test]
+    fn batch_child_leases_refuse_atomically_when_a_finite_dimension_cannot_cover_all_children() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_turns: Some(2),
+            ..spec()
+        });
+        parent.admit_turn().expect("parent turn");
+
+        let stop = parent
+            .child_leases(
+                BudgetSpec {
+                    max_turns: Some(2),
+                    ..spec()
+                },
+                2,
+            )
+            .expect_err("one remaining turn cannot be fabricated into two leases");
+        assert_eq!(stop.reason, StopReason::TurnBudget { max_turns: 2 });
+
+        let later = parent
+            .child_lease(BudgetSpec {
+                max_turns: Some(1),
+                ..spec()
+            })
+            .expect("failed atomic allocation leaves no reservation behind");
+        assert_eq!(later.spec().max_turns, Some(1));
+    }
+
+    #[test]
+    fn child_receipts_do_not_double_count_parallel_wall_clock() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_wall_time_ms: Some(10_000),
+            ..spec()
+        });
+        parent
+            .merge_child_usage(BudgetUsage {
+                wall_time_ms: 9_000,
+                ..BudgetUsage::default()
+            })
+            .expect("child wall time is observed by the parent clock, not summed");
+        assert!(
+            parent.usage().wall_time_ms < 1_000,
+            "a child receipt must not add its elapsed wall time to the parent's elapsed clock"
+        );
+    }
+
+    #[test]
+    fn durable_usage_restore_keeps_wall_clock_running() {
+        let spec = BudgetSpec {
+            max_wall_time_ms: Some(20),
+            ..spec()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut resumed = BudgetController::from_durable_usage(spec, BudgetUsage::default(), 30);
+        let stop = resumed
+            .sync_wall_time()
+            .expect_err("suspension time counts against the original deadline");
+        assert!(matches!(stop.reason, StopReason::WallTimeBudget { .. }));
+    }
+
+    #[test]
+    fn child_lease_enforces_its_wall_clock_deadline() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_wall_time_ms: Some(20),
+            ..spec()
+        });
+        let mut lease = parent
+            .child_lease(BudgetSpec {
+                max_wall_time_ms: Some(20),
+                ..spec()
+            })
+            .expect("lease granted");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let stop = lease
+            .admit_turn()
+            .expect_err("child deadline expires while it is running");
+        assert!(matches!(stop.reason, StopReason::WallTimeBudget { .. }));
+        assert!(stop.usage.wall_time_ms > 20);
+    }
+
+    #[test]
+    fn settled_lease_returns_reservation_for_later_children() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_turns: Some(3),
+            ..spec()
+        });
+        parent.admit_turn().expect("parent turn 1");
+
+        let first = parent
+            .child_lease(BudgetSpec {
+                max_turns: Some(5),
+                ..spec()
+            })
+            .expect("first lease granted");
+        assert_eq!(first.spec().max_turns, Some(2));
+        // Settle without consuming: the full reservation returns.
+        let _consumed = first.finish();
+
+        let second = parent
+            .child_lease(BudgetSpec {
+                max_turns: Some(5),
+                ..spec()
+            })
+            .expect("second lease granted");
+        assert_eq!(second.spec().max_turns, Some(2));
+    }
+
+    #[test]
+    fn dropped_lease_returns_reservation_exactly_once() {
+        let mut parent = BudgetController::new(BudgetSpec {
+            max_turns: Some(3),
+            ..spec()
+        });
+        parent.admit_turn().expect("parent turn 1");
+
+        // Abandoned without finish: Drop returns the reservation.
+        {
+            let abandoned = parent
+                .child_lease(BudgetSpec {
+                    max_turns: Some(5),
+                    ..spec()
+                })
+                .expect("abandoned lease granted");
+            assert_eq!(abandoned.spec().max_turns, Some(2));
+        }
+
+        let later = parent
+            .child_lease(BudgetSpec {
+                max_turns: Some(5),
+                ..spec()
+            })
+            .expect("later lease granted");
+        assert_eq!(later.spec().max_turns, Some(2));
+    }
+
+    #[test]
+    fn batch_headroom_counts_what_admission_and_reservations_leave() {
+        assert_eq!(
+            BudgetController::new(spec()).batch_headroom(),
+            BatchHeadroom {
+                tool_calls: None,
+                cost_usd_micros: None
+            }
+        );
+        let mut controller = BudgetController::new(BudgetSpec {
+            max_tool_calls: Some(10),
+            max_cost_usd_micros: Some(10_000),
+            ..spec()
+        });
+        controller.admit_tool_call().unwrap();
+        controller.record_cost_usd_micros(1_000).unwrap();
+        assert_eq!(
+            controller.batch_headroom(),
+            BatchHeadroom {
+                tool_calls: Some(9),
+                cost_usd_micros: Some(9_000)
+            }
+        );
+
+        // Background children: what the journal reserves counts at admission,
+        // and a lease's cost is spoken for until it settles.
+        controller.set_external_reservations(BudgetUsage {
+            tool_calls: 2,
+            cost_usd_micros: 500,
+            ..BudgetUsage::default()
+        });
+        let lease = controller
+            .child_lease(BudgetSpec {
+                max_cost_usd_micros: Some(1_000),
+                ..spec()
+            })
+            .unwrap();
+        assert_eq!(
+            controller.batch_headroom(),
+            BatchHeadroom {
+                tool_calls: Some(7),
+                cost_usd_micros: Some(7_500)
+            }
+        );
+        drop(lease);
+        assert_eq!(controller.batch_headroom().cost_usd_micros, Some(8_500));
+    }
+
+    #[test]
+    fn a_cost_reservation_holds_its_headroom_until_it_is_dropped() {
+        let mut controller = BudgetController::new(BudgetSpec {
+            max_cost_usd_micros: Some(3_000),
+            ..spec()
+        });
+        let batch = controller.reserve_cost(2_000).expect("the fees fit");
+        assert_eq!(controller.batch_headroom().cost_usd_micros, Some(1_000));
+        assert!(
+            controller.reserve_cost(1_001).is_none(),
+            "a second batch cannot spend the same headroom"
+        );
+        let lease = controller
+            .child_lease(BudgetSpec {
+                max_cost_usd_micros: Some(3_000),
+                ..spec()
+            })
+            .unwrap();
+        assert_eq!(lease.spec().max_cost_usd_micros, Some(1_000));
+        drop(lease);
+
+        drop(batch);
+        assert_eq!(controller.batch_headroom().cost_usd_micros, Some(3_000));
+        assert_eq!(
+            controller.usage().cost_usd_micros,
+            0,
+            "a reservation is not a charge"
+        );
+        assert!(
+            BudgetController::new(spec())
+                .reserve_cost(u64::MAX)
+                .is_some(),
+            "without a cost limit any batch fits"
+        );
+    }
+
+    #[test]
+    fn child_lease_is_bounded_by_child_spec_and_reports_consumed_usage() {
+        let mut controller = BudgetController::new(spec());
+        let mut lease = controller
+            .child_lease(BudgetSpec {
+                max_turns: Some(2),
+                ..spec()
+            })
+            .expect("child lease granted");
+        lease.admit_turn().expect("child turn 1");
+        lease.admit_turn().expect("child turn 2");
+        let stop = lease.admit_turn().expect_err("child turn 3 stopped");
+        assert_eq!(stop.reason, StopReason::TurnBudget { max_turns: 2 });
+
+        let consumed = lease.finish();
+        assert_eq!(consumed.turns, 2);
+
+        // The parent operation merges the child's consumed usage.
+        controller
+            .merge_child_usage(consumed)
+            .expect("child usage merges");
+        assert_eq!(controller.usage().turns, 2);
+    }
+
+    #[test]
+    fn child_lease_never_exceeds_parent_remaining_budget() {
+        let mut controller = BudgetController::new(BudgetSpec {
+            max_turns: Some(1),
+            ..spec()
+        });
+        controller.admit_turn().expect("parent turn 1");
+        // Parent has no remaining turns; the lease grant itself is rejected.
+        let stop = controller
+            .child_lease(BudgetSpec {
+                max_turns: Some(1),
+                ..spec()
+            })
+            .expect_err("parent exhausted");
+        assert_eq!(stop.reason, StopReason::TurnBudget { max_turns: 1 });
+    }
+
+    #[test]
+    fn child_lease_effective_spec_is_intersection_with_parent_remaining() {
+        let mut controller = BudgetController::new(BudgetSpec {
+            max_turns: Some(3),
+            ..spec()
+        });
+        controller.admit_turn().expect("parent turn 1");
+        let mut lease = controller
+            .child_lease(BudgetSpec {
+                max_turns: Some(3),
+                ..spec()
+            })
+            .expect("child lease granted");
+        // Parent has 2 turns left; the child is capped at 2 even though its
+        // own spec asked for 3.
+        lease.admit_turn().expect("child turn 1");
+        lease.admit_turn().expect("child turn 2");
+        let stop = lease.admit_turn().expect_err("child turn 3 stopped");
+        assert_eq!(stop.reason, StopReason::TurnBudget { max_turns: 2 });
+    }
+
+    #[test]
+    fn zero_dimensions_normalize_to_unlimited_instead_of_panicking() {
+        // The controller is a last-resort safety net: a zero dimension from a
+        // buggy caller must not crash the runtime worker. Config decoding
+        // rejects zeros with a clear error before this point.
+        let controller = BudgetController::new(BudgetSpec {
+            max_turns: Some(0),
+            max_tool_calls: Some(0),
+            max_cost_usd_micros: Some(0),
+            max_wall_time_ms: Some(0),
+        });
+        assert!(controller.is_unlimited());
+        let mut controller = controller;
+        controller
+            .admit_turn()
+            .expect("normalized unlimited admits");
+    }
+}
