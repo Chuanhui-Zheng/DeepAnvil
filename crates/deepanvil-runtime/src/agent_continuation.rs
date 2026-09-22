@@ -1576,3 +1576,791 @@ pub(crate) fn compute_resumable_model_compatibility(
     let source_model = source.compatibility.model.as_deref();
     if source_model.map(deepanvil_core::model::canonical_model_name) != canonical_model.as_deref()
         || source_model == canonical_model.as_deref()
+    {
+        return Ok((canonical_model, canonical_hash));
+    }
+
+    let mut legacy_delegations = vec![canonical_delegation.clone()];
+    if canonical_delegation
+        .model
+        .as_deref()
+        .map(deepanvil_core::model::canonical_model_name)
+        == Some(deepanvil_core::model::FLASH_MODEL)
+    {
+        for model in [
+            deepanvil_core::model::LEGACY_FLASH_MODEL,
+            deepanvil_core::model::LEGACY_VISION_MODEL,
+        ] {
+            if canonical_delegation.model.as_deref() != Some(model) {
+                let mut legacy = canonical_delegation.clone();
+                legacy.model = Some(model.to_string());
+                legacy_delegations.push(legacy);
+            }
+        }
+    }
+
+    for legacy_delegation in legacy_delegations {
+        let legacy_hash = compute_continuation_compatibility_hash(
+            subagent_type,
+            source_model,
+            isolation,
+            effective_cwd,
+            worktree,
+            &legacy_delegation,
+            mcp_registry,
+            external_tools,
+            frozen_agent,
+        )?;
+        if legacy_hash == source.compatibility.compatibility_hash {
+            return Ok((
+                source.compatibility.model.clone(),
+                source.compatibility.compatibility_hash,
+            ));
+        }
+    }
+
+    Ok((canonical_model, canonical_hash))
+}
+
+pub(crate) fn canonical_json_bytes(
+    value: &serde_json::Value,
+) -> Result<Vec<u8>, serde_json::Error> {
+    fn write_value(
+        output: &mut Vec<u8>,
+        value: &serde_json::Value,
+    ) -> Result<(), serde_json::Error> {
+        match value {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => output.extend(serde_json::to_vec(value)?),
+            serde_json::Value::Array(values) => {
+                output.push(b'[');
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        output.push(b',');
+                    }
+                    write_value(output, value)?;
+                }
+                output.push(b']');
+            }
+            serde_json::Value::Object(values) => {
+                output.push(b'{');
+                let mut entries = values.iter().collect::<Vec<_>>();
+                entries.sort_by_key(|(key, _)| *key);
+                for (index, (key, value)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        output.push(b',');
+                    }
+                    output.extend(serde_json::to_vec(key)?);
+                    output.push(b':');
+                    write_value(output, value)?;
+                }
+                output.push(b'}');
+            }
+        }
+        Ok(())
+    }
+
+    let mut output = Vec::new();
+    write_value(&mut output, value)?;
+    Ok(output)
+}
+
+/// Input for creating a new child-agent continuation lineage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CreateContinuationInput {
+    /// Optional caller-supplied identity; normal callers leave this unset.
+    pub(crate) continuation_id: Option<AgentContinuationId>,
+    /// Parent task that owns this child lineage, when one exists.
+    pub(crate) parent_task_id: Option<String>,
+    /// Task associated with the first attempt.
+    pub(crate) task_id: String,
+    /// Stable prompt idempotency identity for the first attempt.
+    pub(crate) prompt_id: AgentPromptId,
+    /// Compatibility identity fixed for this lineage.
+    pub(crate) compatibility: ContinuationCompatibility,
+}
+
+/// Input for preparing a new attempt from an existing continuation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResumeContinuationInput {
+    /// Continuation UUIDv7 or compatibility task/agent selector.
+    pub(crate) selector: String,
+    /// Parent task for the new attempt; changes require recorded ownership proof.
+    pub(crate) parent_task_id: Option<String>,
+    /// Task associated with the newly prepared attempt.
+    pub(crate) task_id: String,
+    /// Stable prompt idempotency identity for the resume request.
+    pub(crate) prompt_id: AgentPromptId,
+    /// Runtime compatibility identity required by the new attempt.
+    pub(crate) compatibility: ContinuationCompatibility,
+}
+
+/// Durable startup facts returned to sync and async child-agent launchers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreparedContinuation {
+    /// Stable continuation lineage identity.
+    pub(crate) continuation_id: AgentContinuationId,
+    /// Current attempt identity, reused for idempotent duplicate requests.
+    pub(crate) attempt_id: AgentAttemptId,
+    /// Prompt idempotency identity accepted by the current attempt.
+    pub(crate) prompt_id: AgentPromptId,
+    /// Compatibility and workspace identity the child loop must retain.
+    pub(crate) compatibility: ContinuationCompatibility,
+    pub(crate) fork_prefix: Option<Arc<ProviderForkPrefix>>,
+    fork_prefix_ref: Option<Sha256Digest>,
+    /// Source checkpoint for resume, or the latest checkpoint after settlement.
+    pub(crate) checkpoint: Option<AgentCheckpoint>,
+    /// Current durable revision to use when acquiring or committing.
+    pub(crate) revision: ContinuationRevision,
+    /// Task that first created this lineage.
+    pub(crate) source_task_id: String,
+    /// Task currently bound to this attempt.
+    pub(crate) latest_task_id: String,
+    /// Parent task bound to the current attempt.
+    pub(crate) parent_task_id: Option<String>,
+    /// Existing terminal returned for an idempotent duplicate prompt.
+    pub(crate) terminal: Option<AgentTerminal>,
+}
+
+impl From<&AgentContinuationRecord> for PreparedContinuation {
+    fn from(record: &AgentContinuationRecord) -> Self {
+        Self {
+            continuation_id: record.continuation_id.clone(),
+            attempt_id: record.current_attempt.attempt_id.clone(),
+            prompt_id: record.current_attempt.prompt_id.clone(),
+            compatibility: ContinuationCompatibility {
+                subagent_type: record.subagent_type.clone(),
+                frozen_agent: record.frozen_agent.clone(),
+                reasoning_effort: record.reasoning_effort,
+                model: record.model.clone(),
+                isolation: record.isolation,
+                effective_cwd: record.effective_cwd.clone(),
+                worktree: record.worktree.clone(),
+                compatibility_hash: record.compatibility_hash,
+            },
+            fork_prefix: None,
+            fork_prefix_ref: None,
+            checkpoint: record.checkpoint.clone(),
+            revision: record.revision,
+            source_task_id: record.source_task_id.clone(),
+            latest_task_id: record.latest_task_id.clone(),
+            parent_task_id: record.parent_task_id.clone(),
+            terminal: record.terminal.clone(),
+        }
+    }
+}
+
+/// Session-scoped durable or process-local storage for child-agent continuations.
+#[derive(Clone)]
+pub(crate) struct AgentContinuationStore {
+    parent_session_id: String,
+    backend: AgentContinuationStoreBackend,
+}
+
+#[derive(Clone)]
+enum AgentContinuationStoreBackend {
+    ProcessLocal {
+        state: Arc<Mutex<ProcessLocalContinuationState>>,
+    },
+    Persistent {
+        root: PathBuf,
+        cache: Arc<Mutex<HashMap<AgentContinuationId, AgentContinuationRecord>>>,
+    },
+}
+
+#[derive(Default)]
+struct ProcessLocalContinuationState {
+    index: HashMap<AgentContinuationId, String>,
+    records: HashMap<AgentContinuationId, AgentContinuationRecord>,
+    fork_prefixes: HashMap<Sha256Digest, Arc<ProviderForkPrefix>>,
+}
+
+impl AgentContinuationStore {
+    /// Creates a process-local store whose clones share records and fencing state.
+    pub(crate) fn new(parent_session_id: String) -> Self {
+        Self {
+            parent_session_id,
+            backend: AgentContinuationStoreBackend::ProcessLocal {
+                state: Arc::new(Mutex::new(ProcessLocalContinuationState::default())),
+            },
+        }
+    }
+
+    /// Opens a persistent store under the task-session root for one parent session.
+    pub(crate) fn new_persistent(
+        parent_session_id: String,
+        root: PathBuf,
+    ) -> Result<Self, AgentContinuationError> {
+        fs::create_dir_all(&root)
+            .map_err(|error| persistence_io_error("create continuation storage root", &error))?;
+        Ok(Self {
+            parent_session_id,
+            backend: AgentContinuationStoreBackend::Persistent {
+                root,
+                cache: Arc::new(Mutex::new(HashMap::new())),
+            },
+        })
+    }
+
+    /// Returns the parent session whose continuations this store may access.
+    pub(crate) fn parent_session_id(&self) -> &str {
+        &self.parent_session_id
+    }
+
+    pub(crate) fn store_fork_prefix(
+        &self,
+        prefix: ProviderForkPrefix,
+    ) -> Result<Sha256Digest, AgentContinuationError> {
+        let mut prefix = prefix;
+        if matches!(
+            self.backend,
+            AgentContinuationStoreBackend::Persistent { .. }
+        ) {
+            crate::fork_context::redact_for_storage(&mut prefix)
+                .map_err(|_| persistence_error("redact fork prefix"))?;
+        }
+        let bytes =
+            serde_json::to_vec(&prefix).map_err(|_| persistence_error("serialize fork prefix"))?;
+        let digest = Sha256Digest::digest(&bytes);
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => {
+                lock_process_state(state)?
+                    .fork_prefixes
+                    .entry(digest)
+                    .or_insert_with(|| Arc::new(prefix));
+            }
+            AgentContinuationStoreBackend::Persistent { root, .. } => {
+                let _lock = acquire_lock(
+                    &session_lock_path(root, &self.parent_session_id),
+                    "acquire fork prefix lock",
+                )?;
+                let path = fork_prefix_path(root, &self.parent_session_id, digest);
+                if read_fork_prefix_bytes(&path, digest)?.is_none() {
+                    fs::create_dir_all(path.parent().expect("fork prefix directory")).map_err(
+                        |error| persistence_io_error("create fork prefix directory", &error),
+                    )?;
+                    atomic_write_private(&path, &bytes, AtomicWritePolicy::NoFollow)
+                        .map_err(|_| persistence_error("write fork prefix"))?;
+                }
+            }
+        }
+        Ok(digest)
+    }
+
+    pub(crate) fn load_fork_prefix(
+        &self,
+        digest: Sha256Digest,
+    ) -> Result<Arc<ProviderForkPrefix>, AgentContinuationError> {
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => lock_process_state(state)?
+                .fork_prefixes
+                .get(&digest)
+                .cloned()
+                .ok_or_else(|| corrupt_record("referenced fork prefix is missing")),
+            AgentContinuationStoreBackend::Persistent { root, .. } => {
+                let path = fork_prefix_path(root, &self.parent_session_id, digest);
+                let bytes = read_fork_prefix_bytes(&path, digest)?
+                    .ok_or_else(|| corrupt_record("referenced fork prefix is missing"))?;
+                let mut prefix = serde_json::from_slice(&bytes)
+                    .map_err(|_| corrupt_record("fork prefix does not match its schema"))?;
+                crate::fork_context::redact_for_storage(&mut prefix)
+                    .map_err(|_| corrupt_record("fork prefix contains an invalid message"))?;
+                Ok(Arc::new(prefix))
+            }
+        }
+    }
+
+    fn resolve_fork_prefix_ref(
+        &self,
+        record: &AgentContinuationRecord,
+    ) -> Result<Option<Sha256Digest>, AgentContinuationError> {
+        let AgentContinuationStoreBackend::Persistent { root, .. } = &self.backend else {
+            return Ok(record.fork_prefix_ref);
+        };
+        let id = &record.continuation_id;
+        let association = read_fork_child(&fork_child_path(root, &self.parent_session_id, id))
+            .map_err(|error| error.with_fork_history_context(id))?;
+        if let (Some(inline), Some(associated)) = (record.fork_prefix_ref, association)
+            && inline != associated
+        {
+            return Err(
+                corrupt_record("fork prefix association does not match its continuation")
+                    .with_fork_history_context(id),
+            );
+        }
+        Ok(record.fork_prefix_ref.or(association))
+    }
+
+    fn load_child_fork_prefix(
+        &self,
+        continuation_id: &AgentContinuationId,
+        reference: Option<Sha256Digest>,
+    ) -> Result<Option<Arc<ProviderForkPrefix>>, AgentContinuationError> {
+        reference
+            .map(|digest| self.load_fork_prefix(digest))
+            .transpose()
+            .map_err(|error| error.with_fork_history_context(continuation_id))
+    }
+
+    /// Creates one new revision-zero continuation after validating all durable invariants.
+    pub(crate) fn create_record(
+        &self,
+        record: AgentContinuationRecord,
+    ) -> Result<AgentContinuationRecord, AgentContinuationError> {
+        if record.revision != ContinuationRevision::ZERO {
+            return Err(corrupt_record("new continuation revision must be zero"));
+        }
+        validate_record(
+            &record,
+            Some(&record.continuation_id),
+            Some(&self.parent_session_id),
+        )?;
+
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => {
+                let mut state = lock_process_state(state)?;
+                if let Some(parent_session_id) = state.index.get(&record.continuation_id) {
+                    if parent_session_id != &self.parent_session_id {
+                        return Err(AgentContinuationError::ParentMismatch {
+                            expected: self.parent_session_id.clone(),
+                            actual: parent_session_id.clone(),
+                        });
+                    }
+                    return Err(AgentContinuationError::AlreadyExists {
+                        continuation_id: record.continuation_id,
+                    });
+                }
+                state.index.insert(
+                    record.continuation_id.clone(),
+                    self.parent_session_id.clone(),
+                );
+                state
+                    .records
+                    .insert(record.continuation_id.clone(), record.clone());
+                Ok(record)
+            }
+            AgentContinuationStoreBackend::Persistent { root, cache } => {
+                let _session_lock = acquire_lock(
+                    &session_lock_path(root, &self.parent_session_id),
+                    "acquire continuation session lock",
+                )?;
+                let _index_lock = acquire_lock(
+                    &continuation_index_lock_path(root),
+                    "acquire continuation index lock",
+                )?;
+                let mut index = load_continuation_index(root)?;
+                if let Some(parent_session_id) = index.get(record.continuation_id.as_str()) {
+                    if parent_session_id != &self.parent_session_id {
+                        return Err(AgentContinuationError::ParentMismatch {
+                            expected: self.parent_session_id.clone(),
+                            actual: parent_session_id.clone(),
+                        });
+                    }
+                    let mut existing =
+                        read_record(root, &self.parent_session_id, &record.continuation_id)?;
+                    existing.fork_prefix_ref = self.resolve_fork_prefix_ref(&existing)?;
+                    if existing != record {
+                        return Err(AgentContinuationError::AlreadyExists {
+                            continuation_id: record.continuation_id,
+                        });
+                    }
+                    cache_record(cache, existing.clone())?;
+                    return Ok(existing);
+                }
+                let record_path = continuation_record_path(
+                    root,
+                    &self.parent_session_id,
+                    &record.continuation_id,
+                );
+                match fs::symlink_metadata(&record_path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        let mut existing =
+                            read_record(root, &self.parent_session_id, &record.continuation_id)?;
+                        existing.fork_prefix_ref = self.resolve_fork_prefix_ref(&existing)?;
+                        if existing != record {
+                            return Err(corrupt_record(
+                                "unindexed continuation record conflicts with requested creation",
+                            ));
+                        }
+                        index.insert(
+                            record.continuation_id.as_str().to_string(),
+                            self.parent_session_id.clone(),
+                        );
+                        write_json_pretty(
+                            &continuation_index_path(root),
+                            &index,
+                            "write continuation index",
+                        )?;
+                        cache_record(cache, existing.clone())?;
+                        return Ok(existing);
+                    }
+                    Ok(_) => {
+                        return Err(corrupt_record(
+                            "unindexed continuation path is not a regular file",
+                        ));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(persistence_io_error(
+                            "inspect continuation record path",
+                            &error,
+                        ));
+                    }
+                }
+
+                // With neither an index entry nor a record, any association
+                // belongs to a creation that did not finish.
+                let association =
+                    fork_child_path(root, &self.parent_session_id, &record.continuation_id);
+                match fs::remove_file(&association) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(persistence_io_error(
+                            "remove orphan fork association",
+                            &error,
+                        ));
+                    }
+                }
+                if let Some(digest) = record.fork_prefix_ref {
+                    write_json_pretty(&association, &digest, "write fork prefix association")?;
+                }
+                write_json_pretty(&record_path, &record, "write continuation record")?;
+                index.insert(
+                    record.continuation_id.as_str().to_string(),
+                    self.parent_session_id.clone(),
+                );
+                write_json_pretty(
+                    &continuation_index_path(root),
+                    &index,
+                    "write continuation index",
+                )?;
+                cache_record(cache, record.clone())?;
+                Ok(record)
+            }
+        }
+    }
+
+    /// Loads one continuation strictly through the global index without directory guessing.
+    pub(crate) fn load_record(
+        &self,
+        continuation_id: &AgentContinuationId,
+    ) -> Result<Option<AgentContinuationRecord>, AgentContinuationError> {
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => {
+                let state = lock_process_state(state)?;
+                let Some(parent_session_id) = state.index.get(continuation_id) else {
+                    return Ok(None);
+                };
+                ensure_parent_matches(&self.parent_session_id, parent_session_id)?;
+                let record = state.records.get(continuation_id).cloned().ok_or_else(|| {
+                    corrupt_record("continuation index points to a missing record")
+                })?;
+                validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
+                Ok(Some(record))
+            }
+            AgentContinuationStoreBackend::Persistent { root, cache } => {
+                let Some(parent_session_id) = locate_indexed_parent(root, continuation_id)? else {
+                    return Ok(None);
+                };
+                ensure_parent_matches(&self.parent_session_id, &parent_session_id)?;
+                let _session_lock = acquire_lock(
+                    &session_lock_path(root, &parent_session_id),
+                    "acquire continuation session lock",
+                )?;
+                ensure_index_mapping(root, continuation_id, &parent_session_id)?;
+                let record = read_record(root, &parent_session_id, continuation_id)?;
+                cache_record(cache, record.clone())?;
+                Ok(Some(record))
+            }
+        }
+    }
+
+    /// Mutates one current record under its session lock and advances its CAS revision once.
+    pub(crate) fn mutate_record<R, F>(
+        &self,
+        continuation_id: &AgentContinuationId,
+        expected_revision: ContinuationRevision,
+        mutate: F,
+    ) -> Result<(R, AgentContinuationRecord), AgentContinuationError>
+    where
+        F: FnOnce(&mut AgentContinuationRecord) -> Result<R, AgentContinuationError>,
+    {
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => {
+                let mut state = lock_process_state(state)?;
+                let parent_session_id = state
+                    .index
+                    .get(continuation_id)
+                    .cloned()
+                    .ok_or_else(|| corrupt_record("continuation index entry is missing"))?;
+                ensure_parent_matches(&self.parent_session_id, &parent_session_id)?;
+                let current = state.records.get(continuation_id).cloned().ok_or_else(|| {
+                    corrupt_record("continuation index points to a missing record")
+                })?;
+                let (result, committed) = mutate_validated_record(
+                    current,
+                    continuation_id,
+                    &parent_session_id,
+                    expected_revision,
+                    mutate,
+                )?;
+                state
+                    .records
+                    .insert(continuation_id.clone(), committed.clone());
+                Ok((result, committed))
+            }
+            AgentContinuationStoreBackend::Persistent { root, cache } => {
+                let parent_session_id = locate_indexed_parent(root, continuation_id)?
+                    .ok_or_else(|| corrupt_record("continuation index entry is missing"))?;
+                ensure_parent_matches(&self.parent_session_id, &parent_session_id)?;
+                let _session_lock = acquire_lock(
+                    &session_lock_path(root, &parent_session_id),
+                    "acquire continuation session lock",
+                )?;
+                ensure_index_mapping(root, continuation_id, &parent_session_id)?;
+                let current = read_record(root, &parent_session_id, continuation_id)?;
+                let (result, committed) = mutate_validated_record(
+                    current,
+                    continuation_id,
+                    &parent_session_id,
+                    expected_revision,
+                    mutate,
+                )?;
+                write_json_pretty(
+                    &continuation_record_path(root, &parent_session_id, continuation_id),
+                    &committed,
+                    "write continuation record",
+                )?;
+                cache_record(cache, committed.clone())?;
+                Ok((result, committed))
+            }
+        }
+    }
+
+    /// Lists all valid records indexed to this store's parent session.
+    pub(crate) fn list_parent_records(
+        &self,
+    ) -> Result<Vec<AgentContinuationRecord>, AgentContinuationError> {
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => {
+                let state = lock_process_state(state)?;
+                let mut records = Vec::new();
+                for (continuation_id, parent_session_id) in &state.index {
+                    if parent_session_id != &self.parent_session_id {
+                        continue;
+                    }
+                    let record = state.records.get(continuation_id).cloned().ok_or_else(|| {
+                        corrupt_record("continuation index points to a missing record")
+                    })?;
+                    validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
+                    records.push(record);
+                }
+                sort_records(&mut records);
+                Ok(records)
+            }
+            AgentContinuationStoreBackend::Persistent { root, cache } => {
+                let _session_lock = acquire_lock(
+                    &session_lock_path(root, &self.parent_session_id),
+                    "acquire continuation session lock",
+                )?;
+                let records = load_parent_records_unlocked(root, &self.parent_session_id)?;
+                cache_records(cache, &records)?;
+                Ok(records)
+            }
+        }
+    }
+
+    /// Reconciles expired execution owners before legacy task recovery runs.
+    /// A safe checkpoint becomes Suspended; an attempt without a trustworthy
+    /// checkpoint becomes Indeterminate so external work is never replayed.
+    pub(crate) fn reconcile_expired_owners(
+        &self,
+    ) -> Result<Vec<ContinuationProjection>, AgentContinuationError> {
+        let _lock = match &self.backend {
+            AgentContinuationStoreBackend::Persistent { root, .. } => Some(acquire_lock(
+                &session_lock_path(root, &self.parent_session_id),
+                "acquire continuation session lock",
+            )?),
+            AgentContinuationStoreBackend::ProcessLocal { .. } => None,
+        };
+        self.reconcile_expired_owners_matching(|_| true)
+    }
+
+    /// The caller holds the persistent session lock through task projection.
+    pub(crate) fn reconcile_expired_owners_under_session_lock(
+        &self,
+        _session_lock: &ExclusiveFileLock,
+        recover: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ContinuationProjection>, AgentContinuationError> {
+        self.reconcile_expired_owners_matching(recover)
+    }
+
+    fn reconcile_expired_owners_matching(
+        &self,
+        recover: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ContinuationProjection>, AgentContinuationError> {
+        let now_ms = continuation_now_ms();
+        match &self.backend {
+            AgentContinuationStoreBackend::ProcessLocal { state } => {
+                let mut state = lock_process_state(state)?;
+                let mut records = state
+                    .index
+                    .iter()
+                    .filter(|(_, parent_session_id)| *parent_session_id == &self.parent_session_id)
+                    .map(|(continuation_id, parent_session_id)| {
+                        let record =
+                            state.records.get(continuation_id).cloned().ok_or_else(|| {
+                                corrupt_record("continuation index points to a missing record")
+                            })?;
+                        validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
+                        Ok(record)
+                    })
+                    .collect::<Result<Vec<_>, AgentContinuationError>>()?;
+                sort_records(&mut records);
+                let mut projections = Vec::with_capacity(records.len());
+                for record in records
+                    .into_iter()
+                    .filter(|record| recover(&record.latest_task_id))
+                {
+                    let (record, changed) = reconcile_expired_record(record, now_ms)?;
+                    if changed {
+                        state
+                            .records
+                            .insert(record.continuation_id.clone(), record.clone());
+                    }
+                    projections.push(ContinuationProjection::from(&record));
+                }
+                Ok(projections)
+            }
+            AgentContinuationStoreBackend::Persistent { root, cache } => {
+                let records = load_parent_records_unlocked(root, &self.parent_session_id)?;
+                let mut reconciled_records = Vec::with_capacity(records.len());
+                for record in records
+                    .into_iter()
+                    .filter(|record| recover(&record.latest_task_id))
+                {
+                    let (record, changed) = reconcile_expired_record(record, now_ms)?;
+                    if changed {
+                        write_json_pretty(
+                            &continuation_record_path(
+                                root,
+                                &self.parent_session_id,
+                                &record.continuation_id,
+                            ),
+                            &record,
+                            "write continuation record",
+                        )?;
+                    }
+                    reconciled_records.push(record);
+                }
+                cache_records(cache, &reconciled_records)?;
+                let projections = reconciled_records
+                    .iter()
+                    .map(ContinuationProjection::from)
+                    .collect();
+                Ok(projections)
+            }
+        }
+    }
+}
+
+fn load_parent_records_unlocked(
+    root: &Path,
+    parent_session_id: &str,
+) -> Result<Vec<AgentContinuationRecord>, AgentContinuationError> {
+    let index = load_continuation_index(root)?;
+    let mut continuation_ids = index
+        .iter()
+        .filter(|(_, indexed_parent_session_id)| *indexed_parent_session_id == parent_session_id)
+        .map(|(continuation_id, _)| {
+            AgentContinuationId::parse(continuation_id.clone())
+                .map_err(|_| corrupt_record("continuation index contains an invalid identity"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    continuation_ids.sort();
+    continuation_ids
+        .into_iter()
+        .map(|continuation_id| read_record(root, parent_session_id, &continuation_id))
+        .collect()
+}
+
+fn reconcile_expired_record(
+    record: AgentContinuationRecord,
+    now_ms: i64,
+) -> Result<(AgentContinuationRecord, bool), AgentContinuationError> {
+    let expired_owner = record.current_attempt.state == AttemptState::Running
+        && record.current_attempt.owner_id.is_some()
+        && record
+            .current_attempt
+            .lease_expires_at_ms
+            .is_none_or(|expires_at_ms| expires_at_ms <= now_ms);
+    if !expired_owner {
+        return Ok((record, false));
+    }
+    let continuation_id = record.continuation_id.clone();
+    let parent_session_id = record.parent_session_id.clone();
+    let expected_revision = record.revision;
+    let (_, reconciled) = mutate_validated_record(
+        record,
+        &continuation_id,
+        &parent_session_id,
+        expected_revision,
+        move |record| {
+            if record.current_attempt.state != AttemptState::Running
+                || record_has_live_owner(record, now_ms)
+            {
+                return Ok(());
+            }
+            record.current_attempt.owner_id = None;
+            record.current_attempt.lease_expires_at_ms = None;
+            record.updated_at_ms = now_ms;
+            if record.checkpoint.is_some()
+                && record.status == ContinuationStatus::Checkpointed
+                && !record
+                    .active_tool_boundary
+                    .as_ref()
+                    .is_some_and(|boundary| matches!(boundary, ToolBoundary::Indeterminate { .. }))
+            {
+                record.status.transition_to(ContinuationStatus::Suspended)?;
+                record
+                    .current_attempt
+                    .state
+                    .transition_to(AttemptState::Suspended)?;
+            } else {
+                record
+                    .status
+                    .transition_to(ContinuationStatus::Indeterminate)?;
+                record
+                    .current_attempt
+                    .state
+                    .transition_to(AttemptState::Terminal)?;
+                record.current_attempt.completed_at_ms = Some(now_ms);
+                record.active_tool_boundary = None;
+                record.terminal = Some(AgentTerminal::Indeterminate {
+                    reason: "continuation owner expired without a safe checkpoint; inspect external state before retrying"
+                        .to_string(),
+                });
+            }
+            Ok(())
+        },
+    )?;
+    Ok((reconciled, true))
+}
+
+fn lock_process_state(
+    state: &Arc<Mutex<ProcessLocalContinuationState>>,
+) -> Result<std::sync::MutexGuard<'_, ProcessLocalContinuationState>, AgentContinuationError> {
+    state
+        .lock()
+        .map_err(|_| persistence_error("continuation process-local state lock is poisoned"))
+}
+
+fn cache_record(
+    cache: &Arc<Mutex<HashMap<AgentContinuationId, AgentContinuationRecord>>>,
+    record: AgentContinuationRecord,
+) -> Result<(), AgentContinuationError> {
+    cache
+        .lock()
