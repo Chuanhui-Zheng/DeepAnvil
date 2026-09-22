@@ -3152,3 +3152,791 @@ impl ChildAgentCoordinator {
         Ok(PreparedContinuation {
             fork_prefix,
             fork_prefix_ref: reference,
+            ..PreparedContinuation::from(record)
+        })
+    }
+
+    /// Resolves a UUIDv7 continuation directly or a compatibility task/agent selector through the task registry; it returns stable not-found or persistence errors and performs no writes.
+    pub(crate) fn resolve_selector(
+        &self,
+        selector: &str,
+    ) -> Result<AgentContinuationId, AgentContinuationError> {
+        let selector = selector.trim();
+        if crate::tasks::TaskRecord::is_scheduled_run_id(selector) {
+            return Err(AgentContinuationError::ScheduledRun);
+        }
+        if selector.is_empty() {
+            return Err(AgentContinuationError::NotFound);
+        }
+        if let Ok(continuation_id) = AgentContinuationId::parse(selector.to_string()) {
+            return Ok(continuation_id);
+        }
+        self.task_registry
+            .continuation_projection(selector)
+            .map_err(|message| AgentContinuationError::Persistence {
+                message: format!("failed to resolve continuation task projection: {message}"),
+            })?
+            .map(|projection| projection.continuation_id)
+            .ok_or(AgentContinuationError::NotFound)
+    }
+
+    /// Loads the authoritative prepared/source facts for a UUIDv7
+    /// continuation or task/agent selector. It validates durable compatibility
+    /// and checkpoint integrity, returns stable lookup or corruption errors,
+    /// and performs no writes.
+    pub(crate) fn prepared(
+        &self,
+        selector: &str,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        let continuation_id = self.resolve_selector(selector)?;
+        let record = self
+            .store
+            .load_record(&continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        let prepared = self.prepare_record(&record)?;
+        validate_compatibility_shape(&prepared.compatibility)?;
+        if let Some(checkpoint) = prepared.checkpoint.as_ref() {
+            checkpoint.verify_digest()?;
+            ensure_checkpoint_boundary_safe(checkpoint)?;
+        }
+        Ok(prepared)
+    }
+
+    /// Read-only admission validation. The launcher repeats these checks under
+    /// the continuation CAS before starting; accepting a queue entry is not an
+    /// authorization to bypass later ownership changes.
+    pub(crate) fn validate_resume_admission(
+        &self,
+        selector: &str,
+        parent_task_id: Option<String>,
+        parent_fence: Option<&crate::runtime_surface::SurfaceOperationFence>,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        let prepared = self.prepared(selector)?;
+        let record = self
+            .store
+            .load_record(&prepared.continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        let mut input = ResumeContinuationInput {
+            selector: selector.to_owned(),
+            parent_task_id,
+            task_id: prepared.latest_task_id.clone(),
+            prompt_id: AgentPromptId::new(),
+            compatibility: prepared.compatibility.clone(),
+        };
+        if record.parent_task_id != input.parent_task_id {
+            self.validate_recorded_parent_recovery(&record, &input, parent_fence)?;
+            input.parent_task_id = record.parent_task_id.clone();
+        }
+        validate_resume_request(&record, &input)?;
+        reject_live_owner(&record, continuation_now_ms())?;
+        ensure_record_resumable(&record)?;
+        Ok(prepared)
+    }
+
+    /// Validates parent, compatibility, workspace, checkpoint, owner, and prompt idempotency before preparing one new Resuming/Prepared attempt; it persists the new attempt and then installs its task projection without rolling back a committed record on projection failure.
+    pub(crate) fn prepare_resume(
+        &self,
+        input: ResumeContinuationInput,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        self.prepare_resume_with_parent_fence(input, None)
+    }
+
+    /// A new hosted foreground turn has a new task-tree root. Only recorded
+    /// same-thread ownership evidence may authorize moving an attempt to it.
+    pub(crate) fn prepare_resume_with_parent_fence(
+        &self,
+        input: ResumeContinuationInput,
+        parent_fence: Option<&crate::runtime_surface::SurfaceOperationFence>,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        validate_task_binding(&input.parent_task_id, &input.task_id)?;
+        validate_compatibility_shape(&input.compatibility)?;
+        let continuation_id = self.resolve_selector(&input.selector)?;
+        let record = self
+            .store
+            .load_record(&continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        let mut validation_input = input.clone();
+        if record.parent_task_id != input.parent_task_id {
+            self.validate_recorded_parent_recovery(&record, &input, parent_fence)?;
+            // Retain the exact old binding in the CAS validation below. The
+            // authorized new root is installed only with the new attempt.
+            validation_input.parent_task_id = record.parent_task_id.clone();
+        }
+        validate_resume_request(&record, &validation_input)?;
+
+        if record.current_attempt.prompt_id == input.prompt_id {
+            let prepared = self.prepare_record(&record)?;
+            self.install_projection(&record)?;
+            return Ok(prepared);
+        }
+
+        let now_ms = continuation_now_ms();
+        reject_live_owner(&record, now_ms)?;
+        ensure_record_resumable(&record)?;
+        let expected_revision = record.revision;
+        let previous = self.prepare_record(&record)?;
+        let fork_prefix = previous.fork_prefix.clone();
+        let fork_prefix_ref = previous.fork_prefix_ref;
+        let prompt_id = input.prompt_id;
+        let task_id = input.task_id;
+        let parent_task_id = input.parent_task_id;
+        let (_, committed) =
+            self.store
+                .mutate_record(&continuation_id, expected_revision, move |record| {
+                    validate_prepared_identity(record, &previous)?;
+                    validate_resume_request(record, &validation_input)?;
+                    reject_live_owner(record, now_ms)?;
+                    let checkpoint = ensure_record_resumable(record)?.clone();
+                    match record.status {
+                        ContinuationStatus::Checkpointed => {
+                            record.status.transition_to(ContinuationStatus::Suspended)?;
+                            record.status.transition_to(ContinuationStatus::Resuming)?;
+                        }
+                        ContinuationStatus::Suspended
+                        | ContinuationStatus::Completed
+                        | ContinuationStatus::Failed
+                        | ContinuationStatus::Cancelled => {
+                            record.status.transition_to(ContinuationStatus::Resuming)?;
+                        }
+                        status => return Err(AgentContinuationError::NotResumable { status }),
+                    }
+                    record.current_attempt = AgentAttemptRecord {
+                        attempt_id: AgentAttemptId::new(),
+                        resumed_from_attempt_id: Some(checkpoint.attempt_id),
+                        owner_id: None,
+                        lease_epoch: record.current_attempt.lease_epoch,
+                        lease_expires_at_ms: None,
+                        state: AttemptState::Prepared,
+                        prompt_id,
+                        started_at_ms: None,
+                        completed_at_ms: None,
+                    };
+                    record.latest_task_id = task_id;
+                    record.parent_task_id = parent_task_id;
+                    record.fork_prefix_ref = record.fork_prefix_ref.or(fork_prefix_ref);
+                    record.active_tool_boundary = None;
+                    record.terminal = None;
+                    record.updated_at_ms = now_ms;
+                    Ok(())
+                })?;
+        self.install_projection(&committed)?;
+        // The checkpoint holds the conversation of the attempts before, with
+        // what they read outside the workspace: the new task has read it too.
+        if let Some(read) = [&record.latest_task_id, &record.source_task_id]
+            .into_iter()
+            .find_map(|earlier| self.task_registry.external_read_in_tree(earlier))
+        {
+            self.task_registry
+                .record_external_read(&committed.latest_task_id, &read)
+                .map_err(|error| AgentContinuationError::Persistence {
+                    message: format!("failed to carry what the resumed child read: {error}"),
+                })?;
+        }
+        Ok(PreparedContinuation {
+            fork_prefix,
+            fork_prefix_ref,
+            ..PreparedContinuation::from(&committed)
+        })
+    }
+
+    fn validate_recorded_parent_recovery(
+        &self,
+        record: &AgentContinuationRecord,
+        input: &ResumeContinuationInput,
+        parent_fence: Option<&crate::runtime_surface::SurfaceOperationFence>,
+    ) -> Result<(), AgentContinuationError> {
+        use crate::runtime_surface::{
+            CommitClass, JsonlSurfaceCommitLedger, OperationPatch, SubagentPatch, SurfaceEvent,
+            SurfaceSubagentOwner, SurfaceTaskType, TaskPatch,
+        };
+        let mismatch = || AgentContinuationError::TaskBindingMismatch {
+            expected: task_binding_label(record.parent_task_id.as_deref()),
+            actual: task_binding_label(input.parent_task_id.as_deref()),
+        };
+        let fence = parent_fence.ok_or_else(mismatch)?;
+        let session_uuid =
+            uuid::Uuid::parse_str(&record.parent_session_id).map_err(|_| mismatch())?;
+        if record.frozen_agent.is_none()
+            || record.parent_task_id.is_none()
+            || input.parent_task_id.is_none()
+            || fence.thread_id.as_bytes() != session_uuid.as_bytes()
+            || self.task_registry.session_id() != record.parent_session_id
+        {
+            return Err(mismatch());
+        }
+        let transcript = crate::history::SessionStore::new()
+            .load_session(&record.parent_session_id)
+            .map_err(|_| mismatch())?;
+        if transcript.meta.session_id != record.parent_session_id {
+            return Err(mismatch());
+        }
+        let snapshot = crate::thread_store::SessionRecordSnapshot::open(&transcript.path)
+            .map_err(|_| mismatch())?;
+        let mut initial_cursor = None;
+        for entry in snapshot
+            .records(crate::thread_store::HydrateImages::NotToolMessages)
+            .map_err(|_| mismatch())?
+        {
+            if let crate::thread_store::SessionRecord::SurfaceCommitPrepared {
+                batch: Some(batch),
+                ..
+            } = entry.map_err(|_| mismatch())?
+            {
+                initial_cursor = Some(batch.into_live().map_err(|_| mismatch())?.cursor_before);
+                break;
+            }
+        }
+        let ledger =
+            JsonlSurfaceCommitLedger::new(transcript.path, initial_cursor.ok_or_else(mismatch)?);
+        let mut admitted_parents = Vec::new();
+        let mut children = HashMap::new();
+        let mut current_generation_live = false;
+        let mut owner_epoch = None;
+        for entry in ledger.replay_batches().map_err(|_| mismatch())? {
+            let (committed, batch) = entry.map_err(|_| mismatch())?;
+            if !committed {
+                continue;
+            }
+            if batch.cursor_before.thread_id != fence.thread_id {
+                return Err(mismatch());
+            }
+            let CommitClass::Recorded {
+                thread_owner_epoch, ..
+            } = batch.commit_class
+            else {
+                return Err(mismatch());
+            };
+            owner_epoch = Some(thread_owner_epoch);
+            for envelope in batch.events.as_slice() {
+                match &envelope.event {
+                    SurfaceEvent::Operation(OperationPatch::AgentLoopTurnStarted { turn }) => {
+                        if let Some(task_id) = &turn.admitted_main_task_id {
+                            if turn.ordinal != 0
+                                || admitted_parents
+                                    .iter()
+                                    .any(|(owner, _)| owner == &turn.fence)
+                            {
+                                return Err(mismatch());
+                            }
+                            admitted_parents.push((turn.fence.clone(), task_id.clone()));
+                        }
+                    }
+                    SurfaceEvent::Operation(OperationPatch::GenerationStarted {
+                        fence: started,
+                        ..
+                    }) if started == fence => current_generation_live = true,
+                    SurfaceEvent::Operation(
+                        OperationPatch::GenerationStopped { fence: stopped, .. }
+                        | OperationPatch::GenerationTransferred { fence: stopped, .. },
+                    ) if stopped == fence => current_generation_live = false,
+                    SurfaceEvent::Subagent(SubagentPatch::Started { subagent, .. }) => {
+                        let child = subagent.as_subagent();
+                        if child.task_id.as_str() == record.source_task_id
+                            || child.task_id.as_str() == record.latest_task_id
+                        {
+                            let mut tasks = batch.events.as_slice().iter().filter_map(|entry| {
+                                match &entry.event {
+                                    SurfaceEvent::Task(TaskPatch::Upserted {
+                                        expected_revision: None,
+                                        task,
+                                    }) if task.task_id == child.task_id => Some(task),
+                                    _ => None,
+                                }
+                            });
+                            let task = tasks.next().ok_or_else(mismatch)?;
+                            if tasks.next().is_some()
+                                || task.revision.get() != 1
+                                || task.task_type != SurfaceTaskType::Subagent
+                                || task.subagent_id.as_ref() != Some(&child.subagent_id)
+                                || children
+                                    .insert(child.task_id.clone(), (child.clone(), task.clone()))
+                                    .is_some()
+                            {
+                                return Err(mismatch());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let admitted_parent = |owner: &crate::runtime_surface::SurfaceOperationFence| {
+            admitted_parents
+                .iter()
+                .find(|(fence, _)| fence == owner)
+                .map(|(_, task_id)| task_id.as_str())
+        };
+        if !current_generation_live
+            || owner_epoch != Some(fence.thread_owner_epoch)
+            || admitted_parent(fence) != input.parent_task_id.as_deref()
+        {
+            return Err(mismatch());
+        }
+        // The actor admits the canonical registry root under a generation fence
+        // before starting the runner. The separate loop task ID may be synthetic.
+        // Registry lookups only corroborate this ledger evidence, never grant it.
+        for task_id in [&record.source_task_id, &record.latest_task_id] {
+            let (child, admitted_task) = children
+                .values()
+                .find(|(child, _)| child.task_id.as_str() == task_id)
+                .ok_or_else(mismatch)?;
+            let owner = match &child.owner {
+                SurfaceSubagentOwner::Generation { fence: owner } => owner,
+                SurfaceSubagentOwner::DetachedTask { owner } => {
+                    if owner.task_id != child.task_id
+                        || owner.task_revision.get() != 1
+                        || owner.attempt_id != child.source.attempt_id
+                    {
+                        return Err(mismatch());
+                    }
+                    // The same committed batch records the detached child's
+                    // admitting operation. Never infer it from a registry ID.
+                    let mut parents = admitted_parents.iter().filter(|(parent, _)| {
+                        Some(&parent.operation_id) == admitted_task.parent_operation.as_ref()
+                    });
+                    let (parent, _) = parents.next().ok_or_else(mismatch)?;
+                    if parents.next().is_some() {
+                        return Err(mismatch());
+                    }
+                    if task_id == &record.latest_task_id {
+                        let binding = self
+                            .task_registry
+                            .detached_subagent_binding(task_id)
+                            .map_err(|_| mismatch())?
+                            .ok_or_else(mismatch)?;
+                        if binding.task_id != owner.task_id.as_str()
+                            || binding.subagent_id != child.subagent_id.as_str()
+                            || binding.task_revision != owner.task_revision
+                            || binding.attempt_id.as_str() != owner.attempt_id.as_str()
+                            || binding.authority_digest != owner.authority_digest
+                            || binding.parent_fence.as_ref() != Some(parent)
+                            || binding.parent_task_id != record.parent_task_id
+                        {
+                            return Err(mismatch());
+                        }
+                    }
+                    parent
+                }
+            };
+            let continuation = child.continuation.as_ref().ok_or_else(mismatch)?;
+            let task = self.task_registry.get(task_id).ok_or_else(mismatch)?;
+            // Detached admission precedes worker acquisition; sync admission
+            // follows acquisition. Both must identify the original attempt.
+            let source_revision = match child.owner {
+                SurfaceSubagentOwner::Generation { .. } => 1,
+                SurfaceSubagentOwner::DetachedTask { .. } => 0,
+            };
+            if owner.thread_id != fence.thread_id
+                || admitted_task.parent_operation.as_ref() != Some(&owner.operation_id)
+                || child.revision.get() != 1
+                || child.source.source_sequence != 1
+                || child.source.attempt_id.as_str() != continuation.attempt_id.as_str()
+                || continuation.continuation_id.as_str() != record.continuation_id.as_str()
+                || continuation.revision > record.revision.get()
+                || (task_id == &record.source_task_id && continuation.revision != source_revision)
+                || task.task_type != deepanvil_core::task_types::TaskType::Subagent
+                || task.parent_task_id.is_none()
+                || admitted_parent(owner) != task.parent_task_id.as_deref()
+                || (task_id == &record.latest_task_id
+                    && (task.parent_task_id != record.parent_task_id
+                        || continuation.attempt_id.as_str()
+                            != record.current_attempt.attempt_id.as_str()))
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquires a Prepared attempt for this coordinator owner, or returns its still-valid existing lease on an idempotent retry; it advances status, lease epoch, expiry, revision, and task projection exactly once.
+    pub(crate) fn acquire(
+        &self,
+        prepared: &PreparedContinuation,
+    ) -> Result<ContinuationLease, AgentContinuationError> {
+        let record = self
+            .store
+            .load_record(&prepared.continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        validate_prepared_identity(&record, prepared)?;
+        let now_ms = continuation_now_ms();
+        if record.current_attempt.state == AttemptState::Running {
+            let lease = existing_owner_lease(&record, self.owner_id(), now_ms)?;
+            self.install_projection(&record)?;
+            return Ok(lease);
+        }
+
+        let expected_revision = prepared.revision;
+        let owner_id = self.owner_id.to_string();
+        let expires_at_ms = now_ms
+            .checked_add(self.lease_duration_ms())
+            .unwrap_or(i64::MAX);
+        let (_, committed) = self.store.mutate_record(
+            &prepared.continuation_id,
+            expected_revision,
+            move |record| {
+                validate_prepared_identity(record, prepared)?;
+                if record.current_attempt.state != AttemptState::Prepared {
+                    return Err(AgentContinuationError::NotResumable {
+                        status: record.status,
+                    });
+                }
+                match record.status {
+                    ContinuationStatus::Created | ContinuationStatus::Resuming => {
+                        record.status.transition_to(ContinuationStatus::Running)?;
+                    }
+                    status => return Err(AgentContinuationError::NotResumable { status }),
+                }
+                record
+                    .current_attempt
+                    .state
+                    .transition_to(AttemptState::Running)?;
+                record.current_attempt.lease_epoch = record
+                    .current_attempt
+                    .lease_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt_record("continuation lease epoch is exhausted"))?;
+                record.current_attempt.owner_id = Some(owner_id);
+                record.current_attempt.lease_expires_at_ms = Some(expires_at_ms);
+                record.current_attempt.started_at_ms = Some(now_ms);
+                record.fork_prefix_ref = record.fork_prefix_ref.or(prepared.fork_prefix_ref);
+                record.updated_at_ms = now_ms;
+                Ok(())
+            },
+        )?;
+        self.install_projection(&committed)?;
+        lease_from_record(&committed)
+    }
+
+    /// Settles a prepared attempt that could not start (for example, worker
+    /// spawn failure). No lease exists yet, so identity and revision from the
+    /// prepared record are the complete fence.
+    pub(crate) fn commit_prepared_terminal(
+        &self,
+        prepared: &PreparedContinuation,
+        terminal: AgentTerminal,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        let now_ms = continuation_now_ms();
+        let next_status = terminal_status(&terminal);
+        let (_, committed) = self.store.mutate_record(
+            &prepared.continuation_id,
+            prepared.revision,
+            move |record| {
+                validate_prepared_identity(record, prepared)?;
+                if record.current_attempt.state != AttemptState::Prepared
+                    || !matches!(
+                        record.status,
+                        ContinuationStatus::Created | ContinuationStatus::Resuming
+                    )
+                {
+                    return Err(AgentContinuationError::NotResumable {
+                        status: record.status,
+                    });
+                }
+                record.status.transition_to(next_status)?;
+                record
+                    .current_attempt
+                    .state
+                    .transition_to(AttemptState::Terminal)?;
+                record.current_attempt.completed_at_ms = Some(now_ms);
+                record.active_tool_boundary = None;
+                record.terminal = Some(terminal);
+                record.updated_at_ms = now_ms;
+                Ok(())
+            },
+        )?;
+        self.install_projection(&committed)?;
+        Ok(ContinuationProjection::from(&committed))
+    }
+
+    /// Settles a worker that could not load its saved history, using its
+    /// detached launch binding and the current record revision.
+    pub(crate) fn fail_unstarted_worker(
+        &self,
+        task_id: &str,
+        attempt_id: &AgentAttemptId,
+        error: String,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        let continuation_id = self.resolve_selector(task_id)?;
+        let record = self
+            .store
+            .load_record(&continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        if record.latest_task_id != task_id {
+            return Err(AgentContinuationError::TaskBindingMismatch {
+                expected: record.latest_task_id,
+                actual: task_id.to_owned(),
+            });
+        }
+        if &record.current_attempt.attempt_id != attempt_id {
+            return Err(AgentContinuationError::AttemptMismatch {
+                expected: record.current_attempt.attempt_id,
+                actual: attempt_id.clone(),
+            });
+        }
+        self.commit_prepared_terminal(
+            &PreparedContinuation::from(&record),
+            AgentTerminal::Failed { error },
+        )
+    }
+
+    /// Renews a live attempt lease under the same identity, epoch, and revision
+    /// fence used by checkpoint and terminal commits. The returned projection
+    /// carries the next revision that the owner must use for its next write.
+    pub(crate) fn renew(
+        &self,
+        lease: &ContinuationLease,
+        expected_revision: ContinuationRevision,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        let now_ms = continuation_now_ms();
+        let expires_at_ms = now_ms
+            .checked_add(self.lease_duration_ms())
+            .unwrap_or(i64::MAX);
+        let fence = lease.fence(expected_revision);
+        let (_, committed) =
+            self.store
+                .mutate_record(&lease.continuation_id, expected_revision, move |record| {
+                    fence.validate(record)?;
+                    validate_live_lease(record, lease, now_ms)?;
+                    if record.current_attempt.state != AttemptState::Running
+                        || !matches!(
+                            record.status,
+                            ContinuationStatus::Running | ContinuationStatus::Checkpointed
+                        )
+                    {
+                        return Err(AgentContinuationError::NotResumable {
+                            status: record.status,
+                        });
+                    }
+                    record.current_attempt.lease_expires_at_ms = Some(expires_at_ms);
+                    record.updated_at_ms = now_ms;
+                    Ok(())
+                })?;
+        self.install_projection(&committed)?;
+        Ok(ContinuationProjection::from(&committed))
+    }
+
+    pub(crate) fn validate_live_lease(
+        &self,
+        lease: &ContinuationLease,
+    ) -> Result<(), AgentContinuationError> {
+        let record = self
+            .store
+            .load_record(&lease.continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        lease.fence(lease.revision).validate(&record)?;
+        validate_live_lease(&record, lease, continuation_now_ms())?;
+        if record.current_attempt.state != AttemptState::Running
+            || !matches!(
+                record.status,
+                ContinuationStatus::Running | ContinuationStatus::Checkpointed
+            )
+        {
+            return Err(AgentContinuationError::NotResumable {
+                status: record.status,
+            });
+        }
+        Ok(())
+    }
+
+    /// Commits one digest-valid monotonically sequenced checkpoint under the full live lease fence; it keeps the attempt Running, advances the record revision, and installs the task projection after durable store success.
+    pub(crate) fn commit_checkpoint(
+        &self,
+        lease: &ContinuationLease,
+        expected_revision: ContinuationRevision,
+        checkpoint: AgentCheckpoint,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        checkpoint.verify_digest()?;
+        ensure_checkpoint_boundary_safe(&checkpoint)?;
+        let current = self
+            .store
+            .load_record(&lease.continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        if let Some(existing) = current.checkpoint.as_ref()
+            && existing.checkpoint_id == checkpoint.checkpoint_id
+        {
+            if existing != &checkpoint {
+                return Err(corrupt_record(
+                    "checkpoint retry reuses an identity with different content",
+                ));
+            }
+            if current.current_attempt.attempt_id == lease.attempt_id
+                && existing.attempt_id == lease.attempt_id
+            {
+                self.install_projection(&current)?;
+                return Ok(ContinuationProjection::from(&current));
+            }
+        }
+        let now_ms = continuation_now_ms();
+        let fence = lease.fence(expected_revision);
+        let (_, committed) =
+            self.store
+                .mutate_record(&lease.continuation_id, expected_revision, move |record| {
+                    fence.validate(record)?;
+                    validate_live_lease(record, lease, now_ms)?;
+                    if checkpoint.attempt_id != record.current_attempt.attempt_id {
+                        return Err(AgentContinuationError::AttemptMismatch {
+                            expected: record.current_attempt.attempt_id.clone(),
+                            actual: checkpoint.attempt_id.clone(),
+                        });
+                    }
+                    let expected_sequence = match record.checkpoint.as_ref() {
+                        Some(previous) => previous.sequence.checked_add(1).ok_or_else(|| {
+                            corrupt_record("continuation checkpoint sequence is exhausted")
+                        })?,
+                        None => 0,
+                    };
+                    if checkpoint.sequence != expected_sequence {
+                        return Err(corrupt_record(
+                            "continuation checkpoint sequence is not the next value",
+                        ));
+                    }
+                    if record.current_attempt.state != AttemptState::Running
+                        || !matches!(
+                            record.status,
+                            ContinuationStatus::Running | ContinuationStatus::Checkpointed
+                        )
+                    {
+                        return Err(AgentContinuationError::NotResumable {
+                            status: record.status,
+                        });
+                    }
+                    if record.status == ContinuationStatus::Running {
+                        record
+                            .status
+                            .transition_to(ContinuationStatus::Checkpointed)?;
+                    }
+                    record.checkpoint = Some(checkpoint);
+                    record.active_tool_boundary = None;
+                    record.updated_at_ms = now_ms;
+                    Ok(())
+                })?;
+        self.install_projection(&committed)?;
+        Ok(ContinuationProjection::from(&committed))
+    }
+
+    /// Commits a terminal outcome under the full live lease fence, returning the existing equal terminal on retry; it settles the attempt, clears ownership, advances revision, and installs the task projection after durable store success.
+    pub(crate) fn commit_terminal(
+        &self,
+        lease: &ContinuationLease,
+        expected_revision: ContinuationRevision,
+        terminal: AgentTerminal,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        let current = self
+            .store
+            .load_record(&lease.continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        if current.current_attempt.attempt_id == lease.attempt_id
+            && current.current_attempt.state == AttemptState::Terminal
+        {
+            if current.terminal.as_ref() != Some(&terminal) {
+                return Err(corrupt_record(
+                    "terminal retry conflicts with the committed terminal outcome",
+                ));
+            }
+            self.install_projection(&current)?;
+            return Ok(ContinuationProjection::from(&current));
+        }
+
+        let now_ms = continuation_now_ms();
+        let fence = lease.fence(expected_revision);
+        let (_, committed) =
+            self.store
+                .mutate_record(&lease.continuation_id, expected_revision, move |record| {
+                    fence.validate(record)?;
+                    validate_live_lease(record, lease, now_ms)?;
+                    if record.current_attempt.state != AttemptState::Running
+                        || !matches!(
+                            record.status,
+                            ContinuationStatus::Running | ContinuationStatus::Checkpointed
+                        )
+                    {
+                        return Err(AgentContinuationError::NotResumable {
+                            status: record.status,
+                        });
+                    }
+                    settle_running_attempt(record, terminal, now_ms)
+                })?;
+        self.install_projection(&committed)?;
+        Ok(ContinuationProjection::from(&committed))
+    }
+
+    /// Records a refusal before the executor ran, preserving any inherited
+    /// checkpoint. An expired lease can settle only the acquisition it names.
+    pub(crate) fn fail_before_execution(
+        &self,
+        lease: &ContinuationLease,
+        error: String,
+    ) -> Result<(), AgentContinuationError> {
+        let now_ms = continuation_now_ms();
+        let fence = lease.fence(lease.revision);
+        let (_, committed) =
+            self.store
+                .mutate_record(&lease.continuation_id, lease.revision, move |record| {
+                    fence.validate(record)?;
+                    if record.current_attempt.owner_id.as_deref() != Some(lease.owner_id.as_str()) {
+                        return Err(AgentContinuationError::LeaseExpired);
+                    }
+                    if record.status != ContinuationStatus::Running
+                        || record.current_attempt.state != AttemptState::Running
+                        || record.active_tool_boundary.is_some()
+                    {
+                        return Err(AgentContinuationError::NotResumable {
+                            status: record.status,
+                        });
+                    }
+                    settle_running_attempt(record, AgentTerminal::Failed { error }, now_ms)
+                })?;
+        self.install_projection(&committed)
+    }
+
+    /// Persists the replay disposition before a child tool is invoked. This
+    /// write shares the continuation lease fence with checkpoint and terminal
+    /// commits, so a stale worker cannot weaken an already durable boundary.
+    pub(crate) fn commit_tool_boundary(
+        &self,
+        lease: &ContinuationLease,
+        expected_revision: ContinuationRevision,
+        boundary: ToolBoundary,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        let current = self
+            .store
+            .load_record(&lease.continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        if current.current_attempt.attempt_id == lease.attempt_id
+            && current.active_tool_boundary.as_ref() == Some(&boundary)
+        {
+            self.install_projection(&current)?;
+            return Ok(ContinuationProjection::from(&current));
+        }
+        let now_ms = continuation_now_ms();
+        let fence = lease.fence(expected_revision);
+        let (_, committed) =
+            self.store
+                .mutate_record(&lease.continuation_id, expected_revision, move |record| {
+                    fence.validate(record)?;
+                    validate_live_lease(record, lease, now_ms)?;
+                    if record.current_attempt.state != AttemptState::Running {
+                        return Err(AgentContinuationError::NotResumable {
+                            status: record.status,
+                        });
+                    }
+                    record.active_tool_boundary = Some(boundary);
+                    record.updated_at_ms = now_ms;
+                    Ok(())
+                })?;
+        self.install_projection(&committed)?;
+        Ok(ContinuationProjection::from(&committed))
+    }
+
+    /// Loads the authoritative projection for a continuation UUID or compatibility selector; it returns stable lookup, parent, corruption, or persistence errors and performs no writes.
+    pub(crate) fn projection(
+        &self,
+        selector: &str,
+    ) -> Result<ContinuationProjection, AgentContinuationError> {
+        let continuation_id = self.resolve_selector(selector)?;
+        let record = self
+            .store
+            .load_record(&continuation_id)?
+            .ok_or(AgentContinuationError::NotFound)?;
+        Ok(ContinuationProjection::from(&record))
+    }
