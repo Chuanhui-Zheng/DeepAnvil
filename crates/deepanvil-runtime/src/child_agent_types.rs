@@ -648,3 +648,652 @@ impl ChildAgentActivityEmitter {
             .pending
             .lock()
             .map_err(|_| io::Error::other("child activity emitter is unavailable after a panic"))?;
+        // Flush older activity before sending a different payload. If this
+        // was a retry of the same payload, the receipt completes the call.
+        if let Some(event) = pending.pending.clone() {
+            match self.sink.publish(event.clone()) {
+                Ok(receipt) => self.acknowledge(&mut pending, receipt)?,
+                Err(_)
+                    if self.end_takes_a_refused_reports_place
+                        && is_end(&payload)
+                        && !is_end(&event.payload) =>
+                {
+                    pending.pending = None;
+                }
+                Err(error) => return Err(error),
+            }
+            if event.payload == payload {
+                return Ok(());
+            }
+        }
+        let event = SubagentActivityEvent::new(
+            self.identity.task_id.clone(),
+            self.identity.subagent_id.clone(),
+            self.identity.attempt_id.clone(),
+            self.identity.turn_id.clone(),
+            pending.next_sequence,
+            self.identity.owner.clone(),
+            payload,
+        );
+        pending.pending = Some(event.clone());
+        let receipt = self.sink.publish(event)?;
+        self.acknowledge(&mut pending, receipt)
+    }
+
+    fn acknowledge(
+        &self,
+        pending: &mut PendingSubagentActivity,
+        receipt: SubagentActivityReceipt,
+    ) -> io::Result<()> {
+        if receipt == SubagentActivityReceipt::Committed {
+            let sequence = pending.next_sequence;
+            pending.next_sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("child activity source sequence overflow"))?;
+            self.published_revision.store(sequence, Ordering::Release);
+        }
+        pending.pending = None;
+        Ok(())
+    }
+
+    fn payload_for(activity: ChildAgentActivity) -> SubagentActivityPayload {
+        match activity {
+            ChildAgentActivity::TurnStarted { turn } => SubagentActivityPayload::PhaseChanged {
+                phase: SurfaceSubagentPhase::Thinking,
+                turn: Some(turn),
+            },
+            ChildAgentActivity::Streaming => SubagentActivityPayload::PhaseChanged {
+                phase: SurfaceSubagentPhase::Thinking,
+                turn: None,
+            },
+            ChildAgentActivity::ToolStarted {
+                call_id,
+                name,
+                target,
+            } => SubagentActivityPayload::ToolStarted {
+                call_id: SurfaceToolCallId::try_new(call_id)
+                    .expect("child tool call ids are validated before execution"),
+                name,
+                target: target.map(DisplayText::new),
+            },
+            ChildAgentActivity::ToolCompleted {
+                call_id,
+                name: _,
+                status,
+            } => SubagentActivityPayload::ToolCompleted {
+                call_id: SurfaceToolCallId::try_new(call_id)
+                    .expect("child tool call ids are validated before execution"),
+                status: match status {
+                    RunStatus::Success => SurfaceToolTerminalStatus::Success,
+                    RunStatus::Cancelled => SurfaceToolTerminalStatus::Cancelled,
+                    RunStatus::Failed
+                    | RunStatus::ApprovalRequired
+                    | RunStatus::VerificationFailed
+                    | RunStatus::Blocked { .. } => SurfaceToolTerminalStatus::Failed,
+                },
+                summary: None,
+            },
+            ChildAgentActivity::Usage(totals) => SubagentActivityPayload::Usage { totals },
+        }
+    }
+}
+
+/// The loop publishes lightweight facts while an emitter turns them into the
+/// typed source envelope. This public adapter preserves the narrow test/tool
+/// hook API without allowing it to bypass the production typed sink.
+pub trait ChildAgentActivityPublisher {
+    fn publish_activity(&self, activity: ChildAgentActivity) -> io::Result<()>;
+}
+
+/// Child loops still need an output writer for legacy event formatting. The
+/// typed activity observer is attached before this writer, so it is never the
+/// delivery boundary for child execution facts.
+pub(crate) fn child_event_output() -> io::Sink {
+    io::sink()
+}
+
+pub struct ChildAgentActivityObserver<'a> {
+    emit: RefCell<Box<dyn FnMut(&ChildAgentActivity) -> io::Result<()> + 'a>>,
+    last_streaming: Cell<Option<Instant>>,
+}
+
+/// The provider fires one `Streaming` activity per SSE delta; consumers fan
+/// each activity out to registry writes and channel sends, so per-delta
+/// emission must be rate-limited at the source.
+const STREAMING_ACTIVITY_INTERVAL: Duration = Duration::from_millis(250);
+
+impl<'a> ChildAgentActivityObserver<'a> {
+    pub fn new<F>(mut emit: F) -> Self
+    where
+        F: FnMut(&ChildAgentActivity) + 'a,
+    {
+        Self::new_fallible(move |activity| {
+            emit(activity);
+            Ok(())
+        })
+    }
+
+    pub fn new_fallible<F>(emit: F) -> Self
+    where
+        F: FnMut(&ChildAgentActivity) -> io::Result<()> + 'a,
+    {
+        Self {
+            emit: RefCell::new(Box::new(emit)),
+            last_streaming: Cell::new(None),
+        }
+    }
+
+    pub fn emit(&self, activity: ChildAgentActivity) -> io::Result<()> {
+        if matches!(activity, ChildAgentActivity::Streaming) {
+            let now = Instant::now();
+            let throttled = self
+                .last_streaming
+                .get()
+                .is_some_and(|last| now.duration_since(last) < STREAMING_ACTIVITY_INTERVAL);
+            if throttled {
+                return Ok(());
+            }
+            self.last_streaming.set(Some(now));
+        }
+        (self.emit.borrow_mut())(&activity)
+    }
+}
+
+impl ChildAgentActivityPublisher for ChildAgentActivityObserver<'_> {
+    fn publish_activity(&self, activity: ChildAgentActivity) -> io::Result<()> {
+        self.emit(activity)
+    }
+}
+
+impl ChildAgentActivityPublisher for ChildAgentActivityEmitter {
+    fn publish_activity(&self, activity: ChildAgentActivity) -> io::Result<()> {
+        if matches!(activity, ChildAgentActivity::Streaming) {
+            let now = Instant::now();
+            let mut last_streaming = self.last_streaming.lock().map_err(|_| {
+                io::Error::other("child activity emitter is unavailable after a panic")
+            })?;
+            if last_streaming
+                .is_some_and(|last| now.duration_since(last) < STREAMING_ACTIVITY_INTERVAL)
+            {
+                return Ok(());
+            }
+            *last_streaming = Some(now);
+        }
+        self.publish_payload(Self::payload_for(activity))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use super::*;
+
+    struct RecordingSink {
+        fail_once: AtomicBool,
+        events: Mutex<Vec<SubagentActivityEvent>>,
+    }
+
+    impl ChildAgentActivitySink for RecordingSink {
+        fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
+            self.events.lock().unwrap().push(event);
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("injected delivery failure"));
+            }
+            Ok(SubagentActivityReceipt::Committed)
+        }
+    }
+
+    #[test]
+    fn typed_emitter_retries_the_same_stable_event_after_sink_failure() {
+        let sink = Arc::new(RecordingSink {
+            fail_once: AtomicBool::new(true),
+            events: Mutex::new(Vec::new()),
+        });
+        let turn_id = TurnId::new();
+        let emitter = ChildAgentActivityEmitter::new(
+            SubagentActivityIdentity {
+                task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+                subagent_id: SurfaceSubagentId::try_new("subagent-1").unwrap(),
+                attempt_id: AgentAttemptId::new(),
+                turn_id: turn_id.clone(),
+                owner: SubagentActivityOwner::DetachedTask {
+                    task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+                    task_revision: TaskRevision::try_new(1).unwrap(),
+                    authority_digest: Sha256Digest::digest("authority"),
+                },
+            },
+            sink.clone(),
+        );
+
+        let payload = SubagentActivityPayload::Started {
+            description: DisplayText::new("inspect repository"),
+            batch_id: "batch".to_string(),
+            batch_size: 1,
+        };
+        assert!(emitter.publish_payload(payload.clone()).is_err());
+        emitter.publish_payload(payload).unwrap();
+        emitter
+            .publish_payload(SubagentActivityPayload::PhaseChanged {
+                phase: SurfaceSubagentPhase::Thinking,
+                turn: Some(1),
+            })
+            .unwrap();
+
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].source_sequence, 1);
+        assert_eq!(events[0].surface_commit_id, events[1].surface_commit_id);
+        assert_eq!(events[0].digest, events[1].digest);
+        assert_eq!(events[0].turn_id, turn_id);
+        assert_eq!(events[1].turn_id, events[0].turn_id);
+        assert_eq!(events[2].turn_id, events[0].turn_id);
+        assert!(events[0].verify_digest());
+        assert_eq!(events[2].source_sequence, 2);
+        assert!(events[2].verify_digest());
+    }
+
+    #[test]
+    fn typed_emitter_does_not_drop_a_new_payload_after_failure() {
+        let sink = Arc::new(RecordingSink {
+            fail_once: AtomicBool::new(true),
+            events: Mutex::new(Vec::new()),
+        });
+        let emitter = ChildAgentActivityEmitter::new(
+            SubagentActivityIdentity {
+                task_id: SurfaceTaskId::try_new("task-2").unwrap(),
+                subagent_id: SurfaceSubagentId::try_new("subagent-2").unwrap(),
+                attempt_id: AgentAttemptId::new(),
+                turn_id: TurnId::new(),
+                owner: SubagentActivityOwner::DetachedTask {
+                    task_id: SurfaceTaskId::try_new("task-2").unwrap(),
+                    task_revision: TaskRevision::try_new(1).unwrap(),
+                    authority_digest: Sha256Digest::digest("authority-2"),
+                },
+            },
+            sink.clone(),
+        );
+        assert!(
+            emitter
+                .publish_payload(SubagentActivityPayload::Started {
+                    description: DisplayText::new("start"),
+                    batch_id: "batch".to_string(),
+                    batch_size: 1,
+                })
+                .is_err()
+        );
+        emitter
+            .publish_payload(SubagentActivityPayload::PhaseChanged {
+                phase: SurfaceSubagentPhase::Thinking,
+                turn: None,
+            })
+            .unwrap();
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[0].payload,
+            SubagentActivityPayload::Started { .. }
+        ));
+        assert!(matches!(
+            events[1].payload,
+            SubagentActivityPayload::Started { .. }
+        ));
+        assert!(matches!(
+            events[2].payload,
+            SubagentActivityPayload::PhaseChanged { .. }
+        ));
+        assert_eq!(events[0].source_sequence, 1);
+        assert_eq!(events[1].source_sequence, 1);
+        assert_eq!(events[2].source_sequence, 2);
+    }
+
+    #[test]
+    fn precommitted_activity_emitter_starts_at_sequence_two() {
+        let sink = Arc::new(RecordingSink {
+            fail_once: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let turn_id = TurnId::new();
+        let emitter = ChildAgentActivityEmitter::new_with_revision_source_and_sequence(
+            SubagentActivityIdentity {
+                task_id: SurfaceTaskId::try_new("task-precommitted").unwrap(),
+                subagent_id: SurfaceSubagentId::try_new("subagent-precommitted").unwrap(),
+                attempt_id: AgentAttemptId::new(),
+                turn_id: turn_id.clone(),
+                owner: SubagentActivityOwner::DetachedTask {
+                    task_id: SurfaceTaskId::try_new("task-precommitted").unwrap(),
+                    task_revision: TaskRevision::try_new(1).unwrap(),
+                    authority_digest: Sha256Digest::digest("authority-precommitted"),
+                },
+            },
+            sink.clone(),
+            Arc::new(AtomicU64::new(1)),
+            2,
+        );
+        emitter
+            .publish_payload(SubagentActivityPayload::PhaseChanged {
+                phase: SurfaceSubagentPhase::Thinking,
+                turn: Some(1),
+            })
+            .unwrap();
+
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source_sequence, 2);
+        assert_eq!(events[0].turn_id, turn_id);
+    }
+
+    /// Stands in for a kept child's parent. Once `turn_over` is set it takes
+    /// only an end and refuses anything else, as the parent does after its
+    /// turn is over. With `refuses_ends` set it refuses an end too.
+    struct ParentTakingOnlyAnEnd {
+        turn_over: AtomicBool,
+        refuses_ends: AtomicBool,
+        sent: Mutex<Vec<SubagentActivityEvent>>,
+        taken: Mutex<Vec<SubagentActivityEvent>>,
+    }
+
+    impl ParentTakingOnlyAnEnd {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                turn_over: AtomicBool::new(false),
+                refuses_ends: AtomicBool::new(false),
+                sent: Mutex::new(Vec::new()),
+                taken: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn taken(&self) -> Vec<(u64, SubagentActivityPayload)> {
+            self.taken
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| (event.source_sequence, event.payload.clone()))
+                .collect()
+        }
+
+        fn sent(&self) -> Vec<(u64, SubagentActivityPayload)> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| (event.source_sequence, event.payload.clone()))
+                .collect()
+        }
+    }
+
+    impl ChildAgentActivitySink for ParentTakingOnlyAnEnd {
+        fn publish(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
+            self.sent.lock().unwrap().push(event.clone());
+            let refused = if is_end(&event.payload) {
+                self.refuses_ends.load(Ordering::SeqCst)
+            } else {
+                self.turn_over.load(Ordering::SeqCst)
+            };
+            if refused {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "runtime generation is not active",
+                ));
+            }
+            self.taken.lock().unwrap().push(event);
+            Ok(SubagentActivityReceipt::Committed)
+        }
+    }
+
+    fn emitter_reporting_to(sink: Arc<ParentTakingOnlyAnEnd>) -> ChildAgentActivityEmitter {
+        ChildAgentActivityEmitter::new(
+            SubagentActivityIdentity {
+                task_id: SurfaceTaskId::try_new("task-kept").unwrap(),
+                subagent_id: SurfaceSubagentId::try_new("subagent-kept").unwrap(),
+                attempt_id: AgentAttemptId::new(),
+                turn_id: TurnId::new(),
+                owner: SubagentActivityOwner::Generation {
+                    operation_id: SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                },
+            },
+            sink,
+        )
+    }
+
+    fn a_report() -> SubagentActivityPayload {
+        SubagentActivityPayload::ToolStarted {
+            call_id: SurfaceToolCallId::try_new("call-1").unwrap(),
+            name: "bash".to_string(),
+            target: Some(DisplayText::new("sleep 30")),
+        }
+    }
+
+    fn another_report() -> SubagentActivityPayload {
+        SubagentActivityPayload::ToolCompleted {
+            call_id: SurfaceToolCallId::try_new("call-1").unwrap(),
+            status: SurfaceToolTerminalStatus::Cancelled,
+            summary: None,
+        }
+    }
+
+    fn an_end() -> SubagentActivityPayload {
+        SubagentActivityPayload::Completed {
+            status: SurfaceSubagentTerminalStatus::Cancelled,
+            output: None,
+            error: None,
+            usage: None,
+        }
+    }
+
+    fn a_failed_end() -> SubagentActivityPayload {
+        SubagentActivityPayload::Completed {
+            status: SurfaceSubagentTerminalStatus::Failed,
+            output: None,
+            error: Some(DisplayText::new("the child failed")),
+            usage: None,
+        }
+    }
+
+    fn thinking() -> SubagentActivityPayload {
+        SubagentActivityPayload::PhaseChanged {
+            phase: SurfaceSubagentPhase::Thinking,
+            turn: Some(1),
+        }
+    }
+
+    #[test]
+    fn a_kept_childs_end_goes_out_in_the_place_of_a_report_refused_again() {
+        let parent = ParentTakingOnlyAnEnd::new();
+        let emitter = emitter_reporting_to(parent.clone()).end_takes_a_refused_reports_place();
+        emitter.publish_payload(thinking()).unwrap();
+        parent.turn_over.store(true, Ordering::SeqCst);
+
+        assert!(emitter.publish_payload(a_report()).is_err());
+        emitter.publish_payload(an_end()).unwrap();
+
+        // The report was sent again before the end and refused again; the
+        // end then went out in the sequence the report never used.
+        let sent = parent.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent.iter()
+                .map(|event| (event.source_sequence, event.payload.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, thinking()),
+                (2, a_report()),
+                (2, a_report()),
+                (2, an_end())
+            ]
+        );
+        assert_eq!(sent[1].surface_commit_id, sent[2].surface_commit_id);
+        assert_ne!(sent[3].surface_commit_id, sent[2].surface_commit_id);
+        assert!(sent[3].verify_digest());
+        assert_eq!(emitter.revision_source().load(Ordering::Acquire), 2);
+
+        // Whatever comes after the end continues from it: no gap, and no
+        // sequence used twice.
+        parent.turn_over.store(false, Ordering::SeqCst);
+        emitter.publish_payload(thinking()).unwrap();
+        assert_eq!(
+            parent.taken(),
+            vec![(1, thinking()), (2, an_end()), (3, thinking())]
+        );
+        assert_eq!(emitter.revision_source().load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn an_end_refused_after_taking_a_reports_place_stays_waiting() {
+        let parent = ParentTakingOnlyAnEnd::new();
+        let emitter = emitter_reporting_to(parent.clone()).end_takes_a_refused_reports_place();
+        parent.turn_over.store(true, Ordering::SeqCst);
+        parent.refuses_ends.store(true, Ordering::SeqCst);
+        assert!(emitter.publish_payload(a_report()).is_err());
+
+        // The end takes the report's place, and is refused too.
+        assert!(emitter.publish_payload(an_end()).is_err());
+        assert_eq!(
+            parent.sent(),
+            vec![(1, a_report()), (1, a_report()), (1, an_end())]
+        );
+
+        // Now the end is what waits. A report after it sends the end again,
+        // and when the end is refused the report is not sent in its place.
+        assert!(emitter.publish_payload(another_report()).is_err());
+        assert_eq!(
+            parent.sent(),
+            vec![
+                (1, a_report()),
+                (1, a_report()),
+                (1, an_end()),
+                (1, an_end())
+            ]
+        );
+        assert!(parent.taken().is_empty());
+        assert_eq!(emitter.revision_source().load(Ordering::Acquire), 0);
+
+        // Once the parent takes an end, the same end goes out, once, in the
+        // sequence the dropped report never used.
+        parent.refuses_ends.store(false, Ordering::SeqCst);
+        emitter.publish_payload(an_end()).unwrap();
+        assert_eq!(parent.taken(), vec![(1, an_end())]);
+        let sent = parent.sent.lock().unwrap().clone();
+        assert_eq!(sent[2].surface_commit_id, sent[4].surface_commit_id);
+        assert_eq!(emitter.revision_source().load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn a_waiting_end_is_not_replaced_by_a_different_end() {
+        let parent = ParentTakingOnlyAnEnd::new();
+        let emitter = emitter_reporting_to(parent.clone()).end_takes_a_refused_reports_place();
+        parent.turn_over.store(true, Ordering::SeqCst);
+        parent.refuses_ends.store(true, Ordering::SeqCst);
+        assert!(emitter.publish_payload(an_end()).is_err());
+
+        // A different end does not take a refused end's place: the first is
+        // sent again, refused again, and the second is not sent.
+        assert!(emitter.publish_payload(a_failed_end()).is_err());
+        assert_eq!(parent.sent(), vec![(1, an_end()), (1, an_end())]);
+
+        // Once the parent takes ends, the first goes out before the second.
+        parent.refuses_ends.store(false, Ordering::SeqCst);
+        emitter.publish_payload(a_failed_end()).unwrap();
+        assert_eq!(parent.taken(), vec![(1, an_end()), (2, a_failed_end())]);
+        assert_eq!(emitter.revision_source().load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn a_report_taken_when_sent_again_still_goes_before_the_end() {
+        let parent = ParentTakingOnlyAnEnd::new();
+        let emitter = emitter_reporting_to(parent.clone()).end_takes_a_refused_reports_place();
+        parent.turn_over.store(true, Ordering::SeqCst);
+        assert!(emitter.publish_payload(a_report()).is_err());
+
+        parent.turn_over.store(false, Ordering::SeqCst);
+        emitter.publish_payload(an_end()).unwrap();
+
+        assert_eq!(parent.taken(), vec![(1, a_report()), (2, an_end())]);
+    }
+
+    #[test]
+    fn a_report_behind_a_refused_report_still_waits_for_it() {
+        let parent = ParentTakingOnlyAnEnd::new();
+        let emitter = emitter_reporting_to(parent.clone()).end_takes_a_refused_reports_place();
+        parent.turn_over.store(true, Ordering::SeqCst);
+        assert!(emitter.publish_payload(a_report()).is_err());
+
+        // Not an end: the refused report is sent again, refused again, and
+        // this one is not sent at all.
+        assert!(emitter.publish_payload(another_report()).is_err());
+        let sent = parent.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent.iter()
+                .map(|event| (event.source_sequence, event.payload.clone()))
+                .collect::<Vec<_>>(),
+            vec![(1, a_report()), (1, a_report())]
+        );
+
+        // The refused report is still the one waiting.
+        parent.turn_over.store(false, Ordering::SeqCst);
+        emitter.publish_payload(another_report()).unwrap();
+        assert_eq!(parent.taken(), vec![(1, a_report()), (2, another_report())]);
+    }
+
+    #[test]
+    fn any_other_childs_end_still_waits_for_a_refused_report() {
+        let parent = ParentTakingOnlyAnEnd::new();
+        let emitter = emitter_reporting_to(parent.clone());
+        parent.turn_over.store(true, Ordering::SeqCst);
+        assert!(emitter.publish_payload(a_report()).is_err());
+
+        let refused = emitter
+            .publish_payload(an_end())
+            .expect_err("the refused report is sent first and refused again");
+        assert_eq!(refused.to_string(), "runtime generation is not active");
+        assert!(parent.taken().is_empty());
+        assert!(
+            parent
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.payload == a_report())
+        );
+    }
+
+    #[test]
+    fn a_relayed_cost_parses_back_to_the_value_its_digest_covers() {
+        // Costs a DeepSeek child reported on 2026-09-23. Without serde_json's
+        // exact float parsing each read back one ULP off, so the parent
+        // recomputed a different digest and quarantined a healthy relay.
+        for estimated_cost_usd in [0.0012501160000000001, 0.00020932800000000003] {
+            let event = SubagentActivityEvent::new(
+                SurfaceTaskId::try_new("task-cost").unwrap(),
+                SurfaceSubagentId::try_new("subagent-cost").unwrap(),
+                AgentAttemptId::new(),
+                TurnId::new(),
+                6,
+                SubagentActivityOwner::DetachedTask {
+                    task_id: SurfaceTaskId::try_new("task-cost").unwrap(),
+                    task_revision: TaskRevision::try_new(1).unwrap(),
+                    authority_digest: Sha256Digest::digest("authority-cost"),
+                },
+                SubagentActivityPayload::Usage {
+                    totals: UsageTotals {
+                        input_tokens: 3574,
+                        output_tokens: 343,
+                        cache_tokens: 3072,
+                        estimated_cost_usd,
+                        service: Default::default(),
+                    },
+                },
+            );
+            let relayed: SubagentActivityEvent =
+                serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+
+            assert_eq!(relayed, event, "{estimated_cost_usd} did not round-trip");
+            assert!(
+                relayed.verify_digest(),
+                "{estimated_cost_usd} broke the digest"
+            );
+        }
+    }
+}
