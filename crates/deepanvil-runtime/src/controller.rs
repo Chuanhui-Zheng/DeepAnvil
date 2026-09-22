@@ -1690,3 +1690,848 @@ impl TerminationSignalHandler {
     }
 
     /// Hands over what stops the run: called at once if a signal already came,
+    /// else when one comes.
+    fn attach(&self, interrupt: Box<dyn FnOnce() + Send>) {
+        let mut state = lock_run_interrupt(&self.interrupt);
+        if matches!(*state, RunInterrupt::Signalled) {
+            drop(state);
+            interrupt();
+        } else {
+            *state = RunInterrupt::Attached(interrupt);
+        }
+    }
+}
+
+fn lock_run_interrupt(interrupt: &Mutex<RunInterrupt>) -> MutexGuard<'_, RunInterrupt> {
+    interrupt.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Stops the turn of a headless run for its signal handler, exactly once. The
+/// run checks for a signal before it sends its prompt, but one can still come
+/// between that check and the turn's start, when there is no turn to stop yet:
+/// the turn is then stopped as soon as it starts.
+struct TurnStop {
+    state: Mutex<TurnStopState>,
+}
+
+struct TurnStopState {
+    requested: bool,
+    started: bool,
+    /// Taken by the one call that stops the turn.
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl TurnStop {
+    fn new(stop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            state: Mutex::new(TurnStopState {
+                requested: false,
+                started: false,
+                stop: Some(Box::new(stop)),
+            }),
+        }
+    }
+
+    /// The signal's side: stop the turn, now or once it starts.
+    fn request(&self) {
+        let mut state = self.lock();
+        state.requested = true;
+        Self::stop_when_due(state);
+    }
+
+    /// The run's side: its turn has started.
+    fn turn_started(&self) {
+        let mut state = self.lock();
+        state.started = true;
+        Self::stop_when_due(state);
+    }
+
+    fn stop_when_due(mut state: MutexGuard<'_, TurnStopState>) {
+        if state.requested
+            && state.started
+            && let Some(stop) = state.stop.take()
+        {
+            drop(state);
+            stop();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TurnStopState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Exit code the wrapper expects when `interrupted` recorded a signal: 128 plus
+/// its number.
+fn interrupted_exit_code(interrupted: &AtomicI32) -> Option<i32> {
+    match interrupted.load(Ordering::SeqCst) {
+        0 => None,
+        signal => Some(128 + signal),
+    }
+}
+
+pub fn run(config: RunConfig) -> i32 {
+    let stdout = io::stdout();
+    let options = ControllerRunOptions::for_run_config(&config);
+    match run_inner(config, stdout.lock(), options, None, true) {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            eprintln!("deepanvil: {error}");
+            RunStatus::Failed.exit_code()
+        }
+    }
+}
+
+pub fn run_to_writer<W: io::Write>(config: RunConfig, writer: W) -> i32 {
+    let options = ControllerRunOptions::for_run_config(&config);
+    run_to_writer_with_options(config, writer, options)
+}
+
+pub fn run_to_writer_with_options<W: io::Write>(
+    config: RunConfig,
+    writer: W,
+    options: ControllerRunOptions,
+) -> i32 {
+    match run_inner(config, writer, options, None, false) {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            eprintln!("deepanvil: {error}");
+            RunStatus::Failed.exit_code()
+        }
+    }
+}
+
+/// Run one Headless operation with a typed runtime-surface interaction
+/// transport. Existing run/run_to_writer callers remain non-interactive.
+pub fn run_to_writer_with_headless_transport<W: io::Write>(
+    config: RunConfig,
+    writer: W,
+    options: ControllerRunOptions,
+    transport: HeadlessInteractionTransport,
+) -> i32 {
+    match run_inner(config, writer, options, Some(transport), false) {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            eprintln!("deepanvil: {error}");
+            RunStatus::Failed.exit_code()
+        }
+    }
+}
+
+fn run_inner<W: io::Write>(
+    config: RunConfig,
+    writer: W,
+    _options: ControllerRunOptions,
+    transport: Option<HeadlessInteractionTransport>,
+    coalesce_stdout_deltas: bool,
+) -> io::Result<i32> {
+    let interrupted = Arc::new(AtomicI32::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    // In effect before the run starts any process or session: a signal from
+    // here on stops the run through its cleanup, not the default disposition.
+    let signals =
+        TerminationSignalHandler::install(Arc::clone(&interrupted), Arc::clone(&finished));
+    let exit_code = run_headless(
+        config,
+        writer,
+        transport,
+        &signals,
+        &interrupted,
+        coalesce_stdout_deltas,
+    );
+    // Its terminal record and output are committed, or past committing: the
+    // grace period has nothing left to wait for, whichever way the run ended.
+    finished.store(true, Ordering::SeqCst);
+    exit_code
+}
+
+fn run_headless<W: io::Write>(
+    mut config: RunConfig,
+    mut writer: W,
+    transport: Option<HeadlessInteractionTransport>,
+    signals: &TerminationSignalHandler,
+    interrupted: &AtomicI32,
+    coalesce_stdout_deltas: bool,
+) -> io::Result<i32> {
+    config.tools.headless_exec = transport.is_none();
+    // The instruction is delivered byte-exact: trimming here silently rewrote every prompt
+    // that ended with a newline (all Terminal-Bench instructions do). `deepanvil exec` now rejects
+    // a whitespace-only argument before this point, so the placeholder is only reachable for
+    // programmatic callers that genuinely pass an empty prompt.
+    let prompt = if config.prompt.is_empty() {
+        "(empty prompt)".to_string()
+    } else {
+        config.prompt.clone()
+    };
+
+    let host = RuntimeHost::start().map_err(runtime_host_io_error)?;
+    let mut start_request = RuntimeThreadStartRequest::new(config.clone(), prompt.as_str());
+    if matches!(config.history_mode, HistoryMode::Disabled) {
+        start_request = start_request.with_ephemeral_non_catalogued_one_shot(
+            crate::runtime_surface::FirstOperationCompletionPolicy::Terminal,
+        );
+    }
+    let thread = host
+        .start_thread_with_request(start_request)
+        .map_err(runtime_host_io_error)?;
+    let turn_stop = Arc::new(TurnStop::new({
+        let thread = thread.clone();
+        move || {
+            if let Err(error) = thread.interrupt_active() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "deepanvil: could not stop the running operation: {error}"
+                );
+            }
+        }
+    }));
+    signals.attach(Box::new({
+        let turn_stop = Arc::clone(&turn_stop);
+        move || turn_stop.request()
+    }));
+    // Machine consumers of `--output-format jsonl` treat a non-empty stderr as
+    // a failed run, so the warnings travel in `session.started.warnings` there
+    // (the ACP surface surfaces the same list). Text mode keeps them on stderr.
+    if config.output_format != OutputFormat::Jsonl {
+        for error in thread.startup_warnings() {
+            eprintln!("deepanvil: warning: {error}");
+        }
+        // Wait before attaching the reporter so startup warnings print first.
+        if thread
+            .mcp_registry()
+            .wait_for_startup(&|| interrupted_exit_code(interrupted).is_some())
+        {
+            thread.on_mcp_warnings(|warnings| {
+                for warning in warnings {
+                    eprintln!("deepanvil: warning: {warning}");
+                }
+            });
+        }
+    }
+    if let Some(exit_code) = interrupted_exit_code(interrupted) {
+        // The signal came before the turn: stop here instead of starting
+        // work the operator has already cancelled.
+        return stop_before_the_turn(host, &thread, &config, writer, exit_code);
+    }
+    let mut headless = thread.attach_headless_surface(transport.is_some())?;
+    let (relay_tx, relay_rx) = mpsc::sync_channel(HOSTED_EVENT_RELAY_CAPACITY);
+    let operation = headless.start_turn_with_output(
+        &prompt,
+        HostedEventRelayWriter {
+            tx: relay_tx,
+            buffer: Vec::new(),
+            coalesce_jsonl_deltas: coalesce_stdout_deltas
+                && config.output_format == OutputFormat::Jsonl
+                && transport.is_none(),
+        },
+    )?;
+    turn_stop.turn_started();
+    let terminal = drain_headless_events(
+        &operation,
+        &mut headless,
+        transport.as_ref(),
+        config.output_format == OutputFormat::Jsonl,
+        relay_rx,
+        &mut writer,
+    );
+    let shutdown = match host.shutdown() {
+        Ok(()) | Err(RuntimeHostError::ThreadUnavailable) => Ok(()),
+        Err(error) => Err(runtime_host_io_error(error)),
+    };
+    let terminal = terminal?;
+    let status = headless_operation_status(&terminal);
+    // A signal-requested cancellation reports the conventional signal code,
+    // whatever status the interrupted operation happened to reach.
+    let exit_code = interrupted_exit_code(interrupted)
+        .unwrap_or_else(|| headless_operation_exit_code(&terminal));
+    shutdown?;
+    if config.desktop_notifications {
+        let _ = crate::notify::notify("DeepAnvil", &format!("Session {}", status.as_str()));
+    }
+    if config.output_format == OutputFormat::Text
+        && status != RunStatus::Success
+        && let Some(session_id) = thread.session_id()
+    {
+        let answer = if matches!(&status, RunStatus::Blocked { blocker } if blocker.question.is_some())
+        {
+            " \"<your answer>\""
+        } else {
+            ""
+        };
+        writeln!(
+            writer,
+            "To continue this session, run: {} {session_id}{answer}",
+            exec_resume_command()
+        )?;
+    }
+    Ok(exit_code)
+}
+
+/// Ends a run that a signal stopped before its turn: the prompt is never sent.
+/// The run's MCP servers stop first, those still connecting too, then its
+/// thread closes, and the run is recorded as cancelled the way a cancelled
+/// turn is: in its session when that is recorded, and at the end of its
+/// output, after a `session.started` that opens the stream as usual.
+fn stop_before_the_turn<W: io::Write>(
+    host: RuntimeHost,
+    thread: &RuntimeThreadHandle,
+    config: &RunConfig,
+    mut writer: W,
+    exit_code: i32,
+) -> io::Result<i32> {
+    thread.mcp_registry().close();
+    let terminal = deepanvil_core::budget::OperationTerminal::Cancelled {
+        reason: deepanvil_core::budget::CancelReason::User,
+        checkpoint_id: None,
+    };
+    let _ = thread.mutate(RuntimeThreadMutation::RecordTerminal(terminal.clone()));
+    // On the thread's own sequence, as a turn's events are: a resumed
+    // session's go on from its earlier runs' instead of starting over.
+    let mut events = thread
+        .fork_events()
+        .unwrap_or_else(|_| EventFactory::new(thread.thread_id().to_string()));
+    let cwd = match &config.cwd {
+        Some(cwd) => cwd.clone(),
+        None => std::env::current_dir()?,
+    };
+    let mut sink = EventSink::new(&mut writer, config.output_format);
+    let emitted = sink
+        .emit(events.session_started(
+            &cwd.display().to_string(),
+            config.approval_mode.as_str(),
+            config.provider.as_str(),
+            config.verifier.as_deref(),
+            thread.startup_warnings(),
+        ))
+        .and_then(|()| {
+            // No turn ran, so no file-writing tool could have succeeded.
+            sink.emit(events.session_completed_terminal(&terminal, thread.session_id(), false))
+        });
+    drop(sink);
+    let _ = host.shutdown();
+    emitted?;
+    if config.output_format == OutputFormat::Text
+        && let Some(session_id) = thread.session_id()
+    {
+        writeln!(
+            writer,
+            "To continue this session, run: {} {session_id}",
+            exec_resume_command()
+        )?;
+    }
+    Ok(exit_code)
+}
+
+fn drain_headless_events<W: io::Write>(
+    operation: &HeadlessOperationHandle,
+    session: &mut HeadlessSurfaceSession,
+    transport: Option<&HeadlessInteractionTransport>,
+    preserve_jsonl_session_boundary: bool,
+    relay_rx: mpsc::Receiver<HostedEventChunk>,
+    writer: &mut W,
+) -> io::Result<crate::runtime_surface::OperationTerminalAtCursor> {
+    let mut pending = None;
+    let mut session_started_written = !preserve_jsonl_session_boundary;
+    let mut before_session_started = Vec::new();
+    loop {
+        if let Some(transport) = transport {
+            if pending.is_none()
+                && let Some(checkpoint) = session.try_next_interaction()?
+            {
+                if transport.callback_unavailable.load(Ordering::Acquire)
+                    || transport.callback_in_flight.swap(true, Ordering::AcqRel)
+                {
+                    let answer = fail_closed_headless_answer(&checkpoint)?;
+                    session.respond_interaction(&checkpoint, answer)?;
+                } else {
+                    let handler = Arc::clone(&transport.handler);
+                    let callback_in_flight = Arc::clone(&transport.callback_in_flight);
+                    let callback_checkpoint = checkpoint.clone();
+                    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+                    std::thread::spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handler.handle(&callback_checkpoint)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::other("Headless interaction handler panicked"))
+                        });
+                        callback_in_flight.store(false, Ordering::Release);
+                        let _ = answer_tx.send(result);
+                    });
+                    pending = Some(PendingHeadlessInteraction {
+                        checkpoint,
+                        answer_rx,
+                        deadline: std::time::Instant::now() + transport.timeout,
+                    });
+                }
+            }
+            if let Some(active) = pending.as_ref() {
+                let answer = match active.answer_rx.try_recv() {
+                    Ok(Ok(answer)) if headless_answer_matches(&active.checkpoint, &answer) => {
+                        Some(answer)
+                    }
+                    Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(fail_closed_headless_answer(&active.checkpoint)?)
+                    }
+                    Err(mpsc::TryRecvError::Empty)
+                        if std::time::Instant::now() >= active.deadline =>
+                    {
+                        transport
+                            .callback_unavailable
+                            .store(true, Ordering::Release);
+                        Some(fail_closed_headless_answer(&active.checkpoint)?)
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                };
+                if let Some(answer) = answer {
+                    let active = pending.take().expect("pending Headless interaction exists");
+                    session.respond_interaction(&active.checkpoint, answer)?;
+                }
+            }
+        }
+        match relay_rx.recv_timeout(HOSTED_EVENT_RELAY_POLL) {
+            Ok(chunk) => {
+                if !session_started_written
+                    && !headless_chunk_contains_session_started(&chunk.bytes)
+                {
+                    before_session_started.push(chunk.bytes);
+                    let _ = chunk.ack.send(Ok(()));
+                    continue;
+                }
+                let result = writer.write_all(&chunk.bytes).and_then(|()| writer.flush());
+                if result.is_ok() && !session_started_written {
+                    session_started_written = true;
+                    for bytes in before_session_started.drain(..) {
+                        writer.write_all(&bytes)?;
+                    }
+                    writer.flush()?;
+                }
+                let acknowledgement = result
+                    .as_ref()
+                    .map(|()| ())
+                    .map_err(HostedEventRelayError::from_io);
+                let _ = chunk.ack.send(acknowledgement);
+                result?;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+        if let Some(terminal) = operation.try_terminal()? {
+            return Ok(terminal);
+        }
+    }
+}
+
+fn headless_chunk_contains_session_started(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).ok().is_some_and(|text| {
+        text.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|event| event["type"] == "session.started")
+        })
+    })
+}
+
+fn headless_answer_matches(
+    checkpoint: &HeadlessInteractionCheckpoint,
+    answer: &SurfaceClientInteractionAnswer,
+) -> bool {
+    matches!(
+        (&checkpoint.interaction.request, answer),
+        (
+            SurfaceInteractionRequest::ToolApproval { .. },
+            SurfaceClientInteractionAnswer::ToolApproval { .. }
+        ) | (
+            SurfaceInteractionRequest::PermissionRequest { .. },
+            SurfaceClientInteractionAnswer::PermissionRequest { .. }
+        ) | (
+            SurfaceInteractionRequest::UserInput { .. }
+                | SurfaceInteractionRequest::UserQuestionnaire { .. },
+            SurfaceClientInteractionAnswer::UserInput { .. }
+        ) | (
+            SurfaceInteractionRequest::McpElicitation { .. },
+            SurfaceClientInteractionAnswer::McpElicitation { .. }
+        )
+    )
+}
+
+fn fail_closed_headless_answer(
+    checkpoint: &HeadlessInteractionCheckpoint,
+) -> io::Result<SurfaceClientInteractionAnswer> {
+    match &checkpoint.interaction.request {
+        SurfaceInteractionRequest::ToolApproval { .. } => {
+            Ok(SurfaceClientInteractionAnswer::ToolApproval {
+                decision: SurfaceAllowDeny::Deny,
+            })
+        }
+        SurfaceInteractionRequest::PermissionRequest { permissions, .. } => {
+            Ok(SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: SurfacePermissionClientDecision::Deny {
+                    scope: crate::runtime_surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            })
+        }
+        SurfaceInteractionRequest::UserInput { .. }
+        | SurfaceInteractionRequest::UserQuestionnaire { .. } => {
+            Ok(SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Cancel,
+            })
+        }
+        SurfaceInteractionRequest::McpElicitation { .. } => {
+            Ok(SurfaceClientInteractionAnswer::McpElicitation {
+                decision: SurfaceMcpElicitationDecision::Decline,
+            })
+        }
+        SurfaceInteractionRequest::BackgroundApproval { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Headless transport does not accept background approvals",
+        )),
+    }
+}
+
+fn headless_operation_status(
+    terminal: &crate::runtime_surface::OperationTerminalAtCursor,
+) -> RunStatus {
+    match &terminal.terminal {
+        SurfaceOperationTerminal::Succeeded { .. } => RunStatus::Success,
+        SurfaceOperationTerminal::Cancelled { .. } => RunStatus::Cancelled,
+        SurfaceOperationTerminal::Failed {
+            class: SurfaceFailureClass::LegacyApprovalRequired,
+            ..
+        } => RunStatus::ApprovalRequired,
+        SurfaceOperationTerminal::Failed {
+            class: SurfaceFailureClass::Verification,
+            ..
+        } => RunStatus::VerificationFailed,
+        SurfaceOperationTerminal::Blocked { blocker, .. } => RunStatus::Blocked {
+            blocker: blocker.clone(),
+        },
+        _ => RunStatus::Failed,
+    }
+}
+
+fn headless_operation_exit_code(
+    terminal: &crate::runtime_surface::OperationTerminalAtCursor,
+) -> i32 {
+    match terminal.terminal {
+        SurfaceOperationTerminal::BudgetExhausted { .. } => 4,
+        SurfaceOperationTerminal::Blocked { .. } => 5,
+        _ => headless_operation_status(terminal).exit_code(),
+    }
+}
+
+fn runtime_host_io_error(error: RuntimeHostError) -> io::Error {
+    io::Error::other(error)
+}
+
+pub fn run_thread_turn_to_writer<W: io::Write>(
+    config: &RunConfig,
+    session: &mut InteractiveSession,
+    lifecycle: &mut RuntimeSessionLifecycle,
+    prompt: &str,
+    writer: W,
+    options: ControllerRunOptions,
+) -> io::Result<RunStatus> {
+    ThreadTurnExecutor::new(config, session, lifecycle).run_request(
+        &ThreadTurnRequest::new(prompt).with_options(options),
+        writer,
+    )
+}
+
+pub fn run_thread_turn_to_writer_with_cancel<W: io::Write>(
+    config: &RunConfig,
+    session: &mut InteractiveSession,
+    lifecycle: &mut RuntimeSessionLifecycle,
+    prompt: &str,
+    writer: W,
+    options: ControllerRunOptions,
+    cancel: CancelToken,
+) -> io::Result<RunStatus> {
+    run_thread_turn_inner(
+        config,
+        session,
+        lifecycle,
+        &ThreadTurnRequest::new(prompt).with_options(options),
+        writer,
+        cancel,
+        None,
+        None,
+    )
+}
+
+fn run_thread_turn_inner<W: io::Write>(
+    config: &RunConfig,
+    session: &mut InteractiveSession,
+    lifecycle: &mut RuntimeSessionLifecycle,
+    request: &ThreadTurnRequest,
+    writer: W,
+    cancel: CancelToken,
+    thread_extensions: Option<Arc<ExtensionData>>,
+    turn_extension_id: Option<String>,
+) -> io::Result<RunStatus> {
+    run_thread_turn_inner_with_events(
+        config,
+        session,
+        lifecycle,
+        request,
+        writer,
+        cancel,
+        None,
+        thread_extensions,
+        turn_extension_id,
+    )
+}
+
+fn run_thread_turn_inner_with_events<W: io::Write>(
+    config: &RunConfig,
+    session: &mut InteractiveSession,
+    lifecycle: &mut RuntimeSessionLifecycle,
+    request: &ThreadTurnRequest,
+    writer: W,
+    cancel: CancelToken,
+    events: Option<&mut EventFactory>,
+    thread_extensions: Option<Arc<ExtensionData>>,
+    turn_extension_id: Option<String>,
+) -> io::Result<RunStatus> {
+    run_thread_turn_inner_with_events_outcome(
+        config,
+        session,
+        lifecycle,
+        request,
+        writer,
+        cancel,
+        events,
+        thread_extensions,
+        turn_extension_id,
+    )?
+    .into_completed()
+}
+
+fn run_thread_turn_inner_with_events_outcome<W: io::Write>(
+    config: &RunConfig,
+    session: &mut InteractiveSession,
+    lifecycle: &mut RuntimeSessionLifecycle,
+    request: &ThreadTurnRequest,
+    writer: W,
+    cancel: CancelToken,
+    events: Option<&mut EventFactory>,
+    thread_extensions: Option<Arc<ExtensionData>>,
+    turn_extension_id: Option<String>,
+) -> io::Result<ThreadTurnOutcome> {
+    let mut turn_config = config.clone();
+    turn_config
+        .tools
+        .workspace_read_root
+        .get_or_insert_with(|| session.workspace_read_root.clone());
+    if turn_config.workflows.user_directory.is_none() {
+        turn_config
+            .workflows
+            .user_directory
+            .clone_from(&session.user_workflow_directory);
+    }
+    let config = &turn_config;
+    let thread_extensions =
+        Some(thread_extensions.unwrap_or_else(|| session.runtime_extensions(lifecycle.run_id())));
+    let turn_extension_id =
+        Some(turn_extension_id.unwrap_or_else(|| request.turn_id().as_str().to_string()));
+    drain_turn_start_notices(session, thread_extensions.as_deref())?;
+    let mut context = ThreadTurnContext::prepare(config, session, request)?;
+    // File checkpoints are captured per backtrackable user turn. The capture is
+    // registered on the thread extension store because the tool dispatch path
+    // does not see the session but must record pre-images before writes run.
+    // Both interactive and headless (pinned-prompt) turns open a checkpoint;
+    // `PinnedSystem` and continuations carry no new user message and must not
+    // attribute a snapshot to an earlier turn.
+    let rewind_turn = if matches!(
+        request.prompt_placement(),
+        ThreadTurnPromptPlacement::BacktrackableUser | ThreadTurnPromptPlacement::PinnedUser
+    ) {
+        crate::rewind::begin_turn(
+            config,
+            &context.cwd,
+            request.turn_id().as_str(),
+            context.parts.conversation,
+            context.parts.writer.as_deref_mut(),
+        )
+    } else {
+        None
+    };
+    if let (Some(turn), Some(extensions)) = (rewind_turn.as_ref(), thread_extensions.as_deref()) {
+        extensions.insert(turn.clone());
+    }
+    let rewind_extensions = thread_extensions.clone();
+    if let Some(events) = events {
+        let mut sink = request.event_sink(writer, config.output_format);
+        let mut background_workflows = Vec::new();
+        let outcome = PreparedThreadTurn {
+            config,
+            lifecycle,
+            request,
+            context,
+            cancel: &cancel,
+            events,
+            sink: &mut sink,
+            background_workflows: &mut background_workflows,
+            thread_extensions,
+            turn_extension_id,
+        }
+        .execute();
+        let outcome = match outcome {
+            Ok(outcome) => outcome.commit(config, session, request, &cancel, events, &mut sink),
+            Err(error) => Err(error),
+        };
+        finish_rewind_turn(rewind_turn, rewind_extensions.as_deref(), session);
+        if request.coalesce_jsonl_deltas {
+            sink.finish()?;
+        }
+        return outcome;
+    }
+
+    let mut execution = ThreadTurnExecution {
+        events: EventFactory::new(lifecycle.run_id().to_string()),
+        sink: request.event_sink(writer, config.output_format),
+        cancel,
+        background_workflows: Vec::new(),
+    };
+    let outcome = PreparedThreadTurn {
+        config,
+        lifecycle,
+        request,
+        context,
+        cancel: &execution.cancel,
+        events: &mut execution.events,
+        sink: &mut execution.sink,
+        background_workflows: &mut execution.background_workflows,
+        thread_extensions,
+        turn_extension_id,
+    }
+    .execute();
+    let outcome = match outcome {
+        Ok(outcome) => outcome.commit(
+            config,
+            session,
+            request,
+            &execution.cancel,
+            &mut execution.events,
+            &mut execution.sink,
+        ),
+        Err(error) => Err(error),
+    };
+    finish_rewind_turn(rewind_turn, rewind_extensions.as_deref(), session);
+    if request.coalesce_jsonl_deltas {
+        execution.sink.finish()?;
+    }
+    outcome
+}
+
+/// Ends the turn's checkpoint capture and unregisters it from the extension
+/// store. A failed snapshot write is logged, never surfaced as a turn failure.
+fn finish_rewind_turn(
+    rewind_turn: Option<crate::rewind::RewindTurn>,
+    thread_extensions: Option<&ExtensionData>,
+    session: &mut InteractiveSession,
+) {
+    let Some(turn) = rewind_turn else {
+        return;
+    };
+    if let Some(extensions) = thread_extensions {
+        extensions.remove::<crate::rewind::RewindTurn>();
+    }
+    if let Err(error) = turn.finish(session) {
+        tracing::warn!(%error, "rewind file checkpoint was not saved");
+    }
+}
+
+fn drain_turn_start_notices(
+    session: &mut InteractiveSession,
+    thread_extensions: Option<&ExtensionData>,
+) -> io::Result<()> {
+    // A delegated thread resolves its child-result owner at admission. Its
+    // loop delivers both kinds of notice once that owner is available.
+    if thread_extensions
+        .and_then(ExtensionData::get::<crate::agent_controller::AgentThreadPolicy>)
+        .is_some()
+        || (session.session_id().is_some() && session.writer_mut().is_none())
+    {
+        return Ok(());
+    }
+    let alarms = thread_extensions.and_then(ExtensionData::get::<Arc<crate::AlarmStore>>);
+    let service = thread_extensions.and_then(ExtensionData::get::<TerminalService>);
+    let schedules =
+        thread_extensions.and_then(ExtensionData::get::<Arc<crate::schedules::ScheduleStore>>);
+    let feed = thread_extensions
+        .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
+    let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
+    let workflow_results = thread_extensions
+        .and_then(ExtensionData::get::<crate::workflow_notice::WorkflowResultNotices>);
+    let parts = session.runtime_parts();
+    // The turn has not started: it reads these once it clears the last one's.
+    crate::runtime_turn_loop::deliver_boundary_notices(
+        parts.conversation,
+        parts.writer,
+        parts.task_registry,
+        None,
+        crate::schedules::delivery::NoticeReader::NextTurn,
+        crate::runtime_turn_loop::BoundaryNoticeSources {
+            alarms: alarms.as_deref().map(Arc::as_ref),
+            schedules: schedules.as_deref().map(Arc::as_ref),
+            feed: feed.as_deref().map(Arc::as_ref),
+            terminal: service.as_deref(),
+            surface: surface.as_deref(),
+            workflow_results: workflow_results.as_deref(),
+        },
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn canonical_action_for_tool(
+    tool_request: &tool_types::ToolRequest,
+    mcp_registry: &McpRegistry,
+    external_tools: &[deepanvil_core::external_config::ExternalToolConfig],
+) -> deepanvil_core::approval_types::ActionKind {
+    deepanvil_tools::canonical_action_kind_with_mcp_and_external(
+        tool_request,
+        Some(mcp_registry),
+        external_tools,
+    )
+}
+
+/// Runs the verifier, when one is set and the run succeeded, in `cwd`: the
+/// turn's workspace, where its tools ran.
+fn run_verifier_if_needed(
+    status: RunStatus,
+    verifier: Option<&str>,
+    cwd: &Path,
+    events: &mut EventFactory,
+    sink: &mut EventSink<impl io::Write>,
+) -> io::Result<(
+    RunStatus,
+    Option<deepanvil_core::verification::VerificationResult>,
+)> {
+    if status != RunStatus::Success {
+        return Ok((status, None));
+    }
+
+    let Some(command) = verifier else {
+        return Ok((status, None));
+    };
+
+    sink.emit(events.verification_started(command))?;
+    let result = deepanvil_core::verification::run(command, cwd);
+    let success = result.success;
+    sink.emit(events.verification_completed(&result))?;
+
+    if success {
+        Ok((RunStatus::Success, Some(result)))
+    } else {
+        Ok((RunStatus::VerificationFailed, Some(result)))
+    }
+}
+
+#[cfg(test)]
+#[path = "controller_tests.rs"]
+mod tests;
