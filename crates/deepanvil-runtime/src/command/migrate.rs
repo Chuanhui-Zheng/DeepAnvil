@@ -678,3 +678,683 @@ fn io_guidance(error: &io::Error, path: &str, command: &str, in_progress: bool) 
 #[cfg(any(windows, test))]
 fn windows_close_programs_guidance() -> &'static str {
     "Close every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home"
+}
+
+pub fn display_migration_error(account_home: &Path, error: &MigrationError) -> String {
+    error.format_with_paths(|path| display_path(account_home, path))
+}
+
+fn status_paths(status: &MigrationStatus) -> MigrationPaths {
+    match status {
+        MigrationStatus::Pending(paths, _)
+        | MigrationStatus::Dismissed(paths, _)
+        | MigrationStatus::Incomplete { paths, .. }
+        | MigrationStatus::Conflict(paths) => paths.clone(),
+        MigrationStatus::NotNeeded => MigrationPaths {
+            from: PathBuf::new(),
+            to: PathBuf::new(),
+        },
+    }
+}
+
+pub fn clash_lines(account_home: &Path, clashes: &[MergeClash], limit: usize) -> Vec<String> {
+    let mut lines = clashes
+        .iter()
+        .take(limit)
+        .map(|clash| {
+            format!(
+                "Clash: {} saved at {}",
+                display_relative_path(&clash.relative_path),
+                display_path(account_home, &clash.backup_path)
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Some(clash) = clashes.get(limit) {
+        let backup = clash
+            .backup_path
+            .ancestors()
+            .nth(clash.relative_path.components().count())
+            .unwrap_or(&clash.backup_path);
+        lines.push(format!(
+            "and {} more, starting in {}",
+            clashes.len() - limit,
+            display_path(account_home, backup)
+        ));
+    }
+    lines
+}
+
+pub(crate) fn incomplete_guidance(
+    command: &str,
+    paths: &MigrationPaths,
+    direction: MigrationDirection,
+) -> String {
+    if direction == MigrationDirection::Forward && can_merge_older_home(paths) {
+        return format!(
+            "Run `{command} migrate` to merge the older DeepAnvil data into ~/.deepanvil before retrying."
+        );
+    }
+    if let Some(path) = home_migration::forward_obstruction(paths) {
+        let account = paths.to.parent().unwrap_or_else(|| Path::new("."));
+        return format!(
+            "With DeepAnvil closed, move the entry at {} to a safe location, then retry.",
+            display_path(account, &path)
+        );
+    }
+    match direction {
+        MigrationDirection::Forward => format!("Run `{command} migrate` to finish."),
+        MigrationDirection::Rollback => {
+            format!("Run `{command} migrate --rollback` to finish the rollback.")
+        }
+    }
+}
+
+fn can_merge_older_home(paths: &MigrationPaths) -> bool {
+    deepanvil_core::home::is_deepanvil_home(&paths.to)
+        && paths
+            .from
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_dir())
+        && home_migration::forward_obstruction(paths).is_none()
+}
+
+/// Shorten a path under the account home to its `~` spelling.
+pub fn display_path(account_home: &Path, path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let path = display_absolute_path(path);
+        let account = display_absolute_path(account_home);
+        display_path_in_home(Path::new(&account), Path::new(&path))
+    }
+    #[cfg(not(windows))]
+    display_path_in_home(account_home, path)
+}
+
+fn display_path_in_home(account_home: &Path, path: &Path) -> String {
+    match path.strip_prefix(account_home) {
+        Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
+        Ok(relative) => format!("~/{}", display_relative_path(relative)),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+fn display_relative_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+#[cfg(windows)]
+fn display_absolute_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).into()
+    }
+}
+
+/// Shorten occurrences of either default home in a migration message.
+pub fn display_error(account_home: &Path, error: impl std::fmt::Display) -> String {
+    let paths = default_paths(account_home);
+    let text = error
+        .to_string()
+        .replace(paths.from.to_string_lossy().as_ref(), "~/.deepanvil")
+        .replace(paths.to.to_string_lossy().as_ref(), "~/.deepanvil");
+    #[cfg(windows)]
+    {
+        let text = text.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "");
+        normalize_home_relative_separators(&text)
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+#[cfg(windows)]
+fn normalize_home_relative_separators(text: &str) -> String {
+    let mut normalized = text.to_owned();
+    for prefix in ["~/.deepanvil", "~/.deepanvil"] {
+        let mut offset = 0;
+        while let Some(relative_start) = normalized[offset..].find(prefix) {
+            let start = offset + relative_start;
+            let path_start = start + prefix.len();
+            let end = normalized[path_start..].find(": ").map_or_else(
+                || {
+                    normalized[path_start..]
+                        .find(char::is_whitespace)
+                        .map_or(normalized.len(), |relative_end| path_start + relative_end)
+                },
+                |relative_end| path_start + relative_end,
+            );
+            let path = normalized[start..end].replace('\\', "/");
+            normalized.replace_range(start..end, &path);
+            offset = start + path.len();
+            if offset >= normalized.len() {
+                break;
+            }
+        }
+    }
+    normalized
+}
+
+pub(crate) fn legacy_link_in_place(paths: &MigrationPaths) -> bool {
+    paths
+        .from
+        .symlink_metadata()
+        .is_ok_and(|entry| entry.is_symlink())
+        && paths
+            .from
+            .canonicalize()
+            .is_ok_and(|target| paths.to.canonicalize().is_ok_and(|home| target == home))
+}
+
+pub(crate) fn migration_date(home: &Path) -> io::Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Marker {
+        migrated_at_ms: i64,
+    }
+    let marker: Marker = serde_json::from_slice(&fs::read(home.join(MARKER_FILE))?)?;
+    let date = DateTime::<Utc>::from_timestamp_millis(marker.migrated_at_ms)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid migration timestamp"))?;
+    Ok(date.with_timezone(&Local).format("%Y-%m-%d").to_string())
+}
+
+fn nothing_to_migrate(out: &mut dyn Write, account_home: &Path, home: &Path) -> io::Result<()> {
+    let home = display_path(account_home, home);
+    writeln!(out, "Nothing to migrate: DeepAnvil uses {home}.")
+}
+
+fn nothing_to_roll_back(out: &mut dyn Write, account_home: &Path, home: &Path) -> io::Result<()> {
+    let home = display_path(account_home, home);
+    writeln!(
+        out,
+        "Nothing to roll back: {home} was not migrated from ~/.deepanvil."
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::home_migration::{DISMISSED_FILE, JOURNAL_FILE, MARKER_FILE, MigrationPaths};
+
+    pub(crate) fn account() -> tempfile::TempDir {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        tempfile::tempdir_in(target).unwrap()
+    }
+
+    pub(crate) fn add_session(home: &Path) {
+        let session = home.join("sessions/2026/12/06/session.jsonl");
+        fs::create_dir_all(session.parent().unwrap()).unwrap();
+        let meta = crate::history::create_meta(home, "deepseek", None, "Migration fixture");
+        let mut entry = serde_json::to_value(&meta).unwrap();
+        entry["type"] = json!("session.meta");
+        fs::write(&session, format!("{entry}\n")).unwrap();
+        crate::thread_store::session_index::upsert_meta(&session, &meta, false).unwrap();
+    }
+
+    pub(crate) fn write_journal(account: &Path, rollback: bool) {
+        let (from, to, direction) = if rollback {
+            (account.join(".deepanvil"), account.join(".deepanvil"), "Rollback")
+        } else {
+            (account.join(".deepanvil"), account.join(".deepanvil"), "Forward")
+        };
+        fs::create_dir_all(&to).unwrap();
+        if !rollback {
+            fs::write(to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        }
+        fs::write(
+            to.join(JOURNAL_FILE),
+            json!({ "from": from, "to": to, "direction": direction, "startedAtMs": 1 }).to_string(),
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn no_processes() -> io::Result<Vec<(u32, String)>> {
+        Ok(Vec::new())
+    }
+
+    fn running_processes() -> io::Result<Vec<(u32, String)>> {
+        Ok(vec![(4182, "deepanvil".into()), (5120, "deepanvil".into())])
+    }
+
+    fn unexpected_process_list() -> io::Result<Vec<(u32, String)>> {
+        panic!("should not check the process table")
+    }
+
+    fn invoke(
+        account: &Path,
+        request: MigrateRequest,
+        list: crate::home_migration::ProcessLister,
+        stdin_is_terminal: bool,
+        mut input: &[u8],
+    ) -> (i32, String) {
+        let mut out = Vec::new();
+        let no_env = |_: &str| -> Option<OsString> { None };
+        let code = run_in(
+            account,
+            &no_env,
+            request,
+            list,
+            MigrateTerminals {
+                stdin_is_terminal,
+                stdout_is_terminal: false,
+            },
+            &mut input,
+            &mut out,
+        );
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn plan_error_guidance_uses_the_error_kind_and_failed_path() {
+        let account = Path::new("/account");
+        let paths = default_paths(account);
+        let forward = MigrationDirection::Forward;
+        let status = MigrationStatus::Incomplete {
+            paths,
+            direction: forward,
+        };
+        let permission = MigrationError::PlanIo {
+            step: MigrationStep::MergeHomes,
+            path: account.join(".deepanvil").join("private"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            direction: forward,
+        };
+        assert_eq!(
+            failure_guidance("deepanvil", account, &status, forward, Some(&permission)),
+            "Fix the permissions of ~/.deepanvil/private, then run `deepanvil migrate`."
+        );
+
+        let other = MigrationError::PlanIo {
+            step: MigrationStep::MergeHomes,
+            path: account.join(".deepanvil").join("entry"),
+            error: io::Error::other("device error"),
+            direction: forward,
+        };
+        assert_eq!(
+            failure_guidance("deepanvil", account, &status, forward, Some(&other)),
+            "Resolve the error above at ~/.deepanvil/entry, then run `deepanvil migrate` to continue."
+        );
+        let pending =
+            MigrationStatus::Pending(default_paths(account), home_migration::PendingShape::Absent);
+        assert_eq!(
+            failure_guidance("deepanvil", account, &pending, forward, Some(&other)),
+            "Resolve the error above at ~/.deepanvil/entry, then run `deepanvil migrate`."
+        );
+
+        let rollback = MigrationError::PlanIo {
+            step: MigrationStep::RewriteTaskSessions,
+            path: account.join(".deepanvil").join("task-sessions"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            direction: MigrationDirection::Rollback,
+        };
+        assert_eq!(
+            failure_guidance(
+                "deepanvil",
+                account,
+                &MigrationStatus::NotNeeded,
+                forward,
+                Some(&rollback)
+            ),
+            "Fix the permissions of ~/.deepanvil/task-sessions, then run `deepanvil migrate --rollback`."
+        );
+    }
+
+    #[test]
+    fn runtime_io_guidance_uses_the_error_kind() {
+        let account = Path::new("/account");
+        let forward = MigrationDirection::Forward;
+        let status = MigrationStatus::Incomplete {
+            paths: default_paths(account),
+            direction: forward,
+        };
+        let permission = MigrationError::PathIo {
+            step: MigrationStep::RewriteTaskSessions,
+            path: account.join(".deepanvil").join("task-sessions"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            failure_guidance("deepanvil", account, &status, forward, Some(&permission)),
+            "Fix the permissions of ~/.deepanvil/task-sessions, then run `deepanvil migrate`."
+        );
+        let other = MigrationError::PathIo {
+            step: MigrationStep::RewriteTaskSessions,
+            path: account.join(".deepanvil").join("task-sessions"),
+            error: io::Error::other("input/output error"),
+        };
+        assert_eq!(
+            failure_guidance("deepanvil", account, &status, forward, Some(&other)),
+            "Resolve the error above at ~/.deepanvil/task-sessions, then run `deepanvil migrate` to continue."
+        );
+        let pending =
+            MigrationStatus::Pending(default_paths(account), home_migration::PendingShape::Absent);
+        assert_eq!(
+            failure_guidance("deepanvil", account, &pending, forward, Some(&other)),
+            "Resolve the error above at ~/.deepanvil/task-sessions, then run `deepanvil migrate`."
+        );
+    }
+
+    #[test]
+    fn windows_sharing_violation_guidance_names_elevated_deepanvil_and_deepanvil_windows() {
+        assert_eq!(
+            windows_close_programs_guidance(),
+            "Close every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_access_denied_guidance_combines_both_causes() {
+        let account = Path::new(r"C:\account");
+        let path = default_paths(account).to;
+        let error = io::Error::from_raw_os_error(5);
+        let kind = error.kind();
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path,
+            error: io::Error::new(
+                kind,
+                deepanvil_platform::PlatformError::io("write journal", error),
+            ),
+        };
+        assert_eq!(
+            failure_guidance(
+                "deepanvil",
+                account,
+                &MigrationStatus::NotNeeded,
+                MigrationDirection::Rollback,
+                Some(&error)
+            ),
+            "Close every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home, or fix the permissions of ~/.deepanvil, then run `deepanvil migrate --rollback`."
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_and_lock_violation_guidance_only_asks_to_close_programs() {
+        let account = Path::new(r"C:\account");
+        let paths = default_paths(account);
+        let direction = MigrationDirection::Rollback;
+        let status = MigrationStatus::Incomplete {
+            paths: paths.clone(),
+            direction,
+        };
+        for code in [32, 33] {
+            let error = MigrationError::PathIo {
+                step: MigrationStep::MoveHome,
+                path: paths.to.clone(),
+                error: io::Error::from_raw_os_error(code),
+            };
+            assert_eq!(
+                failure_guidance("deepanvil", account, &status, direction, Some(&error)),
+                "Close every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home, then run `deepanvil migrate --rollback` to continue."
+            );
+            assert_eq!(
+                failure_guidance(
+                    "deepanvil",
+                    account,
+                    &MigrationStatus::NotNeeded,
+                    MigrationDirection::Forward,
+                    Some(&error)
+                ),
+                "Close every DeepAnvil or DeepAnvil window, including any running as administrator, and any other program that uses files in the DeepAnvil or DeepAnvil home, then run `deepanvil migrate`."
+            );
+        }
+    }
+
+    #[test]
+    fn display_paths_preserve_platform_specific_absolute_paths() {
+        #[cfg(unix)]
+        {
+            let account = Path::new("/account");
+            assert_eq!(display_path(account, Path::new("/account/a\\b")), "~/a\\b");
+            assert_eq!(
+                display_path(account, Path::new("/outside/a\\b")),
+                "/outside/a\\b"
+            );
+            assert_eq!(display_error(account, "/outside/a\\b"), "/outside/a\\b");
+        }
+
+        #[cfg(windows)]
+        {
+            let account = Path::new(r"C:\account");
+            assert_eq!(
+                display_path(account, &account.join("nested").join("file")),
+                "~/nested/file"
+            );
+            let extended = Path::new(r"\\?\C:\account").join("nested").join("file");
+            assert_eq!(display_path(account, &extended), "~/nested/file");
+            assert_eq!(
+                display_path(account, &Path::new(r"\\?\D:\outside").join("custom")),
+                r"D:\outside\custom"
+            );
+            assert_eq!(
+                display_path(account, &Path::new(r"\\?\UNC\server\share").join("custom")),
+                r"\\server\share\custom"
+            );
+            assert_eq!(
+                display_error(account, r"\\?\D:\outside\custom"),
+                r"D:\outside\custom"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_resume_uses_the_backup_name_shown_in_its_plan() {
+        let account = account();
+        let paths = default_paths(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join("config.toml"), b"deepanvil winner").unwrap();
+        fs::write(paths.from.join("older-only"), b"move me").unwrap();
+        fs::write(paths.to.join("config.toml"), b"older clash").unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        fs::write(
+            paths.to.join(home_migration::JOURNAL_FILE),
+            json!({
+                "from": &paths.from,
+                "to": &paths.to,
+                "direction": "Forward",
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "DeepAnvil",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        home_migration::set_test_backup_stamps(&paths.to, &["20261208-120000", "20261208-120001"]);
+
+        let (code, text) = invoke(
+            account.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            no_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0, "{text}");
+        let planned = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Back up remaining entries in "))
+            .unwrap()
+            .trim_end_matches('.');
+        let used = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Merge backup at "))
+            .unwrap()
+            .trim_end_matches('.');
+        home_migration::set_test_backup_stamps(&paths.to, &[]);
+        assert_eq!(planned, "~/.deepanvil/merge-backups/20261208-120000", "{text}");
+        assert_eq!(used, planned, "{text}");
+    }
+
+    fn fixture(account: &Path) -> MigrationPaths {
+        let from = account.join(".deepanvil");
+        add_session(&from);
+        let tasks = from.join("task-sessions/s1");
+        fs::create_dir_all(&tasks).unwrap();
+        fs::write(
+            tasks.join("tasks.json"),
+            json!({ "task": { "path": from.join("operations/file") } }).to_string(),
+        )
+        .unwrap();
+        MigrationPaths {
+            from,
+            to: account.join(".deepanvil"),
+        }
+    }
+
+    #[test]
+    fn migration_count_grammar_covers_zero_one_and_many() {
+        let account = account();
+        let paths = default_paths(account.path());
+        for (sessions, tasks, expected) in [
+            (0, 0, "0 session index rows and 0 task files"),
+            (1, 0, "1 session index row and 0 task files"),
+            (0, 1, "0 session index rows and 1 task file"),
+            (1, 1, "1 session index row and 1 task file"),
+            (2, 2, "2 session index rows and 2 task files"),
+        ] {
+            let plan = MigrationPlan {
+                paths: paths.clone(),
+                sessions_to_rewrite: sessions,
+                task_files_to_rewrite: tasks,
+                warnings: Vec::new(),
+                merge: None,
+                steps: vec![
+                    MigrationStep::CheckProcesses,
+                    MigrationStep::MoveHome,
+                    MigrationStep::LinkLegacy,
+                    MigrationStep::RewriteSessionIndex,
+                    MigrationStep::RewriteTaskSessions,
+                    MigrationStep::Finish,
+                ],
+            };
+            for operation in [
+                Operation::Move(MigrationDirection::Forward),
+                Operation::Move(MigrationDirection::Rollback),
+                Operation::Repair,
+            ] {
+                let mut out = Vec::new();
+                operation
+                    .write_plan(account.path(), &plan, true, &mut out)
+                    .unwrap();
+                assert!(String::from_utf8(out).unwrap().contains(expected));
+            }
+            let report = MigrationReport {
+                sessions_rewritten: sessions,
+                task_files_rewritten: tasks,
+                linked_legacy: true,
+                warnings: Vec::new(),
+                merge_clashes: Vec::new(),
+                merge_backups: Vec::new(),
+            };
+            let mut out = Vec::new();
+            Operation::Repair
+                .write_report(account.path(), &report, true, &mut out)
+                .unwrap();
+            assert!(String::from_utf8(out).unwrap().contains(expected));
+        }
+    }
+
+    #[test]
+    fn incomplete_rollback_message_uses_the_supplied_command() {
+        let paths = MigrationPaths {
+            from: Path::new("/account").join(".deepanvil"),
+            to: Path::new("/account").join(".deepanvil"),
+        };
+        assert_eq!(
+            incomplete_rollback_message("deepanvil", &paths),
+            "A migration stopped part-way. Run `deepanvil migrate` to finish."
+        );
+    }
+
+    #[test]
+    fn missing_link_message_uses_the_supplied_command() {
+        assert_eq!(
+            link_missing_message("deepanvil"),
+            "~/.deepanvil is not linked to ~/.deepanvil, so DeepAnvil 0.5.x won't find your data. Resolve the warning above, then run `deepanvil migrate` again."
+        );
+    }
+
+    #[test]
+    fn migration_progress_uses_the_injected_stdout_terminal_state() {
+        let home = account();
+        let paths = fixture(home.path());
+        let index = rusqlite::Connection::open(
+            paths
+                .from
+                .join(crate::thread_store::session_index::DATABASE_FILENAME),
+        )
+        .unwrap();
+        for row in 0..100 {
+            let path = paths.from.join(format!("sessions/extra-{row}.jsonl"));
+            index
+                .execute(
+                    "INSERT INTO sessions(
+                         path, session_id, archived, title, created_at_ms, updated_at_ms, summary_json
+                     ) VALUES(?1, ?2, 0, '', 0, 0, '{}')",
+                    rusqlite::params![path.to_string_lossy(), format!("session-{row}")],
+                )
+                .unwrap();
+        }
+        drop(index);
+        let mut output = Vec::new();
+        let code = run_in(
+            home.path(),
+            &|_| None,
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            no_processes,
+            MigrateTerminals {
+                stdin_is_terminal: false,
+                stdout_is_terminal: true,
+            },
+            &mut &b""[..],
+            &mut output,
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("Update session index… 100/101"), "{text}");
+    }
+
+    fn rewrite_progress(terminal: bool) -> String {
+        let account = Path::new("/fixture");
+        let mut out = Vec::new();
+        let mut progress = Progress {
+            account_home: account,
+            steps: &[
+                MigrationStep::CheckProcesses,
+                MigrationStep::MoveHome,
+                MigrationStep::LinkLegacy,
+                MigrationStep::RewriteSessionIndex,
+                MigrationStep::RewriteTaskSessions,
+                MigrationStep::Finish,
+            ],
