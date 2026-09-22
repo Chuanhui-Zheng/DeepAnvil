@@ -2364,3 +2364,791 @@ fn cache_record(
 ) -> Result<(), AgentContinuationError> {
     cache
         .lock()
+        .map_err(|_| persistence_error("continuation process cache lock is poisoned"))?
+        .insert(record.continuation_id.clone(), record);
+    Ok(())
+}
+
+fn cache_records(
+    cache: &Arc<Mutex<HashMap<AgentContinuationId, AgentContinuationRecord>>>,
+    records: &[AgentContinuationRecord],
+) -> Result<(), AgentContinuationError> {
+    let mut cache = cache
+        .lock()
+        .map_err(|_| persistence_error("continuation process cache lock is poisoned"))?;
+    for record in records {
+        cache.insert(record.continuation_id.clone(), record.clone());
+    }
+    Ok(())
+}
+
+fn mutate_validated_record<R, F>(
+    mut record: AgentContinuationRecord,
+    continuation_id: &AgentContinuationId,
+    parent_session_id: &str,
+    expected_revision: ContinuationRevision,
+    mutate: F,
+) -> Result<(R, AgentContinuationRecord), AgentContinuationError>
+where
+    F: FnOnce(&mut AgentContinuationRecord) -> Result<R, AgentContinuationError>,
+{
+    validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
+    if record.revision != expected_revision {
+        return Err(AgentContinuationError::RevisionConflict {
+            expected: expected_revision,
+            actual: record.revision,
+        });
+    }
+    let previous_updated_at_ms = record.updated_at_ms;
+    let result = mutate(&mut record)?;
+    if record.revision != expected_revision {
+        return Err(corrupt_record(
+            "continuation mutation must not modify the store-owned revision",
+        ));
+    }
+    if record.updated_at_ms < previous_updated_at_ms {
+        return Err(corrupt_record(
+            "continuation mutation moved the update time backwards",
+        ));
+    }
+    record.revision = expected_revision.next()?;
+    validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
+    Ok((result, record))
+}
+
+fn validate_record(
+    record: &AgentContinuationRecord,
+    expected_continuation_id: Option<&AgentContinuationId>,
+    expected_parent_session_id: Option<&str>,
+) -> Result<(), AgentContinuationError> {
+    if record.schema_version != AGENT_CONTINUATION_SCHEMA_VERSION {
+        return Err(AgentContinuationError::UnsupportedSchemaVersion {
+            found: record.schema_version,
+        });
+    }
+    if let Some(expected) = expected_continuation_id
+        && expected != &record.continuation_id
+    {
+        return Err(AgentContinuationError::ContinuationMismatch {
+            expected: expected.clone(),
+            actual: record.continuation_id.clone(),
+        });
+    }
+    if let Some(expected) = expected_parent_session_id {
+        ensure_parent_matches(expected, &record.parent_session_id)?;
+    }
+    if record.parent_session_id.is_empty()
+        || record.source_task_id.is_empty()
+        || record.latest_task_id.is_empty()
+        || record.subagent_type.is_empty()
+        || record.effective_cwd.is_empty()
+        || record
+            .parent_task_id
+            .as_ref()
+            .is_some_and(|task_id| task_id.is_empty())
+    {
+        return Err(corrupt_record(
+            "continuation record contains an empty required binding",
+        ));
+    }
+    if record.created_at_ms > record.updated_at_ms {
+        return Err(corrupt_record(
+            "continuation update time predates creation time",
+        ));
+    }
+    if record.current_attempt.resumed_from_attempt_id.as_ref()
+        == Some(&record.current_attempt.attempt_id)
+    {
+        return Err(corrupt_record("continuation attempt resumes from itself"));
+    }
+    if record.current_attempt.completed_at_ms.is_some()
+        != (record.current_attempt.state == AttemptState::Terminal)
+    {
+        return Err(corrupt_record(
+            "continuation attempt completion does not match its state",
+        ));
+    }
+    if record.current_attempt.owner_id.is_some()
+        != record.current_attempt.lease_expires_at_ms.is_some()
+    {
+        return Err(corrupt_record(
+            "continuation lease owner and expiry must be present together",
+        ));
+    }
+    match record.current_attempt.state {
+        AttemptState::Prepared | AttemptState::Terminal
+            if record.current_attempt.owner_id.is_some() =>
+        {
+            return Err(corrupt_record(
+                "inactive continuation attempt retains a lease owner",
+            ));
+        }
+        AttemptState::Running if record.current_attempt.owner_id.is_none() => {
+            return Err(corrupt_record(
+                "running continuation attempt has no lease owner",
+            ));
+        }
+        _ => {}
+    }
+    if matches!(
+        record.current_attempt.state,
+        AttemptState::Running | AttemptState::Suspended
+    ) && record.current_attempt.started_at_ms.is_none()
+    {
+        return Err(corrupt_record(
+            "active continuation attempt has no start time",
+        ));
+    }
+    if let (Some(started_at_ms), Some(completed_at_ms)) = (
+        record.current_attempt.started_at_ms,
+        record.current_attempt.completed_at_ms,
+    ) && completed_at_ms < started_at_ms
+    {
+        return Err(corrupt_record(
+            "continuation attempt completes before it starts",
+        ));
+    }
+    match record.isolation {
+        SubagentIsolation::None if record.worktree.is_some() => {
+            return Err(corrupt_record(
+                "non-worktree continuation has a worktree binding",
+            ));
+        }
+        SubagentIsolation::Worktree if record.worktree.is_none() => {
+            return Err(corrupt_record(
+                "worktree continuation is missing its binding",
+            ));
+        }
+        _ => {}
+    }
+
+    validate_status_structure(record)?;
+    if let Some(checkpoint) = &record.checkpoint {
+        if checkpoint.conversation.schema_version != CHILD_CONVERSATION_SNAPSHOT_SCHEMA_VERSION {
+            return Err(AgentContinuationError::UnsupportedSchemaVersion {
+                found: checkpoint.conversation.schema_version,
+            });
+        }
+        let checkpoint_matches_current = checkpoint.attempt_id == record.current_attempt.attempt_id;
+        let checkpoint_matches_resumed_from =
+            record.current_attempt.resumed_from_attempt_id.as_ref() == Some(&checkpoint.attempt_id);
+        if !checkpoint_matches_current && !checkpoint_matches_resumed_from {
+            return Err(AgentContinuationError::AttemptMismatch {
+                expected: record.current_attempt.attempt_id.clone(),
+                actual: checkpoint.attempt_id.clone(),
+            });
+        }
+        checkpoint.verify_digest()?;
+    }
+    Ok(())
+}
+
+fn validate_status_structure(
+    record: &AgentContinuationRecord,
+) -> Result<(), AgentContinuationError> {
+    let attempt_state_valid = match record.status {
+        ContinuationStatus::Created | ContinuationStatus::Resuming => {
+            record.current_attempt.state == AttemptState::Prepared
+        }
+        ContinuationStatus::Running | ContinuationStatus::Checkpointed => {
+            record.current_attempt.state == AttemptState::Running
+        }
+        ContinuationStatus::Suspended => record.current_attempt.state == AttemptState::Suspended,
+        ContinuationStatus::Completed
+        | ContinuationStatus::Failed
+        | ContinuationStatus::Cancelled
+        | ContinuationStatus::Indeterminate => {
+            record.current_attempt.state == AttemptState::Terminal
+        }
+    };
+    if !attempt_state_valid {
+        return Err(corrupt_record(
+            "continuation status does not match current attempt state",
+        ));
+    }
+
+    let terminal_valid = matches!(
+        (record.status, record.terminal.as_ref()),
+        (
+            ContinuationStatus::Created
+                | ContinuationStatus::Running
+                | ContinuationStatus::Checkpointed
+                | ContinuationStatus::Suspended
+                | ContinuationStatus::Resuming,
+            None
+        ) | (
+            ContinuationStatus::Completed,
+            Some(AgentTerminal::Completed { .. })
+        ) | (
+            ContinuationStatus::Failed,
+            Some(AgentTerminal::Failed { .. })
+        ) | (
+            ContinuationStatus::Cancelled,
+            Some(AgentTerminal::Cancelled { .. })
+        ) | (
+            ContinuationStatus::Indeterminate,
+            Some(AgentTerminal::Indeterminate { .. })
+        )
+    );
+    if !terminal_valid {
+        return Err(corrupt_record(
+            "continuation terminal outcome does not match status",
+        ));
+    }
+    if matches!(
+        record.status,
+        ContinuationStatus::Checkpointed
+            | ContinuationStatus::Suspended
+            | ContinuationStatus::Resuming
+    ) && record.checkpoint.is_none()
+    {
+        return Err(corrupt_record(
+            "continuation status requires a safe checkpoint",
+        ));
+    }
+    if record.status == ContinuationStatus::Created && record.checkpoint.is_some() {
+        return Err(corrupt_record(
+            "created continuation must not contain a checkpoint",
+        ));
+    }
+    if record.current_attempt.state == AttemptState::Terminal
+        && record.active_tool_boundary.is_some()
+    {
+        return Err(corrupt_record(
+            "terminal continuation retains an active tool boundary",
+        ));
+    }
+    Ok(())
+}
+
+fn locate_indexed_parent(
+    root: &Path,
+    continuation_id: &AgentContinuationId,
+) -> Result<Option<String>, AgentContinuationError> {
+    Ok(load_continuation_index(root)?
+        .get(continuation_id.as_str())
+        .cloned())
+}
+
+fn ensure_index_mapping(
+    root: &Path,
+    continuation_id: &AgentContinuationId,
+    expected_parent_session_id: &str,
+) -> Result<(), AgentContinuationError> {
+    let index = load_continuation_index(root)?;
+    let actual_parent_session_id = index
+        .get(continuation_id.as_str())
+        .ok_or_else(|| corrupt_record("continuation index entry disappeared"))?;
+    ensure_parent_matches(expected_parent_session_id, actual_parent_session_id)
+}
+
+fn ensure_parent_matches(
+    expected_parent_session_id: &str,
+    actual_parent_session_id: &str,
+) -> Result<(), AgentContinuationError> {
+    if expected_parent_session_id != actual_parent_session_id {
+        return Err(AgentContinuationError::ParentMismatch {
+            expected: expected_parent_session_id.to_string(),
+            actual: actual_parent_session_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn load_continuation_index(root: &Path) -> Result<HashMap<String, String>, AgentContinuationError> {
+    let bytes = match fs::read(continuation_index_path(root)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(persistence_io_error("read continuation index", &error)),
+    };
+    let index: HashMap<String, String> = serde_json::from_slice(&bytes)
+        .map_err(|_| corrupt_record("continuation index is not valid JSON"))?;
+    for (continuation_id, parent_session_id) in &index {
+        if parent_session_id.is_empty()
+            || AgentContinuationId::parse(continuation_id.clone()).is_err()
+        {
+            return Err(corrupt_record(
+                "continuation index contains an invalid entry",
+            ));
+        }
+    }
+    Ok(index)
+}
+
+fn read_record(
+    root: &Path,
+    parent_session_id: &str,
+    continuation_id: &AgentContinuationId,
+) -> Result<AgentContinuationRecord, AgentContinuationError> {
+    let path = continuation_record_path(root, parent_session_id, continuation_id);
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(corrupt_record(
+                "continuation index points to a missing record",
+            ));
+        }
+        Err(error) => return Err(persistence_io_error("read continuation record", &error)),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| corrupt_record("continuation record is not valid JSON"))?;
+    let schema_version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| corrupt_record("continuation record has no valid schema version"))?;
+    if schema_version != AGENT_CONTINUATION_SCHEMA_VERSION {
+        return Err(AgentContinuationError::UnsupportedSchemaVersion {
+            found: schema_version,
+        });
+    }
+    let mut record: AgentContinuationRecord = serde_json::from_value(value)
+        .map_err(|_| corrupt_record("continuation record does not match its schema"))?;
+    // A build that saved a custom agent's effort inside its frozen
+    // definition: it moves beside it, where it is kept now. The hash that
+    // build computed is accepted on resume.
+    if let Some(effort) = record
+        .frozen_agent
+        .as_mut()
+        .and_then(|frozen| frozen.definition.reasoning_effort.take())
+    {
+        record.reasoning_effort.get_or_insert(effort);
+    }
+    validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
+    Ok(record)
+}
+
+fn read_fork_prefix_bytes(
+    path: &Path,
+    digest: Sha256Digest,
+) -> Result<Option<Vec<u8>>, AgentContinuationError> {
+    match fs::read(path) {
+        Ok(bytes) if Sha256Digest::digest(&bytes) == digest => Ok(Some(bytes)),
+        Ok(_) => Err(corrupt_record("fork prefix digest mismatch")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(persistence_io_error("read fork prefix", &error)),
+    }
+}
+
+fn read_fork_child(path: &Path) -> Result<Option<Sha256Digest>, AgentContinuationError> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| corrupt_record("fork prefix association does not match its schema")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(persistence_io_error("read fork prefix association", &error)),
+    }
+}
+
+fn fork_prefix_path(root: &Path, session: &str, digest: Sha256Digest) -> PathBuf {
+    let name: String = digest
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    root.join(safe_path_component(session))
+        .join("fork-prefixes")
+        .join(format!("{name}.json"))
+}
+
+fn fork_child_path(root: &Path, session: &str, child: &AgentContinuationId) -> PathBuf {
+    root.join(safe_path_component(session))
+        .join("fork-children")
+        .join(format!("{}.json", child.as_str()))
+}
+
+fn write_json_pretty<T: Serialize>(
+    path: &Path,
+    value: &T,
+    operation: &'static str,
+) -> Result<(), AgentContinuationError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| persistence_io_error("create continuation directory", &error))?;
+    }
+    let content =
+        serde_json::to_vec_pretty(value).map_err(|_| AgentContinuationError::Persistence {
+            message: format!("failed to serialize data for {operation}"),
+        })?;
+    atomic_write(path, &content, AtomicWritePolicy::NoFollow)
+        .map_err(|_| persistence_error(operation))
+}
+
+fn acquire_lock(
+    path: &Path,
+    operation: &'static str,
+) -> Result<ExclusiveFileLock, AgentContinuationError> {
+    ExclusiveFileLock::acquire(path).map_err(|_| persistence_error(operation))
+}
+
+fn continuation_index_path(root: &Path) -> PathBuf {
+    root.join("continuation-index.json")
+}
+
+fn continuation_index_lock_path(root: &Path) -> PathBuf {
+    root.join("continuation-index.lock")
+}
+
+fn session_lock_path(root: &Path, parent_session_id: &str) -> PathBuf {
+    root.join(safe_path_component(parent_session_id))
+        .join("tasks.lock")
+}
+
+fn continuation_record_path(
+    root: &Path,
+    parent_session_id: &str,
+    continuation_id: &AgentContinuationId,
+) -> PathBuf {
+    root.join(safe_path_component(parent_session_id))
+        .join("continuations")
+        .join(format!("{}.json", continuation_id.as_str()))
+}
+
+fn sort_records(records: &mut [AgentContinuationRecord]) {
+    records.sort_by(|left, right| left.continuation_id.cmp(&right.continuation_id));
+}
+
+fn corrupt_record(message: &'static str) -> AgentContinuationError {
+    AgentContinuationError::CorruptRecord {
+        message: message.to_string(),
+    }
+}
+
+fn persistence_error(message: &'static str) -> AgentContinuationError {
+    AgentContinuationError::Persistence {
+        message: message.to_string(),
+    }
+}
+
+fn persistence_io_error(operation: &'static str, error: &io::Error) -> AgentContinuationError {
+    AgentContinuationError::Persistence {
+        message: format!("failed to {operation} ({:?})", error.kind()),
+    }
+}
+
+/// Authority-bearing lease returned after a prepared attempt is acquired.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ContinuationLease {
+    /// Continuation lineage protected by this lease.
+    pub(crate) continuation_id: AgentContinuationId,
+    /// Attempt protected by this lease.
+    pub(crate) attempt_id: AgentAttemptId,
+    /// Runtime owner that acquired the lease.
+    pub(crate) owner_id: String,
+    /// Monotonic lease fencing epoch.
+    pub(crate) lease_epoch: u64,
+    /// Diagnostic lease expiry in Unix milliseconds.
+    pub(crate) expires_at_ms: i64,
+    /// Revision committed by acquisition and expected by the first write.
+    pub(crate) revision: ContinuationRevision,
+}
+
+impl ContinuationLease {
+    /// Constructs the full identity, epoch, and revision fence for a commit.
+    pub(crate) fn fence(&self, expected_revision: ContinuationRevision) -> ContinuationFence {
+        ContinuationFence {
+            continuation_id: self.continuation_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            lease_epoch: self.lease_epoch,
+            expected_revision,
+        }
+    }
+}
+
+/// Compound stale-writer fence required by every continuation mutation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ContinuationFence {
+    /// Expected continuation lineage identity.
+    pub(crate) continuation_id: AgentContinuationId,
+    /// Expected current attempt identity.
+    pub(crate) attempt_id: AgentAttemptId,
+    /// Expected current lease epoch.
+    pub(crate) lease_epoch: u64,
+    /// Expected continuation revision.
+    pub(crate) expected_revision: ContinuationRevision,
+}
+
+impl ContinuationFence {
+    /// Validates all identity, lease epoch, and revision components against a record.
+    pub(crate) fn validate(
+        &self,
+        record: &AgentContinuationRecord,
+    ) -> Result<(), AgentContinuationError> {
+        if self.continuation_id != record.continuation_id {
+            return Err(AgentContinuationError::ContinuationMismatch {
+                expected: self.continuation_id.clone(),
+                actual: record.continuation_id.clone(),
+            });
+        }
+        if self.attempt_id != record.current_attempt.attempt_id {
+            return Err(AgentContinuationError::AttemptMismatch {
+                expected: self.attempt_id.clone(),
+                actual: record.current_attempt.attempt_id.clone(),
+            });
+        }
+        if self.lease_epoch != record.current_attempt.lease_epoch {
+            return Err(AgentContinuationError::LeaseEpochMismatch {
+                expected: self.lease_epoch,
+                actual: record.current_attempt.lease_epoch,
+            });
+        }
+        if self.expected_revision != record.revision {
+            return Err(AgentContinuationError::RevisionConflict {
+                expected: self.expected_revision,
+                actual: record.revision,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Read-only continuation state shared by task and surface projections.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ContinuationProjection {
+    /// Stable continuation lineage identity.
+    pub(crate) continuation_id: AgentContinuationId,
+    /// Current attempt identity.
+    pub(crate) attempt_id: AgentAttemptId,
+    /// Latest safe checkpoint identity, if one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_id: Option<AgentCheckpointId>,
+    /// Current continuation revision.
+    pub(crate) revision: ContinuationRevision,
+    /// Authoritative continuation lifecycle state.
+    pub(crate) status: ContinuationStatus,
+    /// Current attempt lifecycle state.
+    pub(crate) attempt_state: AttemptState,
+    /// Task associated with the current attempt.
+    pub(crate) latest_task_id: String,
+    /// Latest checkpoint sequence, if one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_sequence: Option<u64>,
+    /// Completed turn count represented by the latest checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<u32>,
+    /// Whether an explicit resume may safely create a new attempt.
+    #[serde(default)]
+    pub(crate) resumable: bool,
+    /// Whether unknown external side effects block automatic replay.
+    #[serde(default)]
+    pub(crate) indeterminate: bool,
+    /// Current lease epoch used for stale-writer fencing.
+    #[serde(default)]
+    pub(crate) lease_epoch: u64,
+    /// Diagnostic lease expiry in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lease_expires_at_ms: Option<i64>,
+    /// Last durable update time in Unix milliseconds.
+    pub(crate) updated_at_ms: i64,
+}
+
+impl From<&AgentContinuationRecord> for ContinuationProjection {
+    fn from(record: &AgentContinuationRecord) -> Self {
+        let indeterminate = record_is_indeterminate(record);
+        Self {
+            continuation_id: record.continuation_id.clone(),
+            attempt_id: record.current_attempt.attempt_id.clone(),
+            checkpoint_id: record
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.checkpoint_id.clone()),
+            revision: record.revision,
+            status: record.status,
+            attempt_state: record.current_attempt.state,
+            latest_task_id: record.latest_task_id.clone(),
+            checkpoint_sequence: record
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.sequence),
+            turn: record.checkpoint.as_ref().map(|checkpoint| checkpoint.turn),
+            resumable: !indeterminate
+                && record.checkpoint.is_some()
+                && matches!(
+                    record.status,
+                    ContinuationStatus::Checkpointed
+                        | ContinuationStatus::Suspended
+                        | ContinuationStatus::Completed
+                        | ContinuationStatus::Failed
+                        | ContinuationStatus::Cancelled
+                )
+                && !record_has_live_owner(record, continuation_now_ms()),
+            indeterminate,
+            lease_epoch: record.current_attempt.lease_epoch,
+            lease_expires_at_ms: record.current_attempt.lease_expires_at_ms,
+            updated_at_ms: record.updated_at_ms,
+        }
+    }
+}
+
+/// Runtime-owned coordinator for child continuation creation, resumption, and settlement.
+#[derive(Clone)]
+pub(crate) struct ChildAgentCoordinator {
+    task_registry: TaskRegistry,
+    store: AgentContinuationStore,
+    owner_id: Arc<str>,
+}
+
+impl ChildAgentCoordinator {
+    pub(crate) fn lease_duration_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(duration_ms) = self.task_registry.continuation_lease_duration_ms {
+            return duration_ms;
+        }
+        CONTINUATION_LEASE_DURATION_MS
+    }
+
+    /// Creates a cloneable coordinator with one stable runtime owner identity; it returns persistence errors from the registry store lookup and otherwise changes no durable state.
+    pub(crate) fn new(task_registry: TaskRegistry) -> Result<Self, AgentContinuationError> {
+        let owner_id = format!(
+            "continuation:{}:{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().hyphenated()
+        );
+        Self::with_owner_id(task_registry, owner_id)
+    }
+
+    /// Creates a cloneable coordinator with an explicit non-empty owner identity; it returns validation or persistence errors and otherwise changes no durable state.
+    pub(crate) fn with_owner_id(
+        task_registry: TaskRegistry,
+        owner_id: String,
+    ) -> Result<Self, AgentContinuationError> {
+        if owner_id.trim().is_empty() {
+            return Err(corrupt_record("continuation owner id is empty"));
+        }
+        let store = task_registry.continuation_store().map_err(|message| {
+            AgentContinuationError::Persistence {
+                message: format!("failed to open continuation store: {message}"),
+            }
+        })?;
+        Ok(Self {
+            task_registry,
+            store,
+            owner_id: Arc::from(owner_id),
+        })
+    }
+
+    /// Returns the stable owner identity shared by every clone of this coordinator without changing state.
+    pub(crate) fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    /// Creates a revision-zero Created/Prepared lineage and installs its task projection; it rejects invalid bindings or duplicate identities, persists the record first, and reports projection failure without rolling the record back.
+    pub(crate) fn create(
+        &self,
+        input: CreateContinuationInput,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        self.create_with_fork(input, None)
+    }
+
+    pub(crate) fn create_with_fork(
+        &self,
+        input: CreateContinuationInput,
+        fork_prefix_ref: Option<Sha256Digest>,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        self.create_with_fork_policy(input, fork_prefix_ref, |prefix| prefix)
+    }
+
+    pub(crate) fn create_with_fork_policy(
+        &self,
+        input: CreateContinuationInput,
+        fork_prefix_ref: Option<Sha256Digest>,
+        prepare_prefix: impl FnOnce(
+            Result<Option<Arc<ProviderForkPrefix>>, AgentContinuationError>,
+        )
+            -> Result<Option<Arc<ProviderForkPrefix>>, AgentContinuationError>,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        validate_task_binding(&input.parent_task_id, &input.task_id)?;
+        validate_compatibility_shape(&input.compatibility)?;
+        let continuation_id = input
+            .continuation_id
+            .unwrap_or_else(AgentContinuationId::new);
+        if let Some(record) = self.store.load_record(&continuation_id)? {
+            let existing_fork_prefix_ref = self.store.resolve_fork_prefix_ref(&record)?;
+            let duplicate = record.parent_task_id == input.parent_task_id
+                && record.source_task_id == input.task_id
+                && record.latest_task_id == input.task_id
+                && record.current_attempt.prompt_id == input.prompt_id
+                && record.subagent_type == input.compatibility.subagent_type
+                && record.frozen_agent == input.compatibility.frozen_agent
+                && record.reasoning_effort == input.compatibility.reasoning_effort
+                && existing_fork_prefix_ref == fork_prefix_ref
+                && record.model == input.compatibility.model
+                && record.isolation == input.compatibility.isolation
+                && record.effective_cwd == input.compatibility.effective_cwd
+                && record.worktree == input.compatibility.worktree
+                && record.compatibility_hash == input.compatibility.compatibility_hash;
+            if duplicate {
+                let fork_prefix = self
+                    .store
+                    .load_child_fork_prefix(&continuation_id, existing_fork_prefix_ref)?;
+                self.install_projection(&record)?;
+                return Ok(PreparedContinuation {
+                    fork_prefix,
+                    fork_prefix_ref: existing_fork_prefix_ref,
+                    ..PreparedContinuation::from(&record)
+                });
+            }
+            return Err(AgentContinuationError::AlreadyExists { continuation_id });
+        }
+
+        let fork_prefix = prepare_prefix(
+            self.store
+                .load_child_fork_prefix(&continuation_id, fork_prefix_ref),
+        )?;
+        let fork_prefix_ref = fork_prefix_ref.filter(|_| fork_prefix.is_some());
+        let now_ms = continuation_now_ms();
+        let record = AgentContinuationRecord {
+            schema_version: AGENT_CONTINUATION_SCHEMA_VERSION,
+            continuation_id,
+            parent_session_id: self.store.parent_session_id().to_string(),
+            parent_task_id: input.parent_task_id,
+            source_task_id: input.task_id.clone(),
+            latest_task_id: input.task_id,
+            subagent_type: input.compatibility.subagent_type,
+            frozen_agent: input.compatibility.frozen_agent,
+            reasoning_effort: input.compatibility.reasoning_effort,
+            fork_prefix_ref,
+            model: input.compatibility.model,
+            isolation: input.compatibility.isolation,
+            effective_cwd: input.compatibility.effective_cwd,
+            worktree: input.compatibility.worktree,
+            compatibility_hash: input.compatibility.compatibility_hash,
+            revision: ContinuationRevision::ZERO,
+            status: ContinuationStatus::Created,
+            current_attempt: AgentAttemptRecord {
+                attempt_id: AgentAttemptId::new(),
+                resumed_from_attempt_id: None,
+                owner_id: None,
+                lease_epoch: 0,
+                lease_expires_at_ms: None,
+                state: AttemptState::Prepared,
+                prompt_id: input.prompt_id,
+                started_at_ms: None,
+                completed_at_ms: None,
+            },
+            checkpoint: None,
+            active_tool_boundary: None,
+            terminal: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        let record = self.store.create_record(record)?;
+        self.install_projection(&record)?;
+        Ok(PreparedContinuation {
+            fork_prefix,
+            fork_prefix_ref,
+            ..PreparedContinuation::from(&record)
+        })
+    }
+
+    fn prepare_record(
+        &self,
+        record: &AgentContinuationRecord,
+    ) -> Result<PreparedContinuation, AgentContinuationError> {
+        let reference = self.store.resolve_fork_prefix_ref(record)?;
+        let fork_prefix = self
+            .store
+            .load_child_fork_prefix(&record.continuation_id, reference)?;
+        Ok(PreparedContinuation {
+            fork_prefix,
+            fork_prefix_ref: reference,
