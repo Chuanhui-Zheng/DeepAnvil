@@ -3940,3 +3940,791 @@ impl ChildAgentCoordinator {
             .ok_or(AgentContinuationError::NotFound)?;
         Ok(ContinuationProjection::from(&record))
     }
+
+    fn install_projection(
+        &self,
+        record: &AgentContinuationRecord,
+    ) -> Result<(), AgentContinuationError> {
+        let projection = ContinuationProjection::from(record);
+        self.task_registry
+            .install_continuation_projection(&record.latest_task_id, &projection)
+            .map_err(|message| AgentContinuationError::Persistence {
+                message: format!(
+                    "continuation record committed but task projection update failed: {message}"
+                ),
+            })
+    }
+}
+
+fn validate_task_binding(
+    parent_task_id: &Option<String>,
+    task_id: &str,
+) -> Result<(), AgentContinuationError> {
+    if task_id.trim().is_empty()
+        || parent_task_id
+            .as_deref()
+            .is_some_and(|parent_task_id| parent_task_id.trim().is_empty())
+    {
+        return Err(corrupt_record(
+            "continuation request contains an empty task binding",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_compatibility_shape(
+    compatibility: &ContinuationCompatibility,
+) -> Result<(), AgentContinuationError> {
+    if let Some(frozen) = &compatibility.frozen_agent
+        && (frozen.definition.name != compatibility.subagent_type
+            || frozen.definition.model != compatibility.model
+            || frozen.definition.validate().is_err())
+    {
+        return Err(AgentContinuationError::CompatibilityMismatch);
+    }
+    if compatibility.subagent_type.trim().is_empty()
+        || compatibility.effective_cwd.trim().is_empty()
+        || compatibility
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(AgentContinuationError::CompatibilityMismatch);
+    }
+    let cwd = Path::new(&compatibility.effective_cwd);
+    if !cwd.is_dir() {
+        return Err(AgentContinuationError::CompatibilityMismatch);
+    }
+    match (compatibility.isolation, compatibility.worktree.as_ref()) {
+        (SubagentIsolation::None, None) => Ok(()),
+        (SubagentIsolation::Worktree, Some(worktree))
+            if !worktree.repo_root.trim().is_empty()
+                && !worktree.path.trim().is_empty()
+                && Path::new(&worktree.path) == cwd
+                && Path::new(&worktree.path).is_dir() =>
+        {
+            Ok(())
+        }
+        _ => Err(AgentContinuationError::CompatibilityMismatch),
+    }
+}
+
+fn validate_resume_request(
+    record: &AgentContinuationRecord,
+    input: &ResumeContinuationInput,
+) -> Result<(), AgentContinuationError> {
+    if record.parent_task_id != input.parent_task_id {
+        return Err(AgentContinuationError::TaskBindingMismatch {
+            expected: task_binding_label(record.parent_task_id.as_deref()),
+            actual: task_binding_label(input.parent_task_id.as_deref()),
+        });
+    }
+    let compatibility = &input.compatibility;
+    if record.subagent_type != compatibility.subagent_type
+        || record.frozen_agent != compatibility.frozen_agent
+        || record.reasoning_effort != compatibility.reasoning_effort
+        || record.model != compatibility.model
+        || record.isolation != compatibility.isolation
+        || Path::new(&record.effective_cwd) != Path::new(&compatibility.effective_cwd)
+        || record.worktree != compatibility.worktree
+        || record.compatibility_hash != compatibility.compatibility_hash
+    {
+        return Err(AgentContinuationError::CompatibilityMismatch);
+    }
+    validate_compatibility_shape(compatibility)?;
+    if let Some(checkpoint) = &record.checkpoint {
+        checkpoint.verify_digest()?;
+        ensure_checkpoint_boundary_safe(checkpoint)?;
+    }
+    if record_is_indeterminate(record) {
+        return Err(AgentContinuationError::Indeterminate);
+    }
+    Ok(())
+}
+
+fn validate_prepared_identity(
+    record: &AgentContinuationRecord,
+    prepared: &PreparedContinuation,
+) -> Result<(), AgentContinuationError> {
+    if record.continuation_id != prepared.continuation_id {
+        return Err(AgentContinuationError::ContinuationMismatch {
+            expected: prepared.continuation_id.clone(),
+            actual: record.continuation_id.clone(),
+        });
+    }
+    if record.current_attempt.attempt_id != prepared.attempt_id {
+        return Err(AgentContinuationError::AttemptMismatch {
+            expected: prepared.attempt_id.clone(),
+            actual: record.current_attempt.attempt_id.clone(),
+        });
+    }
+    if record.current_attempt.prompt_id != prepared.prompt_id
+        || record.subagent_type != prepared.compatibility.subagent_type
+        || record.frozen_agent != prepared.compatibility.frozen_agent
+        || record.reasoning_effort != prepared.compatibility.reasoning_effort
+        || record.model != prepared.compatibility.model
+        || record.isolation != prepared.compatibility.isolation
+        || record.effective_cwd != prepared.compatibility.effective_cwd
+        || record.worktree != prepared.compatibility.worktree
+        || record.compatibility_hash != prepared.compatibility.compatibility_hash
+        || record.source_task_id != prepared.source_task_id
+        || record.latest_task_id != prepared.latest_task_id
+        || record.parent_task_id != prepared.parent_task_id
+    {
+        return Err(AgentContinuationError::CompatibilityMismatch);
+    }
+    Ok(())
+}
+
+fn ensure_record_resumable(
+    record: &AgentContinuationRecord,
+) -> Result<&AgentCheckpoint, AgentContinuationError> {
+    if record_is_indeterminate(record) {
+        return Err(AgentContinuationError::Indeterminate);
+    }
+    if !matches!(
+        record.status,
+        ContinuationStatus::Checkpointed
+            | ContinuationStatus::Suspended
+            | ContinuationStatus::Completed
+            | ContinuationStatus::Failed
+            | ContinuationStatus::Cancelled
+    ) {
+        return Err(AgentContinuationError::NotResumable {
+            status: record.status,
+        });
+    }
+    let checkpoint = record
+        .checkpoint
+        .as_ref()
+        .ok_or(AgentContinuationError::CheckpointMissing)?;
+    checkpoint.verify_digest()?;
+    ensure_checkpoint_boundary_safe(checkpoint)?;
+    Ok(checkpoint)
+}
+
+fn ensure_checkpoint_boundary_safe(
+    checkpoint: &AgentCheckpoint,
+) -> Result<(), AgentContinuationError> {
+    if matches!(
+        checkpoint.last_tool_boundary,
+        Some(ToolBoundary::Indeterminate { .. })
+    ) {
+        return Err(AgentContinuationError::Indeterminate);
+    }
+    Ok(())
+}
+
+fn record_is_indeterminate(record: &AgentContinuationRecord) -> bool {
+    record.status == ContinuationStatus::Indeterminate
+        || record
+            .active_tool_boundary
+            .as_ref()
+            .is_some_and(|boundary| matches!(boundary, ToolBoundary::Indeterminate { .. }))
+        || record.checkpoint.as_ref().is_some_and(|checkpoint| {
+            matches!(
+                checkpoint.last_tool_boundary,
+                Some(ToolBoundary::Indeterminate { .. })
+            )
+        })
+}
+
+fn record_has_live_owner(record: &AgentContinuationRecord, now_ms: i64) -> bool {
+    record.current_attempt.owner_id.is_some()
+        && record
+            .current_attempt
+            .lease_expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms > now_ms)
+}
+
+fn reject_live_owner(
+    record: &AgentContinuationRecord,
+    now_ms: i64,
+) -> Result<(), AgentContinuationError> {
+    if let (Some(owner_id), Some(expires_at_ms)) = (
+        record.current_attempt.owner_id.as_ref(),
+        record.current_attempt.lease_expires_at_ms,
+    ) && expires_at_ms > now_ms
+    {
+        return Err(AgentContinuationError::LeaseHeld {
+            owner_id: owner_id.clone(),
+            expires_at_ms,
+        });
+    }
+    Ok(())
+}
+
+fn existing_owner_lease(
+    record: &AgentContinuationRecord,
+    owner_id: &str,
+    now_ms: i64,
+) -> Result<ContinuationLease, AgentContinuationError> {
+    reject_live_owner_for_other(record, owner_id, now_ms)?;
+    if record.current_attempt.owner_id.as_deref() != Some(owner_id)
+        || record
+            .current_attempt
+            .lease_expires_at_ms
+            .is_none_or(|expires_at_ms| expires_at_ms <= now_ms)
+    {
+        return Err(AgentContinuationError::LeaseExpired);
+    }
+    lease_from_record(record)
+}
+
+fn reject_live_owner_for_other(
+    record: &AgentContinuationRecord,
+    owner_id: &str,
+    now_ms: i64,
+) -> Result<(), AgentContinuationError> {
+    if let (Some(current_owner_id), Some(expires_at_ms)) = (
+        record.current_attempt.owner_id.as_ref(),
+        record.current_attempt.lease_expires_at_ms,
+    ) && current_owner_id != owner_id
+        && expires_at_ms > now_ms
+    {
+        return Err(AgentContinuationError::LeaseHeld {
+            owner_id: current_owner_id.clone(),
+            expires_at_ms,
+        });
+    }
+    Ok(())
+}
+
+fn validate_live_lease(
+    record: &AgentContinuationRecord,
+    lease: &ContinuationLease,
+    now_ms: i64,
+) -> Result<(), AgentContinuationError> {
+    reject_live_owner_for_other(record, &lease.owner_id, now_ms)?;
+    if record.current_attempt.owner_id.as_deref() != Some(lease.owner_id.as_str())
+        || record
+            .current_attempt
+            .lease_expires_at_ms
+            .is_none_or(|expires_at_ms| expires_at_ms <= now_ms)
+    {
+        return Err(AgentContinuationError::LeaseExpired);
+    }
+    Ok(())
+}
+
+fn lease_from_record(
+    record: &AgentContinuationRecord,
+) -> Result<ContinuationLease, AgentContinuationError> {
+    let owner_id = record
+        .current_attempt
+        .owner_id
+        .clone()
+        .ok_or(AgentContinuationError::LeaseExpired)?;
+    let expires_at_ms = record
+        .current_attempt
+        .lease_expires_at_ms
+        .ok_or(AgentContinuationError::LeaseExpired)?;
+    Ok(ContinuationLease {
+        continuation_id: record.continuation_id.clone(),
+        attempt_id: record.current_attempt.attempt_id.clone(),
+        owner_id,
+        lease_epoch: record.current_attempt.lease_epoch,
+        expires_at_ms,
+        revision: record.revision,
+    })
+}
+
+fn terminal_status(terminal: &AgentTerminal) -> ContinuationStatus {
+    match terminal {
+        AgentTerminal::Completed { .. } => ContinuationStatus::Completed,
+        AgentTerminal::Failed { .. } => ContinuationStatus::Failed,
+        AgentTerminal::Cancelled { .. } => ContinuationStatus::Cancelled,
+        AgentTerminal::Indeterminate { .. } => ContinuationStatus::Indeterminate,
+    }
+}
+
+fn settle_running_attempt(
+    record: &mut AgentContinuationRecord,
+    terminal: AgentTerminal,
+    now_ms: i64,
+) -> Result<(), AgentContinuationError> {
+    record.status.transition_to(terminal_status(&terminal))?;
+    record
+        .current_attempt
+        .state
+        .transition_to(AttemptState::Terminal)?;
+    record.current_attempt.owner_id = None;
+    record.current_attempt.lease_expires_at_ms = None;
+    record.current_attempt.completed_at_ms = Some(now_ms);
+    record.active_tool_boundary = None;
+    record.terminal = Some(terminal);
+    record.updated_at_ms = now_ms;
+    Ok(())
+}
+
+fn task_binding_label(task_id: Option<&str>) -> String {
+    task_id.unwrap_or("<none>").to_string()
+}
+
+fn continuation_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Typed identity category used by stable UUID validation errors.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContinuationIdKind {
+    /// Continuation lineage identity.
+    Continuation,
+    /// Execution attempt identity.
+    Attempt,
+    /// Safe checkpoint identity.
+    Checkpoint,
+    /// Accepted prompt idempotency identity.
+    Prompt,
+}
+
+impl ContinuationIdKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Continuation => "continuation id",
+            Self::Attempt => "attempt id",
+            Self::Checkpoint => "checkpoint id",
+            Self::Prompt => "prompt id",
+        }
+    }
+}
+
+/// Stable machine-readable category for continuation failures.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AgentContinuationErrorCode {
+    /// The requested continuation or compatibility selector does not exist.
+    NotFound,
+    /// A caller attempted to create an already-existing continuation identity.
+    AlreadyExists,
+    /// The identity is not parseable as a UUID.
+    InvalidUuid,
+    /// The identity UUID is not version 7.
+    WrongUuidVersion,
+    /// The requested continuation state edge is forbidden.
+    InvalidTransition,
+    /// The requested attempt state edge is forbidden.
+    InvalidAttemptTransition,
+    /// A commit targeted a different continuation.
+    ContinuationMismatch,
+    /// A commit targeted a stale or different attempt.
+    AttemptMismatch,
+    /// A commit used a stale continuation revision.
+    RevisionConflict,
+    /// The continuation revision counter cannot advance.
+    RevisionExhausted,
+    /// A commit used a stale lease epoch.
+    LeaseEpochMismatch,
+    /// The execution lease expired before the operation.
+    LeaseExpired,
+    /// Another owner still holds the execution lease.
+    LeaseHeld,
+    /// The continuation belongs to a different parent session.
+    ParentMismatch,
+    /// The continuation is bound to a different task lineage.
+    TaskBindingMismatch,
+    /// The requested runtime context is incompatible with the checkpoint.
+    CompatibilityMismatch,
+    /// A safe checkpoint is required but absent.
+    CheckpointMissing,
+    /// Unknown external side effects prohibit automatic continuation.
+    Indeterminate,
+    /// The continuation has no safe resumable state.
+    NotResumable,
+    /// The persisted schema version is unsupported.
+    UnsupportedSchemaVersion,
+    /// The persisted record is malformed or internally inconsistent.
+    CorruptRecord,
+    /// The persisted checkpoint digest does not match its payload.
+    DigestMismatch,
+    /// Durable storage failed.
+    Persistence,
+}
+
+/// Stable error surface for continuation validation, fencing, and persistence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum AgentContinuationError {
+    /// Scheduled runs can only be started by the scheduler.
+    ScheduledRun,
+    /// The requested continuation or compatibility selector does not exist.
+    NotFound,
+    /// A caller attempted to create an already-existing continuation identity.
+    AlreadyExists {
+        continuation_id: AgentContinuationId,
+    },
+    /// An identity is not parseable as a UUID.
+    InvalidUuid { kind: ContinuationIdKind },
+    /// An identity uses a UUID version other than v7.
+    WrongUuidVersion {
+        kind: ContinuationIdKind,
+        found: usize,
+    },
+    /// A continuation lifecycle transition is forbidden.
+    InvalidTransition {
+        from: ContinuationStatus,
+        to: ContinuationStatus,
+    },
+    /// An attempt lifecycle transition is forbidden.
+    InvalidAttemptTransition {
+        from: AttemptState,
+        to: AttemptState,
+    },
+    /// The continuation component of a commit fence is stale or wrong.
+    ContinuationMismatch {
+        expected: AgentContinuationId,
+        actual: AgentContinuationId,
+    },
+    /// The attempt component of a commit fence is stale or wrong.
+    AttemptMismatch {
+        expected: AgentAttemptId,
+        actual: AgentAttemptId,
+    },
+    /// The revision component of a commit fence is stale.
+    RevisionConflict {
+        expected: ContinuationRevision,
+        actual: ContinuationRevision,
+    },
+    /// The revision counter reached its maximum value.
+    RevisionExhausted,
+    /// The lease epoch component of a commit fence is stale.
+    LeaseEpochMismatch { expected: u64, actual: u64 },
+    /// The lease expired before the attempted operation.
+    LeaseExpired,
+    /// Another runtime owner still holds the lease.
+    LeaseHeld {
+        owner_id: String,
+        expires_at_ms: i64,
+    },
+    /// The selected continuation belongs to another parent session.
+    ParentMismatch { expected: String, actual: String },
+    /// The selected continuation is bound to another task lineage.
+    TaskBindingMismatch { expected: String, actual: String },
+    /// The child runtime identity does not match the durable compatibility digest.
+    CompatibilityMismatch,
+    /// A safe checkpoint is required but absent.
+    CheckpointMissing,
+    /// Unknown external side effects prohibit automatic continuation.
+    Indeterminate,
+    /// No safe checkpoint or terminal state permits resumption.
+    NotResumable { status: ContinuationStatus },
+    /// The record schema cannot be decoded by this runtime.
+    UnsupportedSchemaVersion { found: u32 },
+    /// The record is structurally invalid or violates durable invariants.
+    CorruptRecord { message: String },
+    /// The checkpoint payload failed digest verification.
+    DigestMismatch,
+    /// Durable storage failed.
+    Persistence { message: String },
+}
+
+impl AgentContinuationError {
+    fn with_fork_history_context(mut self, continuation_id: &AgentContinuationId) -> Self {
+        if let Self::CorruptRecord { message } | Self::Persistence { message } = &mut self {
+            *message = format!("continuation {continuation_id}: {message}");
+        }
+        self
+    }
+
+    /// Returns the stable machine-readable category for this error.
+    pub(crate) const fn code(&self) -> AgentContinuationErrorCode {
+        match self {
+            Self::NotFound | Self::ScheduledRun => AgentContinuationErrorCode::NotFound,
+            Self::AlreadyExists { .. } => AgentContinuationErrorCode::AlreadyExists,
+            Self::InvalidUuid { .. } => AgentContinuationErrorCode::InvalidUuid,
+            Self::WrongUuidVersion { .. } => AgentContinuationErrorCode::WrongUuidVersion,
+            Self::InvalidTransition { .. } => AgentContinuationErrorCode::InvalidTransition,
+            Self::InvalidAttemptTransition { .. } => {
+                AgentContinuationErrorCode::InvalidAttemptTransition
+            }
+            Self::ContinuationMismatch { .. } => AgentContinuationErrorCode::ContinuationMismatch,
+            Self::AttemptMismatch { .. } => AgentContinuationErrorCode::AttemptMismatch,
+            Self::RevisionConflict { .. } => AgentContinuationErrorCode::RevisionConflict,
+            Self::RevisionExhausted => AgentContinuationErrorCode::RevisionExhausted,
+            Self::LeaseEpochMismatch { .. } => AgentContinuationErrorCode::LeaseEpochMismatch,
+            Self::LeaseExpired => AgentContinuationErrorCode::LeaseExpired,
+            Self::LeaseHeld { .. } => AgentContinuationErrorCode::LeaseHeld,
+            Self::ParentMismatch { .. } => AgentContinuationErrorCode::ParentMismatch,
+            Self::TaskBindingMismatch { .. } => AgentContinuationErrorCode::TaskBindingMismatch,
+            Self::CompatibilityMismatch => AgentContinuationErrorCode::CompatibilityMismatch,
+            Self::CheckpointMissing => AgentContinuationErrorCode::CheckpointMissing,
+            Self::Indeterminate => AgentContinuationErrorCode::Indeterminate,
+            Self::NotResumable { .. } => AgentContinuationErrorCode::NotResumable,
+            Self::UnsupportedSchemaVersion { .. } => {
+                AgentContinuationErrorCode::UnsupportedSchemaVersion
+            }
+            Self::CorruptRecord { .. } => AgentContinuationErrorCode::CorruptRecord,
+            Self::DigestMismatch => AgentContinuationErrorCode::DigestMismatch,
+            Self::Persistence { .. } => AgentContinuationErrorCode::Persistence,
+        }
+    }
+
+    /// Returns the stable external continuation error code; it has no side effects and groups internal fence and corruption details into the contract surface.
+    pub(crate) const fn contract_code(&self) -> &'static str {
+        match self {
+            Self::NotFound | Self::ScheduledRun => CONTINUATION_NOT_FOUND_CODE,
+            Self::ParentMismatch { .. } => CONTINUATION_PARENT_MISMATCH_CODE,
+            Self::LeaseHeld { .. } => CONTINUATION_ACTIVE_CODE,
+            Self::TaskBindingMismatch { .. } | Self::CompatibilityMismatch => {
+                CONTINUATION_INCOMPATIBLE_CODE
+            }
+            Self::CheckpointMissing | Self::NotResumable { .. } => {
+                CONTINUATION_CHECKPOINT_MISSING_CODE
+            }
+            Self::UnsupportedSchemaVersion { .. }
+            | Self::CorruptRecord { .. }
+            | Self::DigestMismatch => CONTINUATION_CHECKPOINT_CORRUPT_CODE,
+            Self::Indeterminate => CONTINUATION_INDETERMINATE_CODE,
+            Self::RevisionConflict { .. }
+            | Self::ContinuationMismatch { .. }
+            | Self::AttemptMismatch { .. }
+            | Self::LeaseEpochMismatch { .. }
+            | Self::LeaseExpired => CONTINUATION_REVISION_CONFLICT_CODE,
+            Self::AlreadyExists { .. } => CONTINUATION_ALREADY_EXISTS_CODE,
+            Self::InvalidUuid { .. } | Self::WrongUuidVersion { .. } => CONTINUATION_NOT_FOUND_CODE,
+            Self::InvalidTransition { .. }
+            | Self::InvalidAttemptTransition { .. }
+            | Self::RevisionExhausted
+            | Self::Persistence { .. } => CONTINUATION_PERSISTENCE_ERROR_CODE,
+        }
+    }
+}
+
+impl fmt::Display for AgentContinuationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ScheduledRun => formatter.write_str(crate::tasks::SCHEDULED_RUN_REFUSAL),
+            Self::NotFound => formatter.write_str("continuation was not found"),
+            Self::AlreadyExists { continuation_id } => {
+                write!(formatter, "continuation {continuation_id} already exists")
+            }
+            Self::InvalidUuid { kind } => {
+                write!(formatter, "{} is not a valid UUID", kind.label())
+            }
+            Self::WrongUuidVersion { kind, found } => write!(
+                formatter,
+                "{} must be UUIDv7; found UUID version {found}",
+                kind.label()
+            ),
+            Self::InvalidTransition { from, to } => write!(
+                formatter,
+                "invalid continuation transition from {} to {}",
+                from.as_str(),
+                to.as_str()
+            ),
+            Self::InvalidAttemptTransition { from, to } => write!(
+                formatter,
+                "invalid attempt transition from {} to {}",
+                from.as_str(),
+                to.as_str()
+            ),
+            Self::ContinuationMismatch { expected, actual } => write!(
+                formatter,
+                "continuation fence mismatch: expected {expected}, found {actual}"
+            ),
+            Self::AttemptMismatch { expected, actual } => write!(
+                formatter,
+                "attempt fence mismatch: expected {expected}, found {actual}"
+            ),
+            Self::RevisionConflict { expected, actual } => write!(
+                formatter,
+                "continuation revision conflict: expected {}, found {}",
+                expected.get(),
+                actual.get()
+            ),
+            Self::RevisionExhausted => formatter.write_str("continuation revision is exhausted"),
+            Self::LeaseEpochMismatch { expected, actual } => write!(
+                formatter,
+                "continuation lease epoch mismatch: expected {expected}, found {actual}"
+            ),
+            Self::LeaseExpired => formatter.write_str("continuation lease has expired"),
+            Self::LeaseHeld {
+                owner_id,
+                expires_at_ms,
+            } => write!(
+                formatter,
+                "continuation lease is held by {owner_id} until {expires_at_ms}"
+            ),
+            Self::ParentMismatch { expected, actual } => write!(
+                formatter,
+                "continuation parent mismatch: expected {expected}, found {actual}"
+            ),
+            Self::TaskBindingMismatch { expected, actual } => write!(
+                formatter,
+                "continuation task binding mismatch: expected {expected}, found {actual}"
+            ),
+            Self::CompatibilityMismatch => {
+                formatter.write_str("continuation context is incompatible with the checkpoint")
+            }
+            Self::CheckpointMissing => formatter.write_str("continuation has no safe checkpoint"),
+            Self::Indeterminate => formatter.write_str(
+                "continuation has indeterminate external side effects and cannot be resumed",
+            ),
+            Self::NotResumable { status } => write!(
+                formatter,
+                "continuation is not resumable from status {}",
+                status.as_str()
+            ),
+            Self::UnsupportedSchemaVersion { found } => {
+                write!(formatter, "unsupported continuation schema version {found}")
+            }
+            Self::CorruptRecord { message } => {
+                write!(formatter, "continuation record is corrupt: {message}")
+            }
+            Self::DigestMismatch => formatter.write_str("continuation checkpoint digest mismatch"),
+            Self::Persistence { message } => {
+                write!(formatter, "continuation persistence failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AgentContinuationError {}
+
+fn default_schema_version() -> u32 {
+    AGENT_CONTINUATION_SCHEMA_VERSION
+}
+
+fn default_child_conversation_snapshot_schema_version() -> u32 {
+    CHILD_CONVERSATION_SNAPSHOT_SCHEMA_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::conversation::Conversation;
+
+    // Persistence fixture copied from the v0.5.25 tag.
+    mod legacy_v0_5_25 {
+        use super::*;
+
+        #[derive(Deserialize, Serialize)]
+        pub(super) struct AgentContinuationRecord {
+            #[serde(default = "default_schema_version")]
+            pub(crate) schema_version: u32,
+            pub(crate) continuation_id: AgentContinuationId,
+            pub(crate) parent_session_id: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) parent_task_id: Option<String>,
+            pub(crate) source_task_id: String,
+            pub(crate) latest_task_id: String,
+            pub(crate) subagent_type: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) frozen_agent: Option<FrozenAgentConfig>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) model: Option<String>,
+            pub(crate) isolation: SubagentIsolation,
+            pub(crate) effective_cwd: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) worktree: Option<WorktreeBinding>,
+            pub(crate) compatibility_hash: Sha256Digest,
+            #[serde(default)]
+            pub(crate) revision: ContinuationRevision,
+            #[serde(default)]
+            pub(crate) status: ContinuationStatus,
+            pub(crate) current_attempt: AgentAttemptRecord,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) checkpoint: Option<AgentCheckpoint>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) active_tool_boundary: Option<ToolBoundary>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) terminal: Option<AgentTerminal>,
+            pub(crate) created_at_ms: i64,
+            pub(crate) updated_at_ms: i64,
+        }
+
+        #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        pub(super) struct AgentCheckpoint {
+            pub(crate) checkpoint_id: AgentCheckpointId,
+            pub(crate) attempt_id: AgentAttemptId,
+            #[serde(default)]
+            pub(crate) sequence: u64,
+            pub(crate) conversation: ChildConversationSnapshot,
+            #[serde(default)]
+            pub(crate) turn: u32,
+            #[serde(default)]
+            pub(crate) usage: BudgetUsage,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) last_tool_boundary: Option<ToolBoundary>,
+            pub(crate) created_at_ms: i64,
+            pub(crate) digest: Sha256Digest,
+        }
+
+        #[derive(Serialize)]
+        struct CanonicalAgentCheckpointPayload<'a> {
+            schema_version: u32,
+            checkpoint_id: &'a AgentCheckpointId,
+            attempt_id: &'a AgentAttemptId,
+            sequence: u64,
+            conversation: &'a ChildConversationSnapshot,
+            turn: u32,
+            usage: &'a BudgetUsage,
+            last_tool_boundary: Option<&'a ToolBoundary>,
+            created_at_ms: i64,
+        }
+
+        #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        pub(super) struct ChildConversationSnapshot {
+            #[serde(default = "default_child_conversation_snapshot_schema_version")]
+            pub(crate) schema_version: u32,
+            #[serde(default)]
+            pub(crate) messages: Vec<StoredChildMessage>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) rolling_summary: Option<String>,
+            #[serde(default)]
+            pub(crate) summary: StoredChildSummaryState,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub(crate) internal_context: Vec<StoredChildInternalContextFragment>,
+            #[serde(default)]
+            pub(crate) next_turn: u32,
+        }
+
+        #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "snake_case", tag = "kind")]
+        pub(super) enum StoredChildInternalContextFragment {
+            Runtime { content: String },
+            Mode { content: String },
+            Goal { content: String },
+            Plan { content: String },
+            Skill { content: String },
+            Memory { content: String },
+        }
+
+        #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+        pub(super) struct StoredChildSummaryState {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            baseline: Option<String>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            deltas: Vec<String>,
+        }
+
+        #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "snake_case", tag = "role")]
+        pub(super) enum StoredChildMessage {
+            User {
+                content: String,
+                #[serde(default, skip_serializing_if = "Vec::is_empty")]
+                images: Vec<ImageInput>,
+                #[serde(default)]
+                pinned: bool,
+            },
+            Assistant {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                content: Option<String>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                reasoning_content: Option<String>,
+                #[serde(default, skip_serializing_if = "Vec::is_empty")]
+                tool_calls: Vec<RawToolCall>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                cut_short: Option<deepanvil_core::conversation::CutShort>,
+                #[serde(default)]
+                pinned: bool,
+            },
+            Tool {
+                tool_call_id: String,
+                content: String,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                terminal: Option<ToolTerminal>,
