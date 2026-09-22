@@ -4728,3 +4728,791 @@ mod tests {
                 content: String,
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 terminal: Option<ToolTerminal>,
+                #[serde(default)]
+                pinned: bool,
+            },
+        }
+
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+        pub struct ToolTerminal {
+            pub status: ToolStatus,
+            pub error: Option<String>,
+            pub exit_code: Option<i32>,
+            pub truncated: bool,
+            #[serde(default = "legacy_success", skip_serializing_if = "legacy_is_success")]
+            pub kind: ToolResultKind,
+            #[serde(
+                default,
+                rename = "terminal_source",
+                skip_serializing_if = "legacy_is_observed"
+            )]
+            pub source: ToolTerminalSource,
+            #[serde(
+                default,
+                rename = "invocation_started",
+                skip_serializing_if = "legacy_is_unknown"
+            )]
+            pub started: ToolInvocationStarted,
+        }
+
+        #[derive(Deserialize)]
+        struct ToolTerminalWire {
+            status: ToolStatus,
+            error: Option<String>,
+            exit_code: Option<i32>,
+            truncated: bool,
+            #[serde(default)]
+            kind: Option<ToolResultKind>,
+            #[serde(default, rename = "terminal_source")]
+            source: ToolTerminalSource,
+            #[serde(default, rename = "invocation_started")]
+            started: ToolInvocationStarted,
+        }
+
+        use deepanvil_core::tool_types::ToolInvocationStarted;
+        fn legacy_success() -> ToolResultKind {
+            ToolResultKind::Success
+        }
+        fn legacy_is_success(kind: &ToolResultKind) -> bool {
+            *kind == ToolResultKind::Success
+        }
+        fn legacy_is_observed(source: &ToolTerminalSource) -> bool {
+            *source == ToolTerminalSource::Observed
+        }
+        fn legacy_is_unknown(started: &ToolInvocationStarted) -> bool {
+            *started == ToolInvocationStarted::Unknown
+        }
+
+        impl<'de> Deserialize<'de> for ToolTerminal {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let wire = ToolTerminalWire::deserialize(deserializer)?;
+                let terminal = deepanvil_core::tool_types::ToolTerminal::try_from_parts(
+                    wire.status,
+                    wire.error,
+                    wire.exit_code,
+                    wire.truncated,
+                    wire.kind,
+                    wire.source,
+                    wire.started,
+                )
+                .map_err(serde::de::Error::custom)?;
+                Ok(Self {
+                    status: terminal.status,
+                    error: terminal.error,
+                    exit_code: terminal.exit_code,
+                    truncated: terminal.truncated,
+                    kind: terminal.kind,
+                    source: terminal.source,
+                    started: terminal.started,
+                })
+            }
+        }
+
+        impl AgentCheckpoint {
+            pub(super) fn verifiable(&self) -> bool {
+                let bytes = serde_json::to_vec(&CanonicalAgentCheckpointPayload {
+                    schema_version: AGENT_CHECKPOINT_PAYLOAD_SCHEMA_VERSION,
+                    checkpoint_id: &self.checkpoint_id,
+                    attempt_id: &self.attempt_id,
+                    sequence: self.sequence,
+                    conversation: &self.conversation,
+                    turn: self.turn,
+                    usage: &self.usage,
+                    last_tool_boundary: self.last_tool_boundary.as_ref(),
+                    created_at_ms: self.created_at_ms,
+                })
+                .unwrap();
+                Sha256Digest::digest(bytes) == self.digest
+            }
+        }
+    }
+
+    fn checkpoint_with_tool_result(field: &str) -> AgentCheckpoint {
+        use deepanvil_core::tool_types::{
+            McpToolLoad, ToolName, ToolOutputSpill, ToolRequest, ToolResult,
+        };
+        let mut checkpoint = checkpoint(AgentAttemptId::new(), 0, 0);
+        let request = ToolRequest {
+            id: "child-read".into(),
+            name: ToolName::ReadFile,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let mut result = ToolResult::completed(&request, "file evidence".into(), false);
+        if field == "spill" {
+            result.set_spill(
+                ToolOutputSpill::new(std::env::temp_dir(), request.id.clone(), 1024).unwrap(),
+            );
+        } else if field == "mcp_tool_load" {
+            result = result.with_mcp_tool_load(Some(McpToolLoad {
+                server: "fixture".into(),
+                names: ["inspect".into()].into(),
+            }));
+        }
+        let mut conversation = Conversation::new();
+        conversation.add_user("Read evidence".into());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: request.id.clone(),
+                function_name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        conversation.add_tool_result_with_terminal(&result, "file evidence".into());
+        let (snapshot, boundary) =
+            ChildConversationSnapshot::try_capture_safe(&conversation, 1).unwrap();
+        checkpoint.conversation = snapshot;
+        checkpoint.last_tool_boundary = boundary;
+        checkpoint.seal().unwrap();
+        checkpoint
+    }
+
+    #[test]
+    fn v0_5_25_verifies_plain_spill_and_mcp_checkpoints() {
+        let mut rejected = Vec::new();
+        for field in ["plain", "spill", "mcp_tool_load"] {
+            let checkpoint = checkpoint_with_tool_result(field);
+            let bytes = serde_json::to_vec(&checkpoint).unwrap();
+            let older: legacy_v0_5_25::AgentCheckpoint = serde_json::from_slice(&bytes).unwrap();
+            if !older.verifiable() {
+                rejected.push(field);
+            }
+        }
+        assert!(rejected.is_empty(), "0.5.25 rejected {rejected:?}");
+    }
+
+    #[test]
+    fn v0_5_25_verifies_child_checkpoints_with_saved_context() {
+        let cwd = tempfile::tempdir().unwrap();
+        let scope = InstructionScope {
+            cwd: cwd.path().to_owned(),
+            sources: vec![cwd.path().join(".agents/skills/review/SKILL.md")],
+        };
+        let mut conversation = Conversation::new();
+        conversation.fork_prefix = Some(Arc::new(test_fork_prefix()));
+        conversation.add_user("Review the report".into());
+        let mut recorded = crate::system_prompt::SystemPrompt::default();
+        recorded.push("identity", "Earlier prompt");
+        let mut current = crate::system_prompt::SystemPrompt::default();
+        current.push("identity", "Updated prompt");
+        conversation
+            .messages
+            .extend(crate::system_prompt::section_updates(
+                &[recorded.into_message()],
+                &current.into_message(),
+                None,
+            ));
+        conversation.set_today(chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+        conversation.replace_runtime_context(Some("working in a child".into()));
+        conversation.replace_skill_catalog(Some("Available skills: review".into()));
+        conversation
+            .internal_context
+            .set_instruction_scope(SKILLS_CONTEXT_FRAGMENT_ID, scope);
+        conversation.nested_instructions.versions.insert(
+            PathBuf::from("docs/AGENTS.md"),
+            NestedInstructionVersion {
+                identity: NestedInstructionSource {
+                    workspace: cwd.path().to_owned(),
+                    source: "docs/AGENTS.md".into(),
+                    digest: "fixture-digest".into(),
+                    updated: false,
+                    shortened: false,
+                },
+                content: "Review the headings".into(),
+            },
+        );
+        let mut checkpoint = checkpoint(AgentAttemptId::new(), 0, 0);
+        checkpoint.conversation = ChildConversationSnapshot::try_capture_safe(&conversation, 1)
+            .unwrap()
+            .0;
+        assert_eq!(checkpoint.conversation.fork_prompt_updates.len(), 1);
+        checkpoint.seal().unwrap();
+        let bytes = serde_json::to_vec(&checkpoint).unwrap();
+        let older: legacy_v0_5_25::AgentCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        assert!(older.verifiable());
+        let rewritten: AgentCheckpoint =
+            serde_json::from_slice(&serde_json::to_vec(&older).unwrap()).unwrap();
+        rewritten.verify_digest().unwrap();
+        let full: AgentCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(full.conversation, checkpoint.conversation);
+        full.verify_digest().unwrap();
+        assert_ne!(full.full_digest, Some(full.digest));
+        let mut unsealed_extensions = full;
+        unsealed_extensions.full_digest = None;
+        assert!(matches!(
+            unsealed_extensions.verify_digest(),
+            Err(AgentContinuationError::DigestMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_checkpoint_rewritten_by_v0_5_25_still_verifies() {
+        let checkpoint = checkpoint_with_tool_result("plain");
+        let older: legacy_v0_5_25::AgentCheckpoint =
+            serde_json::from_value(serde_json::to_value(checkpoint).unwrap()).unwrap();
+        let restored: AgentCheckpoint =
+            serde_json::from_slice(&serde_json::to_vec(&older).unwrap()).unwrap();
+        restored.verify_digest().unwrap();
+    }
+
+    #[test]
+    fn the_full_checkpoint_digest_detects_changed_mcp_fields() {
+        let checkpoint = checkpoint_with_tool_result("mcp_tool_load");
+        checkpoint.verify_digest().unwrap();
+        let mut wire = serde_json::to_value(checkpoint).unwrap();
+        assert!(wire.get("full_digest").is_some());
+        let terminal = &mut wire["conversation"]["messages"][2]["terminal"];
+        assert_eq!(terminal["mcp_tool_load"]["server"], "fixture");
+        terminal["mcp_tool_load"]["server"] = "changed".into();
+        let older: legacy_v0_5_25::AgentCheckpoint = serde_json::from_value(wire.clone()).unwrap();
+        assert!(older.verifiable());
+        let altered: AgentCheckpoint = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            altered.verify_digest(),
+            Err(AgentContinuationError::DigestMismatch)
+        ));
+    }
+
+    fn test_fork_prefix() -> deepanvil_core::conversation::ProviderForkPrefix {
+        deepanvil_core::conversation::ProviderForkPrefix {
+            model: deepanvil_core::model::PRO_MODEL.into(),
+            endpoint: "https://api.deepseek.com".into(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+            messages: vec![
+                r#"{"role":"user","content":"parent evidence for both siblings"}"#.into(),
+            ],
+            tools: vec![],
+            estimated_tokens: 15,
+            system_messages: vec![],
+            redacted: false,
+        }
+    }
+
+    #[test]
+    fn fork_history_on_disk_is_redacted() {
+        use deepanvil_core::conversation::{ContextFragmentChange, ForkSystemMessage};
+        let root = tempfile::tempdir().unwrap();
+        let store = AgentContinuationStore::new_persistent("parent".into(), root.path().to_owned())
+            .unwrap();
+        let marker = "fictional-fork-value";
+        let text = format!("token={marker}");
+        let content =
+            format!("Current memory context (this replaces any earlier version):\n{text}");
+        let mut prefix = test_fork_prefix();
+        let mut prompt = crate::system_prompt::SystemPrompt::default();
+        prompt.push("identity", &text);
+        let prompt = prompt.into_message();
+        prefix.messages = vec![
+            serde_json::json!({"role":"system", "content": prompt.content_str().unwrap()}).to_string(),
+            serde_json::json!({"role":"system", "content": content}).to_string(),
+            serde_json::json!({"role":"assistant", "reasoning_content":text, "tool_calls":[{
+                "id":"read", "type":"function", "function":{"name":"read_file", "arguments":serde_json::json!({"token":marker}).to_string()}
+            }]}).to_string(),
+        ];
+        prefix.system_messages = vec![
+            ForkSystemMessage {
+                index: 0,
+                context_fragments: vec![],
+                system_prompt: prompt.system_prompt_record().cloned().map(Box::new),
+            },
+            ForkSystemMessage {
+                index: 1,
+                context_fragments: vec![ContextFragmentChange {
+                    id: "memory".into(),
+                    digest: Some([42; 32]),
+                    span: Some(0..content.len()),
+                    redacted: false,
+                    instruction_scope: None,
+                }],
+                system_prompt: None,
+            },
+        ];
+        let unredacted = serde_json::to_vec(&prefix).unwrap();
+        let reference = store.store_fork_prefix(prefix.clone()).unwrap();
+        let file = fork_prefix_path(root.path(), "parent", reference);
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(!saved.contains(marker));
+        assert_ne!(reference, Sha256Digest::digest(&unredacted));
+        assert_eq!(reference, Sha256Digest::digest(saved.as_bytes()));
+        assert!(prefix.messages[1].contains(marker));
+        assert!(
+            !fork_prefix_path(root.path(), "parent", Sha256Digest::digest(unredacted)).exists()
+        );
+        let reopened =
+            AgentContinuationStore::new_persistent("parent".into(), root.path().to_owned())
+                .unwrap();
+        let loaded = reopened.load_fork_prefix(reference).unwrap();
+        assert_ne!(loaded.messages, prefix.messages);
+        assert!(loaded.redacted);
+        assert!(
+            loaded
+                .messages
+                .iter()
+                .all(|message| message.contains("<redacted>"))
+        );
+        assert!(
+            loaded.system_messages[0]
+                .system_prompt
+                .as_ref()
+                .unwrap()
+                .redacted
+        );
+        assert!(loaded.system_messages[1].context_fragments[0].redacted);
+        assert!(
+            loaded.system_messages[1].context_fragments[0]
+                .digest
+                .is_none()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    fn test_continuation_input(registry: &TaskRegistry) -> CreateContinuationInput {
+        let child = registry.create_subagent_with_parent(
+            "inspect evidence".into(),
+            Some("general".into()),
+            None,
+        );
+        CreateContinuationInput {
+            continuation_id: Some(AgentContinuationId::new()),
+            parent_task_id: None,
+            task_id: child.id,
+            prompt_id: AgentPromptId::new(),
+            compatibility: ContinuationCompatibility {
+                subagent_type: "general".into(),
+                frozen_agent: None,
+                reasoning_effort: None,
+                model: Some(deepanvil_core::model::PRO_MODEL.into()),
+                isolation: SubagentIsolation::None,
+                effective_cwd: std::env::temp_dir().display().to_string(),
+                worktree: None,
+                compatibility_hash: Sha256Digest::new([7; 32]),
+            },
+        }
+    }
+
+    fn create_test_fork(registry: &TaskRegistry) -> PreparedContinuation {
+        ChildAgentCoordinator::new(registry.clone())
+            .unwrap()
+            .create_with_fork(
+                test_continuation_input(registry),
+                Some(
+                    registry
+                        .continuation_store()
+                        .unwrap()
+                        .store_fork_prefix(test_fork_prefix())
+                        .unwrap(),
+                ),
+            )
+            .unwrap()
+    }
+
+    fn assert_corrupt_fork_history(
+        error: AgentContinuationError,
+        child: &AgentContinuationId,
+        problem: &str,
+    ) {
+        assert_eq!(error.code(), AgentContinuationErrorCode::CorruptRecord);
+        let message = error.to_string();
+        assert!(message.contains(child.as_str()), "{message}");
+        assert!(message.contains(problem), "{message}");
+    }
+
+    #[test]
+    fn a_failed_fork_creation_does_not_bind_a_later_fresh_child() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let input = test_continuation_input(&registry);
+        let id = input.continuation_id.clone().unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry).unwrap();
+        let digest = coordinator
+            .store
+            .store_fork_prefix(test_fork_prefix())
+            .unwrap();
+        let association = fork_child_path(root.path(), "parent", &id);
+        // A failed creation can leave the association before the record is written.
+        write_json_pretty(&association, &digest, "write test association").unwrap();
+
+        coordinator.create(input).unwrap();
+        let restored = coordinator.prepared(id.as_str()).unwrap();
+        assert!(restored.fork_prefix.is_none());
+        assert!(!association.exists());
+    }
+
+    #[test]
+    fn a_missing_prefix_blob_publishes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let input = test_continuation_input(&registry);
+        let id = input.continuation_id.clone().unwrap();
+        let task_id = input.task_id.clone();
+        let digest = coordinator
+            .store
+            .store_fork_prefix(test_fork_prefix())
+            .unwrap();
+        fs::remove_file(fork_prefix_path(root.path(), "parent", digest)).unwrap();
+
+        let error = coordinator
+            .create_with_fork(input, Some(digest))
+            .unwrap_err();
+        assert!(coordinator.store.load_record(&id).unwrap().is_none());
+        assert!(!continuation_record_path(root.path(), "parent", &id).exists());
+        assert!(
+            registry
+                .continuation_projection(&task_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fork_child_path(root.path(), "parent", &id).exists());
+        assert_corrupt_fork_history(error, &id, "referenced fork prefix is missing");
+    }
+
+    #[test]
+    fn a_fresh_retry_with_the_same_id_succeeds_after_a_failed_fork_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let input = test_continuation_input(&registry);
+        let id = input.continuation_id.clone().unwrap();
+        let digest = coordinator
+            .store
+            .store_fork_prefix(test_fork_prefix())
+            .unwrap();
+        fs::remove_file(fork_prefix_path(root.path(), "parent", digest)).unwrap();
+        let error = coordinator
+            .create_with_fork(input, Some(digest))
+            .unwrap_err();
+
+        let fresh = test_continuation_input(&registry);
+        let task_id = fresh.task_id.clone();
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: Some(id.clone()),
+                ..fresh
+            })
+            .unwrap();
+        assert_eq!(prepared.continuation_id, id);
+        assert_eq!(prepared.latest_task_id, task_id);
+        assert!(prepared.fork_prefix.is_none());
+        assert!(!fork_child_path(root.path(), "parent", &id).exists());
+        assert_corrupt_fork_history(error, &id, "referenced fork prefix is missing");
+    }
+
+    #[test]
+    fn sibling_forks_store_the_prefix_once() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let siblings = [create_test_fork(&registry), create_test_fork(&registry)];
+        let path = root.path().join("parent");
+        let copies = walkdir::WalkDir::new(&path)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .filter(|entry| {
+                fs::read_to_string(entry.path())
+                    .is_ok_and(|text| text.contains("parent evidence for both siblings"))
+            })
+            .count();
+        assert_eq!(copies, 1);
+        let coordinator = ChildAgentCoordinator::new(registry).unwrap();
+        for child in siblings {
+            let restored = coordinator
+                .prepared(child.continuation_id.as_str())
+                .unwrap();
+            assert_eq!(
+                restored
+                    .fork_prefix
+                    .as_ref()
+                    .map(|prefix| prefix.messages.as_slice()),
+                Some(test_fork_prefix().messages.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_fork_association_uses_the_inline_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let child = create_test_fork(&registry);
+        let association = fork_child_path(root.path(), "parent", &child.continuation_id);
+        fs::remove_file(&association).unwrap();
+
+        let coordinator = ChildAgentCoordinator::new(registry).unwrap();
+        let restored = coordinator
+            .prepared(child.continuation_id.as_str())
+            .unwrap();
+        assert_eq!(restored.fork_prefix, child.fork_prefix);
+
+        let other_digest = Sha256Digest::digest(b"another prefix");
+        write_json_pretty(&association, &other_digest, "write test association").unwrap();
+        assert_corrupt_fork_history(
+            coordinator
+                .prepared(child.continuation_id.as_str())
+                .unwrap_err(),
+            &child.continuation_id,
+            "fork prefix association does not match its continuation",
+        );
+    }
+
+    #[test]
+    fn a_broken_fork_prefix_does_not_block_other_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let broken = create_test_fork(&registry);
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let other = coordinator
+            .create(test_continuation_input(&registry))
+            .unwrap();
+        let digest = coordinator
+            .store
+            .load_record(&broken.continuation_id)
+            .unwrap()
+            .unwrap()
+            .fork_prefix_ref
+            .unwrap();
+        let prefix_path = fork_prefix_path(root.path(), "parent", digest);
+        fs::remove_file(&prefix_path).unwrap();
+        drop(coordinator);
+        drop(registry);
+
+        for problem in [
+            "referenced fork prefix is missing",
+            "fork prefix digest mismatch",
+        ] {
+            if problem == "fork prefix digest mismatch" {
+                fs::write(&prefix_path, b"corrupt history").unwrap();
+                fs::remove_file(fork_child_path(
+                    root.path(),
+                    "parent",
+                    &broken.continuation_id,
+                ))
+                .unwrap();
+            }
+            let reopened =
+                TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+            assert!(reopened.get(&other.latest_task_id).is_some());
+            let coordinator = ChildAgentCoordinator::new(reopened).unwrap();
+            assert!(coordinator.prepared(other.continuation_id.as_str()).is_ok());
+            assert_corrupt_fork_history(
+                coordinator
+                    .validate_resume_admission(broken.continuation_id.as_str(), None, None)
+                    .unwrap_err(),
+                &broken.continuation_id,
+                problem,
+            );
+        }
+    }
+
+    #[test]
+    fn a_corrupt_fork_association_does_not_block_the_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let child = create_test_fork(&registry);
+        let other = ChildAgentCoordinator::new(registry.clone())
+            .unwrap()
+            .create(test_continuation_input(&registry))
+            .unwrap();
+        fs::write(
+            fork_child_path(root.path(), "parent", &child.continuation_id),
+            b"[",
+        )
+        .unwrap();
+        drop(registry);
+
+        let reopened = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        assert!(reopened.get(&child.latest_task_id).is_some());
+        let coordinator = ChildAgentCoordinator::new(reopened).unwrap();
+        let prepared = coordinator
+            .prepared(other.continuation_id.as_str())
+            .unwrap();
+        coordinator.acquire(&prepared).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_fork_association_fails_only_that_childs_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let broken = create_test_fork(&registry);
+        let healthy = create_test_fork(&registry);
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        for child in [&broken, &healthy] {
+            let lease = coordinator.acquire(child).unwrap();
+            let saved = coordinator
+                .commit_checkpoint(
+                    &lease,
+                    lease.revision,
+                    checkpoint(lease.attempt_id.clone(), 0, 0),
+                )
+                .unwrap();
+            coordinator
+                .commit_terminal(
+                    &lease,
+                    saved.revision,
+                    AgentTerminal::Completed { result: None },
+                )
+                .unwrap();
+        }
+        let resume_input = |child: &PreparedContinuation| {
+            let task = test_continuation_input(&registry);
+            ResumeContinuationInput {
+                selector: child.continuation_id.to_string(),
+                parent_task_id: task.parent_task_id,
+                task_id: task.task_id,
+                prompt_id: task.prompt_id,
+                compatibility: child.compatibility.clone(),
+            }
+        };
+        let before = coordinator
+            .store
+            .load_record(&broken.continuation_id)
+            .unwrap();
+        let damaged_contents = r#"["truncated fixture"#;
+        fs::write(
+            fork_child_path(root.path(), "parent", &broken.continuation_id),
+            damaged_contents,
+        )
+        .unwrap();
+
+        let error = coordinator
+            .prepare_resume(resume_input(&broken))
+            .unwrap_err();
+        assert!(!error.to_string().contains("truncated fixture"));
+        assert_corrupt_fork_history(error, &broken.continuation_id, "fork prefix association");
+        assert_eq!(
+            coordinator
+                .store
+                .load_record(&broken.continuation_id)
+                .unwrap(),
+            before
+        );
+
+        let resumed = coordinator.prepare_resume(resume_input(&healthy)).unwrap();
+        assert_ne!(resumed.attempt_id, healthy.attempt_id);
+        assert_eq!(resumed.fork_prefix, healthy.fork_prefix);
+    }
+
+    #[test]
+    fn a_resumed_child_has_read_what_its_checkpoint_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let resume = |child: &PreparedContinuation, sequence| {
+            let lease = coordinator.acquire(child).unwrap();
+            let saved = coordinator
+                .commit_checkpoint(
+                    &lease,
+                    lease.revision,
+                    checkpoint(lease.attempt_id.clone(), sequence, 0),
+                )
+                .unwrap();
+            coordinator
+                .commit_terminal(
+                    &lease,
+                    saved.revision,
+                    AgentTerminal::Completed { result: None },
+                )
+                .unwrap();
+            let task = test_continuation_input(&registry);
+            coordinator
+                .prepare_resume(ResumeContinuationInput {
+                    selector: child.continuation_id.to_string(),
+                    parent_task_id: task.parent_task_id,
+                    task_id: task.task_id,
+                    prompt_id: task.prompt_id,
+                    compatibility: child.compatibility.clone(),
+                })
+                .unwrap()
+        };
+        let searched = create_test_fork(&registry);
+        registry
+            .record_external_read(&searched.latest_task_id, "web_search")
+            .unwrap();
+        let resumed = resume(&searched, 0);
+        assert_ne!(resumed.latest_task_id, searched.latest_task_id);
+        assert_eq!(
+            registry
+                .external_read_in_tree(&resumed.latest_task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+        // Resumed again, from the task that carried it.
+        let again = resume(&resumed, 1);
+        assert_eq!(
+            registry
+                .external_read_in_tree(&again.latest_task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+
+        let local = create_test_fork(&registry);
+        let resumed = resume(&local, 0);
+        assert_eq!(
+            registry.external_read_in_tree(&resumed.latest_task_id),
+            None
+        );
+    }
+
+    #[test]
+    fn conflicting_fork_references_fail_only_that_child() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let child = create_test_fork(&registry);
+        let sibling = create_test_fork(&registry);
+        let association = fork_child_path(root.path(), "parent", &child.continuation_id);
+        let other_digest = Sha256Digest::digest(b"another prefix");
+        write_json_pretty(&association, &other_digest, "write test association").unwrap();
+        drop(registry);
+
+        let reopened = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let coordinator = ChildAgentCoordinator::new(reopened).unwrap();
+        let error = coordinator
+            .prepared(child.continuation_id.as_str())
+            .unwrap_err();
+        assert_corrupt_fork_history(
+            error,
+            &child.continuation_id,
+            "fork prefix association does not match",
+        );
+        let prepared = coordinator
+            .prepared(sibling.continuation_id.as_str())
+            .unwrap();
+        assert_eq!(prepared.fork_prefix, sibling.fork_prefix);
+    }
+
+    #[test]
+    fn reconciliation_reads_no_fork_history() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let children: Vec<_> = (0..8)
+            .map(|index| {
+                let mut prefix = test_fork_prefix();
+                prefix.messages.push(
+                    serde_json::json!({"role": "user", "content": format!("history {index}")})
+                        .to_string(),
+                );
+                let digest = coordinator.store.store_fork_prefix(prefix).unwrap();
+                let child = coordinator
+                    .create_with_fork(test_continuation_input(&registry), Some(digest))
+                    .unwrap();
+                (child, digest)
+            })
+            .collect();
+        drop(coordinator);
+        drop(registry);
+        for (child, digest) in &children {
+            for path in [
+                fork_prefix_path(root.path(), "parent", *digest),
+                fork_child_path(root.path(), "parent", &child.continuation_id),
+            ] {
+                fs::remove_file(&path).unwrap();
