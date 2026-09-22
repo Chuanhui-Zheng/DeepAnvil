@@ -678,3 +678,683 @@ fn success(writer: &mut impl Write, args: std::fmt::Arguments<'_>) -> i32 {
         1
     }
 }
+
+fn fail(writer: &mut impl Write, message: &str) -> i32 {
+    let _ = writeln!(writer, "deepanvil: {message}");
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use deepanvil_core::config::file::FileConfig;
+    use deepanvil_core::config::mcp_credentials::{
+        McpCredential, load_mcp_credential, save_mcp_credential,
+    };
+    use deepanvil_core::mcp_types::McpTransportKind;
+    use deepanvil_mcp::oauth::test_server::{OAuthTestBehavior, OAuthTestServer, test_browser};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn run(dir: &Path, request: McpCommandRequest) -> (i32, String, String) {
+        run_with_browser(dir, request, Box::new(|_: &str| Ok(())))
+    }
+
+    fn run_with_browser(
+        dir: &Path,
+        request: McpCommandRequest,
+        open_browser: OpenBrowser,
+    ) -> (i32, String, String) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_in_with_browser(
+            dir,
+            &credentials_path(dir),
+            request,
+            &mut stdout,
+            &mut stderr,
+            open_browser,
+        );
+        (
+            code,
+            String::from_utf8(stdout).expect("stdout is UTF-8"),
+            String::from_utf8(stderr).expect("stderr is UTF-8"),
+        )
+    }
+
+    /// Where a test's credentials live, alongside its temporary config.toml.
+    fn credentials_path(dir: &Path) -> std::path::PathBuf {
+        dir.join("mcp-credentials.json")
+    }
+
+    fn add_request(name: &str, command: &[&str]) -> McpCommandRequest {
+        McpCommandRequest::Add(McpAddRequest {
+            name: name.to_string(),
+            command: command.iter().map(|value| value.to_string()).collect(),
+            ..McpAddRequest::default()
+        })
+    }
+
+    fn config_path(dir: &Path) -> std::path::PathBuf {
+        dir.join("config.toml")
+    }
+
+    fn read_config(dir: &Path) -> FileConfig {
+        let content = fs::read_to_string(config_path(dir)).expect("config file exists");
+        toml::from_str(&content).expect("config parses")
+    }
+
+    /// Adds `server` straight to the config file under `dir`, bypassing the
+    /// CLI's own `add` translation layer — used by tests that need a server
+    /// shaped a particular way (e.g. from an OAuth test fixture) rather than
+    /// one `deepanvil mcp add`'s raw string options can build.
+    fn seed_server(dir: &Path, server: &McpServerConfig) {
+        deepanvil_core::config::user_edit::add_user_mcp_server_in(dir, server)
+            .unwrap_or_else(|error| panic!("seed {}: {error}", server.name));
+    }
+
+    #[test]
+    fn add_keeps_the_rest_of_the_config() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            config_path(temp.path()),
+            "# keep me\nmodel = \"deepseek-flash\"\n",
+        )
+        .unwrap();
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                env: vec!["API_KEY=secret".to_string()],
+                command: vec!["npx".to_string(), "-y".to_string(), "docs-mcp".to_string()],
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+
+        let content = fs::read_to_string(config_path(temp.path())).unwrap();
+        assert!(content.contains("# keep me"), "{content}");
+        assert!(content.contains("model = \"deepseek-flash\""), "{content}");
+
+        let config = read_config(temp.path());
+        assert_eq!(config.mcp_servers.len(), 1);
+        let server = &config.mcp_servers[0];
+        assert_eq!(server.name, "docs");
+        assert_eq!(server.transport, McpTransportKind::Stdio);
+        assert_eq!(server.command.as_deref(), Some("npx"));
+        assert_eq!(server.args, vec!["-y".to_string(), "docs-mcp".to_string()]);
+        assert_eq!(
+            server.env.get("API_KEY").map(String::as_str),
+            Some("secret")
+        );
+    }
+
+    #[test]
+    fn add_writes_a_remote_server() {
+        let temp = tempdir().unwrap();
+
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "remote".to_string(),
+                url: Some("https://example.com/mcp".to_string()),
+                headers: vec!["Authorization: Bearer t".to_string()],
+                bearer_token_env_var: Some("GH".to_string()),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stdout.contains("added MCP server remote"), "{stdout}");
+
+        let config = read_config(temp.path());
+        let server = config
+            .mcp_servers
+            .iter()
+            .find(|server| server.name == "remote")
+            .expect("remote server exists");
+        assert_eq!(server.transport, McpTransportKind::Http);
+        assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            server.headers.get("Authorization").map(String::as_str),
+            Some("Bearer t")
+        );
+        assert_eq!(server.bearer_token_env_var.as_deref(), Some("GH"));
+
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "remote-sse".to_string(),
+                url: Some("https://example.com/sse".to_string()),
+                transport: Some("sse".to_string()),
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let config = read_config(temp.path());
+        let server = config
+            .mcp_servers
+            .iter()
+            .find(|server| server.name == "remote-sse")
+            .expect("remote-sse server exists");
+        assert_eq!(server.transport, McpTransportKind::Sse);
+    }
+
+    #[test]
+    fn add_rejects_a_duplicate_or_invalid_name() {
+        let temp = tempdir().unwrap();
+        fs::write(config_path(temp.path()), "model = \"deepseek-flash\"\n").unwrap();
+        let baseline = fs::read_to_string(config_path(temp.path())).unwrap();
+
+        let (code, _stdout, stderr) = run(temp.path(), add_request("a__b", &["true"]));
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: invalid MCP server name 'a__b': use letters, digits, '-' and '_', without '__'"
+        );
+        assert_eq!(
+            fs::read_to_string(config_path(temp.path())).unwrap(),
+            baseline
+        );
+
+        let (code, _stdout, stderr) = run(temp.path(), add_request("bad name", &["true"]));
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr.trim_end(),
+            "deepanvil: invalid MCP server name 'bad name': use letters, digits, '-' and '_', without '__'"
+        );
+        assert_eq!(
+            fs::read_to_string(config_path(temp.path())).unwrap(),
+            baseline
+        );
+
+        let (code, _stdout, stderr) = run(temp.path(), add_request("docs", &["true"]));
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let after_add = fs::read_to_string(config_path(temp.path())).unwrap();
+
+        let (code, _stdout, stderr) = run(temp.path(), add_request("docs", &["true"]));
+        assert_eq!(code, 1);
+        let path = config_path(temp.path()).display().to_string();
+        assert_eq!(
+            stderr.trim_end(),
+            format!(
+                "deepanvil: MCP server 'docs' already exists in {path}; remove it first with '{} mcp remove docs'",
+                deepanvil_core::brand::launched_command_name()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(config_path(temp.path())).unwrap(),
+            after_add
+        );
+    }
+
+    #[test]
+    fn add_rejects_a_name_that_clashes_once_normalized() {
+        let temp = tempdir().unwrap();
+        let path = config_path(temp.path()).display().to_string();
+        for (first, second, canonical) in [
+            ("GitHub", "github", "github"),
+            ("my-server", "my_server", "my_server"),
+        ] {
+            let (code, _stdout, stderr) = run(temp.path(), add_request(first, &["true"]));
+            assert_eq!(code, 0, "stderr: {stderr}");
+            let before = fs::read_to_string(config_path(temp.path())).unwrap();
+
+            let (code, _stdout, stderr) = run(temp.path(), add_request(second, &["true"]));
+
+            assert_eq!(code, 1);
+            assert_eq!(
+                stderr.trim_end(),
+                format!(
+                    "deepanvil: MCP server name '{second}' clashes with '{first}' in {path}: DeepAnvil names both servers' tools mcp__{canonical}__*; choose another name, or remove '{first}' first with '{} mcp remove {first}'",
+                    deepanvil_core::brand::launched_command_name()
+                )
+            );
+            assert_eq!(
+                fs::read_to_string(config_path(temp.path())).unwrap(),
+                before
+            );
+        }
+
+        for name in ["_", "-", "-_-"] {
+            let (code, _stdout, stderr) = run(temp.path(), add_request(name, &["true"]));
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(
+                stderr.trim_end(),
+                format!("deepanvil: invalid MCP server name '{name}': it needs a letter or a digit")
+            );
+        }
+        let servers = read_config(temp.path()).mcp_servers;
+        assert_eq!(
+            servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            ["GitHub", "my-server"]
+        );
+    }
+
+    #[test]
+    fn list_and_get_hide_secret_values() {
+        let temp = tempdir().unwrap();
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "docs".to_string(),
+                env: vec!["API_KEY=secret".to_string()],
+                command: vec!["npx".to_string(), "-y".to_string(), "docs-mcp".to_string()],
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Add(McpAddRequest {
+                name: "remote".to_string(),
+                url: Some("https://example.com/mcp".to_string()),
+                headers: vec!["Authorization: Bearer t".to_string()],
+                ..McpAddRequest::default()
+            }),
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+
+        let (code, stdout, _stderr) = run(temp.path(), McpCommandRequest::List { json: false });
+        assert_eq!(code, 0);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "docs\tstdio\tnpx -y docs-mcp\t-"),
+            "{stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "remote\thttp\thttps://example.com/mcp\tstatic header"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("secret"), "{stdout}");
+        assert!(!stdout.contains("Bearer t"), "{stdout}");
+
+        let (code, stdout, _stderr) = run(temp.path(), McpCommandRequest::List { json: true });
+        assert_eq!(code, 0);
+        assert!(!stdout.contains("secret"), "{stdout}");
+        assert!(!stdout.contains("Bearer t"), "{stdout}");
+
+        let (code, stdout, _stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "docs".to_string(),
+                json: false,
+            },
+        );
+        assert_eq!(code, 0);
+        assert!(
+            stdout.lines().any(|line| line == "env: API_KEY"),
+            "{stdout}"
+        );
+        assert!(stdout.lines().any(|line| line == "auth: -"), "{stdout}");
+        assert!(!stdout.contains("secret"), "{stdout}");
+
+        let (code, stdout, _stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "docs".to_string(),
+                json: true,
+            },
+        );
+        assert_eq!(code, 0);
+        assert!(stdout.contains("\"auth\": \"-\""), "{stdout}");
+        assert!(!stdout.contains("secret"), "{stdout}");
+
+        let (code, stdout, _stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "remote".to_string(),
+                json: false,
+            },
+        );
+        assert_eq!(code, 0);
+        assert!(
+            stdout.lines().any(|line| line == "headers: Authorization"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.lines().any(|line| line == "auth: static header"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Bearer t"), "{stdout}");
+
+        let (code, stdout, _stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "remote".to_string(),
+                json: true,
+            },
+        );
+        assert_eq!(code, 0);
+        assert!(!stdout.contains("Bearer t"), "{stdout}");
+    }
+
+    #[test]
+    fn list_and_get_read_sub_tables() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            config_path(temp.path()),
+            concat!(
+                "[[mcp_servers]]\n",
+                "name = \"docs\"\n",
+                "command = \"npx\"\n",
+                "args = [\"-y\", \"docs-mcp\"]\n",
+                "\n",
+                "[mcp_servers.env]\n",
+                "API_KEY = \"env-secret\"\n",
+                "REGION = \"env-secret-2\"\n",
+                "\n",
+                "[[mcp_servers]]\n",
+                "name = \"remote\"\n",
+                "transport = \"http\"\n",
+                "url = \"https://example.com/mcp\"\n",
+                "enabled_tools = [\"search\"]\n",
+                "\n",
+                "[mcp_servers.headers]\n",
+                "Authorization = \"Bearer header-secret\"\n",
+                "X-Team = \"header-secret-2\"\n",
+            ),
+        )
+        .unwrap();
+        let get = |name: &str, json: bool| {
+            let (code, stdout, stderr) = run(
+                temp.path(),
+                McpCommandRequest::Get {
+                    name: name.to_string(),
+                    json,
+                },
+            );
+            assert_eq!(code, 0, "stderr: {stderr}");
+            assert!(!stdout.contains("secret"), "{stdout}");
+            stdout
+        };
+
+        // The env of a stdio server, as a sub-table: key names, never values.
+        let docs = get("docs", false);
+        assert!(
+            docs.lines().any(|line| line == "env: API_KEY,REGION"),
+            "{docs}"
+        );
+        let docs: serde_json::Value = serde_json::from_str(&get("docs", true)).unwrap();
+        assert_eq!(docs["env_keys"], serde_json::json!(["API_KEY", "REGION"]));
+
+        // So are the headers of a remote one, which also decide how it
+        // authenticates.
+        let remote = get("remote", false);
+        assert!(
+            remote
+                .lines()
+                .any(|line| line == "headers: Authorization,X-Team"),
+            "{remote}"
+        );
+        assert!(
+            remote.lines().any(|line| line == "auth: static header"),
+            "{remote}"
+        );
+        assert!(
+            remote.lines().any(|line| line == "enabled_tools: search"),
+            "{remote}"
+        );
+        let remote: serde_json::Value = serde_json::from_str(&get("remote", true)).unwrap();
+        assert_eq!(
+            remote["header_names"],
+            serde_json::json!(["Authorization", "X-Team"])
+        );
+        assert_eq!(remote["auth"], "static header");
+
+        let (code, stdout, stderr) = run(temp.path(), McpCommandRequest::List { json: false });
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "remote\thttp\thttps://example.com/mcp\tstatic header"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("secret"), "{stdout}");
+        let (code, stdout, stderr) = run(temp.path(), McpCommandRequest::List { json: true });
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let listed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            listed[0]["env_keys"],
+            serde_json::json!(["API_KEY", "REGION"])
+        );
+        assert!(!stdout.contains("secret"), "{stdout}");
+    }
+
+    /// A config that does not load is reported by where and what, never by
+    /// what it holds: what these commands print lands in logs and bug
+    /// reports, and a value can be a secret.
+    #[test]
+    fn a_config_error_never_prints_a_value() {
+        let temp = tempdir().unwrap();
+        // (the config, how the problem is reported, what must not be shown)
+        let cases = [
+            (
+                "[[mcp_servers]]\nname = \"a\"\ncommand = \"x\"\nenv = \"TOKEN=abc-SECRET\"\n",
+                "invalid type in `env`, expected a map",
+                "abc-SECRET",
+            ),
+            (
+                "[[mcp_servers]]\nname = \"a\"\ncommand = \"x\"\n\n[mcp_servers.env]\nPIN = 12345678\n",
+                "invalid type in `env.PIN`, expected a string",
+                "12345678",
+            ),
+            (
+                "[[mcp_servers]]\nname = \"a\"\ncommand = \"x\"\nargs = \"--token=abc-SECRET\"\n",
+                "invalid type in `args`, expected a sequence",
+                "abc-SECRET",
+            ),
+            (
+                "[[mcp_servers]]\nname = \"a\"\ncommand = \"x\"\nenv = { TOKEN = \"abc-SECRET }\n",
+                "line 4, column 30",
+                "abc-SECRET",
+            ),
+        ];
+        for (config, reported, value) in cases {
+            fs::write(config_path(temp.path()), config).unwrap();
+            let requests = [
+                McpCommandRequest::List { json: false },
+                McpCommandRequest::List { json: true },
+                McpCommandRequest::Get {
+                    name: "a".to_string(),
+                    json: false,
+                },
+                McpCommandRequest::Get {
+                    name: "a".to_string(),
+                    json: true,
+                },
+            ];
+            for request in requests {
+                let (code, stdout, stderr) = run(temp.path(), request.clone());
+
+                assert_eq!(code, 1, "{request:?}: {config}");
+                assert!(stderr.contains(reported), "{request:?}: {stderr}");
+                assert!(!stderr.contains(value), "{request:?}: {stderr}");
+                assert!(!stdout.contains(value), "{request:?}: {stdout}");
+            }
+        }
+    }
+
+    /// An entry that does not load leaves the others usable. `list` shows
+    /// them, and names the broken entries, by their place among the
+    /// `mcp_servers` entries and by name when they have one, without what
+    /// they hold. `get`, `login` and `logout` of another server work.
+    #[test]
+    fn a_broken_server_entry_is_named_and_the_others_still_work() {
+        let temp = tempdir().unwrap();
+        let oauth = OAuthTestServer::start(OAuthTestBehavior::default());
+        let path = config_path(temp.path());
+        fs::write(
+            &path,
+            format!(
+                concat!(
+                    "[[mcp_servers]]\nname = \"docs\"\ncommand = \"docs-server\"\n\n",
+                    "[[mcp_servers]]\nname = \"github\"\ncommand = \"gh\"\nenv = \"TOKEN=abc-SECRET\"\n\n",
+                    "[[mcp_servers]]\ncommand = \"abc-SECRET\"\n\n",
+                    "[[mcp_servers]]\nname = \"linear\"\ntransport = \"http\"\nurl = \"{}\"\n",
+                ),
+                oauth.mcp_url()
+            ),
+        )
+        .unwrap();
+        let broken = [
+            format!(
+                "deepanvil: {}: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map",
+                path.display()
+            ),
+            format!(
+                "deepanvil: {}: invalid MCP server entry 3: missing field `name`",
+                path.display()
+            ),
+        ];
+
+        let (code, stdout, stderr) = run(temp.path(), McpCommandRequest::List { json: false });
+        assert_eq!(code, 1, "{stderr}");
+        let listed = stdout
+            .lines()
+            .map(|line| line.split('\t').next().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(listed, ["docs", "linear"], "{stdout}");
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), broken, "{stderr}");
+
+        let (code, stdout, stderr) = run(temp.path(), McpCommandRequest::List { json: true });
+        assert_eq!(code, 1, "{stderr}");
+        let listed = serde_json::from_str::<serde_json::Value>(&stdout)
+            .expect("the servers that load, as JSON");
+        let names = listed
+            .as_array()
+            .expect("a JSON array")
+            .iter()
+            .map(|server| server["name"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["docs", "linear"], "{stdout}");
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), broken, "{stderr}");
+        assert!(!format!("{stdout}{stderr}").contains("abc-SECRET"));
+
+        // The broken entry says what is wrong with it, by its name.
+        let (code, _stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "github".to_string(),
+                json: false,
+            },
+        );
+        assert_eq!(code, 1);
+        assert_eq!(stderr.trim_end(), broken[0]);
+
+        // The others work as ever.
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Get {
+                name: "docs".to_string(),
+                json: false,
+            },
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("name: docs"), "{stdout}");
+        let (browser, _page) = test_browser();
+        let (code, stdout, stderr) = run_with_browser(
+            temp.path(),
+            McpCommandRequest::Login {
+                name: "linear".to_string(),
+            },
+            browser,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout.trim_end(), "logged in to MCP server linear");
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Logout {
+                name: "linear".to_string(),
+            },
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout.trim_end(), "logged out of MCP server linear");
+    }
+
+    #[test]
+    fn get_shows_an_empty_tool_filter_as_none() {
+        let temp = tempdir().unwrap();
+        fs::write(
+            config_path(temp.path()),
+            concat!(
+                "[[mcp_servers]]\n",
+                "name = \"docs\"\n",
+                "command = \"docs-mcp\"\n",
+                "enabled_tools = []\n",
+                "disabled_tools = []\n",
+                "\n",
+                "[[mcp_servers]]\n",
+                "name = \"search\"\n",
+                "command = \"search-mcp\"\n",
+                "enabled_tools = [\"lookup\", \"list\"]\n",
+            ),
+        )
+        .unwrap();
+        let get = |name: &str, json: bool| {
+            let (code, stdout, stderr) = run(
+                temp.path(),
+                McpCommandRequest::Get {
+                    name: name.to_string(),
+                    json,
+                },
+            );
+            assert_eq!(code, 0, "stderr: {stderr}");
+            stdout
+        };
+
+        // An empty allow-list enables no tool at all, which a blank would
+        // hide.
+        let docs = get("docs", false);
+        assert!(
+            docs.lines().any(|line| line == "enabled_tools: none"),
+            "{docs}"
+        );
+        assert!(
+            docs.lines().any(|line| line == "disabled_tools: none"),
+            "{docs}"
+        );
+        let docs: serde_json::Value = serde_json::from_str(&get("docs", true)).unwrap();
+        assert_eq!(docs["enabled_tools"], serde_json::json!([]));
+        assert_eq!(docs["disabled_tools"], serde_json::json!([]));
+
+        let search = get("search", false);
+        assert!(
+            search
+                .lines()
+                .any(|line| line == "enabled_tools: lookup,list"),
+            "{search}"
+        );
+        assert!(
+            search.lines().any(|line| line == "disabled_tools: -"),
+            "{search}"
+        );
+        let search: serde_json::Value = serde_json::from_str(&get("search", true)).unwrap();
+        assert_eq!(
+            search["enabled_tools"],
+            serde_json::json!(["lookup", "list"])
+        );
+        assert_eq!(search["disabled_tools"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn remove_deletes_the_server_and_reports_a_missing_one() {
+        let temp = tempdir().unwrap();
+        let (code, _stdout, stderr) = run(temp.path(), add_request("docs", &["true"]));
+        assert_eq!(code, 0, "stderr: {stderr}");
+
+        let (code, stdout, stderr) = run(
+            temp.path(),
+            McpCommandRequest::Remove {
+                name: "docs".to_string(),
+            },
+        );
