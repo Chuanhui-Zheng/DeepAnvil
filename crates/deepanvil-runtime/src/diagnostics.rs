@@ -641,3 +641,645 @@ fn check_completed_migration(
             ),
             None,
         ),
+        Ok(plan) => {
+            for warning in &plan.warnings {
+                check.detail.push_str(&format!(
+                    "\nWarning: {}",
+                    display_error(account_home, warning)
+                ));
+            }
+            if !plan.warnings.is_empty() {
+                check.detail.push_str(&format!("\nFix the task files named above, then run `{command} migrate` if their paths need updating."));
+            }
+            check
+        }
+        Err(error) => {
+            let (path, cause) =
+                home_migration::path_error_details(&error).unwrap_or((home, &error));
+            warn_check(
+                HOME_MIGRATION,
+                format!(
+                    "cannot read the migration plan at {}: {}",
+                    display_path(account_home, path),
+                    display_error(account_home, cause)
+                ),
+                None,
+            )
+        }
+    }
+}
+
+#[cfg(windows)]
+fn check_sandbox(cwd: &Path) -> DiagnosticCheck {
+    let Some(home) = folder_trust::config_dir() else {
+        return fail_check(
+            "sandbox",
+            "cannot resolve the Windows sandbox capability directory",
+            Some("set DEEPANVIL_HOME and run the Windows sandbox setup helper"),
+        );
+    };
+    let store = deepanvil_windows_sandbox::CapabilityStore::new(home.join("windows-capabilities"));
+    match store.verify_setup_for_workspace(cwd, deepanvil_windows_sandbox::SETUP_HELPER_VERSION) {
+        Ok(_) => pass_check("sandbox", "Windows AppContainer capability setup is valid"),
+        Err(error) => fail_check(
+            "sandbox",
+            format!("Windows sandbox setup is not ready: {error}"),
+            Some("run the Windows installer with -SetupSandbox from this workspace"),
+        ),
+    }
+}
+
+#[cfg(not(windows))]
+fn check_sandbox(cwd: &Path) -> DiagnosticCheck {
+    sandbox_check(cwd, deepanvil_tools::sandbox::enforcement_decision())
+}
+
+/// A backend that enforces is not enough: the shell of a session started in
+/// `cwd`, with the configured approval mode, has to be one the launch runs.
+/// The check asks the shell's own readiness, which asks the launch's
+/// question of that shell's policy (issue #118).
+#[cfg(not(windows))]
+fn sandbox_check(cwd: &Path, decision: SandboxEnforcementDecision) -> DiagnosticCheck {
+    if decision.state == EnforcementState::Enforced
+        && let crate::shell_readiness::ShellReadiness::Blocked {
+            detail,
+            remediation,
+        } = default_shell_readiness(cwd, &decision)
+    {
+        return fail_check(
+            "sandbox",
+            format!("{} is available, but {detail}", decision.backend),
+            Some(&remediation),
+        );
+    }
+    sandbox_check_from_decision(decision)
+}
+
+#[cfg(not(windows))]
+fn default_shell_readiness(
+    cwd: &Path,
+    decision: &SandboxEnforcementDecision,
+) -> crate::shell_readiness::ShellReadiness {
+    let mut config = deepanvil_core::config::RunConfig {
+        cwd: Some(cwd.to_path_buf()),
+        ..deepanvil_core::config::RunConfig::default()
+    };
+    if let Ok(effective) = file::load_effective_config(cwd, ConfigOverrides::default())
+        && let Some(mode) = effective.mode
+    {
+        config.approval_mode = mode;
+    }
+    config.tools.shell_enforcement_decision = Some(decision.clone());
+    crate::shell_readiness::ShellReadiness::for_config(&config)
+}
+
+#[cfg(not(windows))]
+fn sandbox_check_from_decision(decision: SandboxEnforcementDecision) -> DiagnosticCheck {
+    match decision.state {
+        EnforcementState::Enforced => pass_check(
+            "sandbox",
+            format!(
+                "OS-enforced restricted backend available: {}",
+                decision.backend
+            ),
+        ),
+        EnforcementState::Advisory => warn_check(
+            "sandbox",
+            format!(
+                "restricted backend is advisory on this host: {}",
+                decision.backend
+            ),
+            Some("use a host with an OS-enforced sandbox for restricted runs"),
+        ),
+        EnforcementState::Unavailable => fail_check(
+            "sandbox",
+            deepanvil_tools::sandbox::enforcement_unavailable_message(
+                &decision.backend,
+                &decision.probes,
+            ),
+            Some(&deepanvil_tools::sandbox::enforcement_unavailable_remediation(
+                &decision.probes,
+            )),
+        ),
+    }
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"serialization failed\"".to_string())
+}
+
+fn pass_check(id: impl Into<String>, detail: impl Into<String>) -> DiagnosticCheck {
+    DiagnosticCheck {
+        id: id.into(),
+        status: DiagnosticStatus::Pass,
+        detail: detail.into(),
+        remediation: None,
+    }
+}
+
+fn warn_check(
+    id: impl Into<String>,
+    detail: impl Into<String>,
+    remediation: Option<&str>,
+) -> DiagnosticCheck {
+    DiagnosticCheck {
+        id: id.into(),
+        status: DiagnosticStatus::Warn,
+        detail: detail.into(),
+        remediation: remediation.map(str::to_string),
+    }
+}
+
+fn fail_check(
+    id: impl Into<String>,
+    detail: impl Into<String>,
+    remediation: Option<&str>,
+) -> DiagnosticCheck {
+    DiagnosticCheck {
+        id: id.into(),
+        status: DiagnosticStatus::Fail,
+        detail: detail.into(),
+        remediation: remediation.map(str::to_string),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
+    use crate::home_migration::{DISMISSED_FILE, MARKER_FILE, MigrationPaths, migrate};
+
+    fn no_home_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    #[test]
+    fn check_home_migration_defaults_to_deepanvil_or_reports_an_override() {
+        let home = account();
+        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+        assert_eq!(check.id, "home-migration");
+        assert_eq!(check.status, DiagnosticStatus::Pass);
+        assert_eq!(check.detail, "home ~/.deepanvil");
+
+        let legacy = home.path().join(".deepanvil");
+        fs::create_dir(&legacy).unwrap();
+        let outside = account();
+        for (name, path, expected) in [
+            (
+                "DEEPANVIL_HOME",
+                home.path().join("custom"),
+                "home ~/custom (set by DEEPANVIL_HOME)".to_string(),
+            ),
+            (
+                "DEEPANVIL_HOME",
+                outside.path().join("custom"),
+                format!(
+                    "home {} (set by DEEPANVIL_HOME)",
+                    outside.path().join("custom").display()
+                ),
+            ),
+        ] {
+            let check = check_home_migration_in(
+                home.path(),
+                &|candidate| (candidate == name).then(|| path.clone().into_os_string()),
+                "deepanvil",
+            );
+            assert_eq!(check.status, DiagnosticStatus::Pass);
+            assert_eq!(check.detail, expected);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn blank_deepanvil_home_does_not_activate_the_legacy_override() {
+        let home = account();
+        fs::create_dir(home.path().join(".deepanvil")).unwrap();
+        for blank in ["", "  "] {
+            let env = |name: &str| match name {
+                "DEEPANVIL_HOME" => Some(blank.into()),
+                "DEEPANVIL_HOME" => Some("/x".into()),
+                _ => None,
+            };
+            let check = check_home_migration_in(home.path(), &env, "deepanvil");
+            assert_eq!(check.status, DiagnosticStatus::Warn);
+            assert!(check.detail.contains("`deepanvil migrate`"));
+        }
+    }
+
+    #[test]
+    fn check_home_migration_reports_pending_dismissed_and_conflict() {
+        let home = account();
+        let legacy = home.path().join(".deepanvil");
+        fs::create_dir(&legacy).unwrap();
+        let detail = format!("DeepAnvil data is still in ~/.deepanvil; run `{} migrate`", "deepanvil");
+        for dismissed in [false, true] {
+            if dismissed {
+                fs::write(legacy.join(DISMISSED_FILE), b"").unwrap();
+            }
+            let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+            assert_eq!(check.status, DiagnosticStatus::Warn);
+            assert_eq!(check.detail, detail);
+        }
+        let deepanvil = home.path().join(".deepanvil");
+        fs::write(&deepanvil, b"obstruction").unwrap();
+        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            conflict_message("deepanvil", &default_paths(home.path()))
+        );
+    }
+
+    #[test]
+    fn check_home_migration_reports_both_incomplete_directions_as_errors() {
+        for rollback in [false, true] {
+            let home = account();
+            write_journal(home.path(), rollback);
+            let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+            assert_eq!(check.status, DiagnosticStatus::Fail);
+            let expected = match rollback {
+                false => "Run `deepanvil migrate` to finish.",
+                true => "Run `deepanvil migrate --rollback` to finish the rollback.",
+            };
+            assert_eq!(
+                check.detail,
+                format!("A migration stopped part-way. {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn check_home_migration_reports_marker_date_legacy_rows_and_missing_link() {
+        let home = account();
+        let paths = MigrationPaths {
+            from: home.path().join(".deepanvil"),
+            to: home.path().join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let marker = paths.to.join(MARKER_FILE);
+        let time = chrono::DateTime::parse_from_rfc3339("2026-12-06T23:30:00Z").unwrap();
+        fs::write(
+            &marker,
+            format!(r#"{{"migratedAtMs":{}}}"#, time.timestamp_millis()),
+        )
+        .unwrap();
+        let before = fs::read(&marker).unwrap();
+
+        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+        assert_eq!(check.status, DiagnosticStatus::Pass);
+        assert_eq!(
+            check.detail,
+            format!(
+                "migrated from ~/.deepanvil on {}",
+                time.with_timezone(&chrono::Local).format("%Y-%m-%d")
+            )
+        );
+
+        add_session(&paths.from);
+        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            format!(
+                "1 session was recorded through ~/.deepanvil by an older DeepAnvil; run `{} migrate` to update the recorded paths",
+                "deepanvil"
+            )
+        );
+
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "~/.deepanvil link is missing; DeepAnvil 0.5.x will not find your data. Run `deepanvil migrate` to recreate it"
+        );
+        assert!(!paths.from.exists());
+        assert_eq!(fs::read(marker).unwrap(), before);
+    }
+
+    #[test]
+    fn check_home_migration_names_the_index_path_when_its_plan_cannot_be_read() {
+        let home = account();
+        let paths = MigrationPaths {
+            from: home.path().join(".deepanvil"),
+            to: home.path().join(".deepanvil"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let index = paths
+            .to
+            .join(crate::thread_store::session_index::DATABASE_FILENAME);
+        fs::write(&index, b"not a sqlite database").unwrap();
+
+        let check = check_home_migration_in(home.path(), &no_home_env, "deepanvil");
+
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert!(
+            check
+                .detail
+                .contains("cannot read the migration plan at ~/.deepanvil/sessions-index.sqlite3"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn credentials_report_an_empty_environment_key_that_takes_precedence() {
+        let names = ["DEEPANVIL_API_KEY", "DEEPANVIL_API_KEY", "DEEPSEEK_API_KEY"];
+        for (values, expected, empty) in [
+            (
+                [Some("new"), Some("old"), Some("provider")],
+                names[0],
+                false,
+            ),
+            ([Some(""), Some("old"), Some("provider")], names[0], true),
+            ([None, Some(""), Some("provider")], names[1], true),
+            ([None, None, Some("provider")], names[2], false),
+        ] {
+            let check = check_credentials_with(false, |name| {
+                names
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .and_then(|index| values[index])
+                    .map(OsString::from)
+            });
+            if empty {
+                assert_eq!(check.status, DiagnosticStatus::Fail);
+                assert!(
+                    check
+                        .detail
+                        .starts_with(&format!("{expected} is set but empty"))
+                );
+            } else {
+                assert_eq!(check.status, DiagnosticStatus::Pass);
+                assert_eq!(check.detail, format!("configured via {expected}"));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unavailable_sandbox_check_includes_probe_evidence_and_trust_boundary() {
+        let decision = SandboxEnforcementDecision::new(
+            EnforcementState::Unavailable,
+            "seatbelt",
+            vec![deepanvil_core::capability::SandboxProbeEvidence {
+                backend: "seatbelt".to_string(),
+                executable: Some("/usr/bin/sandbox-exec".into()),
+                status: deepanvil_core::capability::SandboxProbeStatus::ProbeDenied,
+                exit_code: None,
+                signal: Some(6),
+                stderr: None,
+                io_error: None,
+            }],
+        );
+
+        let check = sandbox_check_from_decision(decision);
+        assert_eq!(check.status, DiagnosticStatus::Fail);
+        assert!(check.detail.contains("backend=seatbelt"));
+        assert!(check.detail.contains("signal 6"));
+        assert!(
+            check
+                .remediation
+                .as_deref()
+                .is_some_and(|message| message.contains("/trust does not change that boundary"))
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn landlock_only_decision() -> SandboxEnforcementDecision {
+        SandboxEnforcementDecision::new(
+            EnforcementState::Enforced,
+            "landlock+seccomp",
+            vec![deepanvil_core::capability::SandboxProbeEvidence {
+                backend: "bwrap".to_string(),
+                executable: Some("/usr/bin/bwrap".into()),
+                status: deepanvil_core::capability::SandboxProbeStatus::ProbeDenied,
+                exit_code: Some(1),
+                signal: None,
+                stderr: Some(
+                    "bwrap: Can't mount proc on /newroot/proc: Operation not permitted".to_string(),
+                ),
+                io_error: None,
+            }],
+        )
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_untrusted_folder_passes_with_a_backend_that_enforces_its_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join(".git")).unwrap();
+
+        let check = sandbox_check(cwd.path(), landlock_only_decision());
+
+        assert_eq!(check.status, DiagnosticStatus::Pass, "{}", check.detail);
+        assert!(
+            check.detail.contains("landlock+seccomp"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_landlock_only_host_fails_for_a_trusted_workspace_whose_policy_needs_bubblewrap() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join(".git")).unwrap();
+        folder_trust::set_trust_with_config_dir(cwd.path(), home.path(), TrustLevel::Trusted)
+            .unwrap();
+
+        let check = sandbox_check(cwd.path(), landlock_only_decision());
+
+        assert_eq!(check.status, DiagnosticStatus::Fail);
+        assert!(
+            check
+                .detail
+                .starts_with("landlock+seccomp is available, but this shell policy"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("Can't mount proc"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check
+                .remediation
+                .as_deref()
+                .is_some_and(|remedy| remedy.contains("bubblewrap")),
+            "{:?}",
+            check.remediation
+        );
+    }
+
+    #[test]
+    fn report_serialization_redacts_credential_values() {
+        let report = collect_doctor_with_version(DoctorOptions::default(), "test-version");
+        let json = report.to_json().unwrap();
+        assert!(!json.contains("DEEPSEEK_API_KEY=\""));
+        assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
+        assert_eq!(report.package, CANONICAL_PACKAGE);
+    }
+
+    #[test]
+    fn doctor_stays_offline_without_online() {
+        let report = collect_doctor_with_version(DoctorOptions::default(), "test-version");
+
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| check.id != CREDENTIALS_ONLINE),
+            "{:?}",
+            report.checks
+        );
+    }
+
+    #[test]
+    fn every_key_check_outcome_maps_to_a_credentials_online_check() {
+        let url = "https://api.deepseek.com/models";
+        let cases = [
+            (KeyCheck::Valid, DiagnosticStatus::Pass, "accepted"),
+            (KeyCheck::Rejected(401), DiagnosticStatus::Fail, "HTTP 401"),
+            (
+                KeyCheck::Unexpected(502),
+                DiagnosticStatus::Warn,
+                "HTTP 502",
+            ),
+            (
+                KeyCheck::Unreachable("connection refused".to_string()),
+                DiagnosticStatus::Warn,
+                "connection refused",
+            ),
+        ];
+        for (outcome, status, phrase) in cases {
+            let check = key_check_result(url, outcome, "deepanvil");
+
+            assert_eq!(check.id, CREDENTIALS_ONLINE);
+            assert_eq!(check.status, status, "{}", check.detail);
+            assert!(check.detail.contains(url), "{}", check.detail);
+            assert!(check.detail.contains(phrase), "{}", check.detail);
+            assert_eq!(
+                check.remediation.is_some(),
+                status != DiagnosticStatus::Pass,
+                "{check:?}"
+            );
+        }
+
+        // A 401 means the key; a 403 may be the account, a firewall, a
+        // region block or a gateway, so it must not send a good key away.
+        let unauthorized = key_check_result(url, KeyCheck::Rejected(401), "deepanvil");
+        assert!(
+            unauthorized
+                .remediation
+                .as_deref()
+                .is_some_and(|remedy| remedy.contains("replace the key")),
+            "{unauthorized:?}"
+        );
+        let forbidden = key_check_result(url, KeyCheck::Rejected(403), "deepanvil");
+        assert_eq!(forbidden.status, DiagnosticStatus::Fail);
+        assert_eq!(
+            forbidden.detail,
+            format!(
+                "{url} refused the request (HTTP 403): the account may lack access, or a firewall, region block or gateway refused it"
+            )
+        );
+        assert_eq!(
+            forbidden.remediation.as_deref(),
+            Some(
+                "check the key's account and any proxy or gateway in between, then rerun `deepanvil doctor --online`"
+            )
+        );
+    }
+
+    #[test]
+    fn the_online_check_is_skipped_without_a_key() {
+        for api_key in [None, Some("  ".to_string())] {
+            let config = FileConfig {
+                api_key,
+                ..FileConfig::default()
+            };
+
+            let check = credentials_online_check_for(&config);
+
+            assert_eq!(check.status, DiagnosticStatus::Warn, "{}", check.detail);
+            assert!(check.detail.contains("no API key"), "{}", check.detail);
+        }
+    }
+
+    #[test]
+    fn the_online_check_asks_the_configured_endpoint_for_its_models() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0_u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let body = r#"{"object":"list","data":[]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        let config = FileConfig {
+            api_key: Some("sk-test".to_string()),
+            base_url: Some(base_url.clone()),
+            ..FileConfig::default()
+        };
+
+        let check = credentials_online_check_for(&config);
+
+        assert_eq!(check.status, DiagnosticStatus::Pass, "{}", check.detail);
+        assert!(
+            check.detail.contains(&format!("{base_url}/models")),
+            "{}",
+            check.detail
+        );
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("GET /v1/models HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer sk-test\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn warnings_do_not_change_success_exit_code() {
+        let report = DiagnosticReport {
+            schema_version: DOCTOR_SCHEMA_VERSION,
+            package: CANONICAL_PACKAGE,
+            website: CANONICAL_WEBSITE,
+            version: "test".to_string(),
+            platform: "test".to_string(),
+            cwd: DiagnosticCwd {
+                requested: "/workspace".to_string(),
+                canonical: None,
+            },
+            checks: vec![warn_check("folder-trust", "unknown", None)],
+        };
+        assert_eq!(report.exit_code(), 0);
+    }
+}
