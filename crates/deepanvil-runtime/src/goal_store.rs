@@ -5577,3 +5577,800 @@ mod tests {
                 4,
                 "every concurrent open sees the complete schema"
             );
+        }
+        let store = GoalStore::open(&path).expect("final goal store open");
+        assert_eq!(store.schema_version().expect("schema version"), 4);
+        store
+            .create_goal(CreateGoalInput {
+                session_id: "concurrent-open".to_string(),
+                objective: "verify schema after concurrent opens".to_string(),
+                token_budget: Some(10),
+                now: 1,
+            })
+            .expect("create goal after concurrent opens");
+    }
+
+    #[test]
+    fn open_waits_for_concurrent_schema_initialization_instead_of_failing() {
+        let directory = tempdir().expect("temp goal directory");
+        let path = directory.path().join("goals.sqlite3");
+        let workers = 32;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::new();
+        for worker in 0..workers {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let opened = GoalStore::open(&path);
+                if let Ok(store) = opened.as_ref() {
+                    let _ = store.schema_version();
+                    let _ = store.create_goal(CreateGoalInput {
+                        session_id: format!("concurrent-worker-{worker}"),
+                        objective: "verify concurrent open writes".to_string(),
+                        token_budget: Some(10),
+                        now: worker as i64,
+                    });
+                }
+                opened
+            }));
+        }
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("open worker"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            workers,
+            "all concurrent opens must succeed once initialization is fenced"
+        );
+    }
+
+    fn surface_context(
+        store_commit_id: &str,
+        command_digest: [u8; 32],
+        goal_owner_epoch: u64,
+    ) -> GoalSurfaceMutationContext {
+        GoalSurfaceMutationContext {
+            store_commit_id: store_commit_id.to_string(),
+            command_digest,
+            goal_owner_epoch,
+        }
+    }
+
+    fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
+
+    fn requested_goal_operation(
+        goal_id: &GoalId,
+        goal_run_id: &GoalRunId,
+        operation_id: crate::runtime_surface::SurfaceOperationId,
+        objective_revision: u32,
+    ) -> crate::runtime_surface::OperationRecord {
+        use crate::runtime_surface as surface;
+
+        let settings_revision = surface::SettingsRevision::try_new(1).unwrap();
+        let policy_epoch = surface::PolicyEpoch::try_new(1).unwrap();
+        let replayability = surface::Replayability::NonReplayable {
+            reason: surface::NonReplayableReason::Missing,
+            live_capsule: surface::LiveOperationCapsule::Available {
+                incarnation: surface::SurfaceIncarnation::try_from_bytes(uuid_v7_bytes(42))
+                    .unwrap(),
+            },
+        };
+        surface::OperationRecord {
+            operation_id: operation_id.clone(),
+            request_id: surface::SurfaceRequestId::try_from_bytes(uuid_v7_bytes(43)).unwrap(),
+            intent: surface::OperationIntent {
+                origin: surface::OperationOrigin::TuiUser,
+                kind: surface::OperationKind::GoalRun {
+                    goal_id: surface::SurfaceGoalId::try_new(goal_id.to_string()).unwrap(),
+                    goal_run_id: surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+                        .unwrap(),
+                    initial_objective_revision: surface::GoalObjectiveRevision::new(
+                        objective_revision,
+                    ),
+                },
+                initial_replayability: replayability,
+                busy_disposition: surface::BusyDisposition::Queue,
+                interrupt_settlement: surface::InterruptSettlement::SuspendUntilExplicitControl,
+                legacy_visibility: surface::LegacyVisibility::PublishAfterAdmitted,
+                settings_revision,
+                policy_epoch,
+                required_capabilities: Default::default(),
+                capability_fingerprint: surface::Sha256Digest::new([44; 32]),
+                settings_receipt: surface::OperationSettingsPreparationReceipt::Current {
+                    settings_revision,
+                    policy_epoch,
+                },
+            },
+            phase: surface::OperationPhase::Requested,
+            reservation: surface::ReservationLease::new(
+                surface::SurfaceAdmissionLeaseId::try_from_bytes(uuid_v7_bytes(45)).unwrap(),
+                operation_id,
+                surface::SequenceNumber::new(1),
+                surface::HostIncarnation::try_from_bytes(uuid_v7_bytes(46)).unwrap(),
+                surface::MonotonicInstant {
+                    clock_id: surface::HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(47))
+                        .unwrap(),
+                    tick: surface::MonotonicTick::new(0),
+                },
+            ),
+            ready_for_admission: false,
+            initial_logical_turn_id: None,
+            initial_input_item_id: None,
+            generations: Vec::new(),
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        }
+    }
+
+    #[test]
+    fn sqlite_store_creates_and_projects_goal_state() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-1");
+
+        let record = store.get_by_session("session-1").unwrap().unwrap();
+        let projection = store.project_thread_goal("session-1").unwrap().unwrap();
+
+        assert_eq!(record.goal_id, goal.goal_id);
+        assert_eq!(record.state, GoalState::Active);
+        assert_eq!(projection.status, ThreadGoalStatus::Active);
+        assert_eq!(projection.tokens_used, 0);
+        assert_eq!(store.schema_version().unwrap(), 4);
+    }
+
+    #[test]
+    fn surface_create_is_atomic_replayable_and_acknowledged_by_exact_receipt() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goals.sqlite3");
+        let store = GoalStore::open(&path).unwrap();
+        let input = CreateGoalInput {
+            session_id: "surface-create".to_string(),
+            objective: "ship a recoverable Goal surface".to_string(),
+            token_budget: Some(42_000),
+            now: 100,
+        };
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let context = surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060001", [1; 32], owner_epoch);
+
+        let first = store
+            .create_goal_for_surface(input.clone(), context.clone())
+            .unwrap();
+        let replay = store
+            .create_goal_for_surface(input, context.clone())
+            .unwrap();
+
+        assert_eq!(replay, first);
+        assert_eq!(store.goal_count().unwrap(), 1);
+        assert_eq!(first.receipt.goal_revision, 1);
+        assert_eq!(first.receipt.catalog_revision, 1);
+        assert_eq!(first.receipt.goal_owner_epoch, owner_epoch);
+        assert!(matches!(first.mutation, GoalSurfaceMutation::Created));
+        assert!(matches!(
+            first.receipt.row_state,
+            GoalSurfaceRowState::Present(ref goal)
+                if goal.session_id == "surface-create"
+                    && goal.objective == "ship a recoverable Goal surface"
+        ));
+
+        let conflict = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "surface-create".to_string(),
+                    objective: "different command".to_string(),
+                    token_budget: Some(42_000),
+                    now: 100,
+                },
+                GoalSurfaceMutationContext {
+                    command_digest: [2; 32],
+                    ..context.clone()
+                },
+            )
+            .unwrap_err();
+        assert!(conflict.to_string().contains("different command"));
+
+        drop(store);
+        let reopened = GoalStore::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .pending_surface_mutations("surface-create")
+                .unwrap(),
+            vec![first.clone()]
+        );
+        assert!(
+            !reopened
+                .acknowledge_surface_mutation(&context.store_commit_id, &[9; 32], owner_epoch,)
+                .unwrap()
+        );
+        assert_eq!(
+            reopened
+                .pending_surface_mutations("surface-create")
+                .unwrap(),
+            vec![first.clone()]
+        );
+        assert!(
+            reopened
+                .acknowledge_surface_mutation(
+                    &context.store_commit_id,
+                    &first.receipt.receipt_digest,
+                    owner_epoch,
+                )
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .pending_surface_mutations("surface-create")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopened
+                .create_goal_for_surface(
+                    CreateGoalInput {
+                        session_id: "surface-create".to_string(),
+                        objective: "ship a recoverable Goal surface".to_string(),
+                        token_budget: Some(42_000),
+                        now: 100,
+                    },
+                    context,
+                )
+                .unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn surface_run_preparation_atomically_binds_the_exact_operation_and_replays_after_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goals.sqlite3");
+        let store = GoalStore::open(&path).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let created = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "surface-run-preparation".to_string(),
+                    objective: "run through one runtime-owned operation".to_string(),
+                    token_budget: Some(20_000),
+                    now: 100,
+                },
+                surface_context(
+                    "019f8b4d-7d73-7b52-8f44-2cfeac060110",
+                    [40; 32],
+                    owner_epoch,
+                ),
+            )
+            .unwrap();
+        assert!(
+            store
+                .acknowledge_surface_mutation(
+                    &created.receipt.store_commit_id,
+                    &created.receipt.receipt_digest,
+                    owner_epoch,
+                )
+                .unwrap()
+        );
+        let mut operation_bytes = [41; 16];
+        operation_bytes[6] = 0x79;
+        operation_bytes[8] = 0xa9;
+        let operation_id =
+            crate::runtime_surface::SurfaceOperationId::try_from_bytes(operation_bytes).unwrap();
+        let goal_run_id = GoalRunId::new();
+        let operation = requested_goal_operation(
+            &created.receipt.goal_id,
+            &goal_run_id,
+            operation_id.clone(),
+            created.receipt.objective_revision,
+        );
+        let context = surface_context(
+            "019f8b4d-7d73-7b52-8f44-2cfeac060111",
+            [41; 32],
+            owner_epoch,
+        );
+        let expected_receipt_digest = created.receipt.receipt_digest;
+
+        assert!(matches!(
+            store.prepare_goal_run_for_surface(
+                PrepareGoalRunForSurfaceInput {
+                    session_id: "surface-run-preparation".to_string(),
+                    expected_goal_id: created.receipt.goal_id.clone(),
+                    expected_goal_revision: created.receipt.goal_revision,
+                    expected_receipt_digest: [42; 32],
+                    goal_run_id: goal_run_id.clone(),
+                    operation: Box::new(operation.clone()),
+                    origin: GoalTurnOrigin::User,
+                    started_at: 101,
+                },
+                surface_context(
+                    "019f8b4d-7d73-7b52-8f44-2cfeac060112",
+                    [42; 32],
+                    owner_epoch,
+                ),
+            ),
+            Err(GoalStoreError::Invalid(message)) if message.contains("fence is stale")
+        ));
+
+        let prepared = store
+            .prepare_goal_run_for_surface(
+                PrepareGoalRunForSurfaceInput {
+                    session_id: "surface-run-preparation".to_string(),
+                    expected_goal_id: created.receipt.goal_id.clone(),
+                    expected_goal_revision: created.receipt.goal_revision,
+                    expected_receipt_digest,
+                    goal_run_id: goal_run_id.clone(),
+                    operation: Box::new(operation.clone()),
+                    origin: GoalTurnOrigin::User,
+                    started_at: 101,
+                },
+                context.clone(),
+            )
+            .unwrap();
+
+        assert_eq!(prepared.receipt.goal_revision, 2);
+        assert!(matches!(
+            prepared.mutation,
+            GoalSurfaceMutation::RunStarted {
+                goal_run_id: ref recorded_run_id,
+                operation: ref recorded_operation,
+                origin: GoalTurnOrigin::User,
+                ..
+            } if recorded_run_id == &goal_run_id
+                && recorded_operation.operation_id == operation_id
+        ));
+        assert!(matches!(
+            prepared.receipt.row_state,
+            GoalSurfaceRowState::Present(ref goal)
+                if matches!(
+                    goal.current_run,
+                    Some(ref run)
+                        if run.goal_run_id == goal_run_id
+                            && run.origin == GoalTurnOrigin::User
+                            && !run.in_flight
+                            && run.continuation_count == 0
+                )
+        ));
+        let stored_operation_id: String = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT surface_operation_id FROM goal_runs WHERE goal_run_id = ?1",
+                [goal_run_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored_operation_id,
+            uuid::Uuid::from_bytes(*operation_id.as_bytes())
+                .hyphenated()
+                .to_string()
+        );
+        drop(store);
+
+        let reopened = GoalStore::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .prepare_goal_run_for_surface(
+                    PrepareGoalRunForSurfaceInput {
+                        session_id: "surface-run-preparation".to_string(),
+                        expected_goal_id: created.receipt.goal_id,
+                        expected_goal_revision: created.receipt.goal_revision,
+                        expected_receipt_digest,
+                        goal_run_id,
+                        operation: Box::new(operation),
+                        origin: GoalTurnOrigin::User,
+                        started_at: 101,
+                    },
+                    context,
+                )
+                .unwrap(),
+            prepared,
+            "the run preparation commit identity must replay exactly after restart"
+        );
+        assert_eq!(
+            reopened
+                .pending_surface_mutations("surface-run-preparation")
+                .unwrap(),
+            vec![prepared]
+        );
+    }
+
+    #[test]
+    fn stale_surface_owner_epoch_cannot_mutate_or_append_an_outbox_record() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let first_owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let created = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "stale-surface-owner".to_string(),
+                    objective: "retain the first committed objective".to_string(),
+                    token_budget: None,
+                    now: 100,
+                },
+                surface_context(
+                    "019f8b4d-7d73-7b52-8f44-2cfeac060020",
+                    [20; 32],
+                    first_owner_epoch,
+                ),
+            )
+            .unwrap();
+        let next_owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        assert!(next_owner_epoch > first_owner_epoch);
+        let stale_ack_error = store
+            .acknowledge_surface_mutation(
+                &created.receipt.store_commit_id,
+                &created.receipt.receipt_digest,
+                first_owner_epoch,
+            )
+            .unwrap_err();
+
+        let error = store
+            .edit_goal_for_surface(
+                "stale-surface-owner",
+                &created.receipt.goal_id,
+                created.receipt.goal_revision,
+                "must not commit from the stale owner",
+                GoalSurfaceTokenBudgetUpdate::Keep,
+                101,
+                surface_context(
+                    "019f8b4d-7d73-7b52-8f44-2cfeac060021",
+                    [21; 32],
+                    first_owner_epoch,
+                ),
+            )
+            .unwrap_err();
+
+        assert!(stale_ack_error.to_string().contains("owner epoch is stale"));
+        assert!(error.to_string().contains("owner epoch is stale"));
+        assert_eq!(
+            store
+                .get_by_session("stale-surface-owner")
+                .unwrap()
+                .unwrap()
+                .objective,
+            "retain the first committed objective"
+        );
+        assert_eq!(
+            store
+                .pending_surface_mutations("stale-surface-owner")
+                .unwrap(),
+            vec![created]
+        );
+    }
+
+    #[test]
+    fn legacy_mutation_paths_cannot_bypass_a_surface_owned_goal() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let created = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "surface-owned-legacy-guard".to_string(),
+                    objective: "keep one durable Goal owner".to_string(),
+                    token_budget: Some(1_000),
+                    now: 100,
+                },
+                surface_context(
+                    "019f8b4d-7d73-7b52-8f44-2cfeac060023",
+                    [23; 32],
+                    owner_epoch,
+                ),
+            )
+            .unwrap();
+
+        let edit_error = store
+            .edit_goal(
+                "surface-owned-legacy-guard",
+                "legacy edit must not commit",
+                None,
+                101,
+            )
+            .unwrap_err();
+        let clear_error = store.clear_goal("surface-owned-legacy-guard").unwrap_err();
+        let begin_run_error = store
+            .begin_run(BeginGoalRunInput {
+                goal_id: created.receipt.goal_id.clone(),
+                goal_run_id: GoalRunId::new(),
+                origin: GoalTurnOrigin::User,
+                started_at: 102,
+            })
+            .unwrap_err();
+        let usage_error = store
+            .record_usage_once(GoalUsageEvent {
+                usage_event_id: "legacy-usage-must-not-commit".to_string(),
+                goal_id: created.receipt.goal_id.clone(),
+                source: "model".to_string(),
+                usage: GoalUsage {
+                    charged_input_tokens: 10,
+                    output_tokens: 5,
+                    ..GoalUsage::default()
+                },
+                created_at: 103,
+            })
+            .unwrap_err();
+        let transition_error = store
+            .transition_state(
+                &created.receipt.goal_id,
+                GoalState::Paused {
+                    reason: GoalPauseReason::User,
+                    message: "legacy transition must not commit".to_string(),
+                },
+                "legacy_pause",
+                None,
+                104,
+            )
+            .unwrap_err();
+
+        for error in [
+            edit_error,
+            clear_error,
+            begin_run_error,
+            usage_error,
+            transition_error,
+        ] {
+            assert!(error.to_string().contains("legacy store path"));
+        }
+        let stored = store
+            .get_by_session("surface-owned-legacy-guard")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.objective, "keep one durable Goal owner");
+        assert_eq!(stored.state, GoalState::Active);
+        assert_eq!(stored.usage, GoalUsage::default());
+        assert!(stored.current_run.is_none());
+        assert_eq!(
+            store
+                .pending_surface_mutations("surface-owned-legacy-guard")
+                .unwrap(),
+            vec![created]
+        );
+    }
+
+    #[test]
+    fn corrupted_surface_outbox_payload_fails_replay_scan_and_acknowledgement_closed() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let input = CreateGoalInput {
+            session_id: "corrupted-surface-outbox".to_string(),
+            objective: "canonical objective".to_string(),
+            token_budget: None,
+            now: 100,
+        };
+        let context = surface_context(
+            "019f8b4d-7d73-7b52-8f44-2cfeac060022",
+            [22; 32],
+            owner_epoch,
+        );
+        let created = store
+            .create_goal_for_surface(input.clone(), context.clone())
+            .unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE goal_surface_outbox SET command_digest = ?1
+                 WHERE store_commit_id = ?2",
+                params![[99_u8; 32].as_slice(), context.store_commit_id],
+            )
+            .unwrap();
+        let command_digest_error = store
+            .pending_surface_mutations("corrupted-surface-outbox")
+            .unwrap_err();
+        assert!(
+            command_digest_error
+                .to_string()
+                .contains("canonical digest")
+        );
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE goal_surface_outbox SET command_digest = ?1
+                 WHERE store_commit_id = ?2",
+                params![context.command_digest.as_slice(), context.store_commit_id],
+            )
+            .unwrap();
+        let mut corrupted = created.clone();
+        let GoalSurfaceRowState::Present(goal) = &mut corrupted.receipt.row_state else {
+            panic!("created surface mutation must contain the Goal row");
+        };
+        goal.objective = "tampered objective".to_string();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE goal_surface_outbox SET payload_json = ?1
+                 WHERE store_commit_id = ?2",
+                params![
+                    serde_json::to_string(&corrupted).unwrap(),
+                    context.store_commit_id
+                ],
+            )
+            .unwrap();
+
+        let scan_error = store
+            .pending_surface_mutations("corrupted-surface-outbox")
+            .unwrap_err();
+        assert!(scan_error.to_string().contains("canonical digest"));
+        let replay_error = store
+            .create_goal_for_surface(input, context.clone())
+            .unwrap_err();
+        assert!(replay_error.to_string().contains("canonical digest"));
+        let acknowledge_error = store
+            .acknowledge_surface_mutation(
+                &context.store_commit_id,
+                &created.receipt.receipt_digest,
+                owner_epoch,
+            )
+            .unwrap_err();
+        assert!(acknowledge_error.to_string().contains("canonical digest"));
+    }
+
+    #[test]
+    fn surface_adoption_preserves_a_legacy_goal_and_creates_the_recovery_outbox() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let legacy = store
+            .create_goal(CreateGoalInput {
+                session_id: "legacy-surface-goal".to_string(),
+                objective: "preserve the existing Goal".to_string(),
+                token_budget: Some(7_000),
+                now: 50,
+            })
+            .unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let context = surface_context(
+            "019f8b4d-7d73-7b52-8f44-2cfeac060102",
+            [22; 32],
+            owner_epoch,
+        );
+
+        let adopted = store
+            .adopt_goal_for_surface("legacy-surface-goal", context.clone())
+            .unwrap();
+
+        assert!(matches!(adopted.mutation, GoalSurfaceMutation::Created));
+        assert_eq!(adopted.receipt.goal_id, legacy.goal_id);
+        assert_eq!(adopted.receipt.goal_revision, 1);
+        assert_eq!(
+            adopted.receipt.objective_revision,
+            legacy.objective_revision
+        );
+        assert_eq!(adopted.receipt.goal_owner_epoch, owner_epoch);
+        assert!(matches!(
+            adopted.receipt.row_state,
+            GoalSurfaceRowState::Present(ref goal)
+                if goal.objective == "preserve the existing Goal"
+                    && goal.token_budget == Some(7_000)
+        ));
+        assert_eq!(
+            store
+                .adopt_goal_for_surface("legacy-surface-goal", context)
+                .unwrap(),
+            adopted,
+            "the adoption commit identity must replay exactly"
+        );
+        assert_eq!(
+            store
+                .pending_surface_mutations("legacy-surface-goal")
+                .unwrap(),
+            vec![adopted]
+        );
+    }
+
+    #[test]
+    fn surface_adoption_closes_an_unowned_quiescent_legacy_run() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let legacy = create_goal(&store, "legacy-quiescent-run");
+        let goal_run_id = GoalRunId::new();
+        let outer_turn_id = GoalOuterTurnId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: legacy.goal_id.clone(),
+                goal_run_id: goal_run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 60,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: legacy.goal_id.clone(),
+                goal_run_id: goal_run_id.clone(),
+                outer_turn_id: outer_turn_id.clone(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "legacy-provider-turn".to_string(),
+                started_at: 61,
+            })
+            .unwrap();
+        store
+            .finish_outer_turn(FinishOuterTurnInput {
+                goal_id: legacy.goal_id,
+                goal_run_id,
+                outer_turn_id,
+                status: GoalTurnStatus::Success,
+                tool_count: 0,
+                model_response_count: 1,
+                gap_fingerprint: None,
+                usage_event: None,
+                finished_at: 62,
+            })
+            .unwrap();
+        assert!(
+            store
+                .get_by_session("legacy-quiescent-run")
+                .unwrap()
+                .unwrap()
+                .current_run
+                .is_some()
+        );
+
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let adopted = store
+            .adopt_goal_for_surface(
+                "legacy-quiescent-run",
+                surface_context(
+                    "019f8b4d-7d73-7b52-8f44-2cfeac060103",
+                    [23; 32],
+                    owner_epoch,
+                ),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            adopted.receipt.row_state,
+            GoalSurfaceRowState::Present(GoalRecord {
+                state: GoalState::Paused {
+                    reason: GoalPauseReason::Recovery,
+                    ..
+                },
+                current_run: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn surface_clear_keeps_a_restart_recoverable_tombstone_after_goal_deletion() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goals.sqlite3");
+        let store = GoalStore::open(&path).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let created = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "surface-clear".to_string(),
+                    objective: "remove without losing the terminal receipt".to_string(),
+                    token_budget: None,
+                    now: 100,
+                },
+                surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060002", [3; 32], owner_epoch),
+            )
+            .unwrap();
+        let removed = store
+            .clear_goal_for_surface(
+                "surface-clear",
+                &created.receipt.goal_id,
+                created.receipt.goal_revision,
+                surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060003", [4; 32], owner_epoch),
+            )
+            .unwrap();
+
+        assert!(store.get_by_session("surface-clear").unwrap().is_none());
+        assert_eq!(removed.receipt.goal_id, created.receipt.goal_id);
+        assert_eq!(removed.receipt.goal_revision, 2);
+        assert_eq!(removed.receipt.catalog_revision, 2);
+        assert_eq!(
+            removed.receipt.goal_owner_epoch, created.receipt.goal_owner_epoch,
+            "a restart cannot silently replace the durable Goal owner epoch"
+        );
+        assert!(matches!(
