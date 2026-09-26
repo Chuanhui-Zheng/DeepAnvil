@@ -2389,3 +2389,800 @@ impl GoalStore {
             .record;
         let next_revision = state
             .goal_revision
+            .checked_add(1)
+            .ok_or_else(|| GoalStoreError::Invalid("goal revision exhausted".to_string()))?;
+        let mutation = GoalSurfaceMutation::PausedQuiescent {
+            previous_revision: state.goal_revision,
+            message: input.message.trim().to_string(),
+        };
+        let retained_context = GoalSurfaceMutationContext {
+            goal_owner_epoch: state.goal_owner_epoch,
+            ..context.clone()
+        };
+        let receipt = goal_surface_receipt(
+            &retained_context,
+            session_id,
+            &mutation,
+            state.goal_id,
+            next_revision,
+            state.objective_revision,
+            state.catalog_revision,
+            GoalSurfaceRowState::Present(paused),
+        )?;
+        let output = GoalSurfaceMutationRecord {
+            session_id: session_id.to_string(),
+            mutation,
+            receipt,
+        };
+        persist_surface_mutation(&transaction, &context, &output, input.paused_at)?;
+        persist_surface_state(&transaction, &output)?;
+        transaction.commit()?;
+        Ok(output)
+    }
+
+    pub(crate) fn recover_goal_run_for_surface(
+        &self,
+        input: RecoverGoalRunForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalStoreError> {
+        validate_surface_mutation_context(&context)?;
+        let session_id = input.session_id.trim();
+        if session_id.is_empty() || input.recovery_message.trim().is_empty() {
+            return Err(GoalStoreError::Invalid(
+                "Goal recovery requires a session and message".to_string(),
+            ));
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_surface_owner_epoch(&transaction, context.goal_owner_epoch)?;
+        if let Some(replay) = replay_surface_mutation(&transaction, &context)? {
+            transaction.commit()?;
+            return Ok(replay);
+        }
+        let state = load_goal_surface_state(&transaction, session_id)?.ok_or_else(|| {
+            GoalStoreError::Invalid("goal surface state does not exist".to_string())
+        })?;
+        if !state.row_present
+            || state.goal_id != input.expected_goal_id
+            || state.goal_revision != input.expected_goal_revision
+        {
+            return Err(GoalStoreError::Invalid(
+                "goal surface fence is stale".to_string(),
+            ));
+        }
+        let stored = load_stored_goal(&transaction, session_id)?.ok_or_else(|| {
+            GoalStoreError::Invalid("goal disappeared before surface recovery".to_string())
+        })?;
+        let current_run = stored.record.current_run.as_ref().ok_or_else(|| {
+            GoalStoreError::Invalid("Goal recovery requires an open run".to_string())
+        })?;
+        let operation_json: String = transaction.query_row(
+            "SELECT surface_operation_json
+             FROM goal_runs
+             WHERE goal_run_id = ?1 AND finished_at IS NULL",
+            [current_run.goal_run_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let operation: OperationRecord = serde_json::from_str(&operation_json)?;
+        validate_surface_goal_operation(
+            &operation,
+            &input.expected_goal_id,
+            &current_run.goal_run_id,
+            state.objective_revision,
+        )?;
+        match (&input.stale_identity, current_run.in_flight) {
+            (Some(identity), true)
+                if identity.goal_id.as_str() == input.expected_goal_id.as_str()
+                    && identity.goal_run_id.as_str() == current_run.goal_run_id.as_str()
+                    && identity.operation_fence.operation_id == operation.operation_id
+                    && identity.objective_revision.get() == state.objective_revision
+                    && current_run
+                        .outer_turn_id
+                        .as_ref()
+                        .is_some_and(|outer_turn_id| {
+                            outer_turn_id.as_str() == identity.goal_outer_turn_id.as_str()
+                        }) => {}
+            (None, false) if current_run.outer_turn_id.is_none() => {}
+            _ => {
+                return Err(GoalStoreError::Invalid(
+                    "Goal recovery identity does not match the durable open run".to_string(),
+                ));
+            }
+        }
+        let stale_goal_run_id = current_run.goal_run_id.clone();
+        let stale_origin = current_run.origin;
+        let previous_state = stored.record.state;
+        let next_state = GoalState::Paused {
+            reason: GoalPauseReason::Recovery,
+            message: input.recovery_message.trim().to_string(),
+        };
+        transaction.execute(
+            "UPDATE goal_runs
+             SET status = 'recovered', in_flight = 0, finished_at = ?1
+             WHERE goal_run_id = ?2 AND finished_at IS NULL",
+            params![input.recovered_at, stale_goal_run_id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+            params![
+                state_json(&next_state)?,
+                input.recovered_at,
+                input.expected_goal_id.as_str()
+            ],
+        )?;
+        insert_transition(
+            &transaction,
+            &input.expected_goal_id,
+            None,
+            &previous_state,
+            &next_state,
+            "surface_recovered",
+            input.recovered_at,
+        )?;
+        let record = load_stored_goal(&transaction, session_id)?
+            .expect("surface-recovered Goal remains readable")
+            .record;
+        let goal_revision = state
+            .goal_revision
+            .checked_add(1)
+            .ok_or_else(|| GoalStoreError::Invalid("goal revision exhausted".to_string()))?;
+        let mutation = GoalSurfaceMutation::Recovered {
+            previous_revision: state.goal_revision,
+            stale_goal_run_id,
+            operation: Box::new(operation),
+            origin: stale_origin,
+            stale_identity: input.stale_identity,
+            stale_run_settled: false,
+            recovery_message: input.recovery_message.trim().to_string(),
+        };
+        let retained_context = GoalSurfaceMutationContext {
+            goal_owner_epoch: state.goal_owner_epoch,
+            ..context.clone()
+        };
+        let receipt = goal_surface_receipt(
+            &retained_context,
+            session_id,
+            &mutation,
+            state.goal_id,
+            goal_revision,
+            state.objective_revision,
+            state.catalog_revision,
+            GoalSurfaceRowState::Present(record),
+        )?;
+        let output = GoalSurfaceMutationRecord {
+            session_id: session_id.to_string(),
+            mutation,
+            receipt,
+        };
+        persist_surface_mutation(&transaction, &context, &output, input.recovered_at)?;
+        persist_surface_state(&transaction, &output)?;
+        transaction.commit()?;
+        Ok(output)
+    }
+
+    pub(crate) fn replace_goal_continuation_with_recovery_for_surface(
+        &self,
+        input: ReplaceGoalContinuationForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalStoreError> {
+        validate_surface_mutation_context(&context)?;
+        if input.recovery_message.trim().is_empty() {
+            return Err(GoalStoreError::Invalid(
+                "Goal continuation recovery requires a message".to_string(),
+            ));
+        }
+        let (predecessor, admitted_successor) = match &input.interrupted.mutation {
+            GoalSurfaceMutation::ContinuationStopped { predecessor, .. } => (predecessor, None),
+            GoalSurfaceMutation::ContinuationAdmitted {
+                predecessor,
+                decision,
+                ..
+            } => {
+                let crate::runtime_surface::GoalContinuationDecision::Admitted {
+                    successor, ..
+                } = decision.as_ref()
+                else {
+                    return Err(GoalStoreError::Invalid(
+                        "admitted Goal continuation carries a stopped decision".to_string(),
+                    ));
+                };
+                (predecessor, Some(successor))
+            }
+            _ => {
+                return Err(GoalStoreError::Invalid(
+                    "Goal continuation recovery requires an interrupted decision".to_string(),
+                ));
+            }
+        };
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_surface_owner_epoch(&transaction, context.goal_owner_epoch)?;
+        if let Some(replay) = replay_surface_mutation(&transaction, &context)? {
+            transaction.commit()?;
+            return Ok(replay);
+        }
+        let stored_interrupted = transaction
+            .query_row(
+                "SELECT session_id, store_commit_id, command_digest, receipt_digest, payload_json
+                 FROM goal_surface_outbox
+                 WHERE store_commit_id = ?1 AND acknowledged = 0",
+                [&input.interrupted.receipt.store_commit_id],
+                |row| {
+                    Ok(StoredSurfaceMutation {
+                        session_id: row.get(0)?,
+                        store_commit_id: row.get(1)?,
+                        command_digest: row.get(2)?,
+                        receipt_digest: row.get(3)?,
+                        payload_json: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                GoalStoreError::Invalid(
+                    "interrupted Goal continuation is no longer pending".to_string(),
+                )
+            })?;
+        let (_, canonical_interrupted) = validate_stored_surface_mutation(&stored_interrupted)?;
+        if canonical_interrupted != input.interrupted {
+            return Err(GoalStoreError::Invalid(
+                "interrupted Goal continuation receipt changed".to_string(),
+            ));
+        }
+        let session_id = input.interrupted.session_id.as_str();
+        let state = load_goal_surface_state(&transaction, session_id)?.ok_or_else(|| {
+            GoalStoreError::Invalid("goal surface state does not exist".to_string())
+        })?;
+        let last_receipt_digest: Vec<u8> = transaction.query_row(
+            "SELECT last_receipt_digest FROM goal_surface_state WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        if state.goal_revision != input.interrupted.receipt.goal_revision
+            || exact_digest(&last_receipt_digest, "receipt digest")?
+                != input.interrupted.receipt.receipt_digest
+            || state.goal_id != input.interrupted.receipt.goal_id
+            || input.surface_previous_revision >= input.interrupted.receipt.goal_revision
+        {
+            return Err(GoalStoreError::Invalid(
+                "interrupted Goal continuation is not the current durable state".to_string(),
+            ));
+        }
+        let stored = load_stored_goal(&transaction, session_id)?.ok_or_else(|| {
+            GoalStoreError::Invalid("goal disappeared before continuation recovery".to_string())
+        })?;
+        match (stored.record.current_run.as_ref(), admitted_successor) {
+            (None, None) => {}
+            (Some(run), Some(successor))
+                if run.goal_run_id.as_str() == successor.goal_run_id.as_str()
+                    && run.in_flight
+                    && run.outer_turn_id.as_ref().is_some_and(|outer_turn_id| {
+                        outer_turn_id.as_str() == successor.goal_outer_turn_id.as_str()
+                    }) =>
+            {
+                transaction.execute(
+                    "UPDATE goal_runs
+                     SET status = 'recovered', current_outer_turn_id = NULL,
+                         in_flight = 0, finished_at = ?1
+                     WHERE goal_run_id = ?2 AND goal_id = ?3
+                       AND finished_at IS NULL AND in_flight = 1",
+                    params![
+                        input.recovered_at,
+                        predecessor.goal_run_id.as_str(),
+                        input.interrupted.receipt.goal_id.as_str()
+                    ],
+                )?;
+                transaction.execute(
+                    "UPDATE goal_turns
+                     SET status = 'recovered', finished_at = ?1
+                     WHERE outer_turn_id = ?2 AND goal_run_id = ?3
+                       AND status = 'in_flight'",
+                    params![
+                        input.recovered_at,
+                        successor.goal_outer_turn_id.as_str(),
+                        predecessor.goal_run_id.as_str()
+                    ],
+                )?;
+            }
+            (Some(_), None) => {
+                return Err(GoalStoreError::Invalid(
+                    "interrupted stopped Goal continuation retained an open run".to_string(),
+                ));
+            }
+            _ => {
+                return Err(GoalStoreError::Invalid(
+                    "interrupted admitted Goal continuation run identity changed".to_string(),
+                ));
+            }
+        }
+        let (operation_json, origin): (String, String) = transaction.query_row(
+            "SELECT surface_operation_json, origin
+             FROM goal_runs
+             WHERE goal_run_id = ?1 AND goal_id = ?2",
+            params![
+                predecessor.goal_run_id.as_str(),
+                input.interrupted.receipt.goal_id.as_str()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let operation: OperationRecord = serde_json::from_str(&operation_json)?;
+        if operation.operation_id != predecessor.operation_fence.operation_id {
+            return Err(GoalStoreError::Invalid(
+                "interrupted Goal continuation operation identity changed".to_string(),
+            ));
+        }
+        let origin = parse_origin(&origin)?;
+        let previous_state = stored.record.state;
+        let next_state = GoalState::Paused {
+            reason: GoalPauseReason::Recovery,
+            message: input.recovery_message.trim().to_string(),
+        };
+        transaction.execute(
+            "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+            params![
+                state_json(&next_state)?,
+                input.recovered_at,
+                input.interrupted.receipt.goal_id.as_str()
+            ],
+        )?;
+        if previous_state != next_state {
+            insert_transition(
+                &transaction,
+                &input.interrupted.receipt.goal_id,
+                Some(predecessor.goal_outer_turn_id.as_str()),
+                &previous_state,
+                &next_state,
+                "surface_continuation_recovered",
+                input.recovered_at,
+            )?;
+        }
+        let record = load_stored_goal(&transaction, session_id)?
+            .expect("recovered Goal remains readable")
+            .record;
+        let mutation = GoalSurfaceMutation::Recovered {
+            previous_revision: input.surface_previous_revision,
+            stale_goal_run_id: GoalRunId::parse(predecessor.goal_run_id.as_str().to_string())
+                .map_err(GoalStoreError::Invalid)?,
+            operation: Box::new(operation),
+            origin,
+            stale_identity: Some(predecessor.clone()),
+            stale_run_settled: input.stale_run_settled,
+            recovery_message: input.recovery_message.trim().to_string(),
+        };
+        let retained_context = GoalSurfaceMutationContext {
+            goal_owner_epoch: state.goal_owner_epoch,
+            ..context.clone()
+        };
+        let receipt = goal_surface_receipt(
+            &retained_context,
+            session_id,
+            &mutation,
+            state.goal_id,
+            input
+                .surface_previous_revision
+                .checked_add(1)
+                .ok_or_else(|| GoalStoreError::Invalid("goal revision exhausted".to_string()))?,
+            state.objective_revision,
+            state.catalog_revision,
+            GoalSurfaceRowState::Present(record),
+        )?;
+        let output = GoalSurfaceMutationRecord {
+            session_id: session_id.to_string(),
+            mutation,
+            receipt,
+        };
+        supersede_goal_continuation_outbox(
+            &transaction,
+            session_id,
+            predecessor.as_ref(),
+            &input.interrupted.receipt.store_commit_id,
+        )?;
+        persist_surface_mutation(&transaction, &context, &output, input.recovered_at)?;
+        persist_surface_state(&transaction, &output)?;
+        transaction.commit()?;
+        Ok(output)
+    }
+
+    pub fn pending_surface_mutations(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<GoalSurfaceMutationRecord>, GoalStoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT session_id, store_commit_id, command_digest, receipt_digest, payload_json
+             FROM goal_surface_outbox
+             WHERE session_id = ?1 AND acknowledged = 0
+             ORDER BY sequence ASC",
+        )?;
+        statement
+            .query_map([session_id], |row| {
+                Ok(StoredSurfaceMutation {
+                    session_id: row.get(0)?,
+                    store_commit_id: row.get(1)?,
+                    command_digest: row.get(2)?,
+                    receipt_digest: row.get(3)?,
+                    payload_json: row.get(4)?,
+                })
+            })?
+            .map(|stored| {
+                let stored = stored?;
+                validate_stored_surface_mutation(&stored).map(|(_, mutation)| mutation)
+            })
+            .collect()
+    }
+
+    pub(crate) fn acknowledge_surface_mutation(
+        &self,
+        store_commit_id: &str,
+        receipt_digest: &[u8; 32],
+        goal_owner_epoch: u64,
+    ) -> Result<bool, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_surface_owner_epoch(&transaction, goal_owner_epoch)?;
+        let stored = transaction
+            .query_row(
+                "SELECT session_id, store_commit_id, command_digest, receipt_digest, payload_json
+                 FROM goal_surface_outbox
+                 WHERE store_commit_id = ?1",
+                [store_commit_id],
+                |row| {
+                    Ok(StoredSurfaceMutation {
+                        session_id: row.get(0)?,
+                        store_commit_id: row.get(1)?,
+                        command_digest: row.get(2)?,
+                        receipt_digest: row.get(3)?,
+                        payload_json: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let (_, mutation) = validate_stored_surface_mutation(&stored)?;
+        if &mutation.receipt.receipt_digest != receipt_digest {
+            return Ok(false);
+        }
+        let changed = transaction.execute(
+            "UPDATE goal_surface_outbox SET acknowledged = 1
+             WHERE store_commit_id = ?1",
+            [store_commit_id],
+        )?;
+        let acknowledged: i64 = transaction.query_row(
+            "SELECT acknowledged FROM goal_surface_outbox WHERE store_commit_id = ?1",
+            [store_commit_id],
+            |row| row.get(0),
+        )?;
+        transaction.commit()?;
+        if acknowledged != 1 {
+            return Err(GoalStoreError::Invalid(format!(
+                "Goal surface acknowledgement did not persist (changed={changed}, value={acknowledged})"
+            )));
+        }
+        Ok(true)
+    }
+
+    pub fn get_by_session(&self, session_id: &str) -> Result<Option<GoalRecord>, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(load_stored_goal(&connection, session_id)?.map(|stored| stored.record))
+    }
+
+    /// Recent gap fingerprints for a goal, most recent first. `None` is a
+    /// progress barrier and must be preserved so equal gaps separated by a
+    /// productive turn never become one synthetic streak after restart.
+    pub fn recent_gap_fingerprints(
+        &self,
+        goal_id: &GoalId,
+        limit: u32,
+    ) -> Result<Vec<Option<String>>, GoalStoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT t.gap_fingerprint
+             FROM goal_turns t
+             JOIN goal_runs r ON t.goal_run_id = r.goal_run_id
+             WHERE r.goal_id = ?1
+               AND t.finished_at IS NOT NULL
+             ORDER BY t.finished_at DESC, t.rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![goal_id.as_str(), limit], |row| {
+            row.get::<_, Option<String>>(0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn project_thread_goal(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ThreadGoal>, GoalStoreError> {
+        let connection = self.connection()?;
+        let Some(stored) = load_stored_goal(&connection, session_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(ThreadGoal {
+            session_id: stored.record.session_id,
+            objective: stored.record.objective,
+            status: ThreadGoalStatus::from_runtime_state(&stored.record.state),
+            token_budget: stored.record.token_budget,
+            tokens_used: stored.record.usage.charged_tokens(),
+            time_used_seconds: stored.record.usage.elapsed_seconds,
+            created_at: stored.created_at,
+            updated_at: stored.updated_at,
+        }))
+    }
+
+    pub fn latest_active(&self) -> Result<Option<ThreadGoal>, GoalStoreError> {
+        let connection = self.connection()?;
+        let session_id: Option<String> = connection
+            .query_row(
+                "SELECT session_id FROM goals
+                 WHERE state LIKE '{\"status\":\"active\"%'
+                 ORDER BY updated_at DESC, created_at DESC, session_id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match session_id.as_deref() {
+            Some(session_id) => self.project_thread_goal(session_id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn edit_goal(
+        &self,
+        session_id: &str,
+        objective: &str,
+        token_budget: Option<i64>,
+        updated_at: i64,
+    ) -> Result<Option<GoalRecord>, GoalStoreError> {
+        validate_thread_goal_objective(objective).map_err(GoalStoreError::Invalid)?;
+        if token_budget.is_some_and(|budget| budget <= 0) {
+            return Err(GoalStoreError::Invalid(
+                "goal token budget must be positive".to_string(),
+            ));
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_session_not_surface_owned(&transaction, session_id, "edit")?;
+        let row: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT goal_id, state FROM goals WHERE session_id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((goal_id, previous_json)) = row else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        let previous = parse_state(&previous_json)?;
+        let goal_id = GoalId::parse(goal_id).map_err(GoalStoreError::Invalid)?;
+        ensure_goal_not_in_flight(&transaction, goal_id.as_str(), "edit")?;
+        let next = GoalState::Active;
+        transaction.execute(
+            "UPDATE goals SET objective = ?1, objective_revision = objective_revision + 1,
+                state = ?2, token_budget = ?3, updated_at = ?4 WHERE session_id = ?5",
+            params![
+                objective.trim(),
+                state_json(&next)?,
+                token_budget,
+                updated_at,
+                session_id
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE goal_runs
+             SET status = 'edited', in_flight = 0, finished_at = COALESCE(finished_at, ?1)
+             WHERE goal_id = ?2 AND finished_at IS NULL",
+            params![updated_at, goal_id.as_str()],
+        )?;
+        insert_transition(
+            &transaction,
+            &goal_id,
+            None,
+            &previous,
+            &next,
+            "edited",
+            updated_at,
+        )?;
+        transaction.commit()?;
+        self.get_by_session(session_id)
+    }
+
+    pub fn resume_into(
+        &self,
+        source_session_id: &str,
+        resumed_session_id: &str,
+        now: i64,
+    ) -> Result<Option<GoalRecord>, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_session_not_surface_owned(&transaction, source_session_id, "resume")?;
+        ensure_session_not_surface_owned(&transaction, resumed_session_id, "resume into")?;
+        let source = transaction
+            .query_row(
+                "SELECT goal_id, objective, token_budget, created_at, state
+                 FROM goals WHERE session_id = ?1",
+                [source_session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((source_goal_id, objective, token_budget, created_at, source_state_json)) = source
+        else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        ensure_goal_not_in_flight(&transaction, &source_goal_id, "resume")?;
+        let source_state = parse_state(&source_state_json)?;
+        if source_session_id != resumed_session_id
+            && transaction
+                .query_row(
+                    "SELECT 1 FROM goals WHERE session_id = ?1",
+                    [resumed_session_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some()
+        {
+            return Err(GoalStoreError::Invalid(format!(
+                "goal already exists for resume target session '{resumed_session_id}'"
+            )));
+        }
+        if source_session_id == resumed_session_id {
+            let goal_id = GoalId::parse(source_goal_id).map_err(GoalStoreError::Invalid)?;
+            let next = GoalState::Active;
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE session_id = ?3",
+                params![state_json(&next)?, now, resumed_session_id],
+            )?;
+            insert_transition(
+                &transaction,
+                &goal_id,
+                None,
+                &source_state,
+                &next,
+                "resumed",
+                now,
+            )?;
+        } else {
+            let source_goal_id = GoalId::parse(source_goal_id).map_err(GoalStoreError::Invalid)?;
+            let usage = usage_totals(&transaction, &source_goal_id)?;
+            let next_goal_id = GoalId::new();
+            let next = GoalState::Active;
+            let paused = GoalState::Paused {
+                reason: GoalPauseReason::User,
+                message: format!("paused while resuming into session {resumed_session_id}"),
+            };
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                params![state_json(&paused)?, now, source_goal_id.as_str()],
+            )?;
+            transaction.execute(
+                "UPDATE goal_runs
+                 SET status = 'resumed_elsewhere', in_flight = 0,
+                     finished_at = COALESCE(finished_at, ?1)
+                 WHERE goal_id = ?2 AND finished_at IS NULL",
+                params![now, source_goal_id.as_str()],
+            )?;
+            insert_transition(
+                &transaction,
+                &source_goal_id,
+                None,
+                &source_state,
+                &paused,
+                "resume_fork_source_paused",
+                now,
+            )?;
+            transaction.execute(
+                "INSERT INTO goals (
+                    goal_id, session_id, objective, objective_revision, state,
+                    token_budget, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)",
+                params![
+                    next_goal_id.as_str(),
+                    resumed_session_id,
+                    objective,
+                    state_json(&next)?,
+                    token_budget,
+                    created_at,
+                    now
+                ],
+            )?;
+            insert_transition(
+                &transaction,
+                &next_goal_id,
+                None,
+                &next,
+                &next,
+                "resumed",
+                now,
+            )?;
+            if usage.charged_tokens() > 0 || usage.elapsed_seconds > 0 {
+                transaction.execute(
+                    "INSERT INTO goal_usage_events (
+                        usage_event_id, goal_id, source, charged_input_tokens,
+                        output_tokens, cache_tokens, verifier_tokens, cost_micros,
+                        elapsed_seconds, created_at
+                     ) VALUES (?1, ?2, 'resume_copy', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        format!("resume:{source_goal_id}:{resumed_session_id}"),
+                        next_goal_id.as_str(),
+                        usage.charged_input_tokens,
+                        usage.output_tokens,
+                        usage.cache_tokens,
+                        usage.verifier_tokens,
+                        usage.cost_micros,
+                        usage.elapsed_seconds,
+                        now
+                    ],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        self.get_by_session(resumed_session_id)
+    }
+
+    pub fn begin_run(&self, input: BeginGoalRunInput) -> Result<(), GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, &input.goal_id, "begin a run for")?;
+        let state = goal_state_by_id(&transaction, &input.goal_id)?;
+        if !state.should_continue() {
+            return Err(GoalStoreError::Invalid(format!(
+                "cannot begin goal run while state is {state:?}"
+            )));
+        }
+        transaction.execute(
+            "INSERT INTO goal_runs (
+                goal_run_id, goal_id, status, origin, current_outer_turn_id,
+                continuation_count, in_flight, started_at, finished_at
+             ) VALUES (?1, ?2, 'active', ?3, NULL, 0, 0, ?4, NULL)",
+            params![
+                input.goal_run_id.as_str(),
+                input.goal_id.as_str(),
+                origin_name(input.origin),
+                input.started_at,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_outer_turn(&self, input: BeginOuterTurnInput) -> Result<(), GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, &input.goal_id, "begin an outer turn for")?;
+        let changed = transaction.execute(
+            "UPDATE goal_runs
+             SET current_outer_turn_id = ?1,
+                 continuation_count = continuation_count + 1,
+                 in_flight = 1
+             WHERE goal_run_id = ?2 AND goal_id = ?3 AND in_flight = 0 AND finished_at IS NULL",
+            params![
+                input.outer_turn_id.as_str(),
+                input.goal_run_id.as_str(),
+                input.goal_id.as_str(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(GoalStoreError::Invalid(
+                "goal run is missing, stale, or already has an in-flight outer turn".to_string(),
+            ));
+        }
+        transaction.execute(
+            "INSERT INTO goal_turns (
+                outer_turn_id, goal_run_id, origin, provider_turn_id, status,
+                tool_count, model_response_count, charged_input_tokens,
+                output_tokens, verifier_tokens, gap_fingerprint, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, 'in_flight', 0, 0, 0, 0, 0, NULL, ?5, NULL)",
+            params![
+                input.outer_turn_id.as_str(),
