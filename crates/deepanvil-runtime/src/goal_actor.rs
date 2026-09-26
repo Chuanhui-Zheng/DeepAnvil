@@ -3354,3 +3354,842 @@ mod tests {
         assert!(first_in_process);
         assert!(!second_in_process);
 
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("DEEPANVIL_HOME")
+            .args([
+                "--exact",
+                "goal_actor::tests::goal_runtime_lease_child_probe",
+                "--nocapture",
+            ])
+            .env("DEEPANVIL_TEST_GOAL_RUNTIME_LEASE_PATH", &database_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child lease probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        drop(first);
+        let (third, third_in_process) = GoalRuntimeLease::acquire(&store).unwrap();
+        assert!(
+            !third_in_process,
+            "second in-process lease still owns the lock"
+        );
+        drop(second);
+        drop(third);
+        let (_fourth, fourth_in_process) = GoalRuntimeLease::acquire(&store).unwrap();
+        assert!(fourth_in_process);
+    }
+
+    #[test]
+    fn mailbox_returns_one_reply_and_owns_goal_lifecycle() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let (handle, join) = GoalRuntimeHandle::spawn(store);
+        let goal = create(&handle, "actor-session");
+        let _turn = handle
+            .begin_outer_turn("actor-session", GoalTurnOrigin::User, "provider-1", 2)
+            .unwrap();
+        let intent = GoalUpdateIntent {
+            intent_id: IntentId::new(),
+            requested_state: GoalRequestedState::Complete,
+            reason: "verified by tests".to_string(),
+            evidence: vec![EvidenceItem::observation("test passed")],
+            blocker: None,
+        };
+        let ack = handle.submit_intent("actor-session", intent, 3).unwrap();
+        assert!(matches!(ack, GoalUpdateAck::DeferredToTurnEnd { .. }));
+        let action = handle
+            .finish_outer_turn_with_progress(
+                "actor-session",
+                GoalTurnStatus::Success,
+                crate::lifecycle::TurnEndReason::Unclassified,
+                None,
+                GoalUsage::default(),
+                1,
+                1,
+                true,
+                None,
+                4,
+            )
+            .unwrap();
+        assert!(matches!(action, GoalNextAction::Verify { .. }));
+        let action = handle
+            .verify(
+                "actor-session",
+                GoalVerificationResult::Achieved {
+                    evidence: vec![EvidenceItem::observation("verified")],
+                },
+                5,
+            )
+            .unwrap();
+        assert!(matches!(action, GoalNextAction::Complete { .. }));
+        let record = handle.read("actor-session").unwrap().unwrap();
+        assert_eq!(record.goal_id, goal.goal_id);
+        assert!(matches!(record.state, GoalState::Complete { .. }));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn surface_receipts_and_outbox_settlement_remain_actor_owned() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let (handle, join) = GoalRuntimeHandle::spawn_surface_owned_for_test(store);
+        let context = crate::goal_store::GoalSurfaceMutationContext {
+            store_commit_id: "019f8b4d-7d73-7b52-8f44-2cfeac060007".to_string(),
+            command_digest: [8; 32],
+            goal_owner_epoch: 1,
+        };
+        let created = handle
+            .create_for_surface(
+                CreateGoalInput {
+                    session_id: "actor-surface".to_string(),
+                    objective: "keep the durable receipt behind the actor".to_string(),
+                    token_budget: None,
+                    now: 100,
+                },
+                context.clone(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            handle.pending_surface_mutations("actor-surface").unwrap(),
+            vec![created.clone()]
+        );
+        assert!(
+            handle
+                .acknowledge_surface_mutation(
+                    &context.store_commit_id,
+                    &created.receipt.receipt_digest,
+                )
+                .unwrap()
+        );
+        assert!(
+            handle
+                .pending_surface_mutations("actor-surface")
+                .unwrap()
+                .is_empty()
+        );
+
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn actor_without_runtime_lease_cannot_acknowledge_surface_recovery_work() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let context = crate::goal_store::GoalSurfaceMutationContext {
+            store_commit_id: "019f8b4d-7d73-7b52-8f44-2cfeac060008".to_string(),
+            command_digest: [9; 32],
+            goal_owner_epoch: owner_epoch,
+        };
+        let created = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "unleased-actor-ack".to_string(),
+                    objective: "retain recovery until the runtime owner commits it".to_string(),
+                    token_budget: None,
+                    now: 100,
+                },
+                context,
+            )
+            .unwrap();
+        let (handle, join) = GoalRuntimeHandle::spawn(store);
+
+        let error = handle
+            .acknowledge_surface_mutation(
+                &created.receipt.store_commit_id,
+                &created.receipt.receipt_digest,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("durable runtime owner lease"));
+        assert_eq!(
+            handle
+                .pending_surface_mutations("unleased-actor-ack")
+                .unwrap(),
+            vec![created]
+        );
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn max_inner_surface_continuation_without_preview_is_rejected_before_store() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let inspection_store = store.clone();
+        let (handle, join) = GoalRuntimeHandle::spawn_surface_owned_for_test(store);
+        let goal_id = GoalId::new();
+        let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+        let predecessor = test_surface_goal_identity(&goal_id, &goal_run_id);
+        let mut successor = predecessor.clone();
+        successor.operation_fence.generation_id =
+            crate::runtime_surface::SurfaceGenerationId::new(1);
+        successor.goal_outer_turn_id = crate::runtime_surface::SurfaceGoalOuterTurnId::try_new(
+            GoalOuterTurnId::new().to_string(),
+        )
+        .unwrap();
+        successor.logical_turn_id = deepanvil_core::thread_identity::TurnId::new();
+        successor.canonical_input_item_id = deepanvil_core::thread_identity::ConversationItemId::new();
+        successor.outer_turn_origin = crate::runtime_surface::GoalOuterTurnOrigin::Continuation;
+        successor.predecessor_fence = Some(predecessor.operation_fence.clone());
+        successor.outer_turn_count = 2;
+        let terminal = crate::runtime_surface::OperationTerminal::BudgetExhausted {
+            budget: crate::runtime_surface::OperationBudget::TurnRequests {
+                scope: crate::runtime_surface::TurnRequestBudgetScope::AgentLoop,
+                // No fixed ceiling exists anymore; the test only needs a
+                // positive limit/observed pair for the surface contract.
+                limit: 128,
+                observed: 128,
+            },
+        };
+        let before_goal_count = inspection_store.goal_count().unwrap();
+        let before_in_flight = inspection_store.in_flight_run_count().unwrap();
+        let before_outbox = inspection_store
+            .pending_surface_mutations("missing-preview")
+            .unwrap();
+
+        let error = handle
+            .finish_outer_turn_for_surface(
+                FinishGoalOuterTurnForSurfaceInput {
+                    session_id: "missing-preview".to_string(),
+                    expected_goal_id: goal_id,
+                    expected_goal_revision: 1,
+                    identity: Box::new(predecessor),
+                    status: crate::runtime_surface::GoalOuterTurnStatus::BudgetExhausted,
+                    usage: crate::runtime_surface::GoalUsage {
+                        charged_input_tokens: 0,
+                        output_tokens: 0,
+                        cache_tokens: 0,
+                        verifier_tokens: 0,
+                        cost_micros: 0,
+                        elapsed_seconds: 0,
+                    },
+                    progress: GoalSurfaceTurnProgress {
+                        tool_count: 0,
+                        model_response_count: 0,
+                        gap_fingerprint: Some(
+                            crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT
+                                .to_string(),
+                        ),
+                    },
+                    next_action: crate::runtime_surface::GoalOuterTurnNextAction::Continue,
+                    verification: None,
+                    continuation: Some(crate::goal_store::AdmittedGoalContinuationForSurface {
+                        reason: crate::runtime_surface::GoalContinuationAdmitReason::GapFeedback,
+                        successor: Box::new(successor),
+                        provider_turn_id: "provider-must-not-start".to_string(),
+                    }),
+                    stop_reason: crate::runtime_surface::GoalContinuationStopReason::GoalInactive {
+                        state: crate::runtime_surface::SurfaceGoalState::Active,
+                    },
+                    terminal,
+                    pause_message: "missing preview must reject".to_string(),
+                    finished_at: 2,
+                },
+                vec![
+                    GoalSurfaceMutationContext {
+                        store_commit_id: "019f8b4d-7d73-7b52-8f44-2cfeac060091".to_string(),
+                        command_digest: [91; 32],
+                        goal_owner_epoch: 1,
+                    },
+                    GoalSurfaceMutationContext {
+                        store_commit_id: "019f8b4d-7d73-7b52-8f44-2cfeac060092".to_string(),
+                        command_digest: [92; 32],
+                        goal_owner_epoch: 1,
+                    },
+                ],
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("previewed decision"));
+        assert_eq!(inspection_store.goal_count().unwrap(), before_goal_count);
+        assert_eq!(
+            inspection_store.in_flight_run_count().unwrap(),
+            before_in_flight
+        );
+        assert_eq!(
+            inspection_store
+                .pending_surface_mutations("missing-preview")
+                .unwrap(),
+            before_outbox
+        );
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn surface_finish_errors_preserve_the_preview_owner_token() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let record = store
+            .create_goal(CreateGoalInput {
+                session_id: "preview-retry".to_string(),
+                objective: "retain the exact preview owner across retry".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+        let identity = test_surface_goal_identity(&record.goal_id, &goal_run_id);
+        let progress = GoalSurfaceTurnProgress {
+            tool_count: 0,
+            model_response_count: 0,
+            gap_fingerprint: Some(
+                crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string(),
+            ),
+        };
+        let pause_message = "pause after no progress".to_string();
+        let input = FinishGoalOuterTurnForSurfaceInput {
+            session_id: record.session_id.clone(),
+            expected_goal_id: record.goal_id.clone(),
+            expected_goal_revision: 1,
+            identity: Box::new(identity.clone()),
+            status: crate::runtime_surface::GoalOuterTurnStatus::Success,
+            usage: crate::runtime_surface::GoalUsage {
+                charged_input_tokens: 0,
+                output_tokens: 0,
+                cache_tokens: 0,
+                verifier_tokens: 0,
+                cost_micros: 0,
+                elapsed_seconds: 0,
+            },
+            progress: progress.clone(),
+            next_action: crate::runtime_surface::GoalOuterTurnNextAction::Pause,
+            verification: None,
+            continuation: None,
+            stop_reason: crate::runtime_surface::GoalContinuationStopReason::GoalInactive {
+                state: crate::runtime_surface::SurfaceGoalState::Paused {
+                    reason: crate::runtime_surface::SurfaceGoalPauseReason::NoProgress,
+                    message: crate::runtime_surface::DisplayText::new(&pause_message),
+                },
+            },
+            terminal: crate::runtime_surface::OperationTerminal::Succeeded {
+                usage: crate::runtime_surface::UsageTotals::default(),
+            },
+            pause_message: pause_message.clone(),
+            finished_at: 2,
+        };
+        let (_sender, receiver) = mpsc::sync_channel(ACTOR_MAILBOX_CAPACITY);
+        let mut actor = GoalActor {
+            store,
+            sender: receiver,
+            active: HashMap::new(),
+            trackers: HashMap::new(),
+            pending_verification: HashMap::new(),
+            pending_surface_decisions: HashMap::from([(
+                record.session_id.clone(),
+                PendingSurfaceDecision {
+                    identity: Box::new(identity),
+                    status: GoalTurnStatus::Success,
+                    usage: GoalUsage::default(),
+                    verification: None,
+                    action: GoalNextAction::Pause {
+                        reason: GoalPauseReason::NoProgress,
+                        message: pause_message,
+                    },
+                    tracker: GoalTracker::from_record(&record),
+                    progress,
+                },
+            )]),
+            pending_recoveries: HashMap::new(),
+            surface_owner_epoch: Some(owner_epoch),
+            _runtime_lease: None,
+        };
+        let contexts = || {
+            vec![
+                GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest: [31; 32],
+                    goal_owner_epoch: owner_epoch,
+                },
+                GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest: [32; 32],
+                    goal_owner_epoch: owner_epoch,
+                },
+            ]
+        };
+
+        let mut mismatched = input.clone();
+        mismatched.progress.tool_count = 1;
+        let (reply, result) = mpsc::sync_channel(1);
+        actor.handle(GoalActorCommand::FinishOuterTurnForSurface {
+            input: mismatched,
+            contexts: contexts(),
+            reply,
+        });
+        assert!(matches!(
+            result.recv().unwrap(),
+            Err(GoalActorError::Invalid(message)) if message.contains("differs")
+        ));
+        assert!(
+            actor
+                .pending_surface_decisions
+                .contains_key("preview-retry")
+        );
+
+        inject_surface_outer_turn_finish_failure_once("preview-retry");
+        let (reply, result) = mpsc::sync_channel(1);
+        actor.handle(GoalActorCommand::FinishOuterTurnForSurface {
+            input,
+            contexts: contexts(),
+            reply,
+        });
+        assert!(matches!(
+            result.recv().unwrap(),
+            Err(GoalActorError::Store(message)) if message.contains("injected")
+        ));
+        assert!(
+            actor
+                .pending_surface_decisions
+                .contains_key("preview-retry"),
+            "a failed durable write must return the exact preview token to its actor owner"
+        );
+    }
+
+    #[test]
+    fn duplicate_intent_is_idempotent_and_stale_turn_is_rejected() {
+        let dir = tempdir().unwrap();
+        let (handle, join) =
+            GoalRuntimeHandle::spawn(GoalStore::open(dir.path().join("goals.sqlite3")).unwrap());
+        create(&handle, "duplicate-session");
+        handle
+            .begin_outer_turn("duplicate-session", GoalTurnOrigin::User, "provider-1", 1)
+            .unwrap();
+        let intent = GoalUpdateIntent {
+            intent_id: IntentId::new(),
+            requested_state: GoalRequestedState::Complete,
+            reason: "done".to_string(),
+            evidence: vec![EvidenceItem::observation("proof")],
+            blocker: None,
+        };
+        let first = handle
+            .submit_intent("duplicate-session", intent.clone(), 2)
+            .unwrap();
+        let second = handle
+            .submit_intent("duplicate-session", intent, 2)
+            .unwrap();
+        assert!(matches!(first, GoalUpdateAck::DeferredToTurnEnd { .. }));
+        assert!(matches!(second, GoalUpdateAck::AlreadyPending { .. }));
+        let error = handle
+            .begin_outer_turn(
+                "duplicate-session",
+                GoalTurnOrigin::Continuation,
+                "provider-2",
+                3,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("active outer turn"));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn actor_records_verifier_usage_against_closed_outer_turn_once() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let inspection_store = store.clone();
+        let (handle, join) = GoalRuntimeHandle::spawn(store);
+        let goal = create(&handle, "verifier-usage-session");
+        let turn = handle
+            .begin_outer_turn(
+                "verifier-usage-session",
+                GoalTurnOrigin::User,
+                "provider-verifier-usage",
+                1,
+            )
+            .unwrap();
+        handle
+            .finish_outer_turn_with_progress(
+                "verifier-usage-session",
+                GoalTurnStatus::Success,
+                crate::lifecycle::TurnEndReason::Unclassified,
+                None,
+                GoalUsage::default(),
+                1,
+                1,
+                true,
+                None,
+                2,
+            )
+            .unwrap();
+        let event = GoalUsageEvent {
+            usage_event_id: format!("verifier:{}:1", turn.outer_turn_id),
+            goal_id: goal.goal_id,
+            source: "goal_verifier".to_string(),
+            usage: GoalUsage {
+                verifier_tokens: 23,
+                ..GoalUsage::default()
+            },
+            created_at: 3,
+        };
+
+        let first = handle
+            .record_verifier_usage_once(&turn.outer_turn_id, event.clone())
+            .unwrap();
+        let second = handle
+            .record_verifier_usage_once(&turn.outer_turn_id, event)
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(first.verifier_tokens, 23);
+        assert_eq!(
+            inspection_store
+                .outer_turn_verifier_tokens(&turn.outer_turn_id)
+                .unwrap(),
+            Some(23)
+        );
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn pause_waits_for_active_turn_settlement_then_resume_starts_a_fresh_run() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let inspection_store = store.clone();
+        let (handle, join) = GoalRuntimeHandle::spawn(store);
+        create(&handle, "pause-resume-session");
+        let first = handle
+            .begin_outer_turn(
+                "pause-resume-session",
+                GoalTurnOrigin::User,
+                "provider-before-pause",
+                1,
+            )
+            .unwrap();
+
+        handle
+            .pause(
+                "pause-resume-session",
+                GoalPauseReason::User,
+                "user paused",
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            inspection_store
+                .outer_turn_status(&first.outer_turn_id)
+                .unwrap()
+                .as_deref(),
+            Some("in_flight")
+        );
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "pause-resume-session",
+                    GoalTurnStatus::Cancelled,
+                    crate::lifecycle::TurnEndReason::Cancelled,
+                    None,
+                    GoalUsage {
+                        charged_input_tokens: 5,
+                        output_tokens: 2,
+                        ..GoalUsage::default()
+                    },
+                    0,
+                    0,
+                    false,
+                    None,
+                    3,
+                )
+                .unwrap(),
+            GoalNextAction::Pause {
+                reason: GoalPauseReason::User,
+                ..
+            }
+        ));
+        handle
+            .resume("pause-resume-session", GoalTurnOrigin::Resume, 4)
+            .unwrap();
+        let resumed = handle
+            .begin_outer_turn(
+                "pause-resume-session",
+                GoalTurnOrigin::Resume,
+                "provider-after-resume",
+                5,
+            )
+            .unwrap();
+
+        assert_eq!(
+            inspection_store
+                .outer_turn_status(&first.outer_turn_id)
+                .unwrap()
+                .as_deref(),
+            Some("cancelled")
+        );
+        assert_ne!(resumed.goal_run_id, first.goal_run_id);
+        assert!(resumed.run_started);
+        assert_eq!(resumed.origin, GoalTurnOrigin::Resume);
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_active_controls_do_not_discard_actor_turn_ownership() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let (handle, join) = GoalRuntimeHandle::spawn(store);
+        create(&handle, "active-control-session");
+        handle
+            .begin_outer_turn(
+                "active-control-session",
+                GoalTurnOrigin::User,
+                "active-control-provider-turn",
+                1,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            handle.edit(
+                "active-control-session",
+                "must wait for cancellation",
+                None,
+                2,
+            ),
+            Err(GoalActorError::Invalid(message)) if message.contains("in flight")
+        ));
+        assert!(matches!(
+            handle.resume("active-control-session", GoalTurnOrigin::Resume, 3),
+            Err(GoalActorError::Invalid(message)) if message.contains("in flight")
+        ));
+        assert!(matches!(
+            handle.clear("active-control-session"),
+            Err(GoalActorError::Invalid(message)) if message.contains("in flight")
+        ));
+        assert!(matches!(
+            handle
+                .continuation_state("active-control-session")
+                .unwrap()
+                .unwrap()
+                .status,
+            GoalContinuationStatus::OuterTurnInFlight
+        ));
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "active-control-session",
+                    GoalTurnStatus::Cancelled,
+                    crate::lifecycle::TurnEndReason::Cancelled,
+                    None,
+                    GoalUsage::default(),
+                    0,
+                    0,
+                    false,
+                    None,
+                    4,
+                )
+                .unwrap(),
+            GoalNextAction::Pause {
+                reason: GoalPauseReason::Infrastructure,
+                ..
+            }
+        ));
+
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn same_gap_streak_survives_two_actor_restarts() {
+        let dir = tempdir().unwrap();
+        let database_path = dir.path().join("goals.sqlite3");
+        let store = GoalStore::open(&database_path).unwrap();
+        let (handle, join) = GoalRuntimeHandle::spawn(store);
+        create(&handle, "streak-restart-session");
+
+        handle
+            .begin_outer_turn(
+                "streak-restart-session",
+                GoalTurnOrigin::User,
+                "provider-1",
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "streak-restart-session",
+                    GoalTurnStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    GoalUsage::default(),
+                    0,
+                    0,
+                    false,
+                    Some("gap:repeat".to_string()),
+                    2,
+                )
+                .unwrap(),
+            GoalNextAction::Continue { .. }
+        ));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+        drop(handle);
+
+        let (handle, join) = GoalRuntimeHandle::spawn(GoalStore::open(&database_path).unwrap());
+        handle
+            .begin_outer_turn(
+                "streak-restart-session",
+                GoalTurnOrigin::Continuation,
+                "provider-2",
+                3,
+            )
+            .unwrap();
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "streak-restart-session",
+                    GoalTurnStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    GoalUsage::default(),
+                    0,
+                    0,
+                    false,
+                    Some("gap:repeat".to_string()),
+                    4,
+                )
+                .unwrap(),
+            GoalNextAction::Continue { .. }
+        ));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+        drop(handle);
+
+        let (handle, join) = GoalRuntimeHandle::spawn(GoalStore::open(&database_path).unwrap());
+        handle
+            .begin_outer_turn(
+                "streak-restart-session",
+                GoalTurnOrigin::Continuation,
+                "provider-3",
+                5,
+            )
+            .unwrap();
+        let action = handle
+            .finish_outer_turn_with_progress(
+                "streak-restart-session",
+                GoalTurnStatus::Success,
+                crate::lifecycle::TurnEndReason::Unclassified,
+                None,
+                GoalUsage::default(),
+                0,
+                0,
+                false,
+                Some("gap:repeat".to_string()),
+                6,
+            )
+            .unwrap();
+        assert!(matches!(
+            action,
+            GoalNextAction::Pause {
+                reason: GoalPauseReason::NoProgress,
+                ..
+            }
+        ));
+
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn substantive_progress_is_a_restart_barrier_for_same_gap_streak() {
+        let dir = tempdir().unwrap();
+        let database_path = dir.path().join("goals.sqlite3");
+        let (handle, join) = GoalRuntimeHandle::spawn(GoalStore::open(&database_path).unwrap());
+        create(&handle, "progress-barrier-session");
+        handle
+            .begin_outer_turn(
+                "progress-barrier-session",
+                GoalTurnOrigin::User,
+                "provider-gap-before-progress",
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "progress-barrier-session",
+                    GoalTurnStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    GoalUsage::default(),
+                    0,
+                    0,
+                    false,
+                    Some("gap:repeat".to_string()),
+                    2,
+                )
+                .unwrap(),
+            GoalNextAction::Continue { .. }
+        ));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+        drop(handle);
+
+        let (handle, join) = GoalRuntimeHandle::spawn(GoalStore::open(&database_path).unwrap());
+        handle
+            .begin_outer_turn(
+                "progress-barrier-session",
+                GoalTurnOrigin::Continuation,
+                "provider-plan-only-progress",
+                3,
+            )
+            .unwrap();
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "progress-barrier-session",
+                    GoalTurnStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    GoalUsage::default(),
+                    0,
+                    0,
+                    true,
+                    None,
+                    4,
+                )
+                .unwrap(),
+            GoalNextAction::Continue { .. }
+        ));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+        drop(handle);
+
+        let (handle, join) = GoalRuntimeHandle::spawn(GoalStore::open(&database_path).unwrap());
+        handle
+            .begin_outer_turn(
+                "progress-barrier-session",
+                GoalTurnOrigin::Continuation,
+                "provider-gap-after-progress",
+                5,
+            )
+            .unwrap();
+        assert!(matches!(
+            handle
+                .finish_outer_turn_with_progress(
+                    "progress-barrier-session",
+                    GoalTurnStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    GoalUsage::default(),
+                    0,
+                    0,
+                    false,
+                    Some("gap:repeat".to_string()),
+                    6,
+                )
+                .unwrap(),
+            GoalNextAction::Continue { .. }
+        ));
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+}
