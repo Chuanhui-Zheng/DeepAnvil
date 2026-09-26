@@ -6374,3 +6374,799 @@ mod tests {
             "a restart cannot silently replace the durable Goal owner epoch"
         );
         assert!(matches!(
+            removed.mutation,
+            GoalSurfaceMutation::Removed {
+                previous_revision: 1,
+                tombstone_revision: 2,
+            }
+        ));
+        assert!(matches!(
+            removed.receipt.row_state,
+            GoalSurfaceRowState::Removed
+        ));
+
+        drop(store);
+        let reopened = GoalStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.pending_surface_mutations("surface-clear").unwrap(),
+            vec![created, removed]
+        );
+    }
+
+    #[test]
+    fn surface_edit_requires_the_exact_fence_and_preserves_the_token_budget() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let owner_epoch = store.claim_surface_owner_epoch().unwrap();
+        let created = store
+            .create_goal_for_surface(
+                CreateGoalInput {
+                    session_id: "surface-edit".to_string(),
+                    objective: "original objective".to_string(),
+                    token_budget: Some(8_000),
+                    now: 100,
+                },
+                surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060004", [5; 32], owner_epoch),
+            )
+            .unwrap();
+
+        let stale = store
+            .edit_goal_for_surface(
+                "surface-edit",
+                &created.receipt.goal_id,
+                created.receipt.goal_revision + 1,
+                "must not commit",
+                GoalSurfaceTokenBudgetUpdate::Keep,
+                101,
+                surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060005", [6; 32], owner_epoch),
+            )
+            .unwrap_err();
+        assert!(stale.to_string().contains("stale"));
+        assert_eq!(
+            store
+                .get_by_session("surface-edit")
+                .unwrap()
+                .unwrap()
+                .objective,
+            "original objective"
+        );
+
+        let edited = store
+            .edit_goal_for_surface(
+                "surface-edit",
+                &created.receipt.goal_id,
+                created.receipt.goal_revision,
+                "edited objective",
+                GoalSurfaceTokenBudgetUpdate::Keep,
+                102,
+                surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060006", [7; 32], owner_epoch),
+            )
+            .unwrap();
+
+        assert_eq!(edited.receipt.goal_revision, 2);
+        assert_eq!(edited.receipt.objective_revision, 2);
+        assert_eq!(
+            edited.receipt.catalog_revision,
+            created.receipt.catalog_revision
+        );
+        assert_eq!(
+            edited.receipt.goal_owner_epoch,
+            created.receipt.goal_owner_epoch
+        );
+        assert!(matches!(
+            edited.mutation,
+            GoalSurfaceMutation::Edited {
+                previous_revision: 1
+            }
+        ));
+        assert!(matches!(
+            edited.receipt.row_state,
+            GoalSurfaceRowState::Present(ref goal)
+                if goal.objective == "edited objective" && goal.token_budget == Some(8_000)
+        ));
+
+        let same_objective = store
+            .edit_goal_for_surface(
+                "surface-edit",
+                &edited.receipt.goal_id,
+                edited.receipt.goal_revision,
+                "edited objective",
+                GoalSurfaceTokenBudgetUpdate::Set(Some(9_000)),
+                103,
+                surface_context("019f8b4d-7d73-7b52-8f44-2cfeac060007", [8; 32], owner_epoch),
+            )
+            .unwrap();
+
+        assert_eq!(same_objective.receipt.goal_revision, 3);
+        assert_eq!(
+            same_objective.receipt.objective_revision, 2,
+            "changing only the token budget must not invent an objective revision"
+        );
+        assert!(matches!(
+            same_objective.receipt.row_state,
+            GoalSurfaceRowState::Present(ref goal)
+                if goal.objective == "edited objective" && goal.token_budget == Some(9_000)
+        ));
+    }
+
+    #[test]
+    fn usage_event_is_idempotent_and_does_not_double_count_cache_tokens() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-usage");
+        let event = GoalUsageEvent {
+            usage_event_id: "generation-1:model".to_string(),
+            goal_id: goal.goal_id,
+            source: "model".to_string(),
+            usage: GoalUsage {
+                charged_input_tokens: 100,
+                output_tokens: 20,
+                cache_tokens: 80,
+                verifier_tokens: 0,
+                cost_micros: 12,
+                elapsed_seconds: 3,
+            },
+            created_at: 101,
+        };
+
+        let first = store.record_usage_once(event.clone()).unwrap();
+        let second = store.record_usage_once(event).unwrap();
+        let projected = store.project_thread_goal("session-usage").unwrap().unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(first.charged_tokens(), 120);
+        assert_eq!(projected.tokens_used, 120);
+        assert_eq!(projected.time_used_seconds, 3);
+    }
+
+    #[test]
+    fn concurrent_usage_writers_preserve_every_unique_event() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(GoalStore::open(dir.path().join("goals.sqlite3")).unwrap());
+        let goal = create_goal(&store, "session-concurrent");
+        let mut workers = Vec::new();
+
+        for index in 0..8 {
+            let store = Arc::clone(&store);
+            let goal_id = goal.goal_id.clone();
+            workers.push(thread::spawn(move || {
+                store
+                    .record_usage_once(GoalUsageEvent {
+                        usage_event_id: format!("generation-{index}:model"),
+                        goal_id,
+                        source: "model".to_string(),
+                        usage: GoalUsage {
+                            charged_input_tokens: 10,
+                            output_tokens: 1,
+                            ..GoalUsage::default()
+                        },
+                        created_at: 200 + index,
+                    })
+                    .unwrap();
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let projection = store
+            .project_thread_goal("session-concurrent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(projection.tokens_used, 88);
+        assert_eq!(store.usage_event_count(&goal.goal_id).unwrap(), 8);
+    }
+
+    #[test]
+    fn reopening_recovers_in_flight_run_to_paused_recovery() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goals.sqlite3");
+        let store = GoalStore::open(&path).unwrap();
+        let goal = create_goal(&store, "session-recovery");
+        let run_id = GoalRunId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 300,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id,
+                outer_turn_id: deepanvil_core::goal_runtime::GoalOuterTurnId::new(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "turn-provider-1".to_string(),
+                started_at: 301,
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = GoalStore::open(path).unwrap();
+        reopened.recover_in_flight_runs().unwrap();
+        let recovered = reopened
+            .get_by_session("session-recovery")
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            recovered.state,
+            GoalState::Paused {
+                reason: GoalPauseReason::Recovery,
+                ..
+            }
+        ));
+        assert_eq!(reopened.in_flight_run_count().unwrap(), 0);
+        assert!(reopened.transition_count(&goal.goal_id).unwrap() >= 2);
+    }
+
+    #[test]
+    fn opening_a_reader_does_not_recover_a_live_in_flight_run() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goals.sqlite3");
+        let owner = GoalStore::open(&path).unwrap();
+        let goal = create_goal(&owner, "session-live-owner");
+        let run_id = GoalRunId::new();
+        owner
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 400,
+            })
+            .unwrap();
+        owner
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id,
+                goal_run_id: run_id,
+                outer_turn_id: GoalOuterTurnId::new(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "live-provider-turn".to_string(),
+                started_at: 401,
+            })
+            .unwrap();
+
+        let reader = GoalStore::open(&path).unwrap();
+        let record = reader
+            .get_by_session("session-live-owner")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(record.state, GoalState::Active);
+        assert!(record.current_run.as_ref().is_some_and(|run| run.in_flight));
+        assert_eq!(reader.in_flight_run_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn detached_controls_cannot_mutate_an_in_flight_goal() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-detached-control");
+        let run_id = GoalRunId::new();
+        let outer_turn_id = GoalOuterTurnId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 500,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id,
+                goal_run_id: run_id,
+                outer_turn_id: outer_turn_id.clone(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "detached-control-turn".to_string(),
+                started_at: 501,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            store.edit_goal(
+                "session-detached-control",
+                "unsafe detached edit",
+                None,
+                502,
+            ),
+            Err(GoalStoreError::Invalid(message)) if message.contains("in flight")
+        ));
+        assert!(matches!(
+            store.resume_into(
+                "session-detached-control",
+                "session-detached-resume",
+                503,
+            ),
+            Err(GoalStoreError::Invalid(message)) if message.contains("in flight")
+        ));
+        assert!(matches!(
+            store.clear_goal("session-detached-control"),
+            Err(GoalStoreError::Invalid(message)) if message.contains("in flight")
+        ));
+        assert_eq!(
+            store.outer_turn_status(&outer_turn_id).unwrap().as_deref(),
+            Some("in_flight")
+        );
+        assert_eq!(store.in_flight_run_count().unwrap(), 1);
+        assert_eq!(
+            store
+                .get_by_session("session-detached-control")
+                .unwrap()
+                .unwrap()
+                .objective,
+            "ship runtime-owned goals"
+        );
+    }
+
+    #[test]
+    fn legacy_json_migrates_once_and_is_backed_up_after_commit() {
+        let dir = tempdir().unwrap();
+        let legacy_path = dir.path().join("goals_1.json");
+        let db_path = dir.path().join("goals.sqlite3");
+        let legacy_goal = ThreadGoal {
+            session_id: "legacy-session".to_string(),
+            objective: "preserve legacy goal".to_string(),
+            status: ThreadGoalStatus::Stalled,
+            token_budget: Some(50_000),
+            tokens_used: 123,
+            time_used_seconds: 45,
+            created_at: 10,
+            updated_at: 20,
+        };
+        let mut goals = BTreeMap::new();
+        goals.insert(legacy_goal.session_id.clone(), legacy_goal);
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec_pretty(&serde_json::json!({"goals": goals})).unwrap(),
+        )
+        .unwrap();
+
+        let store = GoalStore::open_with_legacy(&db_path, &legacy_path).unwrap();
+        let migrated = store.get_by_session("legacy-session").unwrap().unwrap();
+
+        assert!(matches!(
+            migrated.state,
+            GoalState::Paused {
+                reason: GoalPauseReason::NoProgress,
+                ..
+            }
+        ));
+        assert_eq!(migrated.usage.charged_tokens(), 123);
+        assert!(!legacy_path.exists());
+        let backups = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("goals_1.migrated")
+            })
+            .count();
+        assert_eq!(backups, 1);
+
+        drop(store);
+        let reopened = GoalStore::open_with_legacy(db_path, legacy_path).unwrap();
+        assert_eq!(reopened.goal_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn malformed_legacy_json_is_preserved_and_migration_fails_closed() {
+        let dir = tempdir().unwrap();
+        let legacy_path = dir.path().join("goals_1.json");
+        let db_path = dir.path().join("goals.sqlite3");
+        fs::write(&legacy_path, "{not valid JSON").unwrap();
+
+        let error = GoalStore::open_with_legacy(db_path, &legacy_path).unwrap_err();
+
+        assert!(error.to_string().contains("legacy goal migration"));
+        assert_eq!(fs::read_to_string(legacy_path).unwrap(), "{not valid JSON");
+    }
+
+    #[test]
+    fn intent_record_is_idempotent_and_preserves_typed_ack() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-intent");
+        let run_id = GoalRunId::new();
+        let outer_turn_id = deepanvil_core::goal_runtime::GoalOuterTurnId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 400,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id,
+                outer_turn_id: outer_turn_id.clone(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "turn-provider-intent".to_string(),
+                started_at: 401,
+            })
+            .unwrap();
+        let intent_id = IntentId::new();
+        let intent = GoalUpdateIntent {
+            intent_id: intent_id.clone(),
+            requested_state: GoalRequestedState::Complete,
+            reason: "verified".to_string(),
+            evidence: vec![EvidenceItem::observation("focused tests passed")],
+            blocker: None,
+        };
+        let ack = GoalUpdateAck::DeferredToTurnEnd {
+            intent_id,
+            pending_depth: 1,
+        };
+        let record = GoalIntentRecord {
+            outer_turn_id,
+            intent,
+            ack: ack.clone(),
+            created_at: 402,
+        };
+
+        assert_eq!(store.record_intent(record.clone()).unwrap(), ack);
+        assert_eq!(store.record_intent(record).unwrap(), ack);
+        assert_eq!(store.intent_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn finishing_outer_turn_commits_usage_and_releases_in_flight_run() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-finish");
+        let run_id = GoalRunId::new();
+        let outer_turn_id = deepanvil_core::goal_runtime::GoalOuterTurnId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 500,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                outer_turn_id: outer_turn_id.clone(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "turn-provider-finish".to_string(),
+                started_at: 501,
+            })
+            .unwrap();
+
+        let outcome = store
+            .finish_outer_turn(FinishOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id,
+                outer_turn_id: outer_turn_id.clone(),
+                status: GoalTurnStatus::Success,
+                tool_count: 4,
+                model_response_count: 3,
+                gap_fingerprint: Some("roadmap:next-slice".to_string()),
+                usage_event: Some(GoalUsageEvent {
+                    usage_event_id: "generation-finish:model".to_string(),
+                    goal_id: goal.goal_id.clone(),
+                    source: "model".to_string(),
+                    usage: GoalUsage {
+                        charged_input_tokens: 25,
+                        output_tokens: 5,
+                        elapsed_seconds: 2,
+                        ..GoalUsage::default()
+                    },
+                    created_at: 502,
+                }),
+                finished_at: 503,
+            })
+            .unwrap();
+
+        assert!(!outcome.already_finished);
+        assert_eq!(outcome.usage.charged_tokens(), 30);
+        assert_eq!(store.in_flight_run_count().unwrap(), 0);
+        assert_eq!(
+            store.outer_turn_status(&outer_turn_id).unwrap().as_deref(),
+            Some("success")
+        );
+    }
+
+    #[test]
+    fn recent_gap_history_preserves_progress_barriers() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-gap-barrier");
+        let run_id = GoalRunId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 700,
+            })
+            .unwrap();
+
+        for (index, fingerprint) in [
+            Some("gap:alpha".to_string()),
+            None,
+            Some("gap:alpha".to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outer_turn_id = GoalOuterTurnId::new();
+            let at = 701 + i64::try_from(index).unwrap() * 2;
+            store
+                .begin_outer_turn(BeginOuterTurnInput {
+                    goal_id: goal.goal_id.clone(),
+                    goal_run_id: run_id.clone(),
+                    outer_turn_id: outer_turn_id.clone(),
+                    origin: GoalTurnOrigin::Continuation,
+                    provider_turn_id: format!("provider-gap-{index}"),
+                    started_at: at,
+                })
+                .unwrap();
+            store
+                .finish_outer_turn(FinishOuterTurnInput {
+                    goal_id: goal.goal_id.clone(),
+                    goal_run_id: run_id.clone(),
+                    outer_turn_id,
+                    status: GoalTurnStatus::Success,
+                    tool_count: 1,
+                    model_response_count: 1,
+                    gap_fingerprint: fingerprint,
+                    usage_event: None,
+                    finished_at: at + 1,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.recent_gap_fingerprints(&goal.goal_id, 3).unwrap(),
+            vec![
+                Some("gap:alpha".to_string()),
+                None,
+                Some("gap:alpha".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verifier_usage_is_charged_once_to_goal_and_outer_turn() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-verifier-usage");
+        let run_id = GoalRunId::new();
+        let outer_turn_id = GoalOuterTurnId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 510,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                outer_turn_id: outer_turn_id.clone(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "turn-provider-verifier".to_string(),
+                started_at: 511,
+            })
+            .unwrap();
+        store
+            .finish_outer_turn(FinishOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id,
+                outer_turn_id: outer_turn_id.clone(),
+                status: GoalTurnStatus::Success,
+                tool_count: 1,
+                model_response_count: 1,
+                gap_fingerprint: None,
+                usage_event: None,
+                finished_at: 512,
+            })
+            .unwrap();
+        let event = GoalUsageEvent {
+            usage_event_id: format!("verifier:{outer_turn_id}:1"),
+            goal_id: goal.goal_id.clone(),
+            source: "goal_verifier".to_string(),
+            usage: GoalUsage {
+                verifier_tokens: 17,
+                cost_micros: 4,
+                elapsed_seconds: 1,
+                ..GoalUsage::default()
+            },
+            created_at: 513,
+        };
+
+        let first = store
+            .record_verifier_usage_once(&outer_turn_id, event.clone())
+            .unwrap();
+        let second = store
+            .record_verifier_usage_once(&outer_turn_id, event)
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(first.verifier_tokens, 17);
+        assert_eq!(store.usage_event_count(&goal.goal_id).unwrap(), 1);
+        assert_eq!(
+            store.outer_turn_verifier_tokens(&outer_turn_id).unwrap(),
+            Some(17)
+        );
+        assert_eq!(
+            store.audit_snapshot(&goal.goal_id).unwrap(),
+            GoalAuditSnapshot {
+                outer_turns: 1,
+                intents: 0,
+                usage_events: 1,
+                verifier_tokens: 17,
+                transitions: 1,
+                in_flight_runs: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn finishing_outer_turn_at_budget_boundary_pauses_continuation() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = store
+            .create_goal(CreateGoalInput {
+                session_id: "session-budget-boundary".to_string(),
+                objective: "stop exactly at the budget".to_string(),
+                token_budget: Some(100),
+                now: 600,
+            })
+            .unwrap();
+        let run_id = GoalRunId::new();
+        let outer_turn_id = deepanvil_core::goal_runtime::GoalOuterTurnId::new();
+        store
+            .begin_run(BeginGoalRunInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin: GoalTurnOrigin::User,
+                started_at: 601,
+            })
+            .unwrap();
+        store
+            .begin_outer_turn(BeginOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                outer_turn_id: outer_turn_id.clone(),
+                origin: GoalTurnOrigin::User,
+                provider_turn_id: "provider-budget-boundary".to_string(),
+                started_at: 602,
+            })
+            .unwrap();
+
+        store
+            .finish_outer_turn(FinishOuterTurnInput {
+                goal_id: goal.goal_id.clone(),
+                goal_run_id: run_id,
+                outer_turn_id: outer_turn_id,
+                status: GoalTurnStatus::Success,
+                tool_count: 1,
+                model_response_count: 1,
+                gap_fingerprint: None,
+                usage_event: Some(GoalUsageEvent {
+                    usage_event_id: "budget-boundary:model".to_string(),
+                    goal_id: goal.goal_id.clone(),
+                    source: "model".to_string(),
+                    usage: GoalUsage {
+                        charged_input_tokens: 70,
+                        output_tokens: 30,
+                        ..GoalUsage::default()
+                    },
+                    created_at: 603,
+                }),
+                finished_at: 603,
+            })
+            .unwrap();
+
+        let record = store
+            .get_by_session("session-budget-boundary")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.state, GoalState::BudgetLimited);
+        assert_eq!(record.usage.charged_tokens(), 100);
+        assert_eq!(store.in_flight_run_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_state_transition_rolls_back_without_extra_history() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let goal = create_goal(&store, "session-rollback");
+        let before = store.transition_count(&goal.goal_id).unwrap();
+
+        let error = store
+            .transition_state(
+                &GoalId::new(),
+                GoalState::Paused {
+                    reason: GoalPauseReason::User,
+                    message: "pause".to_string(),
+                },
+                "user_paused",
+                None,
+                600,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("goal"));
+        assert_eq!(store.transition_count(&goal.goal_id).unwrap(), before);
+    }
+
+    #[test]
+    fn a_v0_5_7_goal_store_database_still_reads_and_writes() {
+        // Written by DeepAnvil 0.5.7 (rusqlite 0.32, SQLite 3.46) through
+        // `GoalStore`: one goal created and then paused by the user.
+        const FIXTURE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sqlite-v0.5.7/goals.sqlite3"
+        );
+        let paused = GoalState::Paused {
+            reason: GoalPauseReason::User,
+            message: "paused for review".to_string(),
+        };
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(DATABASE_FILENAME);
+        let legacy = directory.path().join(LEGACY_FILENAME);
+        fs::copy(FIXTURE, &path).unwrap();
+
+        let store = GoalStore::open_with_legacy(&path, &legacy).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 4);
+        let goal = store.get_by_session("fixture-session").unwrap().unwrap();
+        assert_eq!(
+            goal.goal_id.as_str(),
+            "goal_01a11ab2-d609-7185-a80b-f0ab6ce013f4"
+        );
+        assert_eq!(
+            goal.objective,
+            "Write the release notes for the fixture project"
+        );
+        assert_eq!(goal.objective_revision, 1);
+        assert_eq!(goal.token_budget, Some(50_000));
+        assert_eq!(goal.state, paused);
+        assert_eq!(goal.usage, GoalUsage::default());
+        assert_eq!(goal.current_run, None);
+        assert_eq!(
+            goal.last_transition,
+            Some(GoalTransitionSummary {
+                previous_state: GoalState::Active,
+                next_state: paused,
+                reason_code: "user_paused".to_string(),
+            })
+        );
+        assert_eq!(store.transition_count(&goal.goal_id).unwrap(), 2);
+        assert_eq!(store.goal_count().unwrap(), 1);
+
+        let added = store
+            .create_goal(CreateGoalInput {
+                session_id: "fixture-session-new".to_string(),
+                objective: "Check the upgraded goal database".to_string(),
+                token_budget: None,
+                now: 1_800_000_000,
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = GoalStore::open_with_legacy(&path, &legacy).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 4);
+        assert_eq!(reopened.goal_count().unwrap(), 2);
+        assert_eq!(
+            reopened.get_by_session("fixture-session").unwrap(),
+            Some(goal)
+        );
+        assert_eq!(
+            reopened.get_by_session("fixture-session-new").unwrap(),
+            Some(added)
+        );
+    }
+}
