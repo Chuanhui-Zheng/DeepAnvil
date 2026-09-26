@@ -3186,3 +3186,800 @@ impl GoalStore {
              ) VALUES (?1, ?2, ?3, ?4, 'in_flight', 0, 0, 0, 0, 0, NULL, ?5, NULL)",
             params![
                 input.outer_turn_id.as_str(),
+                input.goal_run_id.as_str(),
+                origin_name(input.origin),
+                input.provider_turn_id,
+                input.started_at,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn record_usage_once(&self, event: GoalUsageEvent) -> Result<GoalUsage, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, &event.goal_id, "record usage for")?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO goal_usage_events (
+                usage_event_id, goal_id, source, charged_input_tokens,
+                output_tokens, cache_tokens, verifier_tokens, cost_micros,
+                elapsed_seconds, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.usage_event_id,
+                event.goal_id.as_str(),
+                event.source,
+                event.usage.charged_input_tokens.max(0),
+                event.usage.output_tokens.max(0),
+                event.usage.cache_tokens.max(0),
+                event.usage.verifier_tokens.max(0),
+                event.usage.cost_micros.max(0),
+                event.usage.elapsed_seconds.max(0),
+                event.created_at,
+            ],
+        )?;
+        let usage = usage_totals(&transaction, &event.goal_id)?;
+        let (state, token_budget) = transaction.query_row(
+            "SELECT state, token_budget FROM goals WHERE goal_id = ?1",
+            [event.goal_id.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )?;
+        let state = parse_state(&state)?;
+        if state.should_continue()
+            && token_budget.is_some_and(|budget| usage.charged_tokens() >= budget)
+        {
+            let next = GoalState::BudgetLimited;
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                params![state_json(&next)?, event.created_at, event.goal_id.as_str()],
+            )?;
+            insert_transition(
+                &transaction,
+                &event.goal_id,
+                None,
+                &state,
+                &next,
+                "budget_limited",
+                event.created_at,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(usage)
+    }
+
+    pub fn record_verifier_usage_once(
+        &self,
+        outer_turn_id: &GoalOuterTurnId,
+        event: GoalUsageEvent,
+    ) -> Result<GoalUsage, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, &event.goal_id, "record verifier usage for")?;
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO goal_usage_events (
+                usage_event_id, goal_id, source, charged_input_tokens,
+                output_tokens, cache_tokens, verifier_tokens, cost_micros,
+                elapsed_seconds, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.usage_event_id,
+                event.goal_id.as_str(),
+                event.source,
+                event.usage.charged_input_tokens.max(0),
+                event.usage.output_tokens.max(0),
+                event.usage.cache_tokens.max(0),
+                event.usage.verifier_tokens.max(0),
+                event.usage.cost_micros.max(0),
+                event.usage.elapsed_seconds.max(0),
+                event.created_at,
+            ],
+        )?;
+        if inserted == 1 {
+            let changed = transaction.execute(
+                "UPDATE goal_turns
+                 SET verifier_tokens = verifier_tokens + ?1
+                 WHERE outer_turn_id = ?2
+                   AND finished_at IS NOT NULL
+                   AND goal_run_id IN (
+                       SELECT goal_run_id FROM goal_runs WHERE goal_id = ?3
+                   )",
+                params![
+                    event.usage.verifier_tokens.max(0),
+                    outer_turn_id.as_str(),
+                    event.goal_id.as_str(),
+                ],
+            )?;
+            if changed != 1 {
+                return Err(GoalStoreError::Invalid(
+                    "verifier usage references a missing, in-flight, or unrelated outer turn"
+                        .to_string(),
+                ));
+            }
+        }
+        let usage = usage_totals(&transaction, &event.goal_id)?;
+        let (state, token_budget) = transaction.query_row(
+            "SELECT state, token_budget FROM goals WHERE goal_id = ?1",
+            [event.goal_id.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )?;
+        let state = parse_state(&state)?;
+        if state.should_continue()
+            && token_budget.is_some_and(|budget| usage.charged_tokens() >= budget)
+        {
+            let next = GoalState::BudgetLimited;
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                params![state_json(&next)?, event.created_at, event.goal_id.as_str()],
+            )?;
+            insert_transition(
+                &transaction,
+                &event.goal_id,
+                Some(outer_turn_id.as_str()),
+                &state,
+                &next,
+                "budget_limited",
+                event.created_at,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(usage)
+    }
+
+    pub fn record_intent(&self, record: GoalIntentRecord) -> Result<GoalUpdateAck, GoalStoreError> {
+        self.record_intent_with_owner(record, false)
+    }
+
+    pub(crate) fn record_intent_for_surface(
+        &self,
+        record: GoalIntentRecord,
+        identity: Box<SurfaceGoalGenerationIdentity>,
+        contexts: [GoalSurfaceMutationContext; 2],
+    ) -> Result<(GoalUpdateAck, Vec<GoalSurfaceMutationRecord>), GoalStoreError> {
+        let [requested_context, acknowledged_context] = contexts;
+        validate_surface_mutation_context(&requested_context)?;
+        validate_surface_mutation_context(&acknowledged_context)?;
+        if requested_context.store_commit_id == acknowledged_context.store_commit_id
+            || requested_context.goal_owner_epoch != acknowledged_context.goal_owner_epoch
+        {
+            return Err(GoalStoreError::Invalid(
+                "Goal intent surface contexts are invalid".to_string(),
+            ));
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_surface_owner_epoch(&transaction, requested_context.goal_owner_epoch)?;
+        ensure_outer_turn_surface_owned(&transaction, &record.outer_turn_id)?;
+        if identity.goal_outer_turn_id.as_str() != record.outer_turn_id.as_str() {
+            return Err(GoalStoreError::Invalid(
+                "Goal intent identity does not match its outer turn".to_string(),
+            ));
+        }
+        let replay_requested = replay_surface_mutation(&transaction, &requested_context)?;
+        let replay_acknowledged = replay_surface_mutation(&transaction, &acknowledged_context)?;
+        match (replay_requested, replay_acknowledged) {
+            (Some(requested), Some(acknowledged)) => {
+                let ack = match &acknowledged.mutation {
+                    GoalSurfaceMutation::IntentAcknowledged { ack, .. } => ack.clone(),
+                    _ => {
+                        return Err(GoalStoreError::Invalid(
+                            "Goal intent replay has the wrong mutation kind".to_string(),
+                        ));
+                    }
+                };
+                transaction.commit()?;
+                return Ok((ack, vec![requested, acknowledged]));
+            }
+            (None, None) => {}
+            _ => {
+                return Err(GoalStoreError::Invalid(
+                    "Goal intent surface replay is incomplete".to_string(),
+                ));
+            }
+        }
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO goal_intents (
+                intent_id, outer_turn_id, requested_state, payload_json,
+                ack_code, ack_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.intent.intent_id.as_str(),
+                record.outer_turn_id.as_str(),
+                requested_state_name(record.intent.requested_state),
+                serde_json::to_string(&record.intent)?,
+                ack_code(&record.ack),
+                serde_json::to_string(&record.ack)?,
+                record.created_at,
+            ],
+        )?;
+        let ack: GoalUpdateAck = if inserted == 1 {
+            record.ack.clone()
+        } else {
+            let ack_json: String = transaction.query_row(
+                "SELECT ack_json FROM goal_intents WHERE intent_id = ?1",
+                [record.intent.intent_id.as_str()],
+                |row| row.get(0),
+            )?;
+            serde_json::from_str(&ack_json)?
+        };
+        let session_id: String = transaction.query_row(
+            "SELECT goals.session_id
+             FROM goal_turns AS turns
+             JOIN goal_runs AS runs ON runs.goal_run_id = turns.goal_run_id
+             JOIN goals ON goals.goal_id = runs.goal_id
+             WHERE turns.outer_turn_id = ?1
+               AND turns.status = 'in_flight'
+               AND runs.in_flight = 1",
+            [record.outer_turn_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let state = load_goal_surface_state(&transaction, &session_id)?.ok_or_else(|| {
+            GoalStoreError::Invalid("Goal intent has no surface state".to_string())
+        })?;
+        let goal = load_stored_goal(&transaction, &session_id)?
+            .ok_or_else(|| GoalStoreError::Invalid("Goal intent lost its Goal".to_string()))?
+            .record;
+        let requested_revision = state
+            .goal_revision
+            .checked_add(1)
+            .ok_or_else(|| GoalStoreError::Invalid("goal revision exhausted".to_string()))?;
+        let requested_mutation = GoalSurfaceMutation::IntentRequested {
+            previous_revision: state.goal_revision,
+            identity: identity.clone(),
+            intent: record.intent.clone(),
+        };
+        let requested_receipt = goal_surface_receipt(
+            &GoalSurfaceMutationContext {
+                goal_owner_epoch: state.goal_owner_epoch,
+                ..requested_context.clone()
+            },
+            &session_id,
+            &requested_mutation,
+            state.goal_id.clone(),
+            requested_revision,
+            state.objective_revision,
+            state.catalog_revision,
+            GoalSurfaceRowState::Present(goal.clone()),
+        )?;
+        let requested = GoalSurfaceMutationRecord {
+            session_id: session_id.clone(),
+            mutation: requested_mutation,
+            receipt: requested_receipt,
+        };
+        persist_surface_mutation(
+            &transaction,
+            &requested_context,
+            &requested,
+            record.created_at,
+        )?;
+        persist_surface_state(&transaction, &requested)?;
+        let acknowledged_revision = requested_revision
+            .checked_add(1)
+            .ok_or_else(|| GoalStoreError::Invalid("goal revision exhausted".to_string()))?;
+        let acknowledged_mutation = GoalSurfaceMutation::IntentAcknowledged {
+            previous_revision: requested_revision,
+            identity,
+            intent: record.intent,
+            ack: ack.clone(),
+        };
+        let acknowledged_receipt = goal_surface_receipt(
+            &GoalSurfaceMutationContext {
+                goal_owner_epoch: state.goal_owner_epoch,
+                ..acknowledged_context.clone()
+            },
+            &session_id,
+            &acknowledged_mutation,
+            state.goal_id,
+            acknowledged_revision,
+            state.objective_revision,
+            state.catalog_revision,
+            GoalSurfaceRowState::Present(goal),
+        )?;
+        let acknowledged = GoalSurfaceMutationRecord {
+            session_id,
+            mutation: acknowledged_mutation,
+            receipt: acknowledged_receipt,
+        };
+        persist_surface_mutation(
+            &transaction,
+            &acknowledged_context,
+            &acknowledged,
+            record.created_at,
+        )?;
+        persist_surface_state(&transaction, &acknowledged)?;
+        transaction.commit()?;
+        Ok((ack, vec![requested, acknowledged]))
+    }
+
+    fn record_intent_with_owner(
+        &self,
+        record: GoalIntentRecord,
+        surface_owned: bool,
+    ) -> Result<GoalUpdateAck, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if surface_owned {
+            ensure_outer_turn_surface_owned(&transaction, &record.outer_turn_id)?;
+        } else {
+            ensure_outer_turn_not_surface_owned(
+                &transaction,
+                &record.outer_turn_id,
+                "record an intent for",
+            )?;
+        }
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO goal_intents (
+                intent_id, outer_turn_id, requested_state, payload_json,
+                ack_code, ack_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.intent.intent_id.as_str(),
+                record.outer_turn_id.as_str(),
+                requested_state_name(record.intent.requested_state),
+                serde_json::to_string(&record.intent)?,
+                ack_code(&record.ack),
+                serde_json::to_string(&record.ack)?,
+                record.created_at,
+            ],
+        )?;
+        let ack_json: String = if inserted == 1 {
+            serde_json::to_string(&record.ack)?
+        } else {
+            transaction.query_row(
+                "SELECT ack_json FROM goal_intents WHERE intent_id = ?1",
+                [record.intent.intent_id.as_str()],
+                |row| row.get(0),
+            )?
+        };
+        transaction.commit()?;
+        Ok(serde_json::from_str(&ack_json)?)
+    }
+
+    pub fn intent_count(&self) -> Result<i64, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row("SELECT COUNT(*) FROM goal_intents", [], |row| row.get(0))?)
+    }
+
+    pub fn finish_outer_turn(
+        &self,
+        input: FinishOuterTurnInput,
+    ) -> Result<FinishOuterTurnOutcome, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, &input.goal_id, "finish an outer turn for")?;
+        let status: Option<String> = transaction
+            .query_row(
+                "SELECT status FROM goal_turns
+                 WHERE outer_turn_id = ?1 AND goal_run_id = ?2",
+                params![input.outer_turn_id.as_str(), input.goal_run_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(status) = status else {
+            return Err(GoalStoreError::Invalid(
+                "goal outer turn does not exist".to_string(),
+            ));
+        };
+        if status != "in_flight" {
+            let usage = usage_totals(&transaction, &input.goal_id)?;
+            transaction.commit()?;
+            return Ok(FinishOuterTurnOutcome {
+                already_finished: true,
+                usage,
+            });
+        }
+        let turn_usage = input
+            .usage_event
+            .as_ref()
+            .map(|event| event.usage.clone())
+            .unwrap_or_default();
+        if let Some(event) = input.usage_event {
+            insert_usage_event(&transaction, &event)?;
+        }
+        let changed = transaction.execute(
+            "UPDATE goal_turns SET status = ?1, tool_count = ?2,
+                model_response_count = ?3, charged_input_tokens = ?4,
+                output_tokens = ?5, verifier_tokens = ?6,
+                gap_fingerprint = ?7, finished_at = ?8
+             WHERE outer_turn_id = ?9 AND goal_run_id = ?10 AND status = 'in_flight'",
+            params![
+                turn_status_name(input.status),
+                input.tool_count,
+                input.model_response_count,
+                turn_usage.charged_input_tokens.max(0),
+                turn_usage.output_tokens.max(0),
+                turn_usage.verifier_tokens.max(0),
+                input.gap_fingerprint,
+                input.finished_at,
+                input.outer_turn_id.as_str(),
+                input.goal_run_id.as_str(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(GoalStoreError::Invalid(
+                "goal outer turn was concurrently finalized".to_string(),
+            ));
+        }
+        transaction.execute(
+            "UPDATE goal_runs SET current_outer_turn_id = NULL, in_flight = 0
+             WHERE goal_run_id = ?1 AND goal_id = ?2",
+            params![input.goal_run_id.as_str(), input.goal_id.as_str()],
+        )?;
+        let usage = usage_totals(&transaction, &input.goal_id)?;
+        let (state_json_value, token_budget): (String, Option<i64>) = transaction.query_row(
+            "SELECT state, token_budget FROM goals WHERE goal_id = ?1",
+            [input.goal_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let state = parse_state(&state_json_value)?;
+        if state.should_continue()
+            && token_budget.is_some_and(|budget| usage.charged_tokens() >= budget)
+        {
+            let next = GoalState::BudgetLimited;
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                params![
+                    state_json(&next)?,
+                    input.finished_at,
+                    input.goal_id.as_str()
+                ],
+            )?;
+            insert_transition(
+                &transaction,
+                &input.goal_id,
+                Some(input.outer_turn_id.as_str()),
+                &state,
+                &next,
+                "budget_limited",
+                input.finished_at,
+            )?;
+        }
+        let final_state = goal_state_by_id(&transaction, &input.goal_id)?;
+        if let Some(run_status) = closed_run_status(&final_state) {
+            transaction.execute(
+                "UPDATE goal_runs
+                 SET status = ?1, in_flight = 0, finished_at = COALESCE(finished_at, ?2)
+                 WHERE goal_run_id = ?3 AND goal_id = ?4",
+                params![
+                    run_status,
+                    input.finished_at,
+                    input.goal_run_id.as_str(),
+                    input.goal_id.as_str()
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(FinishOuterTurnOutcome {
+            already_finished: false,
+            usage,
+        })
+    }
+
+    pub fn outer_turn_status(
+        &self,
+        outer_turn_id: &GoalOuterTurnId,
+    ) -> Result<Option<String>, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT status FROM goal_turns WHERE outer_turn_id = ?1",
+                [outer_turn_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn outer_turn_verifier_tokens(
+        &self,
+        outer_turn_id: &GoalOuterTurnId,
+    ) -> Result<Option<i64>, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT verifier_tokens FROM goal_turns WHERE outer_turn_id = ?1",
+                [outer_turn_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn transition_state(
+        &self,
+        goal_id: &GoalId,
+        next: GoalState,
+        reason_code: &str,
+        outer_turn_id: Option<&GoalOuterTurnId>,
+        updated_at: i64,
+    ) -> Result<(), GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, goal_id, "transition")?;
+        let previous = goal_state_by_id(&transaction, goal_id).map_err(|error| match error {
+            GoalStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                GoalStoreError::Invalid("goal does not exist".to_string())
+            }
+            error => error,
+        })?;
+        if matches!(previous, GoalState::Complete { .. }) && previous != next {
+            return Err(GoalStoreError::Invalid(
+                "complete goal cannot be downgraded by a runtime transition".to_string(),
+            ));
+        }
+        if previous != next {
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                params![state_json(&next)?, updated_at, goal_id.as_str()],
+            )?;
+        }
+        if let Some(run_status) = closed_run_status(&next) {
+            transaction.execute(
+                "UPDATE goal_runs
+                 SET status = ?1, in_flight = 0, finished_at = COALESCE(finished_at, ?2)
+                 WHERE goal_id = ?3 AND finished_at IS NULL",
+                params![run_status, updated_at, goal_id.as_str()],
+            )?;
+        }
+        if previous != next {
+            insert_transition(
+                &transaction,
+                goal_id,
+                outer_turn_id.map(GoalOuterTurnId::as_str),
+                &previous,
+                &next,
+                reason_code,
+                updated_at,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn transition_state_while_turn_in_flight(
+        &self,
+        goal_id: &GoalId,
+        next: GoalState,
+        reason_code: &str,
+        outer_turn_id: &GoalOuterTurnId,
+        updated_at: i64,
+    ) -> Result<(), GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_goal_not_surface_owned(&transaction, goal_id, "transition")?;
+        let previous = goal_state_by_id(&transaction, goal_id).map_err(|error| match error {
+            GoalStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                GoalStoreError::Invalid("goal does not exist".to_string())
+            }
+            error => error,
+        })?;
+        if matches!(previous, GoalState::Complete { .. }) && previous != next {
+            return Err(GoalStoreError::Invalid(
+                "complete goal cannot be downgraded by a runtime transition".to_string(),
+            ));
+        }
+        let in_flight: bool = transaction.query_row(
+            "SELECT EXISTS(
+                    SELECT 1 FROM goal_turns AS turns
+                    JOIN goal_runs AS runs ON runs.goal_run_id = turns.goal_run_id
+                    WHERE turns.outer_turn_id = ?1 AND runs.goal_id = ?2
+                      AND turns.status = 'in_flight' AND runs.in_flight = 1
+                )",
+            params![outer_turn_id.as_str(), goal_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !in_flight {
+            return Err(GoalStoreError::Invalid(
+                "goal pause request requires the active outer turn".to_string(),
+            ));
+        }
+        if previous != next {
+            transaction.execute(
+                "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                params![state_json(&next)?, updated_at, goal_id.as_str()],
+            )?;
+            insert_transition(
+                &transaction,
+                goal_id,
+                Some(outer_turn_id.as_str()),
+                &previous,
+                &next,
+                reason_code,
+                updated_at,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn usage_event_count(&self, goal_id: &GoalId) -> Result<i64, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row(
+            "SELECT COUNT(*) FROM goal_usage_events WHERE goal_id = ?1",
+            [goal_id.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn audit_snapshot(&self, goal_id: &GoalId) -> Result<GoalAuditSnapshot, GoalStoreError> {
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM goal_turns AS turns
+                     JOIN goal_runs AS runs ON runs.goal_run_id = turns.goal_run_id
+                     WHERE runs.goal_id = ?1),
+                    (SELECT COUNT(*) FROM goal_intents AS intents
+                     JOIN goal_turns AS turns ON turns.outer_turn_id = intents.outer_turn_id
+                     JOIN goal_runs AS runs ON runs.goal_run_id = turns.goal_run_id
+                     WHERE runs.goal_id = ?1),
+                    (SELECT COUNT(*) FROM goal_usage_events WHERE goal_id = ?1),
+                    (SELECT COALESCE(SUM(turns.verifier_tokens), 0)
+                     FROM goal_turns AS turns
+                     JOIN goal_runs AS runs ON runs.goal_run_id = turns.goal_run_id
+                     WHERE runs.goal_id = ?1),
+                    (SELECT COUNT(*) FROM goal_transitions WHERE goal_id = ?1),
+                    (SELECT COUNT(*) FROM goal_runs
+                     WHERE goal_id = ?1 AND in_flight = 1)",
+                [goal_id.as_str()],
+                |row| {
+                    Ok(GoalAuditSnapshot {
+                        outer_turns: row.get(0)?,
+                        intents: row.get(1)?,
+                        usage_events: row.get(2)?,
+                        verifier_tokens: row.get(3)?,
+                        transitions: row.get(4)?,
+                        in_flight_runs: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn in_flight_run_count(&self) -> Result<i64, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row(
+            "SELECT COUNT(*) FROM goal_runs WHERE in_flight = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn transition_count(&self, goal_id: &GoalId) -> Result<i64, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row(
+            "SELECT COUNT(*) FROM goal_transitions WHERE goal_id = ?1",
+            [goal_id.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn goal_count(&self) -> Result<i64, GoalStoreError> {
+        let connection = self.connection()?;
+        Ok(connection.query_row("SELECT COUNT(*) FROM goals", [], |row| row.get(0))?)
+    }
+
+    pub fn clear_goal(&self, session_id: &str) -> Result<bool, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_session_not_surface_owned(&transaction, session_id, "clear")?;
+        let goal_id = transaction
+            .query_row(
+                "SELECT goal_id FROM goals WHERE session_id = ?1",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(goal_id) = goal_id.as_deref() {
+            ensure_goal_not_in_flight(&transaction, goal_id, "clear")?;
+        }
+        let changed =
+            transaction.execute("DELETE FROM goals WHERE session_id = ?1", [session_id])?;
+        transaction.commit()?;
+        Ok(changed == 1)
+    }
+
+    fn initialize_schema(&self) -> Result<(), GoalStoreError> {
+        let mut connection = self.connection()?;
+        // WAL is a persistent database property; set it once here so ordinary
+        // per-operation connections never contend on the pragma lock.
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS goal_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS goals (
+                goal_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL UNIQUE,
+                objective TEXT NOT NULL,
+                objective_revision INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                token_budget INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS goal_runs (
+                goal_run_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
+                status TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                current_outer_turn_id TEXT,
+                continuation_count INTEGER NOT NULL,
+                in_flight INTEGER NOT NULL,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                surface_operation_id TEXT,
+                surface_operation_json TEXT
+             );
+             CREATE TABLE IF NOT EXISTS goal_turns (
+                outer_turn_id TEXT PRIMARY KEY,
+                goal_run_id TEXT NOT NULL REFERENCES goal_runs(goal_run_id) ON DELETE CASCADE,
+                origin TEXT NOT NULL,
+                provider_turn_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                tool_count INTEGER NOT NULL,
+                model_response_count INTEGER NOT NULL,
+                charged_input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                verifier_tokens INTEGER NOT NULL,
+                gap_fingerprint TEXT,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS goal_intents (
+                intent_id TEXT PRIMARY KEY,
+                outer_turn_id TEXT NOT NULL REFERENCES goal_turns(outer_turn_id) ON DELETE CASCADE,
+                requested_state TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                ack_code TEXT NOT NULL,
+                ack_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS goal_usage_events (
+                usage_event_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
+                source TEXT NOT NULL,
+                charged_input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cache_tokens INTEGER NOT NULL,
+                verifier_tokens INTEGER NOT NULL,
+                cost_micros INTEGER NOT NULL,
+                elapsed_seconds INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS goal_transitions (
+                transition_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL REFERENCES goals(goal_id) ON DELETE CASCADE,
+                outer_turn_id TEXT,
+                previous_state TEXT NOT NULL,
+                next_state TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                evidence_json TEXT,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS goal_surface_state (
+                session_id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                goal_revision INTEGER NOT NULL,
+                objective_revision INTEGER NOT NULL,
+                catalog_revision INTEGER NOT NULL,
+                goal_owner_epoch INTEGER NOT NULL,
+                row_present INTEGER NOT NULL,
+                last_store_commit_id TEXT NOT NULL,
+                last_receipt_digest BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS goal_surface_outbox (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                store_commit_id TEXT NOT NULL UNIQUE,
+                session_id TEXT NOT NULL,
+                command_digest BLOB NOT NULL,
+                receipt_digest BLOB NOT NULL,
+                payload_json TEXT NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+             );",
+        )?;
+        let has_surface_operation_id = {
+            let mut statement = transaction.prepare("PRAGMA table_info(goal_runs)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
