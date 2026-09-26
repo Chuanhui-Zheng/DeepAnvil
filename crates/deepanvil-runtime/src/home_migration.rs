@@ -996,3 +996,1001 @@ fn at_path(step: MigrationStep, path: &Path) -> impl FnOnce(io::Error) -> io::Er
         if source
             .get_ref()
             .is_some_and(|error| error.is::<PlanPathError>())
+        {
+            return source;
+        }
+        io::Error::new(
+            source.kind(),
+            PlanPathError {
+                step,
+                path: path.to_path_buf(),
+                source,
+            },
+        )
+    }
+}
+
+fn path_io(step: MigrationStep, path: &Path, error: io::Error) -> MigrationError {
+    MigrationError::PathIo {
+        step,
+        path: path.to_path_buf(),
+        error,
+    }
+}
+
+fn require_marker(home: &Path, step: MigrationStep) -> Result<(), MigrationError> {
+    let marker = home.join(MARKER_FILE);
+    if optional(home.symlink_metadata())
+        .map_err(|error| path_io(step, home, error))?
+        .is_some_and(|entry| entry.is_dir())
+        && optional(marker.symlink_metadata())
+            .map_err(|error| path_io(step, &marker, error))?
+            .is_some_and(|entry| entry.is_file())
+    {
+        Ok(())
+    } else {
+        Err(MigrationError::NotMigrated)
+    }
+}
+
+enum Destination {
+    EmptyDirectory,
+    Entry(Metadata),
+}
+
+fn destination_metadata(path: &Path) -> io::Result<Option<Destination>> {
+    let Some(entry) = optional(path.symlink_metadata())? else {
+        return Ok(None);
+    };
+    if entry.is_dir() && fs::read_dir(path)?.next().transpose()?.is_none() {
+        Ok(Some(Destination::EmptyDirectory))
+    } else {
+        Ok(Some(Destination::Entry(entry)))
+    }
+}
+
+fn ensure_legacy_link(paths: &MigrationPaths) -> io::Result<()> {
+    match optional(paths.from.symlink_metadata())? {
+        None => create_legacy_link(paths),
+        Some(entry) if is_link_to(&paths.from, &paths.to, &entry)? => Ok(()),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the legacy path already exists",
+        )),
+    }
+}
+
+fn is_link_to(link: &Path, target: &Path, entry: &Metadata) -> io::Result<bool> {
+    if !entry.is_symlink() {
+        return Ok(false);
+    }
+    let Some(resolved) = optional(link.canonicalize())? else {
+        return Ok(false);
+    };
+    Ok(resolved == target.canonicalize()?)
+}
+
+#[cfg(unix)]
+fn create_legacy_link(paths: &MigrationPaths) -> io::Result<()> {
+    std::os::unix::fs::symlink(HOME_DIR_NAME, &paths.from)
+}
+
+#[cfg(windows)]
+fn legacy_link_program() -> PathBuf {
+    // cmd.exe can read /cmd.exe in its own program path as the /C switch.
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("cmd.exe")
+}
+
+#[cfg(windows)]
+fn create_legacy_link(paths: &MigrationPaths) -> io::Result<()> {
+    use deepanvil_platform::shell::CommandSpec;
+
+    // Delayed expansion substitutes the paths after cmd has parsed the fixed
+    // command, so quotes, metacharacters and percent signs are not reinterpreted.
+    let output = CommandSpec {
+        program: legacy_link_program(),
+        args: [
+            "/D",
+            "/V:ON",
+            "/S",
+            "/C",
+            r#"mklink /J "!DEEPANVIL_LINK_FROM!" "!DEEPANVIL_LINK_TO!""#,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+    }
+    .to_command()
+    .env("DEEPANVIL_LINK_FROM", &paths.from)
+    .env("DEEPANVIL_LINK_TO", &paths.to)
+    .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "mklink /J exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn remove_legacy_link(path: &Path, _entry: &Metadata) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+#[cfg(windows)]
+fn remove_legacy_link(path: &Path, entry: &Metadata) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+
+    if entry.file_type().is_symlink_dir() {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()
+}
+
+fn step_error(step: MigrationStep, error: io::Error) -> MigrationError {
+    match error.downcast::<PlanPathError>() {
+        Ok(PlanPathError { path, source, .. }) => MigrationError::PathIo {
+            step,
+            path,
+            error: source,
+        },
+        Err(error) => MigrationError::Io { step, error },
+    }
+}
+
+pub fn step_label(step: MigrationStep) -> &'static str {
+    match step {
+        MigrationStep::PlanMigration => "Plan migration",
+        MigrationStep::CheckProcesses => "Check processes",
+        MigrationStep::MergeHomes => "Merge homes",
+        MigrationStep::BackupMerge => "Back up remaining entries",
+        MigrationStep::MoveHome => "Move home",
+        MigrationStep::LinkLegacy => "Link legacy home",
+        MigrationStep::RewriteSessionIndex => "Update session index",
+        MigrationStep::RewriteTaskSessions => "Update task sessions",
+        MigrationStep::Finish => "Finish migration",
+    }
+}
+
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_only_parent<'a>(_path: &'a Path, _error: &io::Error) -> Option<&'a Path> {
+    #[cfg(unix)]
+    if _error.kind() == io::ErrorKind::PermissionDenied {
+        return _path.parent().filter(|parent| {
+            parent
+                .metadata()
+                .is_ok_and(|metadata| metadata.permissions().readonly())
+        });
+    }
+    None
+}
+
+fn write_private(step: MigrationStep, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_private(path, bytes, AtomicWritePolicy::ReplaceDestination).map_err(|error| {
+        let kind = match &error {
+            deepanvil_platform::PlatformError::Io { kind, .. } => *kind,
+            _ => io::ErrorKind::Other,
+        };
+        let error = io::Error::new(kind, error);
+        at_path(step, read_only_parent(path, &error).unwrap_or(path))(error)
+    })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(all(test, unix))]
+struct DirectoryMode {
+    directory: fs::File,
+    original: fs::Permissions,
+}
+
+#[cfg(all(test, unix))]
+impl DirectoryMode {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Keep the directory handle so restoration also works after a rename.
+        let directory = fs::File::open(path).unwrap();
+        let original = directory.metadata().unwrap().permissions();
+        let guard = Self {
+            directory,
+            original,
+        };
+        guard
+            .directory
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        guard
+    }
+
+    fn assert_restored(self) {
+        let directory = self.directory.try_clone().unwrap();
+        let original = self.original.clone();
+        drop(self);
+        assert_eq!(
+            directory.metadata().unwrap().permissions(),
+            original,
+            "fixture directory permissions were not restored"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for DirectoryMode {
+    fn drop(&mut self) {
+        let _ = self.directory.set_permissions(self.original.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
+    use crate::command::migrate::{MigrateRequest, MigrateTerminals, run_in};
+    use crate::diagnostics::check_home_migration_in;
+    #[cfg(unix)]
+    fn make_foreign_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).unwrap();
+        true
+    }
+
+    #[cfg(windows)]
+    fn make_foreign_link(link: &Path, target: &Path) -> bool {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(1314) => false,
+            Err(error) => panic!("creating fixture symlink: {error}"),
+        }
+    }
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    fn run_cli(account: &Path, rollback: bool) -> (i32, String) {
+        let request = MigrateRequest {
+            yes: true,
+            rollback,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let code = run_in(
+            account,
+            &no_env,
+            request,
+            no_processes,
+            MigrateTerminals {
+                stdin_is_terminal: false,
+                stdout_is_terminal: false,
+            },
+            &mut &b""[..],
+            &mut out,
+        );
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_in_a_read_only_home_advises_retrying_the_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("data"), b"kept").unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+
+        let permissions = DirectoryMode::set(&paths.to, 0o555);
+        assert_eq!(
+            fs::metadata(&paths.to).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        let (code, text) = run_cli(account.path(), true);
+
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Migration failed: Move home at ~/.deepanvil:"),
+            "{text}"
+        );
+        let command = deepanvil_core::brand::launched_command_name();
+        assert_eq!(
+            text.lines().last().unwrap(),
+            format!("Fix the permissions of ~/.deepanvil, then run `{command} migrate --rollback`."),
+            "{text}"
+        );
+        assert!(!paths.to.join(JOURNAL_FILE).exists());
+        permissions.assert_restored();
+        let (code, text) = run_cli(account.path(), true);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(fs::read(paths.from.join("data")).unwrap(), b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forward_migration_in_a_read_only_home_advises_retrying_before_journaling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("data"), b"kept").unwrap();
+
+        let permissions = DirectoryMode::set(&paths.from, 0o555);
+        assert_eq!(
+            fs::metadata(&paths.from).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        let (code, text) = run_cli(account.path(), false);
+
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Migration failed: Move home at ~/.deepanvil:"),
+            "{text}"
+        );
+        let command = deepanvil_core::brand::launched_command_name();
+        assert_eq!(
+            text.lines().last().unwrap(),
+            format!("Fix the permissions of ~/.deepanvil, then run `{command} migrate`."),
+            "{text}"
+        );
+        assert!(!paths.from.join(JOURNAL_FILE).exists());
+        permissions.assert_restored();
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(fs::read(paths.to.join("data")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn wrapping_a_path_error_again_keeps_its_original_context() {
+        #[cfg(unix)]
+        let code = libc::EACCES;
+        #[cfg(windows)]
+        let code = 5;
+
+        let paths = MigrationPaths::in_account(Path::new("fixture"));
+        let entry = paths.from.join("task-sessions");
+        let error =
+            at_path(MigrationStep::RewriteTaskSessions, &entry)(io::Error::from_raw_os_error(code));
+        let error = at_path(MigrationStep::PlanMigration, &paths.from)(error);
+        let error = plan_error(MigrationDirection::Forward, error);
+        assert!(
+            matches!(&error, MigrationError::PlanIo { step: MigrationStep::RewriteTaskSessions, path, error, .. }
+            if path == &entry && error.raw_os_error() == Some(code)),
+            "{error}"
+        );
+    }
+
+    struct GuidanceShapeCoverage(Vec<&'static str>);
+
+    impl Drop for GuidanceShapeCoverage {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            for shape in ["file", "compatibility-link", "older-data"] {
+                assert!(
+                    self.0.contains(&shape),
+                    "the shape loop ended before checking {shape}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn incomplete_merge_with_private_subdirectory(
+        account: &Path,
+        winner: merge::MergeWinner,
+    ) -> DirectoryMode {
+        let paths = MigrationPaths::in_account(account);
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        let (winner_home, loser_home, location) = match winner {
+            merge::MergeWinner::DeepAnvil => (&paths.from, &paths.to, &paths.from),
+            merge::MergeWinner::DeepAnvil => (&paths.to, &paths.from, &paths.to),
+        };
+        if winner == merge::MergeWinner::DeepAnvil {
+            fs::write(winner_home.join(HOME_MARKER_FILE), b"").unwrap();
+        }
+        for home in [winner_home, loser_home] {
+            fs::create_dir(home.join("private")).unwrap();
+            fs::write(home.join("private/data"), b"fixture").unwrap();
+        }
+        let permissions = DirectoryMode::set(&loser_home.join("private"), 0o000);
+        let journal = serde_json::json!({
+            "from": paths.from,
+            "to": paths.to,
+            "direction": "Forward",
+            "startedAtMs": 1,
+            "merges": [{
+                "winner": match winner {
+                    merge::MergeWinner::DeepAnvil => "DeepAnvil",
+                    merge::MergeWinner::DeepAnvil => "DeepAnvil",
+                },
+                "keepIndex": false,
+                "backup": null,
+                "clashes": [],
+                "walked": false,
+                "complete": false
+            }]
+        });
+        fs::write(location.join(JOURNAL_FILE), journal.to_string()).unwrap();
+        permissions
+    }
+
+    #[cfg(unix)]
+    struct TempHomeCleanup(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for TempHomeCleanup {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let private = self.0.join(".deepanvil/private");
+            if private.exists() {
+                let _ = fs::set_permissions(&private, fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_merge_fixture_restores_permissions_before_temp_home_cleanup() {
+        let account = account();
+        let path = account.path().to_path_buf();
+        let cleanup = TempHomeCleanup(path.clone());
+        let unwind = std::panic::catch_unwind(|| {
+            let _account = account;
+            let _permissions =
+                incomplete_merge_with_private_subdirectory(&path, merge::MergeWinner::DeepAnvil);
+            std::panic::panic_any("permission fixture unwind");
+        });
+        assert_eq!(
+            unwind.unwrap_err().downcast_ref::<&str>(),
+            Some(&"permission fixture unwind")
+        );
+        let was_left_behind = path.exists();
+        drop(cleanup);
+        assert!(
+            !was_left_behind,
+            "temp home was left behind: {}",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_case_a_plan_permission_error_names_the_loser_directory() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for interrupted in [false, true] {
+            let account = account();
+            let permissions = incomplete_merge_with_private_subdirectory(
+                account.path(),
+                merge::MergeWinner::DeepAnvil,
+            );
+            let paths = MigrationPaths::in_account(account.path());
+            if !interrupted {
+                fs::remove_file(paths.from.join(JOURNAL_FILE)).unwrap();
+            }
+            let (code, text) = run_cli(account.path(), false);
+            assert_eq!(code, 1, "{text}");
+            let failure = text.lines().next().unwrap();
+            assert!(
+                failure.starts_with("Migration failed: Merge homes at ~/.deepanvil/private:"),
+                "{text}"
+            );
+            assert_eq!(failure.matches("~/.deepanvil/private").count(), 1, "{text}");
+            assert!(
+                text.contains("Fix the permissions of ~/.deepanvil/private"),
+                "{text}"
+            );
+            assert!(!text.contains("to finish"), "{text}");
+            permissions.assert_restored();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_case_b_plan_permission_error_names_deepanvil_not_deepanvil() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let permissions =
+            incomplete_merge_with_private_subdirectory(account.path(), merge::MergeWinner::DeepAnvil);
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("~/.deepanvil/private"), "{text}");
+        assert!(
+            text.contains("Fix the permissions of ~/.deepanvil/private"),
+            "{text}"
+        );
+        assert!(!text.contains("Fix the permissions of ~/.deepanvil"), "{text}");
+        permissions.assert_restored();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_merge_permission_error_names_the_failed_entry() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        let common = paths.to.join("common");
+        fs::create_dir_all(paths.from.join("common")).unwrap();
+        fs::create_dir_all(&common).unwrap();
+        fs::write(paths.from.join("common").join("winner"), b"winner").unwrap();
+        fs::write(common.join("new"), b"new").unwrap();
+        let permissions = DirectoryMode::set(&common, 0o555);
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Migration failed: Merge homes at ~/.deepanvil/common:"),
+            "{text}"
+        );
+        let command = deepanvil_core::brand::launched_command_name();
+        assert!(
+            text.contains(&format!(
+                "Fix the permissions of ~/.deepanvil/common, then run `{command} migrate`."
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("to continue"), "{text}");
+        permissions.assert_restored();
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(
+            fs::read(paths.to.join("common").join("new")).unwrap(),
+            b"new"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_loser_only_directory_is_planned_and_reports_a_failed_rename() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        let private = paths.to.join("private");
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("winner"), b"winner").unwrap();
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("data"), b"data").unwrap();
+        let permissions = DirectoryMode::set(&private, 0o000);
+        let planned = plan(&paths);
+        let result = migrate(&paths, no_processes, &mut |_| {});
+        assert_eq!(planned.unwrap().merge.unwrap().entries, 1);
+        permissions.assert_restored();
+        // Some filesystems allow this directory rename even with mode 000.
+        if let Err(error) = result {
+            assert!(
+                matches!(&error, MigrationError::PathIo { step: MigrationStep::MergeHomes, path, error } if path == &private && error.kind() == io::ErrorKind::PermissionDenied),
+                "{error}"
+            );
+            let status = migration_status_in(account.path(), &no_env);
+            assert_eq!(
+                crate::command::migrate::failure_guidance(
+                    "deepanvil",
+                    account.path(),
+                    &status,
+                    MigrationDirection::Forward,
+                    Some(&error)
+                ),
+                "Fix the permissions of ~/.deepanvil/private, then run `deepanvil migrate`."
+            );
+            assert_eq!(run_cli(account.path(), false).0, 0);
+        }
+        assert_eq!(fs::read(private.join("data")).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_plan_errors_use_the_rollback_step_label() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let home = account.path().join(".deepanvil");
+        fs::create_dir_all(home.join("task-sessions")).unwrap();
+        fs::write(home.join(MARKER_FILE), b"{}").unwrap();
+        let permissions = DirectoryMode::set(&home.join("task-sessions"), 0o000);
+        let (code, text) = run_cli(account.path(), true);
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.starts_with("Migration failed: Update task sessions at ~/.deepanvil/task-sessions:"),
+            "{text}"
+        );
+        let command = deepanvil_core::brand::launched_command_name();
+        assert!(text.contains(&format!("Fix the permissions of ~/.deepanvil/task-sessions, then run `{command} migrate --rollback`.")), "{text}");
+        assert!(!text.contains("Merge homes"), "{text}");
+        permissions.assert_restored();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forward_task_plan_errors_use_the_task_step_and_print_the_path_once() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        let tasks = paths.from.join("task-sessions");
+        fs::create_dir_all(tasks.join("s1")).unwrap();
+        fs::write(tasks.join("s1").join("tasks.json"), b"{}").unwrap();
+        let permissions = DirectoryMode::set(&tasks, 0o000);
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 1, "{text}");
+        let failure = text.lines().next().unwrap();
+        assert!(
+            failure.starts_with("Migration failed: Update task sessions at ~/.deepanvil/task-sessions:"),
+            "{text}"
+        );
+        permissions.assert_restored();
+        assert_eq!(
+            failure.matches("~/.deepanvil/task-sessions").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn index_plan_errors_use_the_index_step() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        let index = paths
+            .from
+            .join(crate::thread_store::session_index::DATABASE_FILENAME);
+        fs::write(&index, b"broken SQLite index").unwrap();
+        let error = plan_error(MigrationDirection::Forward, plan(&paths).unwrap_err());
+        assert!(
+            matches!(&error, MigrationError::PlanIo { step: MigrationStep::RewriteSessionIndex, path, .. } if path == &index),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_plan_errors_use_the_repair_step_label() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let home = account.path().join(".deepanvil");
+        fs::create_dir_all(home.join("task-sessions")).unwrap();
+        fs::write(home.join(MARKER_FILE), b"{}").unwrap();
+        fs::write(home.join(HOME_MARKER_FILE), b"").unwrap();
+        let permissions = DirectoryMode::set(&home.join("task-sessions"), 0o000);
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.starts_with("Migration failed: Update task sessions at ~/.deepanvil/task-sessions:"),
+            "{text}"
+        );
+        assert!(!text.contains("Merge homes"), "{text}");
+        permissions.assert_restored();
+    }
+
+    #[test]
+    fn plan_error_keeps_the_journal_path_when_journal_data_is_invalid() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        let journal = paths.from.join(JOURNAL_FILE);
+        fs::write(&journal, serde_json::json!({"from": 1, "to": &paths.to, "direction": "Forward", "startedAtMs": 1}).to_string()).unwrap();
+
+        let error = plan(&paths).unwrap_err();
+        let migration_error = plan_error(MigrationDirection::Forward, error);
+        let MigrationError::PlanIo {
+            step, path, error, ..
+        } = migration_error
+        else {
+            panic!("expected a path-bearing plan error: {migration_error:?}");
+        };
+        assert_eq!(step, MigrationStep::PlanMigration);
+        assert_eq!(path.as_path(), journal.as_path());
+        assert!(error.to_string().contains("invalid type"), "{error}");
+    }
+
+    #[test]
+    fn planned_backup_name_is_used_by_the_run() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join("winner"), b"winner").unwrap();
+        fs::write(paths.to.join("winner"), b"loser").unwrap();
+        fs::write(paths.to.join("moved"), b"moved").unwrap();
+        let planned = plan(&paths).unwrap().merge.unwrap().backup.unwrap();
+        let report =
+            migrate_with_backup(&paths, no_processes, Some(&planned), &mut |_| {}).unwrap();
+        assert_eq!(report.merge_backups.len(), 1);
+        assert_eq!(report.merge_backups[0].file_name(), planned.file_name());
+    }
+
+    #[test]
+    fn failed_case_a_rename_preserves_merge_report_and_rebuilds_the_index_on_retry() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        for (home, content) in [(&paths.from, b"old"), (&paths.to, b"new")] {
+            fs::create_dir(home).unwrap();
+            fs::write(home.join("config.toml"), content).unwrap();
+        }
+        add_session(&paths.to);
+        let imported =
+            fs::read_to_string(paths.to.join("sessions/2026/12/06/session.jsonl")).unwrap();
+        let imported: serde_json::Value = serde_json::from_str(&imported).unwrap();
+        let imported_id = imported["session_id"].as_str().unwrap();
+        // The winner's index must exist so the winner needs a rebuild to pick up the stray session.
+        crate::thread_store::session_index::backfill(&paths.from, false).unwrap();
+        let error = move_home_after_check(
+            &paths,
+            MigrationDirection::Forward,
+            None,
+            &mut |_| {},
+            |from, to| {
+                assert_eq!((from, to), (paths.from.as_path(), paths.to.as_path()));
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected home rename failure",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            MigrationError::PathIo {
+                step: MigrationStep::MoveHome,
+                path,
+                ..
+            } if path == &paths.from
+        ));
+        let (location, journal) = locate_journal(&paths).unwrap().unwrap();
+        assert_eq!(location, paths.from);
+        assert_eq!(journal.merges.len(), 1);
+        assert!(journal.merges[0].complete);
+        assert!(!paths.from.join(HOME_MARKER_FILE).exists());
+
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("Merge backup at ~/.deepanvil/merge-backups/"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Clash: config.toml saved at ~/.deepanvil/merge-backups/"),
+            "{text}"
+        );
+        let check = check_home_migration_in(account.path(), &no_env, "deepanvil");
+        assert!(
+            check
+                .detail
+                .contains("Clash: config.toml saved at ~/.deepanvil/merge-backups/"),
+            "{}",
+            check.detail
+        );
+        deepanvil_core::home::install_test_deepanvil_home(Some(paths.to));
+        let sessions = crate::thread_store::list_sessions(20);
+        deepanvil_core::home::install_test_deepanvil_home(None);
+        assert!(
+            sessions
+                .unwrap()
+                .iter()
+                .any(|session| session.session_id == imported_id)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reappeared_loser_is_walked_without_repointing_the_original_backup() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join("config.toml"), b"winner").unwrap();
+        fs::write(paths.to.join("config.toml"), b"first loser").unwrap();
+        let stopped = std::panic::catch_unwind(|| {
+            let _ = migrate(&paths, no_processes, &mut |event| {
+                if matches!(
+                    event,
+                    MigrationEvent::StepStarted(MigrationStep::BackupMerge)
+                ) {
+                    let journal = serde_json::from_slice::<Journal>(
+                        &fs::read(paths.from.join(JOURNAL_FILE)).unwrap(),
+                    )
+                    .unwrap();
+                    let backup = journal.merges[0].backup.as_ref().unwrap();
+                    fs::rename(&paths.to, backup).unwrap();
+                    fs::create_dir(&paths.to).unwrap();
+                    fs::create_dir_all(paths.to.join("nested")).unwrap();
+                    fs::write(paths.to.join("nested/recreated"), b"new data").unwrap();
+                    panic!("leave a new loser after the backup rename");
+                }
+            });
+        });
+        assert!(stopped.is_err());
+        let first: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.from.join(JOURNAL_FILE)).unwrap()).unwrap();
+        let original_backup = PathBuf::from(first["merges"][0]["backup"].as_str().unwrap());
+        let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        assert!(original_backup.join("config.toml").is_file());
+        assert!(paths.to.join("nested/recreated").is_file());
+        assert!(!report.merge_clashes.is_empty());
+        assert!(
+            report
+                .merge_clashes
+                .iter()
+                .any(|clash| clash.relative_path == Path::new("config.toml"))
+        );
+        assert!(
+            report
+                .merge_clashes
+                .iter()
+                .all(|clash| clash.backup_path.exists())
+        );
+        let traveled_backup = paths
+            .to
+            .join("merge-backups")
+            .join(original_backup.file_name().unwrap());
+        assert!(report.merge_backups.contains(&traveled_backup));
+    }
+
+    #[test]
+    fn incomplete_guidance_distinguishes_old_data_obstructions_and_the_compatibility_link() {
+        let command = deepanvil_core::brand::launched_command_name();
+        let mut covered_shapes = GuidanceShapeCoverage(Vec::new());
+        for (shape, expected) in [
+            (
+                "file",
+                "move the entry at ~/.deepanvil to a safe location".into(),
+            ),
+            (
+                "foreign-link",
+                "move the entry at ~/.deepanvil to a safe location".into(),
+            ),
+            (
+                "compatibility-link",
+                format!("Run `{command} migrate` to finish."),
+            ),
+            (
+                "older-data",
+                format!("Run `{command} migrate` to merge the older DeepAnvil data"),
+            ),
+        ] {
+            let account = account();
+            let paths = MigrationPaths::in_account(account.path());
+            write_journal(account.path(), false);
+            match shape {
+                "file" => fs::write(&paths.from, b"").unwrap(),
+                "foreign-link" => {
+                    let external = account.path().join("external");
+                    fs::create_dir(&external).unwrap();
+                    if !make_foreign_link(&paths.from, &external) {
+                        continue;
+                    }
+                }
+                "compatibility-link" => create_legacy_link(&paths).unwrap(),
+                "older-data" => fs::create_dir(&paths.from).unwrap(),
+                _ => unreachable!(),
+            }
+            let doctor = check_home_migration_in(account.path(), &no_env, command);
+            let (code, refusal) = run_cli(account.path(), true);
+            assert_eq!(code, 1, "{shape}: {refusal}");
+            for text in [&doctor.detail, &refusal] {
+                assert!(
+                    text.contains("A migration stopped part-way."),
+                    "{shape}: {text}"
+                );
+                assert!(text.contains(&expected), "{shape}: {text}");
+            }
+            covered_shapes.0.push(shape);
+        }
+
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        write_journal(account.path(), true);
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
+        let check = check_home_migration_in(account.path(), &no_env, command);
+        assert_eq!(
+            check.detail,
+            format!(
+                "A migration stopped part-way. Run `{command} migrate --rollback` to finish the rollback."
+            )
+        );
+        let status = migration_status_in(account.path(), &no_env);
+        let error = MigrationError::Conflict(paths.from);
+        let guidance = crate::command::migrate::failure_guidance(
+            command,
+            account.path(),
+            &status,
+            MigrationDirection::Rollback,
+            Some(&error),
+        );
+        assert!(
+            guidance.contains("move the entry at ~/.deepanvil to a safe location"),
+            "{guidance}"
+        );
+    }
+
+    #[test]
+    fn doctor_reports_the_selected_home_when_deepanvil_is_linked_elsewhere() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        let external = account.path().join("external");
+        fs::create_dir(&external).unwrap();
+        if !make_foreign_link(&paths.from, &external) {
+            return;
+        }
+        let linked = check_home_migration_in(account.path(), &no_env, "deepanvil");
+        assert!(
+            linked.detail.contains("DeepAnvil keeps using it"),
+            "{}",
+            linked.detail
+        );
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
+        let marked = check_home_migration_in(account.path(), &no_env, "deepanvil");
+        assert_eq!(marked.detail, "home ~/.deepanvil");
+        write_journal(account.path(), false);
+        let incomplete = check_home_migration_in(account.path(), &no_env, "deepanvil");
+        assert!(
+            incomplete
+                .detail
+                .starts_with("A migration stopped part-way."),
+            "{}",
+            incomplete.detail
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_link_program_uses_backslashes() {
+        let program = legacy_link_program();
+        let program = program.to_string_lossy();
+        assert!(!program.contains('/'), "{program}");
+        assert!(program.ends_with(r"System32\cmd.exe"), "{program}");
+    }
+
+    #[test]
+    fn production_status_is_disabled_in_unit_tests() {
+        assert!(matches!(migration_status(), MigrationStatus::NotNeeded));
+    }
+}
