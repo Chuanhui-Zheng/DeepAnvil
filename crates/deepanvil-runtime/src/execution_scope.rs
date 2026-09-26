@@ -986,3 +986,991 @@ pub fn occupies_scope(status: TaskStatus) -> bool {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_view::TaskView;
+
+    fn scope_with(limits: SubagentLimits) -> (TaskRegistry, SubagentLimits) {
+        (
+            TaskRegistry::new(format!("scope-{}", uuid::Uuid::new_v4())),
+            limits,
+        )
+    }
+
+    fn small(max_running: usize) -> SubagentLimits {
+        SubagentLimits {
+            max_running,
+            max_queued: 4,
+            max_live_tasks: 16,
+        }
+    }
+
+    #[test]
+    fn scheduled_admission_leaves_no_record_when_full() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+        let first = scope
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        assert!(
+            scope
+                .admit_scheduled_run("scheduled".into())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.list().len(), 1);
+        assert_eq!(scope.running_for_test(), [first.task_id]);
+        assert!(scope.queued().is_empty());
+    }
+
+    #[test]
+    fn scheduled_admission_does_not_pass_accepted_work() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+        let first = scope
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        let second = scope
+            .submit_subagent("second".into(), None, None, 1)
+            .unwrap();
+        registry.complete(&first.task_id, "done".into()).unwrap();
+        assert!(
+            scope
+                .admit_scheduled_run("scheduled".into())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.list().len(), 2);
+        assert_eq!(scope.running(), 0);
+        assert_eq!(scope.queued()[0].id, second.task_id);
+    }
+
+    #[test]
+    fn scheduled_admission_races_regular_submission_for_one_slot() {
+        for _ in 0..200 {
+            let (registry, limits) = scope_with(small(1));
+            let scope = ExecutionScope::new(&registry, limits);
+            let barrier = std::sync::Barrier::new(2);
+            let (scheduled, ordinary) = std::thread::scope(|threads| {
+                let worker = threads.spawn(|| {
+                    barrier.wait();
+                    scope.admit_scheduled_run("scheduled".into()).unwrap()
+                });
+                barrier.wait();
+                let ordinary = scope
+                    .submit_subagent("ordinary".into(), None, None, 1)
+                    .unwrap();
+                (worker.join().unwrap(), ordinary)
+            });
+            assert_eq!(scope.running(), 1);
+            if let Some(record) = scheduled {
+                assert!(record.id.starts_with("task-scheduled-"));
+                assert_eq!(scope.running_for_test(), [record.id]);
+                assert_eq!(scope.queued()[0].id, ordinary.task_id);
+            } else {
+                assert_eq!(scope.running_for_test(), [ordinary.task_id]);
+                assert!(scope.queued().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_defaults_match_the_product_decision() {
+        let limits = SubagentLimits::default();
+        assert_eq!(limits.max_running, 32);
+        assert_eq!(limits.max_queued, 256);
+        assert_eq!(limits.max_live_tasks, 512);
+    }
+
+    #[test]
+    fn a_queued_child_does_not_hold_a_lease() {
+        let (registry, limits) = scope_with(small(2));
+        let scope = ExecutionScope::new(&registry, limits);
+        registry.create_subagent("one".to_string(), None);
+
+        assert_eq!(scope.running(), 0);
+        assert_eq!(scope.queued().len(), 1);
+        assert_eq!(scope.live(), 1);
+    }
+
+    #[test]
+    fn execution_is_admitted_up_to_the_limit_and_the_rest_queue() {
+        let (registry, limits) = scope_with(small(2));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let first = registry.create_subagent("one".to_string(), None);
+        let second = registry.create_subagent("two".to_string(), None);
+        let third = registry.create_subagent("three".to_string(), None);
+
+        assert_eq!(scope.classify(&first.id), Some(Admission::Started));
+        registry.mark_running(&first.id).expect("running");
+        assert_eq!(scope.classify(&second.id), Some(Admission::Started));
+        registry.mark_running(&second.id).expect("running");
+        assert_eq!(
+            scope.classify(&third.id),
+            Some(Admission::Queued),
+            "the third submission waits instead of failing"
+        );
+
+        assert_eq!(scope.running(), 2);
+        assert_eq!(scope.queued().len(), 1);
+        assert_eq!(scope.capacity().limits.max_running, 2);
+    }
+
+    #[test]
+    fn releasing_one_lease_admits_exactly_one_queued_task() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let running = registry.create_subagent("running".to_string(), None);
+        registry.mark_running(&running.id).expect("running");
+        let first = registry.create_subagent("first".to_string(), None);
+        let second = registry.create_subagent("second".to_string(), None);
+
+        assert!(
+            scope.ready_to_start(now_ms()).is_empty(),
+            "no lease is free yet"
+        );
+
+        registry
+            .complete(&running.id, "done".to_string())
+            .expect("complete");
+
+        let ready = scope.ready_to_start(now_ms());
+        assert_eq!(
+            ready,
+            vec![first.id.clone()],
+            "one freed lease admits one task, not the whole queue"
+        );
+
+        // After that task takes the lease, nothing else may start.
+        registry.mark_running(&first.id).expect("running");
+        assert!(scope.ready_to_start(now_ms()).is_empty());
+        assert_eq!(
+            scope
+                .queued()
+                .iter()
+                .map(|record| record.id.clone())
+                .collect::<Vec<_>>(),
+            vec![second.id.clone()]
+        );
+    }
+
+    #[test]
+    fn a_stopping_task_keeps_its_lease_until_execution_is_silent() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let running = registry.create_subagent("running".to_string(), None);
+        registry.mark_running(&running.id).expect("running");
+        let waiting = registry.create_subagent("waiting".to_string(), None);
+
+        registry.request_stop(&running.id).expect("request stop");
+
+        assert_eq!(
+            scope.running(),
+            1,
+            "a cancellation request is not proof that execution stopped"
+        );
+        assert!(
+            scope.ready_to_start(now_ms()).is_empty(),
+            "a stopping task must not have its lease handed to another task"
+        );
+
+        registry
+            .stop(&running.id, "stopped".to_string())
+            .expect("stop");
+        assert_eq!(scope.ready_to_start(now_ms()), vec![waiting.id]);
+    }
+
+    #[test]
+    fn a_full_queue_refuses_instead_of_accepting_unbounded_work() {
+        let (registry, limits) = scope_with(SubagentLimits {
+            max_running: 1,
+            max_queued: 2,
+            max_live_tasks: 64,
+        });
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let running = registry.create_subagent("running".to_string(), None);
+        registry.mark_running(&running.id).expect("running");
+        registry.create_subagent("queued-one".to_string(), None);
+        registry.create_subagent("queued-two".to_string(), None);
+
+        let refusal = scope.refuses().expect("queue is full");
+        assert_eq!(
+            refusal,
+            AdmissionRefusal::QueueFull {
+                queued: 2,
+                limit: 2
+            }
+        );
+        let message = refusal.message();
+        assert!(message.contains("2/2"));
+        assert!(message.contains("was not accepted"));
+        assert!(
+            message.contains("task_stop"),
+            "a refusal must point at what still works: {message}"
+        );
+    }
+
+    #[test]
+    fn the_live_task_limit_bounds_waiting_children_too() {
+        let (registry, limits) = scope_with(SubagentLimits {
+            max_running: 1,
+            max_queued: 64,
+            max_live_tasks: 3,
+        });
+        let scope = ExecutionScope::new(&registry, limits);
+
+        for index in 0..3 {
+            let child = registry.create_subagent(format!("child-{index}"), None);
+            if index == 0 {
+                registry.mark_running(&child.id).expect("running");
+            }
+        }
+
+        assert_eq!(
+            scope.refuses(),
+            Some(AdmissionRefusal::LiveTaskLimit { live: 3, limit: 3 }),
+            "a waiting child is neither running nor queued and still needs a bound"
+        );
+    }
+
+    #[test]
+    fn branches_rotate_so_one_parent_cannot_monopolise_the_scope() {
+        let (registry, limits) = scope_with(small(2));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let parent_a = registry.create_subagent("parent-a".to_string(), None);
+        let parent_b = registry.create_subagent("parent-b".to_string(), None);
+        registry.mark_running(&parent_a.id).expect("running");
+        registry.mark_running(&parent_b.id).expect("running");
+        // A keeps submitting; the scope has no free lease.
+        let a1 =
+            registry.create_subagent_with_parent("a1".to_string(), None, Some(parent_a.id.clone()));
+        let a2 =
+            registry.create_subagent_with_parent("a2".to_string(), None, Some(parent_a.id.clone()));
+        let b1 =
+            registry.create_subagent_with_parent("b1".to_string(), None, Some(parent_b.id.clone()));
+
+        // Two leases free up at once.
+        registry.complete(&parent_a.id, "done".to_string()).unwrap();
+        registry.complete(&parent_b.id, "done".to_string()).unwrap();
+
+        let ready = scope.ready_to_start(now_ms());
+        assert_eq!(ready.len(), 2);
+        assert!(ready.contains(&a1.id), "{ready:?}");
+        assert!(
+            ready.contains(&b1.id),
+            "branch B must be admitted before A's second task: {ready:?}"
+        );
+        assert!(!ready.contains(&a2.id), "{ready:?}");
+    }
+
+    /// The plan's acceptance scenario 1, at the scope level.
+    ///
+    /// 100 submissions against a 32-lease scope must produce exactly 32 running
+    /// and 68 waiting; releasing one barrier admits exactly one more; and the
+    /// whole set eventually finishes. A barrier stands in for real work: the
+    /// scope counts leases, not process completion.
+    #[test]
+    fn one_hundred_submissions_produce_thirty_two_running_and_sixty_eight_queued() {
+        let limits = SubagentLimits {
+            max_running: 32,
+            max_queued: 256,
+            max_live_tasks: 512,
+        };
+        let (registry, limits) = scope_with(limits);
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let submitted = (0..100)
+            .map(|index| registry.create_subagent(format!("task-{index}"), None))
+            .collect::<Vec<_>>();
+
+        // Admit as far as the scope allows, exactly as a scheduler would.
+        let mut admitted = 0usize;
+        loop {
+            let ready = scope.ready_to_start(0);
+            if ready.is_empty() {
+                break;
+            }
+            for task_id in ready {
+                registry.mark_running(&task_id).expect("running");
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, 32, "a 32-lease scope admits exactly 32 tasks");
+
+        let capacity = scope.capacity();
+        assert_eq!(capacity.running, 32);
+        assert_eq!(capacity.queued, 68);
+        assert_eq!(capacity.live, 100);
+
+        // Releasing one lease admits exactly one more.
+        registry
+            .complete(&submitted[0].id, "done".to_string())
+            .expect("complete");
+        let ready = scope.ready_to_start(0);
+        assert_eq!(
+            ready.len(),
+            1,
+            "one released lease admits one task, not the rest of the queue"
+        );
+        registry.mark_running(&ready[0]).expect("running");
+        assert_eq!(scope.capacity().running, 32);
+        assert_eq!(scope.capacity().queued, 67);
+
+        // Draining the whole scope finishes every task: each round settles the
+        // running set and admits whatever the freed leases allow.
+        for _ in 0..submitted.len() {
+            let running = scope.running_for_test();
+            for task_id in &running {
+                registry
+                    .complete(task_id, "done".to_string())
+                    .expect("complete");
+            }
+            for task_id in scope.ready_to_start(0) {
+                registry.mark_running(&task_id).expect("running");
+            }
+        }
+        assert_eq!(
+            scope.capacity().live,
+            0,
+            "every task reached a terminal state: {:?}",
+            scope.capacity()
+        );
+        assert_eq!(scope.capacity().running, 0);
+        assert_eq!(scope.capacity().queued, 0);
+    }
+
+    /// The plan's acceptance scenario 3, at the scope level.
+    ///
+    /// A full scope of parents that each block on a descendant must still make
+    /// progress without raising the limit. A parent that is blocked on its
+    /// child has given back its lease, so the child is admitted in exactly the
+    /// capacity the parent returned.
+    #[test]
+    fn a_blocked_parent_gives_its_lease_to_the_child_it_waits_for() {
+        let limits = SubagentLimits {
+            max_running: 4,
+            max_queued: 64,
+            max_live_tasks: 512,
+        };
+        let (registry, limits) = scope_with(limits);
+        let scope = ExecutionScope::new(&registry, limits);
+
+        // Four parents take the whole scope.
+        let parents = (0..4)
+            .map(|index| registry.create_subagent(format!("parent-{index}"), None))
+            .collect::<Vec<_>>();
+        for parent in &parents {
+            registry.mark_running(&parent.id).expect("running");
+        }
+        assert_eq!(scope.running(), 4, "the scope starts full");
+
+        // Each parent submits a descendant and blocks on it. Submitting alone
+        // does not free anything: the parent still holds its lease until it is
+        // actually waiting.
+        let mut children = Vec::new();
+        for parent in &parents {
+            let child = registry.create_subagent_with_parent(
+                "child".to_string(),
+                None,
+                Some(parent.id.clone()),
+            );
+            assert!(registry.requeue_for_resume(&parent.id, WaitReason::Dependency));
+            let view = TaskView::lookup(&registry, &parent.id).expect("view");
+            assert_eq!(
+                view.execution,
+                ExecutionState::WaitingChildren,
+                "a parent blocked on live children must not hold an execution lease"
+            );
+            children.push(child);
+        }
+
+        // Every child is now admissible at the same limit, because every
+        // parent gave its lease back.
+        assert_eq!(
+            scope.running(),
+            0,
+            "only the leases actually in use count: {:?}",
+            scope.capacity()
+        );
+        let ready = scope.ready_to_start(now_ms());
+        assert_eq!(
+            ready.len(),
+            4,
+            "each blocked parent's lease admits the child it waits for: {ready:?}"
+        );
+        for task_id in &ready {
+            registry.mark_running(task_id).expect("child runs");
+        }
+        assert_eq!(scope.running(), 4);
+        assert_eq!(scope.queued().len(), 4);
+
+        // Every child finishes; the parents are no longer blocked and become
+        // schedulable again at the same limit.
+        for child in &children {
+            registry
+                .complete(&child.id, "done".to_string())
+                .expect("child completes");
+        }
+        for parent in &parents {
+            let view = TaskView::lookup(&registry, &parent.id).expect("view");
+            assert!(
+                view.execution.is_schedulable(),
+                "a parent whose children settled must be schedulable again: {view:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deadline_that_passed_while_queued_stops_the_task_instead_of_starting_it() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let running = registry.create_subagent("running".to_string(), None);
+        registry.mark_running(&running.id).expect("running");
+        let queued = registry.create_subagent("queued".to_string(), None);
+        registry
+            .set_deadline_at(&queued.id, 1, "caller deadline_ms")
+            .expect("deadline");
+
+        // The lease frees, but the queued task is already out of time.
+        registry
+            .complete(&running.id, "done".to_string())
+            .expect("complete");
+        assert!(
+            scope.ready_to_start(now_ms()).is_empty(),
+            "a task past its deadline must never be started"
+        );
+
+        let stopped = scope.stop_expired(now_ms());
+        assert_eq!(stopped, vec![queued.id.clone()]);
+        assert_eq!(
+            registry.get(&queued.id).map(|record| record.status),
+            Some(TaskStatus::Stopped),
+            "an expired deadline stops the task rather than leaving it waiting"
+        );
+    }
+
+    #[test]
+    fn a_deadline_in_the_future_does_not_block_scheduling() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let queued = registry.create_subagent("queued".to_string(), None);
+        registry
+            .set_deadline_at(&queued.id, now_ms().saturating_add(600_000), "later")
+            .expect("deadline");
+
+        assert_eq!(scope.ready_to_start(now_ms()), vec![queued.id.clone()]);
+        assert!(scope.stop_expired(now_ms()).is_empty());
+    }
+
+    #[test]
+    fn a_wait_reason_survives_reload() {
+        let (registry, _limits) = scope_with(small(1));
+        let running = registry.create_subagent("running".to_string(), None);
+        registry.mark_running(&running.id).expect("running");
+        let queued = registry.create_subagent("queued".to_string(), None);
+
+        mark_queued(&registry, &queued.id, WaitReason::ExecutionCapacity);
+        let view = TaskView::lookup(&registry, &queued.id).expect("view");
+        assert_eq!(view.wait_reason, Some(WaitReason::ExecutionCapacity));
+
+        mark_started(&registry, &queued.id);
+        let view = TaskView::lookup(&registry, &queued.id).expect("view");
+        assert_eq!(view.wait_reason, None);
+    }
+
+    /// The submission transaction: the bound is checked, the record is
+    /// created, and the lease is decided under one lock.
+    #[test]
+    fn submitting_beyond_the_running_limit_queues_the_rest_with_a_reason() {
+        let (registry, limits) = scope_with(small(2));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let mut submissions = Vec::new();
+        for index in 0..5 {
+            submissions.push(
+                scope
+                    .submit_subagent(format!("child-{index}"), None, None, now_ms())
+                    .expect("accepted"),
+            );
+        }
+
+        let started = submissions
+            .iter()
+            .filter(|submission| submission.admission == Admission::Started)
+            .count();
+        assert_eq!(started, 2, "the limit is a lease count, not a hint");
+        assert_eq!(scope.running(), 2);
+        assert_eq!(scope.queued().len(), 3);
+        for submission in &submissions {
+            let record = registry.get(&submission.task_id).expect("record");
+            match submission.admission {
+                Admission::Started => assert_eq!(record.status, TaskStatus::Running),
+                Admission::Queued => {
+                    assert_eq!(record.status, TaskStatus::Queued);
+                    assert_eq!(
+                        record.wait_reason,
+                        Some(WaitReason::ExecutionCapacity),
+                        "a queued task carries the reason it waits"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A child submitted into a tree that is already cancelled is settled, not
+    /// left holding a lease for work that never ran.
+    #[test]
+    fn a_child_submitted_into_a_cancelled_tree_does_not_hold_a_lease() {
+        let (registry, limits) = scope_with(small(2));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let root = registry.create_main_session("root".to_string());
+        registry
+            .request_stop(&root.id)
+            .expect("the tree is cancelled");
+        let submission = scope
+            .submit_subagent(
+                "too late".to_string(),
+                None,
+                Some(root.id.clone()),
+                now_ms(),
+            )
+            .expect("accepted into a cancelled tree");
+        assert!(submission.cancelled, "nothing can start here");
+
+        let record = registry.get(&submission.task_id).expect("record");
+        assert!(
+            !TaskStatus::is_active(record.status),
+            "a cancelled submission is settled at once: {:?}",
+            record.status
+        );
+        assert_eq!(scope.running(), 0);
+        assert_eq!(scope.live(), 0);
+    }
+
+    /// Acceptance scenario 5 at the scope level: a boundary refuses without
+    /// creating anything, so a refused submission cannot be mistaken for work
+    /// that exists.
+    #[test]
+    fn a_submission_past_the_queue_bound_creates_no_record() {
+        let (registry, limits) = scope_with(SubagentLimits {
+            max_running: 1,
+            max_queued: 1,
+            max_live_tasks: 64,
+        });
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let running = scope
+            .submit_subagent("running".to_string(), None, None, now_ms())
+            .expect("accepted");
+        assert_eq!(running.admission, Admission::Started);
+        let queued = scope
+            .submit_subagent("queued".to_string(), None, None, now_ms())
+            .expect("accepted");
+        assert_eq!(queued.admission, Admission::Queued);
+        let before = registry.list().len();
+
+        let refusal = scope
+            .submit_subagent("refused".to_string(), None, None, now_ms())
+            .expect_err("the queue bound is a real boundary");
+        assert!(matches!(refusal, AdmissionRefusal::QueueFull { .. }));
+        assert_eq!(
+            registry.list().len(),
+            before,
+            "a refusal must not leave a half-accepted task behind"
+        );
+    }
+
+    /// Accepted work is never blocked by the bound on *new* work: the queue
+    /// bound gates submissions, not the tasks already in the queue.
+    #[test]
+    fn a_full_new_task_queue_does_not_stop_an_accepted_task_from_starting() {
+        let (registry, limits) = scope_with(SubagentLimits {
+            max_running: 1,
+            max_queued: 1,
+            max_live_tasks: 64,
+        });
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let running = scope
+            .submit_subagent("running".to_string(), None, None, now_ms())
+            .expect("accepted");
+        let queued = scope
+            .submit_subagent("queued".to_string(), None, None, now_ms())
+            .expect("accepted");
+        assert_eq!(queued.admission, Admission::Queued);
+        assert!(scope.refuses().is_some(), "the new-task queue is full");
+
+        registry
+            .complete(&running.task_id, "done".to_string())
+            .expect("complete");
+        assert_eq!(
+            scope.acquire(&queued.task_id, now_ms()),
+            Admission::Started,
+            "a freed lease belongs to the task that was already accepted"
+        );
+    }
+
+    /// Waking from a wait is not a way around the lease: the parent goes back
+    /// into the queue and becomes running only when it is admitted.
+    #[test]
+    fn a_woken_parent_waits_for_a_lease_before_it_counts_as_running() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let occupant = registry.create_subagent("occupant".to_string(), None);
+        registry.mark_running(&occupant.id).expect("running");
+        let parent = registry.create_subagent("parent".to_string(), None);
+        registry.mark_running(&parent.id).expect("running");
+        registry
+            .requeue_for_resume(&parent.id, WaitReason::Dependency)
+            .then_some(())
+            .expect("the parent returns to the queue");
+        let child = registry.create_subagent_with_parent(
+            "child".to_string(),
+            None,
+            Some(parent.id.clone()),
+        );
+
+        // The child takes the freed lease; the parent does not.
+        registry
+            .complete(&occupant.id, "done".to_string())
+            .expect("complete");
+        assert_eq!(
+            scope.acquire(&child.id, now_ms()),
+            Admission::Started,
+            "the child of a waiting parent is admitted"
+        );
+        assert_eq!(scope.acquire(&parent.id, now_ms()), Admission::Queued);
+        assert_eq!(scope.running(), 1);
+
+        registry
+            .complete(&child.id, "done".to_string())
+            .expect("complete");
+        assert_eq!(scope.acquire(&parent.id, now_ms()), Admission::Started);
+        assert_eq!(scope.running(), 1, "the parent resumed inside the limit");
+    }
+
+    /// Fairness with one free lease at a time: the branch that was just served
+    /// waits its turn instead of taking the next lease as well.
+    #[test]
+    fn one_free_lease_rotates_between_branches() {
+        let (registry, limits) = scope_with(SubagentLimits {
+            max_running: 3,
+            max_queued: 8,
+            max_live_tasks: 32,
+        });
+        let scope = ExecutionScope::new(&registry, limits);
+
+        // Two branches, each held open by a child that is already running, so
+        // the parents stay blocked on their children for the whole test.
+        let parent_a = registry.create_subagent("parent-a".to_string(), None);
+        registry.mark_running(&parent_a.id).expect("running");
+        let anchor_a = registry.create_subagent_with_parent(
+            "anchor-a".to_string(),
+            None,
+            Some(parent_a.id.clone()),
+        );
+        registry.mark_running(&anchor_a.id).expect("running");
+        let parent_b = registry.create_subagent("parent-b".to_string(), None);
+        registry.mark_running(&parent_b.id).expect("running");
+        let anchor_b = registry.create_subagent_with_parent(
+            "anchor-b".to_string(),
+            None,
+            Some(parent_b.id.clone()),
+        );
+        registry.mark_running(&anchor_b.id).expect("running");
+
+        let a1 =
+            registry.create_subagent_with_parent("a1".to_string(), None, Some(parent_a.id.clone()));
+        let a2 =
+            registry.create_subagent_with_parent("a2".to_string(), None, Some(parent_a.id.clone()));
+        let b1 =
+            registry.create_subagent_with_parent("b1".to_string(), None, Some(parent_b.id.clone()));
+        assert!(registry.requeue_for_resume(&parent_a.id, WaitReason::Dependency));
+        assert!(registry.requeue_for_resume(&parent_b.id, WaitReason::Dependency));
+        // Two of the three leases are held by the anchors; one is free.
+        assert_eq!(scope.running(), 2);
+
+        assert_eq!(scope.acquire(&a1.id, now_ms()), Admission::Started);
+
+        registry
+            .complete(&a1.id, "done".to_string())
+            .expect("complete");
+        assert_eq!(
+            scope.acquire(&a2.id, now_ms()),
+            Admission::Queued,
+            "branch A was just served; B is next"
+        );
+        assert_eq!(scope.acquire(&b1.id, now_ms()), Admission::Started);
+
+        registry
+            .complete(&b1.id, "done".to_string())
+            .expect("complete");
+        assert_eq!(scope.acquire(&a2.id, now_ms()), Admission::Started);
+        assert_eq!(scope.running(), 3, "the limit still holds");
+    }
+
+    /// Acceptance scenario 3 at the scope level, at full width: every running
+    /// task is a parent waiting for a descendant, and the tree still advances.
+    #[test]
+    fn thirty_two_waiting_parents_keep_the_scope_full_without_exceeding_it() {
+        let limits = SubagentLimits {
+            max_running: 32,
+            max_queued: 256,
+            max_live_tasks: 512,
+        };
+        let (registry, limits) = scope_with(limits);
+        let scope = ExecutionScope::new(&registry, limits);
+
+        let mut pairs = Vec::new();
+        for index in 0..32 {
+            let parent = registry.create_subagent(format!("parent-{index}"), None);
+            registry.mark_running(&parent.id).expect("running");
+            let child = registry.create_subagent_with_parent(
+                format!("child-{index}"),
+                None,
+                Some(parent.id.clone()),
+            );
+            // A parent that blocks on its child returns to the queue first;
+            // that is the state the scope sees while it waits.
+            registry
+                .requeue_for_resume(&parent.id, WaitReason::Dependency)
+                .then_some(())
+                .expect("parent waits");
+            pairs.push((parent.id, child.id));
+        }
+
+        for (_, child) in &pairs {
+            assert_eq!(
+                scope.acquire(child, now_ms()),
+                Admission::Started,
+                "each waiting parent gave its lease to the child it waits for"
+            );
+        }
+        assert_eq!(scope.running(), 32);
+        assert_eq!(
+            scope.queued().len(),
+            32,
+            "the parents are queued for resume, not running"
+        );
+        assert_eq!(scope.live(), 64, "parents and children all still exist");
+
+        // As each child settles, exactly one parent takes the freed lease.
+        for (parent, child) in &pairs {
+            registry
+                .complete(child, "done".to_string())
+                .expect("child completes");
+            assert_eq!(
+                scope.acquire(parent, now_ms()),
+                Admission::Started,
+                "the parent resumes in the capacity its child returned"
+            );
+            assert!(scope.running() <= 32, "the limit holds through the wake");
+        }
+        assert_eq!(scope.capacity().queued, 0);
+    }
+
+    /// Two threads submitting at the same moment must not both take the last
+    /// lease: the decision and the record it decides on share one lock.
+    #[test]
+    fn concurrent_acquisitions_never_exceed_the_running_limit() {
+        let limits = SubagentLimits {
+            max_running: 8,
+            max_queued: 256,
+            max_live_tasks: 512,
+        };
+        let (registry, limits) = scope_with(limits);
+        let scope = ExecutionScope::new(&registry, limits);
+        let mut submissions = Vec::new();
+        for index in 0..40 {
+            submissions.push(
+                scope
+                    .submit_subagent(format!("child-{index}"), None, None, now_ms())
+                    .expect("accepted")
+                    .task_id,
+            );
+        }
+
+        let mut started = 0usize;
+        let racing_scope = &scope;
+        let racing_registry = &registry;
+        std::thread::scope(|threads| {
+            let handles = submissions
+                .iter()
+                .map(|task_id| {
+                    let task_id = task_id.clone();
+                    threads.spawn(move || {
+                        // Racing callers, each trying to take a lease for its
+                        // own task.
+                        let _ = racing_scope.acquire(&task_id, now_ms());
+                        racing_registry.get(&task_id).map(|record| record.status)
+                    })
+                })
+                .collect::<Vec<_>>();
+            for handle in handles {
+                if handle.join().expect("thread") == Some(TaskStatus::Running) {
+                    started += 1;
+                }
+            }
+        });
+
+        assert_eq!(started, 8, "eight leases, eight runners, whatever the race");
+        assert_eq!(scope.running(), 8);
+        assert_eq!(scope.queued().len(), 32);
+    }
+    #[test]
+    fn a_running_parent_with_background_children_keeps_its_lease() {
+        let (registry, limits) = scope_with(small(1));
+        let scope = registry.execution_scope(&limits);
+        let parent = registry.create_subagent("parent".into(), None);
+        registry.mark_running(&parent.id).unwrap();
+        registry.create_subagent_with_parent("background".into(), None, Some(parent.id.clone()));
+        assert_eq!(scope.running(), 1);
+        assert!(
+            TaskView::lookup(&registry, &parent.id)
+                .unwrap()
+                .execution
+                .holds_execution_lease()
+        );
+        assert!(scope.ready_to_start(now_ms()).is_empty());
+    }
+
+    #[test]
+    fn dispatcher_runs_only_thirty_two_of_one_hundred_accepted_jobs() {
+        let registry = TaskRegistry::new("dispatcher-capacity".into());
+        let limits = SubagentLimits::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut releases = Vec::new();
+        let mut ids = Vec::new();
+        for index in 0..100 {
+            let submission = registry
+                .execution_scope(&limits)
+                .submit_subagent(format!("job {index}"), None, None, now_ms())
+                .unwrap();
+            let id = submission.task_id;
+            let (release, wait) = std::sync::mpsc::channel();
+            releases.push(release);
+            ids.push(id.clone());
+            let worker_registry = registry.clone();
+            let started = started_tx.clone();
+            registry
+                .scope_arbiter()
+                .enqueue(registry.clone(), id.clone(), limits, move || {
+                    let _ = started.send(index);
+                    let _ = wait.recv();
+                    worker_registry.complete(&id, "done".into()).unwrap();
+                })
+                .unwrap();
+        }
+        let mut running_indices = Vec::new();
+        for _ in 0..32 {
+            running_indices.push(started_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert!(started_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        let capacity = registry.execution_scope(&limits).capacity();
+        assert_eq!((capacity.running, capacity.queued), (32, 68));
+        releases[running_indices[0]].send(()).unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("exactly one replacement");
+        assert!(started_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        for release in releases {
+            let _ = release.send(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while registry.execution_scope(&limits).live() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "accepted queue did not drain"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            ids.iter()
+                .filter(|id| registry.get(id).unwrap().status == TaskStatus::Completed)
+                .count(),
+            100
+        );
+    }
+
+    #[test]
+    fn running_deadline_requests_stop_without_releasing_its_lease() {
+        let registry = TaskRegistry::new("running-deadline".into());
+        let limits = SubagentLimits::default();
+        let task = registry
+            .execution_scope(&limits)
+            .submit_subagent("running".into(), None, None, now_ms())
+            .unwrap();
+        registry.set_deadline_at(&task.task_id, now_ms() - 1, "test deadline");
+        registry.execution_scope(&limits).stop_expired(now_ms());
+        assert_eq!(
+            registry.get(&task.task_id).unwrap().status,
+            TaskStatus::Stopping
+        );
+        assert_eq!(registry.execution_scope(&limits).running(), 1);
+        assert!(registry.is_cancelled(&task.task_id));
+        registry
+            .stop(&task.task_id, "worker acknowledged cancellation".into())
+            .unwrap();
+        assert_eq!(registry.execution_scope(&limits).running(), 0);
+    }
+
+    #[test]
+    fn a_panicked_dispatch_decision_restores_thread_local_lock_state() {
+        let arbiter = ScopeArbiter::new();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                arbiter.decide(|_| {
+                    arbiter.announce();
+                    panic!("injected decision failure");
+                });
+            }))
+            .is_err()
+        );
+        assert!(!IN_DECISION.with(Cell::get));
+        assert!(!DECISION_DIRTY.with(Cell::get));
+        arbiter.announce();
+        assert_eq!(arbiter.decide(|state| state.generation), 2);
+    }
+
+    #[test]
+    fn panicked_worker_retains_indeterminate_reservation() {
+        let registry = TaskRegistry::new("panic-reservation".into());
+        let limits = small(1);
+        let task = registry
+            .execution_scope(&limits)
+            .submit_subagent("panic".into(), None, None, now_ms())
+            .unwrap();
+        registry
+            .scope_arbiter()
+            .enqueue(registry.clone(), task.task_id.clone(), limits, || {
+                panic!("external execution receipt missing")
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !registry
+            .get(&task.task_id)
+            .unwrap()
+            .continuation_indeterminate
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let scope = registry.execution_scope(&limits);
+        assert_eq!(scope.running(), 1);
+        assert_eq!(scope.classify(&task.task_id), None);
+        let next = scope
+            .submit_subagent("next".into(), None, None, now_ms())
+            .unwrap();
+        assert_eq!(next.admission, Admission::Queued);
+        registry.stop(&next.task_id, "test cleanup".into()).unwrap();
+    }
+}
