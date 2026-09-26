@@ -2515,3 +2515,842 @@ impl GoalActor {
             .store
             .recent_gap_fingerprints(&record.goal_id, SAME_GAP_STREAK_LIMIT)?;
         let mut tracker = GoalTracker::from_record_with_history(&record, &history);
+        tracker
+            .bind_persisted_outer_turn(outer_turn_id.clone(), origin)
+            .map_err(|error| GoalActorError::Invalid(error.to_string()))?;
+        let turn = GoalTurnContext {
+            session_id: session_id.to_string(),
+            goal_id: record.goal_id,
+            goal_run_id,
+            outer_turn_id,
+            origin,
+            run_started: false,
+        };
+        self.active.insert(
+            session_id.to_string(),
+            ActiveGoalTurn {
+                context: turn.clone(),
+                tracker: tracker.clone(),
+                pending_pause: None,
+                surface_result: None,
+                surface_owned: true,
+                surface_identity: Some(Box::new(identity)),
+            },
+        );
+        self.trackers.insert(session_id.to_string(), tracker);
+        Ok(turn)
+    }
+
+    fn release_outer_turn_for_surface(
+        &mut self,
+        session_id: &str,
+        identity: &crate::runtime_surface::SurfaceGoalGenerationIdentity,
+    ) -> bool {
+        let exact = self.active.get(session_id).is_some_and(|active| {
+            active.surface_owned
+                && active.surface_identity.as_deref() == Some(identity)
+                && active.context.outer_turn_id.as_str() == identity.goal_outer_turn_id.as_str()
+        });
+        if exact {
+            self.active.remove(session_id);
+            self.trackers.remove(session_id);
+            self.pending_surface_decisions.remove(session_id);
+        }
+        exact
+    }
+
+    fn preview_outer_turn_for_surface(
+        &mut self,
+        session_id: &str,
+        status: GoalTurnStatus,
+        usage: GoalUsage,
+        verification: Option<crate::goal_verifier::GoalVerifierOutput>,
+    ) -> Result<GoalSurfaceDecisionPreview, GoalActorError> {
+        let mut preview_usage = usage.clone();
+        let preview_verification = verification.as_ref().map(|output| output.result.clone());
+        let (identity, pending_pause, mut tracker, recorded_result) = {
+            let active = self
+                .active
+                .get(session_id)
+                .ok_or_else(|| GoalActorError::Invalid("no active Goal outer turn".to_string()))?;
+            if !active.surface_owned {
+                return Err(GoalActorError::Invalid(
+                    "Goal outer turn is not owned by the typed surface".to_string(),
+                ));
+            }
+            let identity = active.surface_identity.clone().ok_or_else(|| {
+                GoalActorError::Invalid(
+                    "surface Goal outer turn lacks its generation identity".to_string(),
+                )
+            })?;
+            (
+                identity,
+                active
+                    .pending_pause
+                    .as_ref()
+                    .map(|pause| (pause.reason, pause.message.clone())),
+                active.tracker.clone(),
+                active.surface_result.clone(),
+            )
+        };
+        let fallback_progress = GoalSurfaceTurnProgress {
+            tool_count: 0,
+            model_response_count: 0,
+            gap_fingerprint: Some(
+                crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string(),
+            ),
+        };
+        let (turn_result, progress) = match recorded_result {
+            Some(recorded)
+                if recorded.result.status == status && recorded.result.usage == usage =>
+            {
+                (recorded.result, recorded.progress)
+            }
+            Some(_) => {
+                return Err(GoalActorError::Invalid(
+                    "surface Goal preview disagrees with its recorded turn result".to_string(),
+                ));
+            }
+            None => (
+                GoalTurnResult {
+                    usage,
+                    ..build_turn_result(
+                        status,
+                        crate::lifecycle::TurnEndReason::Unclassified,
+                        None,
+                        0,
+                        0,
+                        false,
+                        fallback_progress.gap_fingerprint.clone(),
+                    )
+                },
+                fallback_progress,
+            ),
+        };
+        let tracker_action = tracker
+            .finish_outer_turn(turn_result)
+            .map_err(|error| GoalActorError::Invalid(error.to_string()))?;
+        let action = if let Some((reason, message)) = pending_pause {
+            tracker.pause(reason, message)
+        } else {
+            tracker_action
+        };
+        let action = match (action, verification) {
+            (GoalNextAction::Verify { .. }, Some(output)) => {
+                preview_usage.saturating_add_assign(&output.usage);
+                let mut total = tracker.usage().clone();
+                total.saturating_add_assign(&output.usage);
+                tracker.set_recorded_usage(total);
+                tracker.apply_verification(output.result)
+            }
+            (action, None) => action,
+            (_, Some(_)) => {
+                return Err(GoalActorError::Invalid(
+                    "surface verification does not match a pending terminal intent".to_string(),
+                ));
+            }
+        };
+        self.pending_surface_decisions.insert(
+            session_id.to_string(),
+            PendingSurfaceDecision {
+                identity,
+                status,
+                usage: preview_usage.clone(),
+                verification: preview_verification,
+                action: action.clone(),
+                tracker,
+                progress: progress.clone(),
+            },
+        );
+        Ok(GoalSurfaceDecisionPreview {
+            action,
+            progress,
+            usage: preview_usage,
+        })
+    }
+
+    fn begin_outer_turn(
+        &mut self,
+        session_id: &str,
+        origin: GoalTurnOrigin,
+        provider_turn_id: String,
+        started_at: i64,
+    ) -> Result<GoalTurnContext, GoalActorError> {
+        if self.active.contains_key(session_id) {
+            return Err(GoalActorError::Invalid(
+                "goal already has an active outer turn".to_string(),
+            ));
+        }
+        if self.pending_verification.contains_key(session_id) {
+            return Err(GoalActorError::Invalid(
+                "goal has a terminal intent pending verification".to_string(),
+            ));
+        }
+        let record = self
+            .store
+            .get_by_session(session_id)?
+            .ok_or_else(|| GoalActorError::Invalid("goal does not exist".to_string()))?;
+        if !record.state.should_continue() {
+            return Err(GoalActorError::Invalid(format!(
+                "goal is not active: {:?}",
+                record.state
+            )));
+        }
+        let run_id = record
+            .current_run
+            .as_ref()
+            .filter(|run| !run.in_flight)
+            .map(|run| run.goal_run_id.clone())
+            .unwrap_or_default();
+        let run_started = record.current_run.is_none();
+        let run_id = if run_started {
+            let run_id = run_id;
+            self.store.begin_run(BeginGoalRunInput {
+                goal_id: record.goal_id.clone(),
+                goal_run_id: run_id.clone(),
+                origin,
+                started_at,
+            })?;
+            run_id
+        } else {
+            run_id
+        };
+        let mut tracker = match self.trackers.remove(session_id) {
+            Some(tracker) => tracker,
+            None => {
+                let history = self
+                    .store
+                    .recent_gap_fingerprints(&record.goal_id, SAME_GAP_STREAK_LIMIT)?;
+                GoalTracker::from_record_with_history(&record, &history)
+            }
+        };
+        let outer_turn_id = tracker
+            .begin_outer_turn(origin)
+            .map_err(|error| GoalActorError::Invalid(error.to_string()))?;
+        self.store.begin_outer_turn(BeginOuterTurnInput {
+            goal_id: record.goal_id.clone(),
+            goal_run_id: run_id.clone(),
+            outer_turn_id: outer_turn_id.clone(),
+            origin,
+            provider_turn_id,
+            started_at,
+        })?;
+        let context = GoalTurnContext {
+            session_id: session_id.to_string(),
+            goal_id: record.goal_id,
+            goal_run_id: run_id,
+            outer_turn_id,
+            origin,
+            run_started,
+        };
+        self.active.insert(
+            session_id.to_string(),
+            ActiveGoalTurn {
+                context: context.clone(),
+                tracker,
+                pending_pause: None,
+                surface_result: None,
+                surface_owned: false,
+                surface_identity: None,
+            },
+        );
+        Ok(context)
+    }
+
+    fn submit_intent(
+        &mut self,
+        session_id: &str,
+        intent: GoalUpdateIntent,
+        created_at: i64,
+    ) -> Result<GoalUpdateAck, GoalActorError> {
+        let active = self
+            .active
+            .get_mut(session_id)
+            .ok_or_else(|| GoalActorError::Invalid("no active goal outer turn".to_string()))?;
+        let ack = active.tracker.submit_terminal_intent(intent.clone());
+        if matches!(ack, GoalUpdateAck::DeferredToTurnEnd { .. }) {
+            let record = GoalIntentRecord {
+                outer_turn_id: active.context.outer_turn_id.clone(),
+                intent,
+                ack: ack.clone(),
+                created_at,
+            };
+            if active.surface_owned {
+                let owner_epoch = self.surface_owner_epoch.ok_or_else(|| {
+                    GoalActorError::Invalid(
+                        "surface Goal intent lacks its runtime owner epoch".to_string(),
+                    )
+                })?;
+                let digest_input = serde_json::to_vec(&(
+                    &record.outer_turn_id,
+                    &record.intent,
+                    &record.ack,
+                    record.created_at,
+                ))
+                .map_err(|error| GoalActorError::Invalid(error.to_string()))?;
+                let context = |kind: &[u8]| {
+                    let mut hasher = Sha256::new();
+                    hasher.update(kind);
+                    hasher.update(&digest_input);
+                    GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest: hasher.finalize().into(),
+                        goal_owner_epoch: owner_epoch,
+                    }
+                };
+                let identity = active.surface_identity.clone().ok_or_else(|| {
+                    GoalActorError::Invalid(
+                        "surface Goal intent lacks its generation identity".to_string(),
+                    )
+                })?;
+                let (persisted_ack, _) = self.store.record_intent_for_surface(
+                    record,
+                    identity,
+                    [
+                        context(b"intent_requested"),
+                        context(b"intent_acknowledged"),
+                    ],
+                )?;
+                return Ok(persisted_ack);
+            } else {
+                self.store.record_intent(record)?;
+            }
+        }
+        Ok(ack)
+    }
+
+    fn finish_outer_turn(
+        &mut self,
+        session_id: &str,
+        status: GoalTurnStatus,
+        end_reason: crate::lifecycle::TurnEndReason,
+        terminal: Option<deepanvil_core::budget::OperationTerminal>,
+        usage: GoalUsage,
+        tool_count: u32,
+        model_response_count: u32,
+        has_substantive_progress: bool,
+        gap_fingerprint: Option<String>,
+        finished_at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        let effective_gap_fingerprint = gap_fingerprint.or_else(|| {
+            (!has_substantive_progress)
+                .then(|| crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string())
+        });
+        let mut turn_result = build_turn_result(
+            status,
+            end_reason,
+            terminal,
+            tool_count,
+            model_response_count,
+            has_substantive_progress,
+            effective_gap_fingerprint.clone(),
+        );
+        turn_result.usage = usage.clone();
+        let mut active = self
+            .active
+            .remove(session_id)
+            .ok_or_else(|| GoalActorError::Invalid("no active goal outer turn".to_string()))?;
+        let requested_pause = active.pending_pause.take();
+        let tracker_action = active
+            .tracker
+            .finish_outer_turn(turn_result)
+            .map_err(|error| GoalActorError::Invalid(error.to_string()))?;
+        let action = if let Some(pause) = requested_pause.as_ref() {
+            active.tracker.pause(pause.reason, pause.message.clone())
+        } else {
+            tracker_action
+        };
+        self.store.finish_outer_turn(FinishOuterTurnInput {
+            goal_id: active.context.goal_id.clone(),
+            goal_run_id: active.context.goal_run_id.clone(),
+            outer_turn_id: active.context.outer_turn_id.clone(),
+            status,
+            tool_count,
+            model_response_count,
+            // NULL is a durable progress barrier. A fingerprint is persisted
+            // only for turns that the caller classified as lacking substantive
+            // progress, so equal gaps cannot join across productive turns.
+            gap_fingerprint: effective_gap_fingerprint,
+            usage_event: Some(GoalUsageEvent {
+                usage_event_id: format!("{}:turn", active.context.outer_turn_id),
+                goal_id: active.context.goal_id.clone(),
+                source: "goal_outer_turn".to_string(),
+                usage,
+                created_at: finished_at,
+            }),
+            finished_at,
+        })?;
+        let ActiveGoalTurn {
+            context, tracker, ..
+        } = active;
+        match action.clone() {
+            GoalNextAction::Verify { intent: _ } => {
+                self.pending_verification.insert(
+                    session_id.to_string(),
+                    PendingVerification { context, tracker },
+                );
+            }
+            GoalNextAction::Pause {
+                reason,
+                ref message,
+            } => {
+                if requested_pause.is_none() {
+                    self.store.transition_state(
+                        &context.goal_id,
+                        GoalState::Paused {
+                            reason,
+                            message: message.clone(),
+                        },
+                        "turn_paused",
+                        Some(&context.outer_turn_id),
+                        finished_at,
+                    )?;
+                }
+            }
+            GoalNextAction::BudgetLimited => {
+                self.store.transition_state(
+                    &context.goal_id,
+                    GoalState::BudgetLimited,
+                    "budget_limited",
+                    Some(&context.outer_turn_id),
+                    finished_at,
+                )?;
+            }
+            _ => {
+                self.trackers.insert(session_id.to_string(), tracker);
+            }
+        }
+        Ok(action)
+    }
+
+    fn verify(
+        &mut self,
+        session_id: &str,
+        result: GoalVerificationResult,
+        at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        let pending = self
+            .pending_verification
+            .remove(session_id)
+            .ok_or_else(|| {
+                GoalActorError::Invalid(
+                    "no terminal goal intent is pending verification".to_string(),
+                )
+            })?;
+        let PendingVerification {
+            context,
+            mut tracker,
+        } = pending;
+        let record = self.store.get_by_session(session_id)?.ok_or_else(|| {
+            GoalActorError::Invalid("goal disappeared before verifier settlement".to_string())
+        })?;
+        tracker.set_recorded_usage(record.usage);
+        let action = tracker.apply_verification(result);
+        match action.clone() {
+            GoalNextAction::Complete { ref evidence } => self.store.transition_state(
+                &context.goal_id,
+                GoalState::Complete {
+                    evidence: evidence.clone(),
+                },
+                "verified_complete",
+                Some(&context.outer_turn_id),
+                at,
+            )?,
+            GoalNextAction::Blocked { ref blocker } => self.store.transition_state(
+                &context.goal_id,
+                GoalState::Blocked {
+                    blocker: blocker.clone(),
+                },
+                "verified_blocked",
+                Some(&context.outer_turn_id),
+                at,
+            )?,
+            GoalNextAction::Pause {
+                reason,
+                ref message,
+            } => self.store.transition_state(
+                &context.goal_id,
+                GoalState::Paused {
+                    reason,
+                    message: message.clone(),
+                },
+                "verification_paused",
+                Some(&context.outer_turn_id),
+                at,
+            )?,
+            GoalNextAction::BudgetLimited => self.store.transition_state(
+                &context.goal_id,
+                GoalState::BudgetLimited,
+                "budget_limited",
+                Some(&context.outer_turn_id),
+                at,
+            )?,
+            _ => {}
+        }
+        if !matches!(
+            action,
+            GoalNextAction::Complete { .. } | GoalNextAction::Blocked { .. }
+        ) {
+            self.trackers.insert(session_id.to_string(), tracker);
+        }
+        Ok(action)
+    }
+
+    fn pause(
+        &mut self,
+        session_id: &str,
+        reason: deepanvil_core::goal_runtime::GoalPauseReason,
+        message: String,
+        at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        if let Some(active) = self.active.get_mut(session_id) {
+            let next = GoalState::Paused {
+                reason,
+                message: message.clone(),
+            };
+            self.store.transition_state_while_turn_in_flight(
+                &active.context.goal_id,
+                next,
+                "paused",
+                &active.context.outer_turn_id,
+                at,
+            )?;
+            active.pending_pause = Some(PendingGoalPause {
+                reason,
+                message: message.clone(),
+            });
+            active.tracker.pause(reason, message.clone());
+            self.pending_verification.remove(session_id);
+            return Ok(GoalNextAction::Pause { reason, message });
+        }
+        let record = self
+            .store
+            .get_by_session(session_id)?
+            .ok_or_else(|| GoalActorError::Invalid("goal does not exist".to_string()))?;
+        self.store.transition_state(
+            &record.goal_id,
+            GoalState::Paused {
+                reason,
+                message: message.clone(),
+            },
+            "paused",
+            None,
+            at,
+        )?;
+        self.trackers.remove(session_id);
+        self.pending_verification.remove(session_id);
+        Ok(GoalNextAction::Pause { reason, message })
+    }
+
+    fn resume(
+        &mut self,
+        session_id: &str,
+        origin: GoalTurnOrigin,
+        at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        self.ensure_no_active_turn(session_id, "resume")?;
+        let record = self
+            .store
+            .get_by_session(session_id)?
+            .ok_or_else(|| GoalActorError::Invalid("goal does not exist".to_string()))?;
+        let mut tracker = match self.trackers.remove(session_id) {
+            Some(tracker) => tracker,
+            None => {
+                let history = self
+                    .store
+                    .recent_gap_fingerprints(&record.goal_id, SAME_GAP_STREAK_LIMIT)?;
+                GoalTracker::from_record_with_history(&record, &history)
+            }
+        };
+        let action = tracker.resume(origin).clone();
+        if matches!(action, GoalNextAction::Continue { .. }) {
+            self.store
+                .transition_state(&record.goal_id, GoalState::Active, "resumed", None, at)?;
+            self.trackers.insert(session_id.to_string(), tracker);
+        }
+        Ok(action)
+    }
+}
+
+/// Builds the tracker input for a finished outer turn.
+///
+/// An explicit gap fingerprint always wins. Otherwise a gap is synthesized only
+/// when the turn produced no observable activity at all — this was previously
+/// unconditional, which made the tracker's progress branch unreachable and hid
+/// genuinely stuck turns among productive ones.
+fn build_turn_result(
+    status: GoalTurnStatus,
+    end_reason: crate::lifecycle::TurnEndReason,
+    terminal: Option<deepanvil_core::budget::OperationTerminal>,
+    tool_count: u32,
+    model_response_count: u32,
+    has_substantive_progress: bool,
+    gap_fingerprint: Option<String>,
+) -> GoalTurnResult {
+    // GoalTurnResult::evidence_count is usize; widen from the u32 wire counters.
+    let activity_count = tool_count as usize + model_response_count as usize;
+    let evidence_count = if gap_fingerprint.is_some() {
+        0
+    } else if has_substantive_progress {
+        activity_count.max(1)
+    } else {
+        0
+    };
+    let gaps = match gap_fingerprint {
+        Some(fingerprint) => vec![GoalGap {
+            summary: "outer turn reported a structured gap".to_string(),
+            fingerprint,
+            model_fixable: true,
+        }],
+        None if !has_substantive_progress => vec![GoalGap {
+            summary: "outer turn ended without structured progress evidence".to_string(),
+            fingerprint: crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string(),
+            model_fixable: true,
+        }],
+        None => Vec::new(),
+    };
+    GoalTurnResult {
+        status,
+        end_reason,
+        terminal,
+        usage: GoalUsage::default(),
+        gaps,
+        evidence_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::goal_runtime::{EvidenceItem, GoalPauseReason, GoalRequestedState, IntentId};
+    use tempfile::tempdir;
+
+    #[test]
+    fn goal_actor_request_times_out_with_typed_error() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let timeout = std::time::Duration::from_millis(20);
+        let (handle, join) = GoalRuntimeHandle::spawn_with_request_timeout_for_test(store, timeout);
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (delay_reply_tx, delay_reply_rx) = mpsc::sync_channel(1);
+        // Harness deadlines are liveness backstops for a stuck actor, not
+        // latency assertions: under full-suite parallelism the actor thread
+        // can be starved well past a second, so the backstops are generous
+        // while still bounding a genuinely broken actor.
+        let harness_backstop = std::time::Duration::from_secs(10);
+
+        handle
+            .sender
+            .send(GoalActorCommand::DelayForTest {
+                duration: std::time::Duration::from_millis(80),
+                started: started_tx,
+                reply: delay_reply_tx,
+            })
+            .unwrap();
+        started_rx.recv_timeout(harness_backstop).unwrap();
+
+        let started_at = std::time::Instant::now();
+        let error = handle.latest_active().unwrap_err();
+        assert!(matches!(
+            error,
+            GoalActorError::Timeout { timeout: actual } if actual == timeout
+        ));
+        assert!(
+            started_at.elapsed() < harness_backstop,
+            "goal actor request exceeded its bounded wait"
+        );
+
+        delay_reply_rx
+            .recv_timeout(harness_backstop)
+            .unwrap()
+            .unwrap();
+        // The actor has finished the delayed command; poll until it reports
+        // an idle actor instead of racing its 20 ms request budget against
+        // the scheduler under heavy test parallelism.
+        let idle_deadline = std::time::Instant::now() + harness_backstop;
+        loop {
+            match handle.latest_active() {
+                Ok(None) => break,
+                Ok(Some(_)) => panic!("goal actor reported an active goal after the delay"),
+                Err(GoalActorError::Timeout { .. })
+                    if std::time::Instant::now() < idle_deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("goal actor idle probe failed: {error:?}"),
+            }
+        }
+
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn admitted_goal_mutation_waits_for_an_unambiguous_result() {
+        let dir = tempdir().unwrap();
+        let store = GoalStore::open(dir.path().join("goals.sqlite3")).unwrap();
+        let timeout = std::time::Duration::from_millis(20);
+        let (handle, join) = GoalRuntimeHandle::spawn_with_request_timeout_for_test(store, timeout);
+        let blocker = handle
+            .delay_for_test(std::time::Duration::from_millis(80))
+            .unwrap();
+
+        let started_at = std::time::Instant::now();
+        let record = create(&handle, "mutation-waits");
+
+        assert_eq!(record.session_id, "mutation-waits");
+        assert!(started_at.elapsed() >= std::time::Duration::from_millis(40));
+        blocker.join().unwrap();
+        handle.shutdown().unwrap();
+        join.join().unwrap();
+    }
+
+    fn create(handle: &GoalRuntimeHandle, session_id: &str) -> GoalRecord {
+        handle
+            .create(CreateGoalInput {
+                session_id: session_id.to_string(),
+                objective: "actor-owned goal".to_string(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap()
+    }
+
+    fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
+
+    fn test_surface_goal_identity(
+        goal_id: &GoalId,
+        goal_run_id: &deepanvil_core::goal_runtime::GoalRunId,
+    ) -> crate::runtime_surface::SurfaceGoalGenerationIdentity {
+        let operation_fence = crate::runtime_surface::SurfaceOperationFence {
+            thread_id: crate::runtime_surface::SurfaceThreadId::try_from_bytes(uuid_v7_bytes(21))
+                .unwrap(),
+            thread_owner_epoch: crate::runtime_surface::ThreadOwnerEpoch::new(1),
+            operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                uuid_v7_bytes(22),
+            )
+            .unwrap(),
+            generation_id: crate::runtime_surface::SurfaceGenerationId::new(0),
+        };
+        crate::runtime_surface::SurfaceGoalGenerationIdentity {
+            goal_id: crate::runtime_surface::SurfaceGoalId::try_new(goal_id.to_string()).unwrap(),
+            goal_run_id: crate::runtime_surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+                .unwrap(),
+            operation_fence,
+            goal_outer_turn_id: crate::runtime_surface::SurfaceGoalOuterTurnId::try_new(
+                GoalOuterTurnId::new().to_string(),
+            )
+            .unwrap(),
+            logical_turn_id: deepanvil_core::thread_identity::TurnId::new(),
+            canonical_input_item_id: deepanvil_core::thread_identity::ConversationItemId::new(),
+            outer_turn_origin: crate::runtime_surface::GoalOuterTurnOrigin::User,
+            attempt: crate::runtime_surface::GenerationAttempt::Initial,
+            predecessor_fence: None,
+            objective_revision: crate::runtime_surface::GoalObjectiveRevision::new(1),
+            outer_turn_count: 1,
+        }
+    }
+
+    #[test]
+    fn outer_turn_result_reflects_evidence_instead_of_constant_gap() {
+        let active = build_turn_result(
+            GoalTurnStatus::Success,
+            crate::lifecycle::TurnEndReason::Unclassified,
+            None,
+            4,
+            2,
+            true,
+            None,
+        );
+        assert_eq!(active.evidence_count, 6);
+        assert!(
+            active.gaps.is_empty(),
+            "a turn with activity and no explicit gap must not synthesize one"
+        );
+
+        let idle = build_turn_result(
+            GoalTurnStatus::Success,
+            crate::lifecycle::TurnEndReason::Unclassified,
+            None,
+            0,
+            0,
+            false,
+            None,
+        );
+        assert_eq!(idle.evidence_count, 0);
+        assert_eq!(idle.gaps.len(), 1);
+        assert_eq!(
+            idle.gaps[0].fingerprint,
+            crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT
+        );
+
+        let plan_only = build_turn_result(
+            GoalTurnStatus::Success,
+            crate::lifecycle::TurnEndReason::Unclassified,
+            None,
+            0,
+            0,
+            true,
+            None,
+        );
+        assert_eq!(plan_only.evidence_count, 1);
+        assert!(
+            plan_only.gaps.is_empty(),
+            "a changed plan is substantive progress even without new messages"
+        );
+
+        let explicit = build_turn_result(
+            GoalTurnStatus::Success,
+            crate::lifecycle::TurnEndReason::Unclassified,
+            None,
+            5,
+            1,
+            false,
+            Some("roadmap:next-slice".to_string()),
+        );
+        assert_eq!(explicit.gaps.len(), 1);
+        assert_eq!(explicit.gaps[0].fingerprint, "roadmap:next-slice");
+        assert_eq!(
+            explicit.evidence_count, 0,
+            "an explicit no-progress gap must not be erased by read/tool activity"
+        );
+
+        let exploratory = build_turn_result(
+            GoalTurnStatus::Success,
+            crate::lifecycle::TurnEndReason::Unclassified,
+            None,
+            7,
+            3,
+            false,
+            Some("outer_turn:no_substantive_progress".to_string()),
+        );
+        assert_eq!(exploratory.evidence_count, 0);
+    }
+
+    #[test]
+    fn goal_runtime_lease_child_probe() {
+        let Ok(path) = std::env::var("DEEPANVIL_TEST_GOAL_RUNTIME_LEASE_PATH") else {
+            return;
+        };
+        let store = GoalStore::open(&path).unwrap();
+        assert!(matches!(
+            GoalRuntimeLease::acquire(&store),
+            Err(GoalActorError::OwnerActive { .. })
+        ));
+    }
+
+    #[test]
+    fn goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes() {
+        let dir = tempdir().unwrap();
+        let database_path = dir.path().join("goals.sqlite3");
+        let store = GoalStore::open(&database_path).unwrap();
+        let (first, first_in_process) = GoalRuntimeLease::acquire(&store).unwrap();
+        let (second, second_in_process) = GoalRuntimeLease::acquire(&store).unwrap();
+        assert!(first_in_process);
+        assert!(!second_in_process);
+
