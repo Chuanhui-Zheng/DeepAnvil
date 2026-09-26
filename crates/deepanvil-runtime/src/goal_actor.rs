@@ -837,3 +837,842 @@ impl GoalRuntimeHandle {
             .spawn(move || actor.run())
             .expect("goal actor thread must start");
         (
+            Self {
+                sender,
+                request_timeout: GOAL_ACTOR_REQUEST_TIMEOUT,
+            },
+            join,
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_with_request_timeout_for_test(
+        store: GoalStore,
+        request_timeout: Duration,
+    ) -> (Self, thread::JoinHandle<()>) {
+        let (mut handle, join) = Self::spawn(store);
+        handle.request_timeout = request_timeout;
+        (handle, join)
+    }
+
+    #[cfg(test)]
+    fn spawn_surface_owned_for_test(store: GoalStore) -> (Self, thread::JoinHandle<()>) {
+        let surface_owner_epoch = store
+            .claim_surface_owner_epoch()
+            .expect("test Goal surface owner epoch");
+        Self::spawn_with_owner(store, None, Some(surface_owner_epoch), Vec::new())
+    }
+
+    pub fn open_default() -> Result<(Self, thread::JoinHandle<()>), GoalActorError> {
+        let store = GoalStore::load_default()?;
+        let (lease, first_owner_in_process) = GoalRuntimeLease::acquire(&store)?;
+        let recoveries = if first_owner_in_process {
+            store.recover_in_flight_runs()?
+        } else {
+            Vec::new()
+        };
+        Ok(Self::spawn_with_lease(store, Some(lease), recoveries))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_for_test(
+        &self,
+        duration: Duration,
+    ) -> Result<thread::JoinHandle<()>, GoalActorError> {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.sender
+            .send(GoalActorCommand::DelayForTest {
+                duration,
+                started: started_tx,
+                reply: reply_tx,
+            })
+            .map_err(|_| GoalActorError::Closed)?;
+        started_rx.recv().map_err(|_| GoalActorError::Closed)?;
+        Ok(thread::spawn(move || {
+            let _ = reply_rx.recv();
+        }))
+    }
+
+    pub fn read(&self, session_id: &str) -> Result<Option<GoalRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Read {
+            session_id: session_id.to_string(),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Record(record) => Ok(record),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn project_thread_goal(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ThreadGoal>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Project {
+            session_id: session_id.to_string(),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Projected(goal) => Ok(goal),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong projection reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn continuation_state(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<GoalContinuationSnapshot>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::ContinuationState {
+            session_id: session_id.to_string(),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Continuation(state) => Ok(state),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong continuation reply".to_string(),
+            )),
+        })
+    }
+
+    /// Most recent gap fingerprint for the session's goal, if any.
+    pub fn recent_gap_fingerprint(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, GoalActorError> {
+        let Some(record) = self.read(session_id)? else {
+            return Ok(None);
+        };
+        let history = self
+            .request(|reply| GoalActorCommand::RecentGapFingerprints {
+                goal_id: record.goal_id,
+                limit: 1,
+                reply,
+            })
+            .and_then(|reply| match reply {
+                GoalActorReply::GapFingerprints(history) => Ok(history),
+                _ => Err(GoalActorError::Invalid(
+                    "goal actor returned wrong gap history reply".to_string(),
+                )),
+            })?;
+        Ok(history.into_iter().next().flatten())
+    }
+
+    pub fn take_recoveries(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<GoalRecoveryRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::TakeRecoveries {
+            session_id: session_id.to_string(),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Recoveries(recoveries) => Ok(recoveries),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong recovery reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn create(&self, input: CreateGoalInput) -> Result<GoalRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Create { input, reply })
+            .and_then(|reply| match reply {
+                GoalActorReply::Created(goal) => Ok(goal),
+                _ => Err(GoalActorError::Invalid(
+                    "goal actor returned wrong create reply".to_string(),
+                )),
+            })
+    }
+
+    pub(crate) fn create_for_surface(
+        &self,
+        input: CreateGoalInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::CreateForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface-create reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn create_and_prepare_run_for_surface(
+        &self,
+        input: CreateGoalAndPrepareRunForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::CreateAndPrepareRunForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface create-and-run reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn adopt_for_surface(
+        &self,
+        session_id: &str,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::AdoptForSurface {
+            session_id: session_id.to_string(),
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface-adoption reply".to_string(),
+            )),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn edit_for_surface(
+        &self,
+        session_id: &str,
+        expected_goal_id: GoalId,
+        expected_goal_revision: u32,
+        objective: impl Into<String>,
+        token_budget_update: GoalSurfaceTokenBudgetUpdate,
+        at: i64,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::EditForSurface {
+            session_id: session_id.to_string(),
+            expected_goal_id,
+            expected_goal_revision,
+            objective: objective.into(),
+            token_budget_update,
+            at,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface-edit reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn clear_for_surface(
+        &self,
+        session_id: &str,
+        expected_goal_id: GoalId,
+        expected_goal_revision: u32,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::ClearForSurface {
+            session_id: session_id.to_string(),
+            expected_goal_id,
+            expected_goal_revision,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface-clear reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn prepare_run_for_surface(
+        &self,
+        input: PrepareGoalRunForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::PrepareRunForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface run-preparation reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn edit_and_prepare_run_for_surface(
+        &self,
+        input: EditGoalAndPrepareRunForSurfaceInput,
+        contexts: [GoalSurfaceMutationContext; 2],
+    ) -> Result<Vec<GoalSurfaceMutationRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::EditAndPrepareRunForSurface {
+            input,
+            contexts,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutations(mutations) => Ok(mutations),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface edit-and-run reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn begin_outer_turn_for_surface(
+        &self,
+        input: BeginGoalOuterTurnForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::BeginOuterTurnForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface outer-turn reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn restore_outer_turn_for_surface(
+        &self,
+        session_id: &str,
+        identity: crate::runtime_surface::SurfaceGoalGenerationIdentity,
+    ) -> Result<GoalTurnContext, GoalActorError> {
+        self.request(|reply| GoalActorCommand::RestoreOuterTurnForSurface {
+            session_id: session_id.to_string(),
+            identity: Box::new(identity),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Turn(context) => Ok(context),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface restoration reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn release_outer_turn_for_surface(
+        &self,
+        session_id: &str,
+        identity: crate::runtime_surface::SurfaceGoalGenerationIdentity,
+    ) -> Result<bool, GoalActorError> {
+        self.request(|reply| GoalActorCommand::ReleaseOuterTurnForSurface {
+            session_id: session_id.to_string(),
+            identity: Box::new(identity),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Bool(released) => Ok(released),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface release reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn finish_outer_turn_for_surface(
+        &self,
+        input: FinishGoalOuterTurnForSurfaceInput,
+        contexts: Vec<GoalSurfaceMutationContext>,
+    ) -> Result<Vec<GoalSurfaceMutationRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::FinishOuterTurnForSurface {
+            input,
+            contexts,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutations(mutations) => Ok(mutations),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface outer-turn settlement reply".to_string(),
+            )),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_turn_result_for_surface(
+        &self,
+        session_id: &str,
+        status: GoalTurnStatus,
+        end_reason: crate::lifecycle::TurnEndReason,
+        terminal: Option<deepanvil_core::budget::OperationTerminal>,
+        usage: GoalUsage,
+        tool_count: u32,
+        model_response_count: u32,
+        has_substantive_progress: bool,
+        gap_fingerprint: Option<String>,
+    ) -> Result<(), GoalActorError> {
+        let progress = GoalSurfaceTurnProgress {
+            tool_count,
+            model_response_count,
+            gap_fingerprint: gap_fingerprint.clone(),
+        };
+        let result = build_turn_result(
+            status,
+            end_reason,
+            terminal,
+            tool_count,
+            model_response_count,
+            has_substantive_progress,
+            gap_fingerprint,
+        );
+        self.request(|reply| GoalActorCommand::RecordTurnResultForSurface {
+            session_id: session_id.to_string(),
+            result: RecordedSurfaceTurnResult {
+                result: GoalTurnResult { usage, ..result },
+                progress,
+            },
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Bool(true) => Ok(()),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface turn-result reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn preview_outer_turn_for_surface(
+        &self,
+        session_id: &str,
+        status: GoalTurnStatus,
+        usage: GoalUsage,
+        verification: Option<crate::goal_verifier::GoalVerifierOutput>,
+    ) -> Result<GoalSurfaceDecisionPreview, GoalActorError> {
+        self.request(|reply| GoalActorCommand::DecideOuterTurnForSurface {
+            session_id: session_id.to_string(),
+            status,
+            usage,
+            verification,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceDecisionPreview(preview) => Ok(preview),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface decision preview reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn pause_for_surface(
+        &self,
+        input: PauseGoalForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::PauseForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface pause reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn pause_quiescent_for_surface(
+        &self,
+        input: PauseQuiescentGoalForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::PauseQuiescentForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface quiescent pause reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn recover_run_for_surface(
+        &self,
+        input: RecoverGoalRunForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(|reply| GoalActorCommand::RecoverRunForSurface {
+            input,
+            context,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface recovery reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn replace_continuation_with_recovery_for_surface(
+        &self,
+        input: ReplaceGoalContinuationForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        self.request(
+            |reply| GoalActorCommand::ReplaceContinuationWithRecoveryForSurface {
+                input,
+                context,
+                reply,
+            },
+        )
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutation(mutation) => Ok(mutation),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong continuation-recovery reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn pending_surface_mutations(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<GoalSurfaceMutationRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::PendingSurfaceMutations {
+            session_id: session_id.to_string(),
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::SurfaceMutations(mutations) => Ok(mutations),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong pending surface-mutation reply".to_string(),
+            )),
+        })
+    }
+
+    pub(crate) fn acknowledge_surface_mutation(
+        &self,
+        store_commit_id: &str,
+        receipt_digest: &[u8; 32],
+    ) -> Result<bool, GoalActorError> {
+        self.request(|reply| GoalActorCommand::AcknowledgeSurfaceMutation {
+            store_commit_id: store_commit_id.to_string(),
+            receipt_digest: *receipt_digest,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Bool(acknowledged) => Ok(acknowledged),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong surface acknowledgement reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn record_verifier_usage_once(
+        &self,
+        outer_turn_id: &GoalOuterTurnId,
+        event: GoalUsageEvent,
+    ) -> Result<GoalUsage, GoalActorError> {
+        self.request(|reply| GoalActorCommand::RecordVerifierUsage {
+            outer_turn_id: outer_turn_id.clone(),
+            event,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Usage(usage) => Ok(usage),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong verifier usage reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn clear(&self, session_id: &str) -> Result<(), GoalActorError> {
+        self.request(|reply| GoalActorCommand::Clear {
+            session_id: session_id.to_string(),
+            reply,
+        })
+        .map(|_| ())
+    }
+
+    pub fn edit(
+        &self,
+        session_id: &str,
+        objective: impl Into<String>,
+        token_budget: Option<i64>,
+        at: i64,
+    ) -> Result<Option<GoalRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Edit {
+            session_id: session_id.to_string(),
+            objective: objective.into(),
+            token_budget,
+            at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Edited(goal) => Ok(goal),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong edit reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn latest_active(&self) -> Result<Option<ThreadGoal>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::LatestActive { reply })
+            .and_then(|reply| match reply {
+                GoalActorReply::Latest(goal) => Ok(goal),
+                _ => Err(GoalActorError::Invalid(
+                    "goal actor returned wrong latest-goal reply".to_string(),
+                )),
+            })
+    }
+
+    pub fn resume_into(
+        &self,
+        source_session_id: &str,
+        resumed_session_id: &str,
+        at: i64,
+    ) -> Result<Option<GoalRecord>, GoalActorError> {
+        self.request(|reply| GoalActorCommand::ResumeInto {
+            source_session_id: source_session_id.to_string(),
+            resumed_session_id: resumed_session_id.to_string(),
+            at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Record(goal) => Ok(goal),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong resume reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn begin_outer_turn(
+        &self,
+        session_id: &str,
+        origin: GoalTurnOrigin,
+        provider_turn_id: impl Into<String>,
+        started_at: i64,
+    ) -> Result<GoalTurnContext, GoalActorError> {
+        self.request(|reply| GoalActorCommand::BeginOuterTurn {
+            session_id: session_id.to_string(),
+            origin,
+            provider_turn_id: provider_turn_id.into(),
+            started_at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Turn(context) => Ok(context),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong turn reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn submit_intent(
+        &self,
+        session_id: &str,
+        intent: GoalUpdateIntent,
+        created_at: i64,
+    ) -> Result<GoalUpdateAck, GoalActorError> {
+        self.request(|reply| GoalActorCommand::SubmitIntent {
+            session_id: session_id.to_string(),
+            intent,
+            created_at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Ack(ack) => Ok(ack),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong intent reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn finish_outer_turn(
+        &self,
+        session_id: &str,
+        status: GoalTurnStatus,
+        end_reason: crate::lifecycle::TurnEndReason,
+        terminal: Option<deepanvil_core::budget::OperationTerminal>,
+        usage: GoalUsage,
+        tool_count: u32,
+        model_response_count: u32,
+        gap_fingerprint: Option<String>,
+        finished_at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        let has_substantive_progress =
+            gap_fingerprint.is_none() && (tool_count != 0 || model_response_count != 0);
+        self.finish_outer_turn_with_progress(
+            session_id,
+            status,
+            end_reason,
+            terminal,
+            usage,
+            tool_count,
+            model_response_count,
+            has_substantive_progress,
+            gap_fingerprint,
+            finished_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_outer_turn_with_progress(
+        &self,
+        session_id: &str,
+        status: GoalTurnStatus,
+        end_reason: crate::lifecycle::TurnEndReason,
+        terminal: Option<deepanvil_core::budget::OperationTerminal>,
+        usage: GoalUsage,
+        tool_count: u32,
+        model_response_count: u32,
+        has_substantive_progress: bool,
+        gap_fingerprint: Option<String>,
+        finished_at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        self.request(|reply| GoalActorCommand::FinishOuterTurn {
+            session_id: session_id.to_string(),
+            status,
+            end_reason,
+            terminal,
+            usage,
+            tool_count,
+            model_response_count,
+            has_substantive_progress,
+            gap_fingerprint,
+            finished_at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Action(action) => Ok(action),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong finish reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn verify(
+        &self,
+        session_id: &str,
+        result: GoalVerificationResult,
+        at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Verify {
+            session_id: session_id.to_string(),
+            result,
+            at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Action(action) => Ok(action),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong verifier reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn pause(
+        &self,
+        session_id: &str,
+        reason: deepanvil_core::goal_runtime::GoalPauseReason,
+        message: impl Into<String>,
+        at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Pause {
+            session_id: session_id.to_string(),
+            reason,
+            message: message.into(),
+            at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Action(action) => Ok(action),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong pause reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn resume(
+        &self,
+        session_id: &str,
+        origin: GoalTurnOrigin,
+        at: i64,
+    ) -> Result<GoalNextAction, GoalActorError> {
+        self.request(|reply| GoalActorCommand::Resume {
+            session_id: session_id.to_string(),
+            origin,
+            at,
+            reply,
+        })
+        .and_then(|reply| match reply {
+            GoalActorReply::Action(action) => Ok(action),
+            _ => Err(GoalActorError::Invalid(
+                "goal actor returned wrong resume reply".to_string(),
+            )),
+        })
+    }
+
+    pub fn shutdown(&self) -> Result<(), GoalActorError> {
+        self.sender
+            .send(GoalActorCommand::Shutdown)
+            .map_err(|_| GoalActorError::Closed)
+    }
+
+    fn request(
+        &self,
+        command: impl FnOnce(Reply) -> GoalActorCommand,
+    ) -> Result<GoalActorReply, GoalActorError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + self.request_timeout;
+        let command = command(reply_tx);
+        let read_only = command.is_read_only();
+        let mut pending = Some(command);
+        loop {
+            match self
+                .sender
+                .try_send(pending.take().expect("pending Goal command"))
+            {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(command)) => {
+                    pending = Some(command);
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(GoalActorError::Timeout {
+                            timeout: self.request_timeout,
+                        });
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(1)));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(GoalActorError::Closed);
+                }
+            }
+        }
+
+        if !read_only {
+            return reply_rx.recv().map_err(|_| GoalActorError::Closed)?;
+        }
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match reply_rx.recv_timeout(remaining) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(GoalActorError::Timeout {
+                timeout: self.request_timeout,
+            }),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(GoalActorError::Closed),
+        }
+    }
+}
+
+impl GoalActor {
+    fn authorize_surface_context(
+        &self,
+        mut context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationContext, GoalActorError> {
