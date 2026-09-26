@@ -1676,3 +1676,842 @@ impl GoalActor {
         &self,
         mut context: GoalSurfaceMutationContext,
     ) -> Result<GoalSurfaceMutationContext, GoalActorError> {
+        let owner_epoch = self.surface_owner_epoch.ok_or_else(|| {
+            GoalActorError::Invalid(
+                "Goal surface mutation requires the durable runtime owner lease".to_string(),
+            )
+        })?;
+        // Thread surface epochs and the process-wide Goal lease epoch are distinct
+        // counters. Surface write entry points are crate-private; the actor lease is
+        // the capability and stamps its own durable epoch at the storage boundary.
+        context.goal_owner_epoch = owner_epoch;
+        Ok(context)
+    }
+
+    fn run(mut self) {
+        while let Ok(command) = self.sender.recv() {
+            if matches!(command, GoalActorCommand::Shutdown) {
+                break;
+            }
+            self.handle(command);
+        }
+    }
+
+    fn handle(&mut self, command: GoalActorCommand) {
+        let (reply, result) = match command {
+            GoalActorCommand::Read { session_id, reply } => {
+                (reply, self.read(&session_id).map(GoalActorReply::Record))
+            }
+            GoalActorCommand::Project { session_id, reply } => (
+                reply,
+                self.store
+                    .project_thread_goal(&session_id)
+                    .map(GoalActorReply::Projected)
+                    .map_err(Into::into),
+            ),
+            GoalActorCommand::ContinuationState { session_id, reply } => (
+                reply,
+                self.continuation_state(&session_id)
+                    .map(GoalActorReply::Continuation),
+            ),
+            GoalActorCommand::RecentGapFingerprints {
+                goal_id,
+                limit,
+                reply,
+            } => (
+                reply,
+                self.store
+                    .recent_gap_fingerprints(&goal_id, limit)
+                    .map(GoalActorReply::GapFingerprints)
+                    .map_err(Into::into),
+            ),
+            GoalActorCommand::TakeRecoveries { session_id, reply } => (
+                reply,
+                Ok(GoalActorReply::Recoveries(
+                    self.pending_recoveries
+                        .remove(&session_id)
+                        .unwrap_or_default(),
+                )),
+            ),
+            GoalActorCommand::Create { input, reply } => (
+                reply,
+                self.store
+                    .create_goal(input)
+                    .map(GoalActorReply::Created)
+                    .map_err(Into::into),
+            ),
+            GoalActorCommand::CreateForSurface {
+                input,
+                context,
+                reply,
+            } => (
+                reply,
+                self.authorize_surface_context(context)
+                    .and_then(|context| {
+                        self.store
+                            .create_goal_for_surface(input, context)
+                            .map_err(Into::into)
+                    })
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::CreateAndPrepareRunForSurface {
+                input,
+                context,
+                reply,
+            } => (
+                reply,
+                self.authorize_surface_context(context)
+                    .and_then(|context| {
+                        self.store
+                            .create_goal_and_prepare_run_for_surface(input, context)
+                            .map_err(Into::into)
+                    })
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::AdoptForSurface {
+                session_id,
+                context,
+                reply,
+            } => (
+                reply,
+                self.adopt_for_surface(&session_id, context)
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::EditForSurface {
+                session_id,
+                expected_goal_id,
+                expected_goal_revision,
+                objective,
+                token_budget_update,
+                at,
+                context,
+                reply,
+            } => (
+                reply,
+                self.edit_for_surface(
+                    &session_id,
+                    expected_goal_id,
+                    expected_goal_revision,
+                    &objective,
+                    token_budget_update,
+                    at,
+                    context,
+                )
+                .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::ClearForSurface {
+                session_id,
+                expected_goal_id,
+                expected_goal_revision,
+                context,
+                reply,
+            } => (
+                reply,
+                self.clear_for_surface(
+                    &session_id,
+                    expected_goal_id,
+                    expected_goal_revision,
+                    context,
+                )
+                .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::PrepareRunForSurface {
+                input,
+                context,
+                reply,
+            } => (
+                reply,
+                self.authorize_surface_context(context)
+                    .and_then(|context| {
+                        self.store
+                            .prepare_goal_run_for_surface(input, context)
+                            .map_err(Into::into)
+                    })
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::EditAndPrepareRunForSurface {
+                input,
+                mut contexts,
+                reply,
+            } => {
+                let result = (|| {
+                    contexts[0] = self.authorize_surface_context(contexts[0].clone())?;
+                    contexts[1] = self.authorize_surface_context(contexts[1].clone())?;
+                    self.store
+                        .edit_goal_and_prepare_run_for_surface(input, contexts)
+                        .map_err(Into::into)
+                })()
+                .map(GoalActorReply::SurfaceMutations);
+                (reply, result)
+            }
+            GoalActorCommand::BeginOuterTurnForSurface {
+                input,
+                context,
+                reply,
+            } => (
+                reply,
+                self.authorize_surface_context(context)
+                    .and_then(|context| self.begin_outer_turn_for_surface(input, context))
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::RestoreOuterTurnForSurface {
+                session_id,
+                identity,
+                reply,
+            } => (
+                reply,
+                self.restore_outer_turn_for_surface(&session_id, *identity)
+                    .map(GoalActorReply::Turn),
+            ),
+            GoalActorCommand::ReleaseOuterTurnForSurface {
+                session_id,
+                identity,
+                reply,
+            } => (
+                reply,
+                Ok(GoalActorReply::Bool(
+                    self.release_outer_turn_for_surface(&session_id, &identity),
+                )),
+            ),
+            GoalActorCommand::FinishOuterTurnForSurface {
+                input,
+                mut contexts,
+                reply,
+            } => {
+                let session_id = input.session_id.clone();
+                let identity = input.identity.clone();
+                let successor = input
+                    .continuation
+                    .as_ref()
+                    .map(|continuation| continuation.successor.clone());
+                let pending_decision = self.pending_surface_decisions.remove(&session_id);
+                let result = (|| {
+                    let requires_preview = input.continuation.is_some()
+                        || matches!(
+                            input.status,
+                            crate::runtime_surface::GoalOuterTurnStatus::Success
+                                | crate::runtime_surface::GoalOuterTurnStatus::BudgetExhausted
+                        );
+                    if requires_preview && pending_decision.is_none() {
+                        return Err(GoalActorError::Invalid(
+                            "surface Goal outer-turn finish lacks its previewed decision"
+                                .to_string(),
+                        ));
+                    }
+                    if pending_decision.as_ref().is_some_and(|decision| {
+                        decision.identity.as_ref() != identity.as_ref()
+                            || !surface_finish_matches_pending(&input, decision)
+                    }) {
+                        return Err(GoalActorError::Invalid(
+                            "surface Goal outer-turn finish differs from its previewed decision"
+                                .to_string(),
+                        ));
+                    }
+                    for context in &mut contexts {
+                        *context = self.authorize_surface_context(context.clone())?;
+                    }
+                    #[cfg(test)]
+                    if take_surface_outer_turn_finish_failure(&session_id) {
+                        return Err(GoalActorError::Store(
+                            "injected surface Goal outer-turn finish failure".to_string(),
+                        ));
+                    }
+                    self.store
+                        .finish_goal_outer_turn_for_surface(input, contexts)
+                        .map_err(Into::into)
+                })();
+                if result.is_ok() {
+                    if let Some(successor) = successor {
+                        let record = result
+                            .as_ref()
+                            .expect("checked Goal continuation result")
+                            .last()
+                            .and_then(|mutation| match &mutation.receipt.row_state {
+                                GoalSurfaceRowState::Present(record) => Some(record),
+                                GoalSurfaceRowState::Removed => None,
+                            })
+                            .expect("admitted Goal continuation retains its Goal");
+                        let outer_turn_id = GoalOuterTurnId::parse(
+                            successor.goal_outer_turn_id.as_str().to_string(),
+                        )
+                        .expect("validated Goal successor outer-turn id");
+                        let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::parse(
+                            successor.goal_run_id.as_str().to_string(),
+                        )
+                        .expect("validated Goal successor run id");
+                        let mut tracker = pending_decision
+                            .as_ref()
+                            .expect("successful Goal finish has its previewed decision")
+                            .tracker
+                            .clone();
+                        tracker
+                            .bind_persisted_outer_turn(
+                                outer_turn_id.clone(),
+                                GoalTurnOrigin::Continuation,
+                            )
+                            .expect("durable Goal successor binds to its tracker");
+                        self.active.insert(
+                            session_id.clone(),
+                            ActiveGoalTurn {
+                                context: GoalTurnContext {
+                                    session_id: session_id.clone(),
+                                    goal_id: record.goal_id.clone(),
+                                    goal_run_id,
+                                    outer_turn_id,
+                                    origin: GoalTurnOrigin::Continuation,
+                                    run_started: false,
+                                },
+                                tracker: tracker.clone(),
+                                pending_pause: None,
+                                surface_result: None,
+                                surface_owned: true,
+                                surface_identity: Some(successor),
+                            },
+                        );
+                        self.trackers.insert(session_id.clone(), tracker);
+                    } else {
+                        self.active.remove(&session_id);
+                        self.trackers.remove(&session_id);
+                    }
+                    self.pending_verification.remove(&session_id);
+                } else if let Some(pending_decision) = pending_decision {
+                    self.pending_surface_decisions
+                        .insert(session_id.clone(), pending_decision);
+                }
+                let result = result.map(GoalActorReply::SurfaceMutations);
+                (reply, result)
+            }
+            GoalActorCommand::DecideOuterTurnForSurface {
+                session_id,
+                status,
+                usage,
+                verification,
+                reply,
+            } => (
+                reply,
+                self.preview_outer_turn_for_surface(&session_id, status, usage, verification)
+                    .map(GoalActorReply::SurfaceDecisionPreview),
+            ),
+            GoalActorCommand::RecordTurnResultForSurface {
+                session_id,
+                result,
+                reply,
+            } => {
+                let recorded = self
+                    .active
+                    .get_mut(&session_id)
+                    .ok_or_else(|| GoalActorError::Invalid("no active Goal outer turn".to_string()))
+                    .and_then(|active| {
+                        if !active.surface_owned {
+                            return Err(GoalActorError::Invalid(
+                                "Goal outer turn is not owned by the typed surface".to_string(),
+                            ));
+                        }
+                        match active.surface_result.as_ref() {
+                            Some(existing) if existing != &result => Err(GoalActorError::Invalid(
+                                "surface Goal turn result conflicts with the recorded result"
+                                    .to_string(),
+                            )),
+                            Some(_) => Ok(true),
+                            None => {
+                                active.surface_result = Some(result);
+                                Ok(true)
+                            }
+                        }
+                    })
+                    .map(GoalActorReply::Bool);
+                (reply, recorded)
+            }
+            GoalActorCommand::PauseForSurface {
+                input,
+                context,
+                reply,
+            } => (
+                reply,
+                self.authorize_surface_context(context)
+                    .and_then(|context| {
+                        self.store
+                            .pause_goal_for_surface(input, context)
+                            .map_err(Into::into)
+                    })
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::PauseQuiescentForSurface {
+                input,
+                context,
+                reply,
+            } => (
+                reply,
+                self.authorize_surface_context(context)
+                    .and_then(|context| {
+                        self.store
+                            .pause_quiescent_goal_for_surface(input, context)
+                            .map_err(Into::into)
+                    })
+                    .map(GoalActorReply::SurfaceMutation),
+            ),
+            GoalActorCommand::RecoverRunForSurface {
+                input,
+                context,
+                reply,
+            } => {
+                let session_id = input.session_id.clone();
+                let result = self.authorize_surface_context(context).and_then(|context| {
+                    self.store
+                        .recover_goal_run_for_surface(input, context)
+                        .map_err(Into::into)
+                });
+                if result.is_ok() {
+                    self.active.remove(&session_id);
+                    self.trackers.remove(&session_id);
+                    self.pending_verification.remove(&session_id);
+                    self.pending_surface_decisions.remove(&session_id);
+                }
+                (reply, result.map(GoalActorReply::SurfaceMutation))
+            }
+            GoalActorCommand::ReplaceContinuationWithRecoveryForSurface {
+                input,
+                context,
+                reply,
+            } => {
+                let session_id = input.interrupted.session_id.clone();
+                let result = self.authorize_surface_context(context).and_then(|context| {
+                    self.store
+                        .replace_goal_continuation_with_recovery_for_surface(input, context)
+                        .map_err(Into::into)
+                });
+                if result.is_ok() {
+                    self.active.remove(&session_id);
+                    self.trackers.remove(&session_id);
+                    self.pending_verification.remove(&session_id);
+                    self.pending_surface_decisions.remove(&session_id);
+                }
+                (reply, result.map(GoalActorReply::SurfaceMutation))
+            }
+            GoalActorCommand::PendingSurfaceMutations { session_id, reply } => (
+                reply,
+                self.store
+                    .pending_surface_mutations(&session_id)
+                    .map(GoalActorReply::SurfaceMutations)
+                    .map_err(Into::into),
+            ),
+            GoalActorCommand::AcknowledgeSurfaceMutation {
+                store_commit_id,
+                receipt_digest,
+                reply,
+            } => {
+                let result = self
+                    .surface_owner_epoch
+                    .ok_or_else(|| {
+                        GoalActorError::Invalid(
+                            "Goal surface acknowledgement requires the durable runtime owner lease"
+                                .to_string(),
+                        )
+                    })
+                    .and_then(|owner_epoch| {
+                        self.store
+                            .acknowledge_surface_mutation(
+                                &store_commit_id,
+                                &receipt_digest,
+                                owner_epoch,
+                            )
+                            .map(GoalActorReply::Bool)
+                            .map_err(Into::into)
+                    });
+                (reply, result)
+            }
+            GoalActorCommand::RecordVerifierUsage {
+                outer_turn_id,
+                event,
+                reply,
+            } => (
+                reply,
+                self.store
+                    .record_verifier_usage_once(&outer_turn_id, event)
+                    .map(GoalActorReply::Usage)
+                    .map_err(Into::into),
+            ),
+            GoalActorCommand::Edit {
+                session_id,
+                objective,
+                token_budget,
+                at,
+                reply,
+            } => (
+                reply,
+                self.edit(&session_id, &objective, token_budget, at)
+                    .map(GoalActorReply::Edited),
+            ),
+            GoalActorCommand::LatestActive { reply } => (
+                reply,
+                self.store
+                    .latest_active()
+                    .map(GoalActorReply::Latest)
+                    .map_err(Into::into),
+            ),
+            GoalActorCommand::ResumeInto {
+                source_session_id,
+                resumed_session_id,
+                at,
+                reply,
+            } => (
+                reply,
+                self.resume_into(&source_session_id, &resumed_session_id, at)
+                    .map(GoalActorReply::Record),
+            ),
+            GoalActorCommand::Clear { session_id, reply } => {
+                (reply, self.clear(&session_id).map(|_| GoalActorReply::None))
+            }
+            GoalActorCommand::BeginOuterTurn {
+                session_id,
+                origin,
+                provider_turn_id,
+                started_at,
+                reply,
+            } => (
+                reply,
+                self.begin_outer_turn(&session_id, origin, provider_turn_id, started_at)
+                    .map(GoalActorReply::Turn),
+            ),
+            GoalActorCommand::SubmitIntent {
+                session_id,
+                intent,
+                created_at,
+                reply,
+            } => (
+                reply,
+                self.submit_intent(&session_id, intent, created_at)
+                    .map(GoalActorReply::Ack),
+            ),
+            GoalActorCommand::FinishOuterTurn {
+                session_id,
+                status,
+                end_reason,
+                terminal,
+                usage,
+                tool_count,
+                model_response_count,
+                has_substantive_progress,
+                gap_fingerprint,
+                finished_at,
+                reply,
+            } => (
+                reply,
+                self.finish_outer_turn(
+                    &session_id,
+                    status,
+                    end_reason,
+                    terminal,
+                    usage,
+                    tool_count,
+                    model_response_count,
+                    has_substantive_progress,
+                    gap_fingerprint,
+                    finished_at,
+                )
+                .map(GoalActorReply::Action),
+            ),
+            GoalActorCommand::Verify {
+                session_id,
+                result,
+                at,
+                reply,
+            } => (
+                reply,
+                self.verify(&session_id, result, at)
+                    .map(GoalActorReply::Action),
+            ),
+            GoalActorCommand::Pause {
+                session_id,
+                reason,
+                message,
+                at,
+                reply,
+            } => (
+                reply,
+                self.pause(&session_id, reason, message, at)
+                    .map(GoalActorReply::Action),
+            ),
+            GoalActorCommand::Resume {
+                session_id,
+                origin,
+                at,
+                reply,
+            } => (
+                reply,
+                self.resume(&session_id, origin, at)
+                    .map(GoalActorReply::Action),
+            ),
+            #[cfg(test)]
+            GoalActorCommand::DelayForTest {
+                duration,
+                started,
+                reply,
+            } => {
+                let _ = started.send(());
+                thread::sleep(duration);
+                (reply, Ok(GoalActorReply::None))
+            }
+            GoalActorCommand::Shutdown => unreachable!(),
+        };
+        let _ = reply.send(result);
+    }
+
+    fn read(&self, session_id: &str) -> Result<Option<GoalRecord>, GoalActorError> {
+        self.store.get_by_session(session_id).map_err(Into::into)
+    }
+
+    fn clear(&mut self, session_id: &str) -> Result<(), GoalActorError> {
+        self.ensure_no_active_turn(session_id, "clear")?;
+        self.store.clear_goal(session_id)?;
+        self.active.remove(session_id);
+        self.trackers.remove(session_id);
+        self.pending_verification.remove(session_id);
+        Ok(())
+    }
+
+    fn clear_for_surface(
+        &mut self,
+        session_id: &str,
+        expected_goal_id: GoalId,
+        expected_goal_revision: u32,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        let context = self.authorize_surface_context(context)?;
+        self.ensure_no_active_turn(session_id, "clear")?;
+        let mutation = self.store.clear_goal_for_surface(
+            session_id,
+            &expected_goal_id,
+            expected_goal_revision,
+            context,
+        )?;
+        self.active.remove(session_id);
+        self.trackers.remove(session_id);
+        self.pending_verification.remove(session_id);
+        Ok(mutation)
+    }
+
+    fn adopt_for_surface(
+        &mut self,
+        session_id: &str,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        let context = self.authorize_surface_context(context)?;
+        self.ensure_no_active_turn(session_id, "adopt")?;
+        self.store
+            .adopt_goal_for_surface(session_id, context)
+            .map_err(Into::into)
+    }
+
+    fn edit(
+        &mut self,
+        session_id: &str,
+        objective: &str,
+        token_budget: Option<i64>,
+        at: i64,
+    ) -> Result<Option<GoalRecord>, GoalActorError> {
+        self.ensure_no_active_turn(session_id, "edit")?;
+        let record = self
+            .store
+            .edit_goal(session_id, objective, token_budget, at)?;
+        self.active.remove(session_id);
+        self.trackers.remove(session_id);
+        self.pending_verification.remove(session_id);
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_for_surface(
+        &mut self,
+        session_id: &str,
+        expected_goal_id: GoalId,
+        expected_goal_revision: u32,
+        objective: &str,
+        token_budget_update: GoalSurfaceTokenBudgetUpdate,
+        at: i64,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        let context = self.authorize_surface_context(context)?;
+        self.ensure_no_active_turn(session_id, "edit")?;
+        let mutation = self.store.edit_goal_for_surface(
+            session_id,
+            &expected_goal_id,
+            expected_goal_revision,
+            objective,
+            token_budget_update,
+            at,
+            context,
+        )?;
+        self.active.remove(session_id);
+        self.trackers.remove(session_id);
+        self.pending_verification.remove(session_id);
+        Ok(mutation)
+    }
+
+    fn resume_into(
+        &mut self,
+        source_session_id: &str,
+        resumed_session_id: &str,
+        at: i64,
+    ) -> Result<Option<GoalRecord>, GoalActorError> {
+        self.ensure_no_active_turn(source_session_id, "resume")?;
+        self.ensure_no_active_turn(resumed_session_id, "resume")?;
+        let record = self
+            .store
+            .resume_into(source_session_id, resumed_session_id, at)?;
+        self.active.remove(source_session_id);
+        self.trackers.remove(source_session_id);
+        self.pending_verification.remove(source_session_id);
+        self.active.remove(resumed_session_id);
+        self.trackers.remove(resumed_session_id);
+        self.pending_verification.remove(resumed_session_id);
+        Ok(record)
+    }
+
+    fn continuation_state(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<GoalContinuationSnapshot>, GoalActorError> {
+        let Some(record) = self.store.get_by_session(session_id)? else {
+            return Ok(None);
+        };
+        let status = if self.pending_verification.contains_key(session_id) {
+            GoalContinuationStatus::PendingVerification
+        } else if self.active.contains_key(session_id) {
+            GoalContinuationStatus::OuterTurnInFlight
+        } else if record.state.should_continue() {
+            GoalContinuationStatus::Ready
+        } else {
+            GoalContinuationStatus::Inactive
+        };
+        Ok(Some(GoalContinuationSnapshot { record, status }))
+    }
+
+    fn ensure_no_active_turn(&self, session_id: &str, action: &str) -> Result<(), GoalActorError> {
+        if self.active.contains_key(session_id) {
+            return Err(GoalActorError::Invalid(format!(
+                "cannot {action} goal while an outer turn is in flight"
+            )));
+        }
+        Ok(())
+    }
+
+    fn begin_outer_turn_for_surface(
+        &mut self,
+        input: BeginGoalOuterTurnForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    ) -> Result<GoalSurfaceMutationRecord, GoalActorError> {
+        if self.active.contains_key(&input.session_id) {
+            return Err(GoalActorError::Invalid(
+                "goal already has an active outer turn".to_string(),
+            ));
+        }
+        if self.pending_verification.contains_key(&input.session_id) {
+            return Err(GoalActorError::Invalid(
+                "goal has a terminal intent pending verification".to_string(),
+            ));
+        }
+        let identity = input.identity.clone();
+        self.pending_surface_decisions.remove(&input.session_id);
+        let mutation = self
+            .store
+            .begin_goal_outer_turn_for_surface(input, context)?;
+        let GoalSurfaceRowState::Present(record) = &mutation.receipt.row_state else {
+            return Err(GoalActorError::Invalid(
+                "surface outer-turn receipt removed its Goal".to_string(),
+            ));
+        };
+        let origin = match identity.outer_turn_origin {
+            crate::runtime_surface::GoalOuterTurnOrigin::User => GoalTurnOrigin::User,
+            crate::runtime_surface::GoalOuterTurnOrigin::Resume => GoalTurnOrigin::Resume,
+            crate::runtime_surface::GoalOuterTurnOrigin::Continuation => {
+                GoalTurnOrigin::Continuation
+            }
+            crate::runtime_surface::GoalOuterTurnOrigin::WorkflowNotification => {
+                GoalTurnOrigin::WorkflowNotification
+            }
+        };
+        let outer_turn_id =
+            GoalOuterTurnId::parse(identity.goal_outer_turn_id.as_str().to_string())
+                .map_err(GoalActorError::Invalid)?;
+        let goal_run_id =
+            deepanvil_core::goal_runtime::GoalRunId::parse(identity.goal_run_id.as_str().to_string())
+                .map_err(GoalActorError::Invalid)?;
+        if record
+            .current_run
+            .as_ref()
+            .is_none_or(|run| run.goal_run_id != goal_run_id || !run.in_flight)
+        {
+            return Err(GoalActorError::Invalid(
+                "surface outer-turn receipt lost its in-flight run".to_string(),
+            ));
+        }
+        let mut tracker = GoalTracker::from_record(record);
+        tracker
+            .bind_persisted_outer_turn(outer_turn_id.clone(), origin)
+            .map_err(|error| GoalActorError::Invalid(error.to_string()))?;
+        let turn = GoalTurnContext {
+            session_id: mutation.session_id.clone(),
+            goal_id: record.goal_id.clone(),
+            goal_run_id,
+            outer_turn_id,
+            origin,
+            run_started: false,
+        };
+        self.active.insert(
+            mutation.session_id.clone(),
+            ActiveGoalTurn {
+                context: turn,
+                tracker,
+                pending_pause: None,
+                surface_result: None,
+                surface_owned: true,
+                surface_identity: Some(identity),
+            },
+        );
+        Ok(mutation)
+    }
+
+    fn restore_outer_turn_for_surface(
+        &mut self,
+        session_id: &str,
+        identity: crate::runtime_surface::SurfaceGoalGenerationIdentity,
+    ) -> Result<GoalTurnContext, GoalActorError> {
+        self.pending_surface_decisions.remove(session_id);
+        let record = self
+            .store
+            .validate_surface_outer_turn_binding(session_id, &identity)?;
+        let origin = match identity.outer_turn_origin {
+            crate::runtime_surface::GoalOuterTurnOrigin::User => GoalTurnOrigin::User,
+            crate::runtime_surface::GoalOuterTurnOrigin::Resume => GoalTurnOrigin::Resume,
+            crate::runtime_surface::GoalOuterTurnOrigin::Continuation => {
+                GoalTurnOrigin::Continuation
+            }
+            crate::runtime_surface::GoalOuterTurnOrigin::WorkflowNotification => {
+                GoalTurnOrigin::WorkflowNotification
+            }
+        };
+        let outer_turn_id =
+            GoalOuterTurnId::parse(identity.goal_outer_turn_id.as_str().to_string())
+                .map_err(GoalActorError::Invalid)?;
+        let goal_run_id =
+            deepanvil_core::goal_runtime::GoalRunId::parse(identity.goal_run_id.as_str().to_string())
+                .map_err(GoalActorError::Invalid)?;
+        if let Some(active) = self.active.get_mut(session_id) {
+            if !active.surface_owned
+                || active.context.goal_id != record.goal_id
+                || active.context.goal_run_id != goal_run_id
+                || active.context.outer_turn_id != outer_turn_id
+                || active.context.origin != origin
+            {
+                return Err(GoalActorError::Invalid(
+                    "active Goal outer turn differs from its recovery binding".to_string(),
+                ));
+            }
+            active.surface_identity = Some(Box::new(identity));
+            return Ok(active.context.clone());
+        }
+        let history = self
+            .store
+            .recent_gap_fingerprints(&record.goal_id, SAME_GAP_STREAK_LIMIT)?;
+        let mut tracker = GoalTracker::from_record_with_history(&record, &history);
