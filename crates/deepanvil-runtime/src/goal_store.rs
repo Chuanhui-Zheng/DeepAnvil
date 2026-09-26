@@ -3983,3 +3983,800 @@ impl GoalStore {
             let mut statement = transaction.prepare("PRAGMA table_info(goal_runs)")?;
             let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
             let mut found = false;
+            for column in columns {
+                if column? == "surface_operation_id" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_surface_operation_id {
+            transaction.execute(
+                "ALTER TABLE goal_runs ADD COLUMN surface_operation_id TEXT",
+                [],
+            )?;
+        }
+        let has_surface_operation_json = {
+            let mut statement = transaction.prepare("PRAGMA table_info(goal_runs)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "surface_operation_json" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_surface_operation_json {
+            transaction.execute(
+                "ALTER TABLE goal_runs ADD COLUMN surface_operation_json TEXT",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO goal_meta (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn migrate_legacy_once(&self, legacy_path: &Path) -> Result<(), GoalStoreError> {
+        let connection = self.connection()?;
+        let migrated = connection
+            .query_row(
+                "SELECT value FROM goal_meta WHERE key = ?1",
+                [LEGACY_MIGRATION_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
+        drop(connection);
+        if migrated {
+            return Ok(());
+        }
+        if !legacy_path.exists() {
+            let connection = self.connection()?;
+            connection.execute(
+                "INSERT OR REPLACE INTO goal_meta (key, value) VALUES (?1, 'absent')",
+                [LEGACY_MIGRATION_KEY],
+            )?;
+            return Ok(());
+        }
+
+        let contents = fs::read_to_string(legacy_path).map_err(|error| {
+            GoalStoreError::Migration(format!("cannot read {}: {error}", legacy_path.display()))
+        })?;
+        let legacy: LegacyGoalDb = serde_json::from_str(&contents).map_err(|error| {
+            GoalStoreError::Migration(format!("cannot parse {}: {error}", legacy_path.display()))
+        })?;
+        validate_legacy_goals(&legacy)?;
+
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (session_id, goal) in legacy.goals {
+            let goal_id = GoalId::new();
+            let state = legacy_state(&goal);
+            transaction.execute(
+                "INSERT INTO goals (
+                    goal_id, session_id, objective, objective_revision, state,
+                    token_budget, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)",
+                params![
+                    goal_id.as_str(),
+                    session_id,
+                    goal.objective,
+                    state_json(&state)?,
+                    goal.token_budget,
+                    goal.created_at,
+                    goal.updated_at,
+                ],
+            )?;
+            insert_transition(
+                &transaction,
+                &goal_id,
+                None,
+                &state,
+                &state,
+                "legacy_migrated",
+                goal.updated_at,
+            )?;
+            if goal.tokens_used > 0 || goal.time_used_seconds > 0 {
+                transaction.execute(
+                    "INSERT INTO goal_usage_events (
+                        usage_event_id, goal_id, source, charged_input_tokens,
+                        output_tokens, cache_tokens, verifier_tokens, cost_micros,
+                        elapsed_seconds, created_at
+                     ) VALUES (?1, ?2, 'legacy_migration', ?3, 0, 0, 0, 0, ?4, ?5)",
+                    params![
+                        format!("legacy:{}", goal.session_id),
+                        goal_id.as_str(),
+                        goal.tokens_used.max(0),
+                        goal.time_used_seconds.max(0),
+                        goal.updated_at,
+                    ],
+                )?;
+            }
+        }
+        transaction.execute(
+            "INSERT INTO goal_meta (key, value) VALUES (?1, 'complete')",
+            [LEGACY_MIGRATION_KEY],
+        )?;
+        transaction.commit()?;
+
+        let timestamp = Utc::now().timestamp();
+        let stem = legacy_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("goals_1");
+        let backup = legacy_path.with_file_name(format!("{stem}.migrated.{timestamp}.json"));
+        fs::rename(legacy_path, &backup).map_err(|error| {
+            GoalStoreError::Migration(format!(
+                "database commit succeeded but cannot back up {} to {}: {error}",
+                legacy_path.display(),
+                backup.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn recover_in_flight_runs(&self) -> Result<Vec<GoalRecoveryRecord>, GoalStoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recoveries = {
+            let mut statement = transaction.prepare(
+                "SELECT runs.goal_run_id, runs.goal_id, runs.current_outer_turn_id,
+                        goals.session_id
+                 FROM goal_runs AS runs
+                 JOIN goals ON goals.goal_id = runs.goal_id
+                 LEFT JOIN goal_surface_state AS surface
+                   ON surface.session_id = goals.session_id
+                 WHERE runs.in_flight = 1 AND surface.session_id IS NULL",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let now = Utc::now().timestamp();
+        let mut records = Vec::with_capacity(recoveries.len());
+        for (run_id, goal_id, outer_turn_id, session_id) in recoveries {
+            let goal_id = GoalId::parse(goal_id).map_err(GoalStoreError::Invalid)?;
+            let previous = goal_state_by_id(&transaction, &goal_id)?;
+            let mut recovered_state = previous.clone();
+            if !matches!(previous, GoalState::Complete { .. }) {
+                let next = GoalState::Paused {
+                    reason: GoalPauseReason::Recovery,
+                    message: format!("recovered interrupted goal run {run_id}"),
+                };
+                transaction.execute(
+                    "UPDATE goals SET state = ?1, updated_at = ?2 WHERE goal_id = ?3",
+                    params![state_json(&next)?, now, goal_id.as_str()],
+                )?;
+                insert_transition(
+                    &transaction,
+                    &goal_id,
+                    outer_turn_id.as_deref(),
+                    &previous,
+                    &next,
+                    "recovered",
+                    now,
+                )?;
+                recovered_state = next;
+            }
+            transaction.execute(
+                "UPDATE goal_runs
+                 SET status = 'recovered', in_flight = 0, finished_at = ?1
+                 WHERE goal_run_id = ?2",
+                params![now, run_id],
+            )?;
+            if let Some(ref outer_turn_id) = outer_turn_id {
+                transaction.execute(
+                    "UPDATE goal_turns
+                     SET status = 'cancelled', finished_at = ?1
+                     WHERE outer_turn_id = ?2 AND finished_at IS NULL",
+                    params![now, outer_turn_id],
+                )?;
+            }
+            records.push(GoalRecoveryRecord {
+                session_id,
+                goal_id,
+                stale_goal_run_id: GoalRunId::parse(run_id).map_err(GoalStoreError::Invalid)?,
+                outer_turn_id: outer_turn_id
+                    .map(GoalOuterTurnId::parse)
+                    .transpose()
+                    .map_err(GoalStoreError::Invalid)?,
+                recovered_state,
+            });
+        }
+        transaction.commit()?;
+        Ok(records)
+    }
+
+    fn connection(&self) -> Result<Connection, GoalStoreError> {
+        let connection = Connection::open(&self.path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(connection)
+    }
+}
+
+fn load_stored_goal(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Option<StoredGoal>, GoalStoreError> {
+    let row = connection
+        .query_row(
+            "SELECT goal_id, session_id, objective, objective_revision, state,
+                    token_budget, created_at, updated_at
+             FROM goals WHERE session_id = ?1",
+            [session_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        goal_id,
+        session_id,
+        objective,
+        revision,
+        state,
+        token_budget,
+        created_at,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let goal_id = GoalId::parse(goal_id).map_err(GoalStoreError::Invalid)?;
+    let current_run = load_current_run(connection, &goal_id)?;
+    let last_transition = load_last_transition(connection, &goal_id)?;
+    Ok(Some(StoredGoal {
+        record: GoalRecord {
+            goal_id: goal_id.clone(),
+            session_id,
+            objective,
+            objective_revision: revision,
+            state: parse_state(&state)?,
+            token_budget,
+            usage: usage_totals(connection, &goal_id)?,
+            current_run,
+            last_transition,
+        },
+        created_at,
+        updated_at,
+    }))
+}
+
+fn load_current_run(
+    connection: &Connection,
+    goal_id: &GoalId,
+) -> Result<Option<GoalRunSnapshot>, GoalStoreError> {
+    let row = connection
+        .query_row(
+            "SELECT goal_run_id, current_outer_turn_id, origin,
+                    continuation_count, in_flight
+             FROM goal_runs
+             WHERE goal_id = ?1 AND finished_at IS NULL
+             ORDER BY started_at DESC LIMIT 1",
+            [goal_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(run_id, turn_id, origin, continuation_count, in_flight)| {
+        Ok(GoalRunSnapshot {
+            goal_run_id: GoalRunId::parse(run_id).map_err(GoalStoreError::Invalid)?,
+            outer_turn_id: turn_id
+                .map(GoalOuterTurnId::parse)
+                .transpose()
+                .map_err(GoalStoreError::Invalid)?,
+            origin: parse_origin(&origin)?,
+            continuation_count,
+            in_flight,
+        })
+    })
+    .transpose()
+}
+
+fn load_last_transition(
+    connection: &Connection,
+    goal_id: &GoalId,
+) -> Result<Option<GoalTransitionSummary>, GoalStoreError> {
+    let row = connection
+        .query_row(
+            "SELECT previous_state, next_state, reason_code
+             FROM goal_transitions
+             WHERE goal_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [goal_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(previous, next, reason_code)| {
+        Ok(GoalTransitionSummary {
+            previous_state: parse_state(&previous)?,
+            next_state: parse_state(&next)?,
+            reason_code,
+        })
+    })
+    .transpose()
+}
+
+fn usage_totals(connection: &Connection, goal_id: &GoalId) -> Result<GoalUsage, GoalStoreError> {
+    Ok(connection.query_row(
+        "SELECT
+            COALESCE(SUM(charged_input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(cache_tokens), 0),
+            COALESCE(SUM(verifier_tokens), 0),
+            COALESCE(SUM(cost_micros), 0),
+            COALESCE(SUM(elapsed_seconds), 0)
+         FROM goal_usage_events WHERE goal_id = ?1",
+        [goal_id.as_str()],
+        |row| {
+            Ok(GoalUsage {
+                charged_input_tokens: row.get(0)?,
+                output_tokens: row.get(1)?,
+                cache_tokens: row.get(2)?,
+                verifier_tokens: row.get(3)?,
+                cost_micros: row.get(4)?,
+                elapsed_seconds: row.get(5)?,
+            })
+        },
+    )?)
+}
+
+fn insert_usage_event(
+    transaction: &Transaction<'_>,
+    event: &GoalUsageEvent,
+) -> Result<(), GoalStoreError> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO goal_usage_events (
+            usage_event_id, goal_id, source, charged_input_tokens,
+            output_tokens, cache_tokens, verifier_tokens, cost_micros,
+            elapsed_seconds, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            event.usage_event_id,
+            event.goal_id.as_str(),
+            event.source,
+            event.usage.charged_input_tokens.max(0),
+            event.usage.output_tokens.max(0),
+            event.usage.cache_tokens.max(0),
+            event.usage.verifier_tokens.max(0),
+            event.usage.cost_micros.max(0),
+            event.usage.elapsed_seconds.max(0),
+            event.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn requested_state_name(state: GoalRequestedState) -> &'static str {
+    match state {
+        GoalRequestedState::Complete => "complete",
+        GoalRequestedState::Blocked => "blocked",
+    }
+}
+
+fn ack_code(ack: &GoalUpdateAck) -> &'static str {
+    match ack {
+        GoalUpdateAck::DeferredToTurnEnd { .. } => "deferred_to_turn_end",
+        GoalUpdateAck::Rejected { .. } => "rejected",
+        GoalUpdateAck::AlreadyPending { .. } => "already_pending",
+        GoalUpdateAck::BlockedAgainstInactive { .. } => "blocked_against_inactive",
+    }
+}
+
+fn turn_status_name(status: GoalTurnStatus) -> &'static str {
+    match status {
+        GoalTurnStatus::Success => "success",
+        GoalTurnStatus::Failed => "failed",
+        GoalTurnStatus::Cancelled => "cancelled",
+        GoalTurnStatus::ApprovalRequired => "approval_required",
+        GoalTurnStatus::BudgetExhausted => "budget_exhausted",
+    }
+}
+
+fn closed_run_status(state: &GoalState) -> Option<&'static str> {
+    match state {
+        GoalState::Active => None,
+        GoalState::Paused { .. } => Some("paused"),
+        GoalState::Blocked { .. } => Some("blocked"),
+        GoalState::BudgetLimited => Some("budget_limited"),
+        GoalState::Complete { .. } => Some("complete"),
+    }
+}
+
+fn core_goal_state_from_surface(state: &crate::runtime_surface::SurfaceGoalState) -> GoalState {
+    use crate::runtime_surface::{
+        SurfaceBlockerKind, SurfaceEvidenceKind, SurfaceGoalPauseReason, SurfaceGoalState,
+    };
+    let convert_evidence = |items: &[crate::runtime_surface::SurfaceEvidenceItem]| {
+        items
+            .iter()
+            .map(|item| deepanvil_core::goal_runtime::EvidenceItem {
+                kind: match item.kind {
+                    SurfaceEvidenceKind::Test => deepanvil_core::goal_runtime::EvidenceKind::Test,
+                    SurfaceEvidenceKind::File => deepanvil_core::goal_runtime::EvidenceKind::File,
+                    SurfaceEvidenceKind::Command => deepanvil_core::goal_runtime::EvidenceKind::Command,
+                    SurfaceEvidenceKind::Observation => {
+                        deepanvil_core::goal_runtime::EvidenceKind::Observation
+                    }
+                    SurfaceEvidenceKind::External => {
+                        deepanvil_core::goal_runtime::EvidenceKind::External
+                    }
+                },
+                summary: item.summary.as_str().to_string(),
+                target: item
+                    .target
+                    .as_ref()
+                    .map(|target| target.as_str().to_string()),
+            })
+            .collect::<Vec<_>>()
+    };
+    match state {
+        SurfaceGoalState::Active => GoalState::Active,
+        SurfaceGoalState::Paused { reason, message } => GoalState::Paused {
+            reason: match reason {
+                SurfaceGoalPauseReason::User => GoalPauseReason::User,
+                SurfaceGoalPauseReason::NoProgress => GoalPauseReason::NoProgress,
+                SurfaceGoalPauseReason::Backoff => GoalPauseReason::Backoff,
+                SurfaceGoalPauseReason::Infrastructure => GoalPauseReason::Infrastructure,
+                SurfaceGoalPauseReason::WaitingForWorkflow => GoalPauseReason::WaitingForWorkflow,
+                SurfaceGoalPauseReason::Recovery => GoalPauseReason::Recovery,
+                SurfaceGoalPauseReason::UsageLimit => GoalPauseReason::UsageLimit,
+            },
+            message: message.as_str().to_string(),
+        },
+        SurfaceGoalState::Blocked { blocker } => GoalState::Blocked {
+            blocker: deepanvil_core::goal_runtime::BlockerSummary {
+                question: None,
+                kind: match blocker.kind {
+                    SurfaceBlockerKind::UserDecision => {
+                        deepanvil_core::goal_runtime::BlockerKind::UserDecision
+                    }
+                    SurfaceBlockerKind::MissingAuthority => {
+                        deepanvil_core::goal_runtime::BlockerKind::MissingAuthority
+                    }
+                    SurfaceBlockerKind::ExternalState => {
+                        deepanvil_core::goal_runtime::BlockerKind::ExternalState
+                    }
+                    SurfaceBlockerKind::EnvironmentContradiction => {
+                        deepanvil_core::goal_runtime::BlockerKind::EnvironmentContradiction
+                    }
+                    SurfaceBlockerKind::UnverifiableRequirement => {
+                        deepanvil_core::goal_runtime::BlockerKind::UnverifiableRequirement
+                    }
+                },
+                summary: blocker.summary.as_str().to_string(),
+                fingerprint: blocker.fingerprint.as_str().to_string(),
+                evidence: convert_evidence(&blocker.evidence),
+            },
+        },
+        SurfaceGoalState::BudgetLimited => GoalState::BudgetLimited,
+        SurfaceGoalState::Complete { evidence } => GoalState::Complete {
+            evidence: convert_evidence(evidence),
+        },
+    }
+}
+
+fn validate_surface_mutation_context(
+    context: &GoalSurfaceMutationContext,
+) -> Result<(), GoalStoreError> {
+    if context.store_commit_id.trim().is_empty() {
+        return Err(GoalStoreError::Invalid(
+            "goal surface store commit id must not be empty".to_string(),
+        ));
+    }
+    if context.goal_owner_epoch == 0 || context.goal_owner_epoch > i64::MAX as u64 {
+        return Err(GoalStoreError::Invalid(
+            "goal surface owner epoch must fit a positive SQLite integer".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_surface_goal_operation(
+    operation: &OperationRecord,
+    goal_id: &GoalId,
+    goal_run_id: &GoalRunId,
+    objective_revision: u32,
+) -> Result<(), GoalStoreError> {
+    let OperationKind::GoalRun {
+        goal_id: operation_goal_id,
+        goal_run_id: operation_goal_run_id,
+        initial_objective_revision,
+    } = &operation.intent.kind
+    else {
+        return Err(GoalStoreError::Invalid(
+            "Goal surface run requires a GoalRun operation".to_string(),
+        ));
+    };
+    if operation.phase != OperationPhase::Requested
+        || operation.reservation.operation_id != operation.operation_id
+        || operation_goal_id.as_str() != goal_id.as_str()
+        || operation_goal_run_id.as_str() != goal_run_id.as_str()
+        || initial_objective_revision.get() != objective_revision
+    {
+        return Err(GoalStoreError::Invalid(
+            "Goal surface operation binding is inconsistent".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_surface_owner_epoch(
+    transaction: &Transaction<'_>,
+    expected_epoch: u64,
+) -> Result<(), GoalStoreError> {
+    let current = transaction
+        .query_row(
+            "SELECT value FROM goal_meta WHERE key = 'surface_owner_epoch'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            GoalStoreError::Invalid("Goal surface owner lease has not been acquired".to_string())
+        })?
+        .parse::<u64>()
+        .map_err(|_| {
+            GoalStoreError::Invalid("stored Goal surface owner epoch is not a u64".to_string())
+        })?;
+    if current != expected_epoch {
+        return Err(GoalStoreError::Invalid(format!(
+            "Goal surface owner epoch is stale: expected {current}, received {expected_epoch}"
+        )));
+    }
+    Ok(())
+}
+
+fn replay_surface_mutation(
+    transaction: &Transaction<'_>,
+    context: &GoalSurfaceMutationContext,
+) -> Result<Option<GoalSurfaceMutationRecord>, GoalStoreError> {
+    let existing = transaction
+        .query_row(
+            "SELECT session_id, store_commit_id, command_digest, receipt_digest, payload_json
+             FROM goal_surface_outbox
+             WHERE store_commit_id = ?1",
+            [&context.store_commit_id],
+            |row| {
+                Ok(StoredSurfaceMutation {
+                    session_id: row.get(0)?,
+                    store_commit_id: row.get(1)?,
+                    command_digest: row.get(2)?,
+                    receipt_digest: row.get(3)?,
+                    payload_json: row.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(stored) = existing else {
+        return Ok(None);
+    };
+    let (command_digest, mutation) = validate_stored_surface_mutation(&stored)?;
+    if command_digest != context.command_digest {
+        return Err(GoalStoreError::Invalid(
+            "goal surface store commit id was reused for a different command".to_string(),
+        ));
+    }
+    Ok(Some(mutation))
+}
+
+fn goal_surface_receipt(
+    context: &GoalSurfaceMutationContext,
+    session_id: &str,
+    mutation: &GoalSurfaceMutation,
+    goal_id: GoalId,
+    goal_revision: u32,
+    objective_revision: u32,
+    catalog_revision: u32,
+    row_state: GoalSurfaceRowState,
+) -> Result<GoalSurfaceStoreReceipt, GoalStoreError> {
+    let receipt_digest = goal_surface_receipt_digest(
+        &context.store_commit_id,
+        &context.command_digest,
+        session_id,
+        mutation,
+        &goal_id,
+        goal_revision,
+        objective_revision,
+        catalog_revision,
+        context.goal_owner_epoch,
+        &row_state,
+    )?;
+    Ok(GoalSurfaceStoreReceipt {
+        store_commit_id: context.store_commit_id.clone(),
+        goal_id,
+        goal_revision,
+        objective_revision,
+        catalog_revision,
+        goal_owner_epoch: context.goal_owner_epoch,
+        row_state,
+        receipt_digest,
+    })
+}
+
+fn goal_surface_receipt_digest(
+    store_commit_id: &str,
+    command_digest: &[u8; 32],
+    session_id: &str,
+    mutation: &GoalSurfaceMutation,
+    goal_id: &GoalId,
+    goal_revision: u32,
+    objective_revision: u32,
+    catalog_revision: u32,
+    goal_owner_epoch: u64,
+    row_state: &GoalSurfaceRowState,
+) -> Result<[u8; 32], GoalStoreError> {
+    #[derive(Serialize)]
+    struct DigestInput<'a> {
+        store_commit_id: &'a str,
+        command_digest: &'a [u8; 32],
+        session_id: &'a str,
+        mutation: &'a GoalSurfaceMutation,
+        goal_id: &'a GoalId,
+        goal_revision: u32,
+        objective_revision: u32,
+        catalog_revision: u32,
+        goal_owner_epoch: u64,
+        row_state: &'a GoalSurfaceRowState,
+    }
+
+    let digest = Sha256::digest(serde_json::to_vec(&DigestInput {
+        store_commit_id,
+        command_digest,
+        session_id,
+        mutation,
+        goal_id,
+        goal_revision,
+        objective_revision,
+        catalog_revision,
+        goal_owner_epoch,
+        row_state,
+    })?);
+    Ok(digest.into())
+}
+
+fn exact_digest(bytes: &[u8], label: &str) -> Result<[u8; 32], GoalStoreError> {
+    bytes.try_into().map_err(|_| {
+        GoalStoreError::Invalid(format!(
+            "stored Goal surface {label} is not exactly 32 bytes"
+        ))
+    })
+}
+
+fn validate_stored_surface_mutation(
+    stored: &StoredSurfaceMutation,
+) -> Result<([u8; 32], GoalSurfaceMutationRecord), GoalStoreError> {
+    let command_digest = exact_digest(&stored.command_digest, "command digest")?;
+    let stored_receipt_digest = exact_digest(&stored.receipt_digest, "receipt digest")?;
+    let mutation: GoalSurfaceMutationRecord = serde_json::from_str(&stored.payload_json)?;
+    let receipt = &mutation.receipt;
+
+    if mutation.session_id != stored.session_id
+        || receipt.store_commit_id != stored.store_commit_id
+        || receipt.receipt_digest != stored_receipt_digest
+    {
+        return Err(GoalStoreError::Invalid(
+            "stored Goal surface outbox metadata disagrees with its payload".to_string(),
+        ));
+    }
+    let canonical_receipt_digest = goal_surface_receipt_digest(
+        &receipt.store_commit_id,
+        &command_digest,
+        &mutation.session_id,
+        &mutation.mutation,
+        &receipt.goal_id,
+        receipt.goal_revision,
+        receipt.objective_revision,
+        receipt.catalog_revision,
+        receipt.goal_owner_epoch,
+        &receipt.row_state,
+    )?;
+    if canonical_receipt_digest != receipt.receipt_digest {
+        return Err(GoalStoreError::Invalid(
+            "stored Goal surface receipt failed canonical digest validation".to_string(),
+        ));
+    }
+    let shape_matches = match (&mutation.mutation, &receipt.row_state) {
+        (GoalSurfaceMutation::Created, GoalSurfaceRowState::Present(goal)) => {
+            receipt.goal_revision == 1
+                && goal.session_id == mutation.session_id
+                && goal.goal_id == receipt.goal_id
+                && goal.objective_revision == receipt.objective_revision
+        }
+        (
+            GoalSurfaceMutation::CreatedWithRun {
+                goal_run_id,
+                operation,
+                origin,
+            },
+            GoalSurfaceRowState::Present(goal),
+        ) => {
+            receipt.goal_revision == 1
+                && goal.session_id == mutation.session_id
+                && goal.goal_id == receipt.goal_id
+                && goal.objective_revision == receipt.objective_revision
+                && validate_surface_goal_operation(
+                    operation,
+                    &receipt.goal_id,
+                    goal_run_id,
+                    receipt.objective_revision,
+                )
+                .is_ok()
+                && matches!(
+                    goal.current_run,
+                    Some(ref run)
+                        if &run.goal_run_id == goal_run_id
+                            && run.origin == *origin
+                            && !run.in_flight
+                            && run.continuation_count == 0
+                            && run.outer_turn_id.is_none()
+                )
+        }
+        (GoalSurfaceMutation::Edited { previous_revision }, GoalSurfaceRowState::Present(goal)) => {
+            previous_revision.checked_add(1) == Some(receipt.goal_revision)
+                && goal.session_id == mutation.session_id
+                && goal.goal_id == receipt.goal_id
+                && goal.objective_revision == receipt.objective_revision
+        }
+        (
+            GoalSurfaceMutation::Removed {
+                previous_revision,
+                tombstone_revision,
+            },
+            GoalSurfaceRowState::Removed,
+        ) => {
+            previous_revision.checked_add(1) == Some(*tombstone_revision)
+                && receipt.goal_revision == *tombstone_revision
+        }
+        (
+            GoalSurfaceMutation::RunStarted {
+                previous_revision,
+                goal_run_id,
+                operation,
+                origin,
+            },
+            GoalSurfaceRowState::Present(goal),
+        ) => {
+            previous_revision.checked_add(1) == Some(receipt.goal_revision)
+                && goal.session_id == mutation.session_id
+                && goal.goal_id == receipt.goal_id
+                && goal.objective_revision == receipt.objective_revision
+                && validate_surface_goal_operation(
+                    operation,
