@@ -845,3 +845,849 @@ fn create_directory_like(source: &Path, target: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn create_directory_like(_source: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir(target).map_err(|error| {
+        let path = read_only_parent(target, &error).unwrap_or(target);
+        at_path(MergeHomes, path)(error)
+    })
+}
+
+fn winner_has_companions(base: &Path) -> io::Result<bool> {
+    for suffix in COMPANION_SUFFIXES {
+        let mut path = base.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        if merge_metadata(&path, MergeHomes)?.is_some_and(|metadata| metadata.is_file()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn winner_has_any(home: &Path, relatives: &[PathBuf]) -> io::Result<bool> {
+    for relative in relatives {
+        let path = home.join(relative);
+        if merge_metadata(&path, MergeHomes)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn both_indexes(winner: &Path, loser: &Path) -> bool {
+    winner.join(DATABASE_FILENAME).symlink_metadata().is_ok()
+        && loser.join(DATABASE_FILENAME).symlink_metadata().is_ok()
+}
+
+fn ensure_backup_directory(directory: &Path) -> io::Result<()> {
+    match fs::create_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && real_directory(directory) => {
+            Ok(())
+        }
+        Err(error) => {
+            let path = read_only_parent(directory, &error).unwrap_or(directory);
+            Err(at_path(BackupMerge, path)(error))
+        }
+    }
+}
+
+fn choose_backup(home: &Path) -> io::Result<PathBuf> {
+    let stamp = backup_stamp(home);
+    backup_at(&home.join("merge-backups"), &stamp)
+}
+
+fn backup_stamp(_home: &Path) -> String {
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(stamp) = TEST_BACKUP_STAMPS
+        .lock()
+        .expect("backup stamp lock poisoned")
+        .get_mut(_home)
+        .and_then(VecDeque::pop_front)
+    {
+        return stamp;
+    }
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+static TEST_BACKUP_STAMPS: LazyLock<Mutex<HashMap<PathBuf, VecDeque<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Set the stamps for a fixture's winning home, shared by planning and worker threads.
+/// Pass an empty slice to clear the fixture. Available with `test-utils`.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_test_backup_stamps(winner: &Path, stamps: &[&str]) {
+    let mut stamps_by_home = TEST_BACKUP_STAMPS
+        .lock()
+        .expect("backup stamp lock poisoned");
+    if stamps.is_empty() {
+        stamps_by_home.remove(winner);
+    } else {
+        stamps_by_home.insert(
+            winner.to_path_buf(),
+            stamps.iter().map(|stamp| (*stamp).to_owned()).collect(),
+        );
+    }
+}
+
+fn backup_at(directory: &Path, stamp: &str) -> io::Result<PathBuf> {
+    let name = stamp.to_owned();
+    for suffix in 0.. {
+        let path = directory.join(if suffix == 0 {
+            name.clone()
+        } else {
+            format!("{name}-{suffix}")
+        });
+        if merge_metadata(&path, BackupMerge)?.is_none() {
+            return Ok(path);
+        }
+    }
+    unreachable!()
+}
+
+pub(super) fn read_completed(home: &Path) -> io::Result<Vec<JournalMerge>> {
+    read_history(home, MARKER_FILE)
+}
+
+pub(super) fn read_dismissal(home: &Path) -> io::Result<Vec<JournalMerge>> {
+    read_history(home, DISMISSED_FILE)
+}
+
+fn read_history(home: &Path, name: &str) -> io::Result<Vec<JournalMerge>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Saved {
+        #[serde(default)]
+        merges: Vec<JournalMerge>,
+        #[serde(default)]
+        historical_merges: Vec<JournalMerge>,
+    }
+    let path = home.join(name);
+    if !merge_metadata(&path, MigrationStep::MoveHome)?.is_some_and(|entry| entry.is_file()) {
+        return Ok(Vec::new());
+    }
+    let Some(bytes) = optional(fs::read(&path)).map_err(at_path(MigrationStep::MoveHome, &path))?
+    else {
+        return Ok(Vec::new());
+    };
+    let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
+        return Ok(Vec::new());
+    };
+    let mut all = saved.merges;
+    all.extend(saved.historical_merges);
+    Ok(all)
+}
+
+fn clashes(merges: &[JournalMerge]) -> Vec<MergeClash> {
+    merges
+        .iter()
+        .filter_map(|merge| merge.backup.as_ref().map(|backup| (merge, backup)))
+        .filter(|(_, backup)| real_directory(backup))
+        .flat_map(|(merge, backup)| {
+            merge.clashes.iter().filter_map(move |path| {
+                let backup_path = backup.join(path);
+                backup_path.symlink_metadata().ok().map(|_| MergeClash {
+                    relative_path: path.clone(),
+                    backup_path,
+                })
+            })
+        })
+        .collect()
+}
+
+pub fn completed_clashes(home: &Path) -> io::Result<Vec<MergeClash>> {
+    let mut merges = read_completed(home)?;
+    merges.extend(read_dismissal(home)?);
+    Ok(clashes(&merges))
+}
+
+pub(super) fn report(journal: &Journal, report: &mut MigrationReport) {
+    report.merge_clashes = journal
+        .merges
+        .iter()
+        .filter_map(|merge| merge.backup.as_ref().map(|backup| (merge, backup)))
+        .map(|(merge, backup)| {
+            let backup = effective_backup(journal, backup);
+            (merge, backup)
+        })
+        .filter(|(_, backup)| real_directory(backup))
+        .flat_map(|(merge, backup)| {
+            merge.clashes.iter().filter_map(move |path| {
+                let backup_path = backup.join(path);
+                backup_path.symlink_metadata().ok().map(|_| MergeClash {
+                    relative_path: path.clone(),
+                    backup_path,
+                })
+            })
+        })
+        .collect();
+    report.merge_backups = journal
+        .merges
+        .iter()
+        .filter_map(|merge| {
+            merge
+                .backup
+                .as_ref()
+                .map(|backup| effective_backup(journal, backup))
+        })
+        .filter(|backup| real_directory(backup))
+        .collect();
+}
+
+pub(super) fn run_clashes(journal: &Journal) -> Vec<MergeClash> {
+    let mut result = MigrationReport::default();
+    report(journal, &mut result);
+    result.merge_clashes
+}
+
+pub(super) fn run_backups(journal: &Journal) -> Vec<PathBuf> {
+    journal
+        .merges
+        .iter()
+        .filter_map(|merge| {
+            merge
+                .backup
+                .as_ref()
+                .map(|backup| effective_backup(journal, backup))
+        })
+        .filter(|backup| real_directory(backup))
+        .collect()
+}
+
+pub(super) fn run_warnings(journal: &Journal) -> Vec<String> {
+    journal
+        .merges
+        .iter()
+        .flat_map(|merge| merge.warnings.iter().cloned())
+        .collect()
+}
+
+fn effective_backup(journal: &Journal, backup: &Path) -> PathBuf {
+    backup.strip_prefix(&journal.from).map_or_else(
+        |_| backup.to_path_buf(),
+        |relative| journal.to.join(relative),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    use super::super::DirectoryMode;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn taken_backup_name_gets_a_suffix() {
+        let account = tempfile::tempdir().unwrap();
+        let directory = account.path().join("merge-backups");
+        fs::create_dir(&directory).unwrap();
+        let base = backup_at(&directory, "20261207-120000").unwrap();
+        fs::create_dir(base).unwrap();
+        assert!(
+            backup_at(&directory, "20261207-120000")
+                .unwrap()
+                .ends_with("merge-backups/20261207-120000-1")
+        );
+    }
+
+    #[test]
+    fn a_cross_volume_merge_refuses_before_writing_a_journal() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join("stray"), b"untouched").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: Vec::new(),
+            historical_merges: Vec::new(),
+        };
+        let result = run_with_volume_check(
+            &paths,
+            &mut journal,
+            &mut paths.from.clone(),
+            None,
+            &mut |_| panic!("merge started"),
+            |winner, loser| {
+                assert_eq!((winner, loser), (paths.from.as_path(), paths.to.as_path()));
+                Ok(false)
+            },
+            |_, _| panic!("probe should not run"),
+        );
+        assert!(
+            matches!(result, Err(MigrationError::Io { step: MigrationStep::MergeHomes, error })
+            if error.kind() == io::ErrorKind::CrossesDevices && error.to_string().contains("different devices"))
+        );
+        assert!(journal.merges.is_empty());
+        for home in [&paths.from, &paths.to] {
+            assert!(!home.join(JOURNAL_FILE).exists());
+        }
+        assert_eq!(fs::read(paths.to.join("stray")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn orphan_sqlite_companions_stay_with_clashes_at_every_depth() {
+        for winner_has_database in [false, true] {
+            let account = tempfile::tempdir().unwrap();
+            let paths = MigrationPaths::in_account(account.path());
+            fs::create_dir(&paths.from).unwrap();
+            fs::create_dir(&paths.to).unwrap();
+            if winner_has_database {
+                for base in ["goals.sqlite3", "nested/goals.sqlite3"] {
+                    fs::create_dir_all(paths.from.join(base).parent().unwrap()).unwrap();
+                    fs::write(paths.from.join(base), b"winner database").unwrap();
+                }
+            }
+            for companion in [
+                "goals.sqlite3-wal",
+                "goals.sqlite3-journal",
+                "nested/goals.sqlite3-wal",
+                "nested/goals.sqlite3-journal",
+            ] {
+                fs::create_dir_all(paths.to.join(companion).parent().unwrap()).unwrap();
+                fs::write(paths.to.join(companion), b"orphan companion").unwrap();
+            }
+            let report = super::super::migrate(&paths, || Ok(Vec::new()), &mut |_| {}).unwrap();
+            assert_eq!(report.merge_clashes.len(), 4);
+            let backup = &report.merge_backups[0];
+            for clash in &report.merge_clashes {
+                assert!(
+                    clash.backup_path.is_file(),
+                    "{}",
+                    clash.backup_path.display()
+                );
+            }
+            assert!(backup.join("goals.sqlite3-wal").is_file());
+            assert!(backup.join("goals.sqlite3-journal").is_file());
+            assert!(backup.join("nested/goals.sqlite3-wal").is_file());
+            assert!(backup.join("nested/goals.sqlite3-journal").is_file());
+            if winner_has_database {
+                assert_eq!(
+                    fs::read(paths.to.join("goals.sqlite3")).unwrap(),
+                    b"winner database"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directory_named_like_a_winner_companion_does_not_create_a_clash() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir_all(paths.from.join("skills/daily-journal")).unwrap();
+        fs::create_dir_all(&paths.to).unwrap();
+        fs::write(paths.from.join("skills/daily-journal/entry"), b"winner").unwrap();
+        fs::create_dir_all(paths.to.join("skills")).unwrap();
+        fs::write(paths.to.join("skills/daily"), b"loser").unwrap();
+
+        let report = super::super::migrate(&paths, || Ok(Vec::new()), &mut |_| {}).unwrap();
+
+        assert!(report.merge_clashes.is_empty());
+        assert_eq!(fs::read(paths.to.join("skills/daily")).unwrap(), b"loser");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syncs_the_loser_and_winner_directories_that_held_a_moved_entry() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        let loser_directory = paths.to.join("nested");
+        let winner_directory = paths.from.join("nested");
+        fs::create_dir_all(&loser_directory).unwrap();
+        fs::create_dir_all(&winner_directory).unwrap();
+        fs::write(loser_directory.join("new"), b"data").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: vec![JournalMerge {
+                winner: MergeWinner::DeepAnvil,
+                keep_index: false,
+                backup: None,
+                clashes: Vec::new(),
+                loser_identity: None,
+                moving_database: None,
+                walked: false,
+                complete: false,
+                warnings: Vec::new(),
+            }],
+            historical_merges: Vec::new(),
+        };
+        let location = paths.from.clone();
+        let mut walk = Walk::new(
+            &paths.to,
+            &paths.from,
+            false,
+            Some((&location, &mut journal)),
+        );
+
+        walk.directory(Path::new("nested")).unwrap();
+        let mut synced = BTreeSet::new();
+        walk.sync_with(|directory| {
+            synced.insert(directory.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(synced.contains(&loser_directory), "{synced:?}");
+        assert!(synced.contains(&winner_directory), "{synced:?}");
+        assert!(winner_directory.join("new").is_file());
+    }
+
+    #[test]
+    fn stale_probe_entries_are_removed_from_both_homes_before_the_walk() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join(".deepanvil-migration-probe-stale"), b"stale").unwrap();
+        fs::write(paths.to.join(".deepanvil-migration-probe-stale"), b"stale").unwrap();
+        fs::write(paths.from.join("winner"), b"data").unwrap();
+
+        super::super::migrate(&paths, || Ok(Vec::new()), &mut |_| {}).unwrap();
+
+        assert!(!paths.from.join(".deepanvil-migration-probe-stale").exists());
+        assert!(!paths.to.join(".deepanvil-migration-probe-stale").exists());
+    }
+
+    #[test]
+    fn probe_creation_does_not_replace_an_existing_name() {
+        let account = tempfile::tempdir().unwrap();
+        let probe = account.path().join(".deepanvil-migration-probe-collision");
+        fs::write(&probe, b"keep existing data").unwrap();
+
+        let error = create_probe(&probe).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(probe).unwrap(), b"keep existing data");
+    }
+
+    #[test]
+    fn merge_walk_skips_probe_names_as_user_data() {
+        let account = tempfile::tempdir().unwrap();
+        let loser = account.path().join("loser");
+        let winner = account.path().join("winner");
+        fs::create_dir(&loser).unwrap();
+        fs::create_dir(&winner).unwrap();
+        fs::write(loser.join(".deepanvil-migration-probe-leftover"), b"probe").unwrap();
+        fs::write(loser.join("real-data"), b"data").unwrap();
+        let mut walk = Walk::new(&loser, &winner, false, None);
+
+        walk.directory(Path::new("")).unwrap();
+
+        assert_eq!(walk.inventory.entries, 1);
+        assert!(walk.inventory.clashes.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_walked_merge_finishes_entries_added_after_the_walk() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir_all(paths.to.join("common")).unwrap();
+        fs::write(paths.from.join("winner"), b"winner").unwrap();
+        fs::write(paths.to.join("common").join("data"), b"unchanged").unwrap();
+        let journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: vec![JournalMerge {
+                winner: MergeWinner::DeepAnvil,
+                keep_index: false,
+                backup: None,
+                clashes: Vec::new(),
+                loser_identity: None,
+                moving_database: None,
+                walked: true,
+                complete: false,
+                warnings: Vec::new(),
+            }],
+            historical_merges: Vec::new(),
+        };
+        write_journal(&paths.from, &journal, MigrationStep::PlanMigration).unwrap();
+        let plan = super::super::plan(&paths).unwrap();
+        assert_eq!(plan.merge.as_ref().unwrap().entries, 1);
+        let mut started = Vec::new();
+        super::super::migrate(&paths, || Ok(Vec::new()), &mut |event| {
+            if let MigrationEvent::StepStarted(step) = event {
+                started.push(step);
+            }
+        })
+        .unwrap();
+        assert_eq!(started, plan.steps);
+        assert_eq!(
+            fs::read(paths.to.join("common").join("data")).unwrap(),
+            b"unchanged"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_loser_after_this_runs_walk_stops_the_merge() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        for home in [&paths.from, &paths.to] {
+            fs::create_dir_all(home.join("common")).unwrap();
+        }
+        fs::write(paths.to.join("common").join("data"), b"loser data").unwrap();
+        let mut walks = 0;
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 1,
+            merges: Vec::new(),
+            historical_merges: Vec::new(),
+        };
+        let error = run(
+            &paths,
+            &mut journal,
+            &mut paths.from.clone(),
+            None,
+            &mut |event| {
+                match event {
+                    MigrationEvent::StepStarted(MergeHomes) => {
+                        walks += 1;
+                        assert_eq!(walks, 1, "the guard should stop before another walk");
+                    }
+                    MigrationEvent::StepFinished(MergeHomes) => {
+                        // Simulate the nonempty, unchanged loser that caused the e3 loop.
+                        let common = paths.to.join("common");
+                        fs::create_dir(&common).unwrap();
+                        fs::write(common.join(".deepanvil-migration-probe-nested"), b"still here")
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, MigrationError::PathIo { step: BackupMerge, path, error } if path == &paths.to && error.to_string() == "merge made no progress"),
+            "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backup_read_errors_keep_the_raw_code_without_retry_text() {
+        let account = tempfile::tempdir().unwrap();
+        let loser = account.path().join(".deepanvil");
+        let backup = account
+            .path()
+            .join(".deepanvil")
+            .join("merge-backups")
+            .join("20261208-120000");
+        fs::create_dir(&loser).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        let merge = JournalMerge {
+            winner: MergeWinner::DeepAnvil,
+            keep_index: false,
+            backup: Some(backup.clone()),
+            clashes: Vec::new(),
+            loser_identity: Some(file_identity(&loser).unwrap()),
+            moving_database: None,
+            walked: true,
+            complete: false,
+            warnings: Vec::new(),
+        };
+        for code in [5, 32, 33] {
+            let read_error = leftover_was_recreated(&loser, &merge, |path| {
+                assert_eq!(path, backup.as_path());
+                Err(io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            let error = step_error(BackupMerge, read_error);
+            assert!(
+                matches!(&error, MigrationError::PathIo { step: BackupMerge, path, error } if path == &backup && error.raw_os_error() == Some(code)),
+                "{error}"
+            );
+            let text = crate::command::migrate::display_migration_error(account.path(), &error);
+            assert_eq!(
+                text,
+                format!(
+                    "Back up remaining entries at ~/.deepanvil/merge-backups/20261208-120000: {}",
+                    io::Error::from_raw_os_error(code)
+                )
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_permissions_are_applied_at_creation_time() {
+        const CHILD_ENV: &str = "DEEPANVIL_TEST_DIRECTORY_MODE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let account = tempfile::tempdir().unwrap();
+            let source = account.path().join("source");
+            let target_parent = account.path().join("target");
+            fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
+            fs::create_dir(&target_parent).unwrap();
+            let permissions = DirectoryMode::set(&source, 0o750);
+            let previous_umask = unsafe { libc::umask(0o077) };
+            create_directory_like(&source, &target_parent.join("created")).unwrap();
+            unsafe { libc::umask(previous_umask) };
+
+            assert_eq!(
+                fs::metadata(target_parent.join("created"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            permissions.assert_restored();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "home_migration::merge::tests::directory_permissions_are_applied_at_creation_time",
+            ])
+            .env(CHILD_ENV, "1")
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test exited with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn a_bind_mount_probe_refusal_happens_before_journaling() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join("existing"), b"winner").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: Vec::new(),
+            historical_merges: Vec::new(),
+        };
+        let result = run_with_volume_check(
+            &paths,
+            &mut journal,
+            &mut paths.from.clone(),
+            None,
+            &mut |_| panic!("merge started"),
+            |_, _| Ok(true),
+            |_, _| Err(io::Error::from_raw_os_error(cross_device_code())),
+        );
+        assert!(
+            matches!(result, Err(MigrationError::Io { step: MigrationStep::MergeHomes, error })
+            if error.kind() == io::ErrorKind::CrossesDevices)
+        );
+        assert!(journal.merges.is_empty());
+    }
+
+    #[test]
+    fn failed_probe_rename_names_the_loser_home() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join("data"), b"loser").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: Vec::new(),
+            historical_merges: Vec::new(),
+        };
+
+        let error = run_with_volume_check(
+            &paths,
+            &mut journal,
+            &mut paths.from.clone(),
+            None,
+            &mut |_| panic!("merge started"),
+            |_, _| Ok(true),
+            |probe, target| {
+                assert_eq!(probe.parent(), Some(paths.to.as_path()));
+                assert_eq!(target.parent(), Some(paths.from.as_path()));
+                assert!(probe.is_file());
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rename denied",
+                ))
+            },
+        )
+        .unwrap_err();
+
+        let text = crate::command::migrate::display_migration_error(account.path(), &error);
+        assert_eq!(text, "Merge homes at ~/.deepanvil: rename denied");
+        let status = super::super::migration_status_in(account.path(), &|_| None);
+        let advice = crate::command::migrate::failure_guidance(
+            "deepanvil",
+            account.path(),
+            &status,
+            MigrationDirection::Forward,
+            Some(&error),
+        );
+        assert_eq!(
+            advice,
+            "Fix the permissions of ~/.deepanvil, then run `deepanvil migrate`."
+        );
+        assert_eq!(fs::read_dir(&paths.to).unwrap().count(), 1);
+        assert!(journal.merges.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_probe_rename_names_whichever_home_is_read_only() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for (winner, read_only_winner, read_only_home) in [
+            (MergeWinner::DeepAnvil, true, "~/.deepanvil"),
+            (MergeWinner::DeepAnvil, false, "~/.deepanvil"),
+            (MergeWinner::DeepAnvil, true, "~/.deepanvil"),
+            (MergeWinner::DeepAnvil, false, "~/.deepanvil"),
+        ] {
+            let account = tempfile::tempdir().unwrap();
+            let paths = MigrationPaths::in_account(account.path());
+            fs::create_dir(&paths.from).unwrap();
+            fs::create_dir(&paths.to).unwrap();
+            if winner == MergeWinner::DeepAnvil {
+                fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
+            }
+            let (home, loser) = winner.homes(&paths);
+            fs::write(home.join("winner"), b"winner").unwrap();
+            fs::write(loser.join("loser"), b"loser").unwrap();
+            let read_only = if read_only_winner { home } else { loser };
+            let permissions = DirectoryMode::set(read_only, 0o555);
+
+            let mut journal = Journal {
+                from: paths.from.clone(),
+                to: paths.to.clone(),
+                direction: MigrationDirection::Forward,
+                started_at_ms: 0,
+                merges: Vec::new(),
+                historical_merges: Vec::new(),
+            };
+            let error = run_with_volume_check(
+                &paths,
+                &mut journal,
+                &mut home.to_path_buf(),
+                None,
+                &mut |_| panic!("merge started"),
+                |_, _| Ok(true),
+                |_, _| {
+                    assert!(
+                        read_only_winner,
+                        "probe creation should fail in a read-only loser home"
+                    );
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "rename denied",
+                    ))
+                },
+            )
+            .unwrap_err();
+
+            let text = crate::command::migrate::display_migration_error(account.path(), &error);
+            assert!(
+                matches!(&error, MigrationError::PathIo { step: MergeHomes, path, error }
+                    if path == read_only && error.kind() == io::ErrorKind::PermissionDenied),
+                "read-only home {read_only_home} should be named in the probe error: {text}"
+            );
+            assert!(
+                text.starts_with(&format!("Merge homes at {read_only_home}: ")),
+                "{text}"
+            );
+            assert!(!text.contains(PROBE_PREFIX), "{text}");
+            let status = super::super::migration_status_in(account.path(), &|_| None);
+            let advice = crate::command::migrate::failure_guidance(
+                "deepanvil",
+                account.path(),
+                &status,
+                MigrationDirection::Forward,
+                Some(&error),
+            );
+            assert_eq!(
+                advice,
+                format!("Fix the permissions of {read_only_home}, then run `deepanvil migrate`.")
+            );
+            assert!(!advice.contains(PROBE_PREFIX), "{advice}");
+            permissions.assert_restored();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_creation_errors_name_the_read_only_parent() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let source = account.path().join("source");
+        let parent = account.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let permissions = DirectoryMode::set(&parent, 0o555);
+        let error = create_directory_like(&source, &parent.join("created")).unwrap_err();
+        let error = step_error(MigrationStep::MergeHomes, error);
+        assert!(
+            matches!(&error, MigrationError::PathIo { path, .. } if path == &parent),
+            "{error}"
+        );
+        permissions.assert_restored();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_directory_errors_name_the_read_only_parent() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let parent = account.path().join("home");
+        fs::create_dir(&parent).unwrap();
+        let permissions = DirectoryMode::set(&parent, 0o555);
+        let directory = parent.join("merge-backups");
+        let error = ensure_backup_directory(&directory).unwrap_err();
+        let error = step_error(MigrationStep::BackupMerge, error);
+        assert!(
+            matches!(&error, MigrationError::PathIo { path, .. } if path == &parent),
+            "{error}"
+        );
+        permissions.assert_restored();
+    }
+
+    #[test]
+    fn homes_in_one_account_share_a_device() {
+        let account = tempfile::tempdir().unwrap();
+        let first = account.path().join("first");
+        let second = account.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        assert!(same_volume(&first, &second).unwrap());
+    }
+
+    #[cfg(unix)]
+    fn cross_device_code() -> i32 {
+        libc::EXDEV
+    }
+
+    #[cfg(windows)]
+    fn cross_device_code() -> i32 {
+        17 // ERROR_NOT_SAME_DEVICE
+    }
+}
