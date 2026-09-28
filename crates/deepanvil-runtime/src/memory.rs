@@ -1426,3 +1426,717 @@ mod tests {
         fs::write(&index_path, b"not a sqlite database").unwrap();
 
         let recalled = recall_project_memory_for_root(dir.path(), "registry publication")
+            .expect("recall repairs corrupt derived index");
+
+        assert!(recalled.contains("package installation check"));
+        let connection = rusqlite::Connection::open(index_path).expect("repaired sqlite index");
+        assert_eq!(
+            connection
+                .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn automatic_memory_falls_back_to_lexical_recall_when_index_is_unavailable() {
+        let dir = TempDir::new().unwrap();
+        record_automatic_candidate_for_root(
+            dir.path(),
+            "Release verification requires the workspace test suite.",
+            "turn-index-fallback",
+            "source-index-fallback",
+        )
+        .unwrap();
+        let index_path = dir.path().join("index.sqlite3");
+        fs::remove_file(&index_path).unwrap();
+        fs::create_dir(&index_path).unwrap();
+
+        let recalled = recall_project_memory_for_root(dir.path(), "release verification")
+            .expect("index failure falls back to lexical recall");
+
+        assert!(recalled.contains("workspace test suite"));
+    }
+
+    #[test]
+    fn automatic_candidates_reject_sensitive_values_before_persistence() {
+        let dir = TempDir::new().unwrap();
+
+        let recorded = record_automatic_candidate_for_root(
+            dir.path(),
+            "Set DEEPSEEK_API_KEY=sk-test-memory-secret-1234567890 before release.",
+            "turn-secret",
+            "source-secret",
+        )
+        .expect("sensitive candidate is ignored");
+
+        assert!(!recorded);
+        assert!(!project_candidates_path(dir.path()).exists());
+        assert!(!project_auto_memory_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn automatic_candidate_projection_replaces_the_previous_derived_view() {
+        let dir = TempDir::new().unwrap();
+        record_automatic_candidate_for_root(
+            dir.path(),
+            "Run cargo fmt before submitting a Rust change.",
+            "turn-format",
+            "source-format",
+        )
+        .unwrap();
+        record_automatic_candidate_for_root(
+            dir.path(),
+            "Release verification requires cargo test --workspace.",
+            "turn-release",
+            "source-release",
+        )
+        .unwrap();
+
+        let projection = fs::read_to_string(project_auto_memory_path(dir.path())).unwrap();
+        assert!(projection.contains("cargo fmt"));
+        assert!(projection.contains("cargo test --workspace"));
+        assert_eq!(
+            fs::read_to_string(project_candidates_path(dir.path()))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn cancelled_automatic_candidate_does_not_publish_ledger_or_projection() {
+        let dir = TempDir::new().unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let recorded = record_automatic_candidates_for_root(
+            dir.path(),
+            "Release verification requires cargo test --workspace.",
+            "turn-release",
+            "source-release",
+            &cancel,
+        )
+        .unwrap();
+
+        assert_eq!(recorded, 0);
+        assert!(!project_candidates_path(dir.path()).exists());
+        assert!(!project_auto_memory_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn cancellation_at_candidate_commit_boundary_does_not_publish_or_report_success() {
+        let dir = TempDir::new().unwrap();
+        let cancel = CancelToken::new();
+
+        let recorded = record_automatic_candidates_for_root_before_commit(
+            dir.path(),
+            "Release verification requires cargo test --workspace.",
+            "turn-release",
+            "source-release",
+            &cancel,
+            || cancel.cancel(),
+        )
+        .unwrap();
+
+        assert_eq!(recorded, 0);
+        assert!(!project_candidates_path(dir.path()).exists());
+        assert!(!project_auto_memory_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn refreshed_memory_context_is_relevant_and_not_a_transcript_message() {
+        let dir = TempDir::new().unwrap();
+        record_automatic_candidate_for_root(
+            dir.path(),
+            "Release verification requires the workspace test suite.",
+            "turn-release",
+            "source-release",
+        )
+        .unwrap();
+        let mut conversation = Conversation::new();
+        conversation.add_user("prepare the release".to_string());
+
+        refresh_project_memory_context_from_root(
+            &mut conversation,
+            dir.path(),
+            "prepare the release",
+        );
+
+        assert_eq!(conversation.messages.len(), 1);
+        let context = conversation
+            .internal_context
+            .get(deepanvil_core::conversation::MEMORY_CONTEXT_FRAGMENT_ID)
+            .expect("recalled memory context");
+        assert!(context.content.contains("workspace test suite"));
+    }
+
+    #[test]
+    fn disabled_auto_memory_clears_an_existing_recall_fragment() {
+        let dir = TempDir::new().unwrap();
+        let mut conversation = Conversation::new();
+        conversation.replace_memory_context(Some("- stale automatic memory".to_string()));
+
+        update_project_memory_context_from_root(
+            &mut conversation,
+            dir.path(),
+            "release",
+            false,
+            true,
+        );
+
+        assert!(
+            conversation
+                .internal_context
+                .get(deepanvil_core::conversation::MEMORY_CONTEXT_FRAGMENT_ID)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn continuation_keeps_the_memory_snapshot_selected_for_the_original_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut conversation = Conversation::new();
+        conversation.replace_memory_context(Some("- original turn memory".to_string()));
+
+        update_project_memory_context_from_root(
+            &mut conversation,
+            dir.path(),
+            "resume marker",
+            true,
+            true,
+        );
+
+        let context = conversation
+            .internal_context
+            .get(deepanvil_core::conversation::MEMORY_CONTEXT_FRAGMENT_ID)
+            .expect("existing memory context");
+        assert!(context.content.contains("original turn memory"));
+    }
+
+    #[test]
+    fn automatic_capture_requires_a_durably_completed_successful_root_turn() {
+        let mut run = config();
+        run.auto_memory = true;
+        run.history_mode = HistoryMode::Record;
+
+        assert!(automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            true,
+            true,
+            false,
+        ));
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::VerificationFailed,
+            true,
+            true,
+            false,
+        ));
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            false,
+            true,
+            false,
+        ));
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            true,
+            false,
+            false,
+        ));
+
+        run.history_mode = HistoryMode::Disabled;
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            true,
+            true,
+            false,
+        ));
+        run.history_mode = HistoryMode::Record;
+        // A turn that read external content.
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            true,
+            true,
+            true,
+        ));
+        run.auto_memory = false;
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            true,
+            true,
+            false,
+        ));
+    }
+
+    #[test]
+    fn persisted_automatic_extraction_keeps_provenance_outside_manual_memory() {
+        let dir = TempDir::new().unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            dir.path(),
+            Some("- project: Release verification requires a registry smoke test."),
+            "turn_automatic-memory",
+            "session_automatic-memory",
+            "digest-automatic-memory",
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .expect("automatic projection path");
+
+        assert_eq!(path, project_auto_memory_path(dir.path()));
+        assert!(!dir.path().join("memory.md").exists());
+        let candidates = fs::read_to_string(project_candidates_path(dir.path())).unwrap();
+        let candidate: serde_json::Value = serde_json::from_str(candidates.trim()).unwrap();
+        assert_eq!(candidate["turn_id"], "turn_automatic-memory");
+        assert_eq!(candidate["session_id"], "session_automatic-memory");
+        assert_eq!(candidate["source_digest"], "digest-automatic-memory");
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains("registry smoke test")
+        );
+    }
+
+    #[test]
+    fn automatic_extraction_nothing_does_not_create_memory_files() {
+        let dir = TempDir::new().unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            dir.path(),
+            Some(" NOTHING "),
+            "turn_nothing",
+            "session_nothing",
+            "digest-nothing",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert!(path.is_none());
+        assert!(!project_candidates_path(dir.path()).exists());
+        assert!(!project_auto_memory_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn automatic_extraction_rejects_output_with_text_outside_strict_bullets() {
+        let dir = TempDir::new().unwrap();
+        let extracted = format!(
+            "# Durable memory\n```markdown\n{}\nNOTHING\n```\nThis is trailing prose.",
+            (0..12)
+                .map(|index| {
+                    format!("- project: Durable candidate number {index} for future work.")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        let result = persist_automatic_extraction_for_root(
+            dir.path(),
+            Some(&extracted),
+            "turn-filtered",
+            "session-filtered",
+            "digest-filtered",
+            &CancelToken::new(),
+        );
+
+        assert!(result.is_err());
+        assert!(!project_candidates_path(dir.path()).exists());
+        assert!(!project_auto_memory_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn extraction_job_is_durable_claimed_and_committed_with_provenance() {
+        let dir = TempDir::new().unwrap();
+        let cancel = CancelToken::new();
+        let path = jobs::enqueue(
+            dir.path(),
+            NewMemoryJob {
+                source: "[user]\nRemember the release verification boundary.",
+                source_digest: "digest-job",
+                turn_id: "turn-job",
+                session_id: "session-job",
+                extractor_provider: "mock",
+                extractor_model: "deepseek-flash",
+                extractor_prompt_version: 1,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .expect("job path");
+
+        let pending = read_job_for_test(&path).unwrap();
+        assert_eq!(pending.status, MemoryJobStatus::Pending);
+        assert_eq!(pending.attempts, 0);
+        assert_eq!(pending.turn_id, "turn-job");
+        assert_eq!(pending.session_id, "session-job");
+
+        let claimed = jobs::claim_next(dir.path(), "mock", "current-model", &cancel)
+            .unwrap()
+            .expect("claimed job");
+        assert_eq!(claimed.job.status, MemoryJobStatus::Running);
+        assert_eq!(claimed.job.attempts, 1);
+        assert_eq!(claimed.job.extractor_model, "current-model");
+
+        jobs::commit(dir.path(), &claimed, 2).unwrap();
+        let committed = read_job_for_test(&path).unwrap();
+        assert_eq!(committed.status, MemoryJobStatus::Committed);
+        assert_eq!(committed.committed_candidates, Some(2));
+        assert!(
+            jobs::claim_next(dir.path(), "mock", "current-model", &cancel)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_extractor_output_fails_the_job_for_retry() {
+        let dir = TempDir::new().unwrap();
+        let cancel = CancelToken::new();
+        let path = jobs::enqueue(
+            dir.path(),
+            NewMemoryJob {
+                source: "[user]\nmock_auto_memory_malformed",
+                source_digest: "digest-malformed-job",
+                turn_id: "turn-malformed-job",
+                session_id: "session-malformed-job",
+                extractor_provider: "mock",
+                extractor_model: "deepseek-flash",
+                extractor_prompt_version: AUTO_MEMORY_EXTRACTOR_PROMPT_VERSION,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .expect("job path");
+        let claimed = jobs::claim_next(dir.path(), "mock", "deepseek-flash", &cancel)
+            .unwrap()
+            .expect("claimed job");
+        let run_config = config();
+        let work = AutomaticMemoryWork {
+            project_root: dir.path().to_path_buf(),
+            provider_kind: ProviderKind::Mock,
+            provider_config: auto_memory_provider_config(&run_config),
+            agent_memory: false,
+        };
+
+        process_automatic_memory_job(&work, &claimed, &cancel);
+
+        let failed = read_job_for_test(&path).unwrap();
+        assert_eq!(failed.status, MemoryJobStatus::Failed);
+        assert_eq!(failed.attempts, 1);
+        assert!(failed.next_retry_at_ms.is_some());
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("required bullet format"))
+        );
+        assert!(!project_candidates_path(dir.path()).exists());
+    }
+
+    /// Answers one model request with `NOTHING` and returns what was asked.
+    fn capture_extractor_request() -> (String, thread::JoinHandle<serde_json::Value>) {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut len = None;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    len = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut request = vec![0; len.expect("content length")];
+            reader.read_exact(&mut request).unwrap();
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"NOTHING\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            serde_json::from_slice(&request).unwrap()
+        });
+        (base_url, server)
+    }
+
+    fn extractor_config(base_url: String, agent_memory: bool) -> RunConfig {
+        RunConfig {
+            provider: ProviderKind::DeepSeek,
+            api_key: Some("test".into()),
+            base_url: Some(base_url),
+            auto_memory: true,
+            agent_memory,
+            ..config()
+        }
+    }
+
+    /// Runs the next job of `project` against a fake provider and returns
+    /// the request's messages as (role, content) pairs.
+    fn extract_next_job(project: &Path, agent_memory: bool) -> Vec<(String, String)> {
+        let cancel = CancelToken::new();
+        let claimed = jobs::claim_next(project, "deepseek", "deepseek-flash", &cancel)
+            .unwrap()
+            .expect("claimed job");
+        let (base_url, captured) = capture_extractor_request();
+        let config = extractor_config(base_url, agent_memory);
+        let work = AutomaticMemoryWork {
+            project_root: project.to_path_buf(),
+            provider_kind: config.provider,
+            provider_config: auto_memory_provider_config(&config),
+            agent_memory,
+        };
+
+        process_automatic_memory_job(&work, &claimed, &cancel);
+
+        let job = read_job_for_test(&claimed.path).unwrap();
+        assert_eq!(
+            job.status,
+            MemoryJobStatus::Committed,
+            "{:?}",
+            job.last_error
+        );
+        request_messages(captured.join().unwrap())
+    }
+
+    fn request_messages(request: serde_json::Value) -> Vec<(String, String)> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| {
+                (
+                    message["role"].as_str().unwrap().to_string(),
+                    message["content"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn enqueue_extraction(project: &Path, source: &str, prompt_version: u8) -> PathBuf {
+        jobs::enqueue(
+            project,
+            NewMemoryJob {
+                source,
+                source_digest: "digest-existing-memory",
+                turn_id: "turn-existing-memory",
+                session_id: "session-existing-memory",
+                extractor_provider: "deepseek",
+                extractor_model: "deepseek-flash",
+                extractor_prompt_version: prompt_version,
+            },
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .expect("job path")
+    }
+
+    fn write_ledger(project: &Path, facts: &[(i64, &str)]) {
+        fs::create_dir_all(project).unwrap();
+        let ledger = facts
+            .iter()
+            .map(|(recorded_at_ms, content)| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "schema_version": 2,
+                        "category": "feedback",
+                        "content": content,
+                        "normalized": content.to_ascii_lowercase(),
+                        "recorded_at_ms": recorded_at_ms,
+                        "turn_id": "turn",
+                        "session_id": "session",
+                        "source_digest": "digest",
+                    })
+                )
+            })
+            .collect::<String>();
+        fs::write(project_candidates_path(project), ledger).unwrap();
+    }
+
+    fn create_entry(
+        store: &mut agent::AgentMemory,
+        updated: &'static str,
+        name: &str,
+        description: &str,
+        project: Option<String>,
+        author: agent::Author,
+    ) {
+        store.set_clock(std::sync::Arc::new(move || {
+            chrono::DateTime::parse_from_rfc3339(updated).unwrap()
+        }));
+        store
+            .create(
+                name,
+                agent::EntryDraft {
+                    description: description.into(),
+                    kind: if project.is_some() {
+                        agent::MemoryCategory::Feedback
+                    } else {
+                        agent::MemoryCategory::User
+                    },
+                    project,
+                    body: description.into(),
+                },
+                author,
+            )
+            .unwrap();
+    }
+
+    /// Two repositories, each with agent entries and automatic candidates,
+    /// plus one general entry. Returns the first repository's memory directory.
+    fn two_projects_with_memory(home: &Path) -> (TempDir, PathBuf) {
+        let here = tempfile::tempdir_in(home).unwrap();
+        let elsewhere = tempfile::tempdir_in(home).unwrap();
+        for cwd in [here.path(), elsewhere.path()] {
+            fs::create_dir(cwd.join(".git")).unwrap();
+        }
+        let root = memory_root().unwrap();
+        let project = project_memory_dir(&root, here.path());
+        let mut store = agent::AgentMemory::open(&root, agent::DEFAULT_AGENT);
+        create_entry(
+            &mut store,
+            "2026-12-10T10:00:00+00:00",
+            "reply-in-chinese",
+            "Reply in Chinese",
+            None,
+            agent::Author::Person,
+        );
+        create_entry(
+            &mut store,
+            "2026-12-12T10:00:00+00:00",
+            "timing-test-reruns",
+            "Rerun the timing test once when it fails; call me only if it fails twice",
+            Some(project_identity(here.path())),
+            agent::Author::Agent,
+        );
+        create_entry(
+            &mut store,
+            "2026-12-14T10:00:00+00:00",
+            "elsewhere-deploys",
+            "Deploy the other repository on Fridays only",
+            Some(project_identity(elsewhere.path())),
+            agent::Author::Agent,
+        );
+        write_ledger(
+            &project,
+            &[
+                (1_000, "Run the release check before tagging."),
+                (2_000, "Keep the changelog in plain English."),
+            ],
+        );
+        write_ledger(
+            &project_memory_dir(&root, elsewhere.path()),
+            &[(3_000, "The other repository ships from its stable branch.")],
+        );
+        (here, project)
+    }
+
+    const EXTRACTOR_SOURCE: &str =
+        "[user]\nWhen the timing test fails, rerun it once.\n\n[assistant]\nUnderstood.\n\n";
+
+    #[test]
+    fn extractor_request_lists_existing_memory_between_the_prompt_and_the_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let (_cwd, project) = two_projects_with_memory(home.path());
+        enqueue_extraction(
+            &project,
+            EXTRACTOR_SOURCE,
+            AUTO_MEMORY_EXTRACTOR_PROMPT_VERSION,
+        );
+
+        let messages = extract_next_job(&project, true);
+
+        let roles = messages
+            .iter()
+            .map(|(role, _)| role.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["system", "system", "user"]);
+        assert_eq!(messages[0].1, AUTO_MEMORY_EXTRACTOR_PROMPT);
+        assert_eq!(
+            messages[1].1,
+            "<existing_memory>\n\
+             Agent memory entries, newest first:\n\
+             - timing-test-reruns (feedback, this project): Rerun the timing test once when it fails; call me only if it fails twice\n\
+             - reply-in-chinese (user, by person): Reply in Chinese\n\
+             Automatic memory, newest first:\n\
+             - Keep the changelog in plain English.\n\
+             - Run the release check before tagging.\n\
+             </existing_memory>"
+        );
+        assert_eq!(messages[2].1, EXTRACTOR_SOURCE);
+        let request = messages.iter().map(|(_, content)| content.as_str());
+        for other in ["elsewhere-deploys", "Fridays", "stable branch"] {
+            assert!(request.clone().all(|content| !content.contains(other)));
+        }
+    }
+
+    #[test]
+    fn extractor_request_leaves_out_agent_memory_when_it_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let (_cwd, project) = two_projects_with_memory(home.path());
+        enqueue_extraction(
+            &project,
+            EXTRACTOR_SOURCE,
+            AUTO_MEMORY_EXTRACTOR_PROMPT_VERSION,
+        );
+
+        let messages = extract_next_job(&project, false);
+
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1],
+            (
+                "system".to_string(),
+                "<existing_memory>\n\
+                 Automatic memory, newest first:\n\
+                 - Keep the changelog in plain English.\n\
+                 - Run the release check before tagging.\n\
+                 </existing_memory>"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn extractor_request_includes_an_entry_written_after_the_turn_was_queued() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir_in(home.path()).unwrap();
+        fs::create_dir(cwd.path().join(".git")).unwrap();
+        let (base_url, captured) = capture_extractor_request();
+        let config = extractor_config(base_url, true);
+        let cancel = CancelToken::new();
+        let work = enqueue_automatic_memory_turn(
+            &config,
+            cwd.path(),
+            &[
+                Message::user("When the timing test fails, rerun it once.".into()),
+                Message::Assistant {
+                    content: Some("I will remember that.".into()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    cut_short: None,
+                    pinned: false,
+                },
+            ],
+            "turn-written-later",
+            "session-written-later",
+            &cancel,
+        )
