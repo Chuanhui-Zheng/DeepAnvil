@@ -773,3 +773,778 @@ impl AgentMemory {
         // Taking copies out can join the text around them into a new copy.
         // Then nothing is written: success would leave the note in the file.
         let kept_text = std::str::from_utf8(&kept).map_err(|_| SkippedNoteError::StillHeld)?;
+        let start = checkpoint.skipped[record].start;
+        if note_forms(&first.text)
+            .iter()
+            .any(|form| kept_text.contains(form.as_str()))
+            || !note_items(kept_text, start - taken.before(start), note).is_empty()
+        {
+            return Err(SkippedNoteError::StillHeld);
+        }
+        // The checkpoint once the note is removed. The import keeps its place
+        // in the file, so it neither starts the file again nor sees the
+        // shortened prefix as changed.
+        let mut done = checkpoint.clone();
+        let progress = done.imports.get_mut(&relative).filter(|progress| {
+            bytes
+                .get(..progress.bytes)
+                .is_some_and(|prefix| sha256_hex(prefix) == progress.sha256)
+        });
+        let moved = progress.is_some();
+        if let Some(progress) = progress {
+            progress.bytes -= taken.before(progress.bytes);
+            progress.sha256 = sha256_hex(&kept[..progress.bytes]);
+            progress.pending = None;
+        }
+        done.skipped.remove(record);
+        // Whether the note of each record is in the file. v0.6.3 did not save
+        // where it split the file for a note an older DeepAnvil glued to the end
+        // of a line, so such a note is looked for as the note to remove is,
+        // from the same budget, and its record keeps where it starts.
+        let mut found = Vec::with_capacity(done.skipped.len());
+        let mut in_text = ItemHashes::new(text);
+        for skip in &mut done.skipped {
+            let mut here = skip.source == relative && in_text.holds(skip.start, &skip.sha256);
+            if skip.source == relative
+                && !here
+                && let Some(item) = glued_item(text, &skip.sha256, &mut budget)
+                    .map_err(|BudgetUsed| SkippedNoteError::TooLargeToSearch)?
+            {
+                skip.start = item.range.start;
+                here = true;
+            }
+            found.push(here);
+        }
+        // Where each copy was, in the kept file.
+        let removed = taken.points();
+        let mut left = Vec::new();
+        let mut in_kept = ItemHashes::new(kept_text);
+        // The records are visited in order, once each.
+        let mut found = found.into_iter();
+        done.skipped.retain_mut(|skip| {
+            let found = found.next() == Some(true);
+            if skip.source != relative {
+                return true;
+            }
+            skip.start -= taken.before(skip.start);
+            if !found || in_kept.holds(skip.start, &skip.sha256) {
+                return true;
+            }
+            // A longer note that held a copy is no longer the note that was
+            // skipped, so its record goes. What is left of it can still hold
+            // another secret; the import has passed it, so it gets a record.
+            left.extend(secrets_left(kept_text, skip.start, &removed, &relative));
+            false
+        });
+        for skip in left {
+            if !done
+                .skipped
+                .iter()
+                .any(|s| s.source == skip.source && s.sha256 == skip.sha256)
+            {
+                done.skipped.push(skip);
+            }
+        }
+
+        // Before the file is replaced, its new progress and skips are saved
+        // next to the old ones. If agent.json cannot be saved once the file
+        // was replaced, the import takes the ones the file matches, instead
+        // of importing the whole file again.
+        if moved {
+            let mut staged = checkpoint.clone();
+            let next = &done.imports[&relative];
+            if let Some(progress) = staged.imports.get_mut(&relative) {
+                progress.pending = Some(Pending {
+                    bytes: next.bytes,
+                    sha256: next.sha256.clone(),
+                    skipped: done
+                        .skipped
+                        .iter()
+                        .filter(|skip| skip.source == relative)
+                        .cloned()
+                        .collect(),
+                });
+            }
+            at_step(Step::SavePending)
+                .and_then(|()| staged.write(&state))
+                .map_err(|e| not_removed(&e))?;
+        }
+        // When the file is not replaced after all, agent.json goes back to
+        // what it was. If that fails, the old progress still matches the file.
+        let undo = || {
+            if moved {
+                let _ = checkpoint.write(&state);
+            }
+        };
+        // Another program can have written the file since it was read, and
+        // replacing it would drop that write. A write in the moment after
+        // this read is not caught.
+        at_step(Step::Reread).map_err(|e| not_removed(&e))?;
+        if read_old(&path).ok().flatten().as_ref() != Some(&bytes) {
+            undo();
+            return Err(SkippedNoteError::Changed);
+        }
+        let replaced = atomic_write(&path, &kept, AtomicWritePolicy::NoFollow)
+            .map_err(|e| match e {
+                PlatformError::ReparsePointRejected { .. } => SkippedNoteError::NotRegularFile,
+                e => not_removed(&e),
+            })
+            .and_then(|()| at_step(Step::Replaced).map_err(|e| not_removed(&e)));
+        // Writing can fail after the file was replaced, while syncing its
+        // directory. Then the note is gone, and the record must follow.
+        if let Err(error) = replaced {
+            if read_old(&path).ok().flatten().as_ref() != Some(&kept) {
+                undo();
+                return Err(error);
+            }
+            // Unless syncing the directory works when tried once more, the
+            // rename may not last a crash, so the file can hold either the
+            // old bytes or the new ones. agent.json keeps the place in both,
+            // as saved before, and the import takes the one it holds.
+            if moved && sync_old_directory(&path).is_err() {
+                return Ok(SkippedNoteRemoval::Removed);
+            }
+        }
+        at_step(Step::SaveFinal)
+            .and_then(|()| done.write(&state))
+            .map_err(|e| SkippedNoteError::NotSaved(e.to_string()))?;
+        Ok(SkippedNoteRemoval::Removed)
+    }
+
+    /// For a project's old notes file, `projects/<id>/memory.md`, the
+    /// project's id and the working directory its `project.json` last saw,
+    /// if that can be read.
+    pub(crate) fn notes_project(&self, source: &Path) -> Option<(String, Option<PathBuf>)> {
+        let relative = self.checkpoint_key(source)?;
+        let ["projects", id, "memory.md"] = relative.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let dir = self.root.join("projects").join(id);
+        Some((id.to_owned(), last_seen_cwd(&dir)))
+    }
+
+    /// The checkpoint key of an old notes file under the memory root, with
+    /// '/' between components.
+    fn checkpoint_key(&self, source: &Path) -> Option<String> {
+        let parts = source
+            .strip_prefix(&self.root)
+            .ok()?
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()?;
+        Some(parts.join("/"))
+    }
+    fn import_source(
+        &self,
+        lock: &ExclusiveFileLock,
+        source: &Path,
+        project_dir: Option<&Path>,
+        checkpoint: &mut Checkpoint,
+    ) -> io::Result<bool> {
+        let mut file = match open_regular(source) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !source.is_symlink() => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        let project = project_dir.map(import_identity).transpose()?;
+        // The source and root are constructed together. JSON paths always use '/',
+        // including when the previous import was performed on Windows.
+        let relative = self
+            .checkpoint_key(source)
+            .ok_or_else(|| io::Error::other("invalid utf-8"))?;
+        let modified = DateTime::<Local>::from(file.metadata()?.modified()?).fixed_offset();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let covers = |imported: usize, sha256: &str| {
+            bytes
+                .get(..imported)
+                .is_some_and(|prefix| sha256_hex(prefix) == sha256)
+        };
+        // A removal saved the progress and skips of the file it was about to
+        // write. If it replaced the file but could not save agent.json after
+        // it, they are the ones the file matches; otherwise they are dropped.
+        let mut changed = false;
+        if let Some(progress) = checkpoint.imports.get_mut(&relative)
+            && let Some(pending) = progress.pending.take()
+        {
+            if !covers(progress.bytes, &progress.sha256) && covers(pending.bytes, &pending.sha256) {
+                // The new place is kept only once the rename lasts a crash.
+                if let Err(e) = sync_old_directory(source) {
+                    progress.pending = Some(pending);
+                    return Err(io::Error::other(NotSynced(e)));
+                }
+                progress.bytes = pending.bytes;
+                progress.sha256 = pending.sha256;
+                checkpoint.skipped.retain(|skip| skip.source != relative);
+                checkpoint.skipped.extend(pending.skipped);
+            }
+            changed = true;
+        }
+        let previous = checkpoint.imports.get(&relative);
+        let matched = previous.filter(|p| covers(p.bytes, &p.sha256));
+        if matched.is_some_and(|p| p.bytes == bytes.len()) {
+            return Ok(changed);
+        }
+        let start = matched.map_or(0, |p| p.bytes);
+        let text = std::str::from_utf8(&bytes[start..]).map_err(io::Error::other)?;
+        // Stage skips until the entire source succeeds, just like its byte checkpoint.
+        let mut skipped = Vec::new();
+        for item in legacy_items(text) {
+            let text = item.text.as_str();
+            if text.is_empty() {
+                continue;
+            }
+            match self.remember_locked(lock, text, project.clone(), modified, false) {
+                Ok(_) => {}
+                Err(
+                    error @ (MemoryError::Secret
+                    | MemoryError::Description
+                    | MemoryError::Body
+                    | MemoryError::FileSize
+                    | MemoryError::InvalidName),
+                ) => skipped.push(SkippedItem {
+                    source: relative.clone(),
+                    sha256: sha256_hex(text.as_bytes()),
+                    reason: error.to_string(),
+                    start,
+                }),
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        if start == 0 {
+            checkpoint.skipped.retain(|s| s.source != relative);
+        }
+        for skip in skipped {
+            if !checkpoint
+                .skipped
+                .iter()
+                .any(|s| s.source == relative && s.sha256 == skip.sha256)
+            {
+                checkpoint.skipped.push(skip);
+            }
+        }
+        checkpoint.imports.insert(
+            relative,
+            Progress {
+                bytes: bytes.len(),
+                sha256: sha256_hex(&bytes),
+                pending: None,
+            },
+        );
+        Ok(true)
+    }
+}
+
+fn needs_import(state: &Path, user: &Path, projects: &Path) -> bool {
+    if !is_missing(state) || !is_missing(user) {
+        return true;
+    }
+    let mut has_source = false;
+    let errors = for_project_sources(projects, |source, _| {
+        has_source = has_source || !is_missing(source);
+    });
+    has_source || !errors.is_empty()
+}
+
+fn is_missing(path: &Path) -> bool {
+    // A dangling link or any error other than absence needs normal import handling.
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn import_identity(dir: &Path) -> io::Result<String> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        project_identity: String,
+    }
+    let data = read_regular(&dir.join("project.json"))?;
+    let meta: Metadata = serde_json::from_slice(&data)
+        .map_err(|_| io::Error::other("invalid project memory metadata"))?;
+    if meta.project_identity.trim().is_empty() {
+        return Err(io::Error::other("invalid project memory metadata"));
+    }
+    Ok(meta.project_identity)
+}
+/// The working directory a project's `project.json` last saw.
+fn last_seen_cwd(dir: &Path) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        last_seen_cwd: String,
+    }
+    let data = read_regular(&dir.join("project.json")).ok()?;
+    let meta: Metadata = serde_json::from_slice(&data).ok()?;
+    (!meta.last_seen_cwd.trim().is_empty()).then(|| PathBuf::from(meta.last_seen_cwd))
+}
+fn for_project_sources(path: &Path, mut visit: impl FnMut(&Path, &Path)) -> Vec<ImportFailure> {
+    let dirs = match fs::read_dir(path) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![failure(path, e)],
+    };
+    let mut errors = Vec::new();
+    let mut projects = Vec::new();
+    for entry in dirs {
+        match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+            Ok((kind, dir)) if kind.is_dir() => projects.push(dir),
+            Ok(_) => {}
+            Err(e) => errors.push(failure(path, e)),
+        }
+    }
+    projects.sort();
+    for dir in projects {
+        visit(&dir.join("memory.md"), &dir);
+    }
+    errors
+}
+fn failure(source: &Path, error: io::Error) -> ImportFailure {
+    ImportFailure {
+        source: source.into(),
+        reason: error.to_string(),
+        item: false,
+        in_memory: false,
+        removable: None,
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::super::agent::{Author, DEFAULT_AGENT, Entry, Listed, MemoryCategory};
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, UNIX_EPOCH};
+    use tempfile::tempdir;
+
+    fn legacy(root: &Path, relative: &str, content: &str) -> PathBuf {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        path
+    }
+    fn note(store: &AgentMemory, text: &str) -> Entry {
+        let name = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        let Listed::Entry { entry, .. } = store.read(&name).unwrap() else {
+            panic!("expected {name}")
+        };
+        entry
+    }
+    fn state(store: &AgentMemory) -> PathBuf {
+        store.entries_dir().parent().unwrap().join("agent.json")
+    }
+    fn mtime(path: &Path) -> std::time::SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn import_legacy_without_sources_leaves_missing_root_absent() {
+        let home = tempdir().unwrap();
+        let root = home.path().join("memory");
+        let store = AgentMemory::open(&root, DEFAULT_AGENT);
+
+        assert!(store.import_legacy().is_empty());
+        assert!(matches!(
+            fs::symlink_metadata(&root),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn import_legacy_without_sources_leaves_empty_root_empty() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+
+        assert!(store.import_legacy().is_empty());
+        assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_legacy_reports_dangling_links() {
+        for relative in [
+            "agents/default/agent.json",
+            "user.md",
+            "projects/one/memory.md",
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let path = root.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.path().join("missing"), &path).unwrap();
+
+            let failures = store.import_legacy();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].source, path);
+            assert!(!failures[0].item);
+        }
+    }
+
+    /// Makes a FIFO at `path`: opening it to read blocks until a writer comes.
+    #[cfg(unix)]
+    fn fifo(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `work` on another thread and fails if it does not finish soon.
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(work()));
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("did not finish in time")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_refuses_old_files_that_are_not_regular_without_blocking() {
+        let root = tempdir().unwrap();
+        let user = root.path().join("user.md");
+        fifo(&user);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"one"}"#,
+        );
+        let one = root.path().join("projects/one/memory.md");
+        fifo(&one);
+        let two = legacy(root.path(), "projects/two/memory.md", "- second\n");
+        fifo(&root.path().join("projects/two/project.json"));
+        legacy(
+            root.path(),
+            "projects/three/project.json",
+            r#"{"project_identity":"three"}"#,
+        );
+        legacy(root.path(), "projects/three/memory.md", "- third\n");
+
+        let path = root.path().to_path_buf();
+        let failures = in_time(move || AgentMemory::open(&path, DEFAULT_AGENT).import_legacy());
+        let mut reasons: Vec<_> = failures
+            .iter()
+            .map(|f| (f.source.clone(), f.reason.as_str(), f.item))
+            .collect();
+        reasons.sort();
+        assert_eq!(
+            reasons,
+            [
+                (one.clone(), "not a regular file", false),
+                (two.clone(), "not a regular file", false),
+                (user.clone(), "not a regular file", false),
+            ]
+        );
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        assert_eq!(note(&store, "third").project.as_deref(), Some("three"));
+
+        // Removal runs the import first.
+        let path = root.path().to_path_buf();
+        let removal = in_time(move || {
+            AgentMemory::open(&path, DEFAULT_AGENT).remove_skipped_note(&user, &"0".repeat(64))
+        });
+        assert!(matches!(
+            removal,
+            Err(SkippedNoteError::NotRemoved(reason))
+                if reason == "the file could not be imported: not a regular file"
+        ));
+    }
+
+    #[test]
+    fn imports_items_projects_and_source_times_without_changing_legacy_files() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let user = "before\nfirst\n- Alpha\nBeta\n- \n  \n- Last\n";
+        let user_path = legacy(root.path(), "user.md", user);
+        let when = UNIX_EPOCH + Duration::from_secs(1700000000);
+        fs::File::options()
+            .write(true)
+            .open(&user_path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let mut sources = vec![(user_path, user.to_string())];
+        for project in ["one", "two"] {
+            let metadata = format!(r#"{{"project_identity":"git-root:{project}"}}"#);
+            let content = format!("- Project {project}\n");
+            for (file, text) in [("project.json", metadata), ("memory.md", content)] {
+                sources.push((
+                    legacy(root.path(), &format!("projects/{project}/{file}"), &text),
+                    text,
+                ));
+            }
+        }
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 5);
+        for body in ["before\nfirst", "Alpha\nBeta", "Last"] {
+            let e = note(&store, body);
+            assert_eq!(e.body, body);
+            assert_eq!(e.description, body.lines().next().unwrap());
+            assert_eq!(e.author, Author::Person);
+            assert_eq!(e.kind, MemoryCategory::User);
+            assert_eq!(e.created, DateTime::<Local>::from(when).fixed_offset());
+            assert_eq!(e.updated, e.created);
+        }
+        for p in ["one", "two"] {
+            let e = note(&store, &format!("Project {p}"));
+            assert_eq!(e.project, Some(format!("git-root:{p}")));
+            assert_eq!(e.kind, MemoryCategory::Project);
+        }
+        for (path, original) in &sources {
+            assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+        }
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(state(&store)).unwrap()).unwrap();
+        assert_eq!(record["schema_version"], 1);
+        assert_eq!(
+            record["imports"]["user.md"],
+            serde_json::json!({"bytes":user.len(),"sha256":super::super::sha256_hex(user.as_bytes())})
+        );
+        assert!(record["imports"].get("projects/one/memory.md").is_some());
+        let checkpoint = state(&store);
+        fs::File::options()
+            .write(true)
+            .open(&checkpoint)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let entry = store
+            .entries_dir()
+            .join(format!("{}.md", note(&store, "Last").name));
+        fs::File::options()
+            .write(true)
+            .open(&entry)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let other = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        assert!(other.import_legacy().is_empty());
+        assert_eq!(mtime(&checkpoint), when);
+        assert_eq!(mtime(&entry), when);
+        assert_eq!(other.list().unwrap().len(), 5);
+        assert!(checkpoint.with_file_name(".lock").is_file());
+    }
+
+    #[test]
+    fn imports_the_same_note_in_two_project_scopes() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let mut projects = Vec::new();
+        for name in ["one", "two"] {
+            let project = format!("git-root:{name}");
+            legacy(
+                root.path(),
+                &format!("projects/{name}/project.json"),
+                &serde_json::json!({"project_identity": project}).to_string(),
+            );
+            legacy(
+                root.path(),
+                &format!("projects/{name}/memory.md"),
+                "- Shared decision\n",
+            );
+            projects.push(project);
+        }
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 2);
+        for project in projects {
+            let index = store.index(Some(&project)).unwrap().unwrap();
+            assert_eq!(index.listed, 1);
+            assert!(index.lines.contains("Shared decision"));
+        }
+    }
+    #[test]
+    fn append_imports_only_the_tail_and_changed_prefix_reimports_whole_file() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let path = legacy(root.path(), "user.md", "- old\n- kept\n");
+        assert!(store.import_legacy().is_empty());
+        let old = note(&store, "old").name;
+        store.delete(&old, None).unwrap();
+        let other = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+        assert!(other.import_legacy().is_empty());
+        assert!(other.read(&old).is_err());
+        assert_eq!(note(&other, "appended").body, "appended");
+        fs::write(&path, "- old\n- kept\n- rewritten at length\n").unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 4);
+        assert_eq!(note(&store, "old").name, old);
+        fs::write(&path, "- tiny").unwrap();
+        assert!(other.import_legacy().is_empty());
+        assert_eq!(other.list().unwrap().len(), 5);
+    }
+    #[test]
+    fn project_metadata_failures_are_local_and_retryable() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        legacy(root.path(), "user.md", "- general");
+        let source = legacy(root.path(), "projects/one/memory.md", "- scoped");
+        legacy(root.path(), "projects/empty/project.json", "{");
+        for invalid in [None, Some("{"), Some("{}")] {
+            if let Some(content) = invalid {
+                legacy(root.path(), "projects/one/project.json", content);
+            }
+            let failures = store.import_legacy();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].source, source);
+            assert!(!failures[0].reason.is_empty());
+            assert!(!failures[0].item);
+            assert_eq!(store.list().unwrap().len(), 1);
+        }
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(note(&store, "scoped").project.as_deref(), Some("repo"));
+    }
+    #[test]
+    fn unreadable_or_unknown_checkpoint_stops_all_importing() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        legacy(root.path(), "user.md", "- untouched");
+        for bad in ["{", r#"{"schema_version":2,"imports":{}}"#] {
+            let p = legacy(root.path(), "agents/default/agent.json", bad);
+            let failures = store.import_legacy();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].source, p);
+            assert_eq!(failures[0].reason, "agent.json is not readable");
+            assert!(!failures[0].item);
+            assert_eq!(fs::read_to_string(p).unwrap(), bad);
+            assert!(store.list().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn oversized_legacy_note_is_skipped_when_memory_is_full() {
+        use super::super::agent::Remembered;
+
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let existing = "Already in memory";
+        store.remember(existing, None).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-16T12:00:00+00:00").unwrap();
+        for i in 1..200 {
+            let name = format!("entry-{i}");
+            let entry = Entry {
+                name: name.clone(),
+                description: "Existing entry".into(),
+                kind: MemoryCategory::User,
+                project: None,
+                author: Author::Person,
+                created: now,
+                updated: now,
+                body: "An existing note".into(),
+            };
+            let text = deepanvil_core::frontmatter::render(&entry, &entry.body).unwrap();
+            fs::write(store.entries_dir().join(format!("{name}.md")), text).unwrap();
+        }
+        assert_eq!(store.entries().unwrap().count(), 200);
+        assert!(matches!(
+            store.remember(existing, None).unwrap(),
+            Remembered::Already { .. }
+        ));
+        assert!(matches!(
+            store.remember("A new note that fits", None),
+            Err(MemoryError::Full)
+        ));
+
+        let body = "x".repeat(64 * 1024 - 1);
+        let source = legacy(root.path(), "user.md", &format!("- {existing}\n- {body}\n"));
+        for _ in 0..2 {
+            let failures = store.import_legacy();
+            let [skip] = failures.as_slice() else {
+                panic!("expected an item skip: {failures:?}");
+            };
+            assert!(skip.item, "{skip:?}");
+            assert_eq!(skip.source, source);
+            assert_eq!(skip.reason, "too large for one entry (over 64 KiB)");
+            assert_eq!(store.entries().unwrap().count(), 200);
+        }
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        assert!(checkpoint.imports.contains_key("user.md"));
+        assert_eq!(checkpoint.skipped.len(), 1);
+    }
+
+    #[test]
+    fn import_allows_a_body_over_four_kib_and_retries_a_partial_source() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let long = "x".repeat(5000);
+        let path = legacy(root.path(), "user.md", &format!("- {long}\n"));
+        assert!(store.import_legacy().is_empty());
+        let checkpoint = fs::read(state(&store)).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"- \xff\n")
+            .unwrap();
+        let failures = store.import_legacy();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].source, path);
+        assert!(!failures[0].item);
+        assert_eq!(fs::read(state(&store)).unwrap(), checkpoint);
+        assert_eq!(note(&store, &long).body, long);
+        fs::write(path, format!("- {long}\n- fixed\n")).unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn skipped_item_is_reported_across_reloads_and_whole_file_reimports() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let rejected = ["sk", "fixture"].join("-");
+        let original = format!("- first\n-  {rejected}  \n- last\n");
+        let source = legacy(root.path(), "user.md", &original);
+        legacy(
+            root.path(),
+            "agents/default/agent.json",
+            r#"{"schema_version":1,"imports":{}}"#,
+        );
+
+        let reason = "This looks like it contains a secret; memory does not keep secrets.";
+        let check = |store: &AgentMemory, contents: &str| {
+            let failures = store.import_legacy();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].source, source);
+            assert_eq!(failures[0].reason, reason);
+            assert!(failures[0].item);
+            let checkpoint = fs::read(state(store)).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&checkpoint).unwrap(),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "imports": {"user.md": {"bytes": contents.len(), "sha256": sha256_hex(contents.as_bytes())}},
+                    "skipped": [{"source": "user.md", "sha256": sha256_hex(rejected.as_bytes()), "reason": reason}]
+                })
+            );
+        };
+        check(&store, &original);
+        assert_eq!(store.list().unwrap().len(), 2);
+        let mut files = vec![state(&store)];
+        for text in ["first", "last"] {
+            let entry = note(&store, text);
+            assert_eq!(entry.body, text);
+            files.push(store.entries_dir().join(format!("{}.md", entry.name)));
+        }
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for file in &files {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let reopened = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        check(&reopened, &original);
+        for file in files {
+            assert_eq!(mtime(&file), when);
+        }
+
+        let edited = original.replace("first", "edited");
+        fs::write(&source, &edited).unwrap();
