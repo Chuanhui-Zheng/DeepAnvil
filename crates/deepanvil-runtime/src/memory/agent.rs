@@ -692,3 +692,696 @@ fn parse(name: &str, raw: &str) -> Result<Entry, &'static str> {
         .or_else(|| body.strip_suffix('\n'))
         .unwrap_or(body)
         .replace("\r\n", "\n");
+    Ok(entry)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::{TempDir, tempdir};
+    const NOW: &str = "2026-12-16T10:02:00+08:00";
+    const LATER: &str = "2026-12-16T11:02:00+08:00";
+    const FILE: &str = "---\nname: note\ndescription: 'Note: x'\ntype: feedback\nproject: git-root:repo\nauthor: person\ncreated: 2026-12-16T10:02:00+08:00\nupdated: 2026-12-16T10:02:00+08:00\n---\nfirst\nsecond\n";
+    fn clock(store: &mut AgentMemory, time: &'static str) {
+        store.set_clock(Arc::new(move || {
+            DateTime::parse_from_rfc3339(time).unwrap()
+        }));
+    }
+    fn setup() -> (TempDir, AgentMemory) {
+        let root = tempdir().unwrap();
+        let mut store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        clock(&mut store, NOW);
+        (root, store)
+    }
+    fn draft() -> EntryDraft {
+        EntryDraft {
+            description: "Note: x".into(),
+            kind: MemoryCategory::Feedback,
+            project: Some("git-root:repo".into()),
+            body: "first\nsecond".into(),
+        }
+    }
+    fn read_entry(store: &AgentMemory, name: &str) -> (Entry, Digest) {
+        let Listed::Entry { entry, digest } = store.read(name).unwrap() else {
+            panic!("expected well-formed {name}")
+        };
+        (entry, digest)
+    }
+    #[test]
+    fn created_bytes_and_read_fields_match_the_digest() {
+        let (root, store) = setup();
+        assert!(!root.path().join("agents").exists());
+        let digest = store.create("note", draft(), Author::Person).unwrap();
+        let file = fs::read(store.entries_dir().join("note.md")).unwrap();
+        assert_eq!(file, FILE.as_bytes());
+        assert_eq!(digest, Digest::from(Sha256::digest(&file)));
+        let (entry, seen) = read_entry(&store, "note");
+        assert_eq!(seen, digest);
+        assert_eq!(
+            (
+                entry.name.as_str(),
+                entry.description.as_str(),
+                entry.body.as_str()
+            ),
+            ("note", "Note: x", "first\nsecond")
+        );
+        assert_eq!(entry.project.as_deref(), Some("git-root:repo"));
+        assert_eq!(
+            (entry.kind, entry.author),
+            (MemoryCategory::Feedback, Author::Person)
+        );
+        assert_eq!(entry.created.to_rfc3339(), NOW);
+        assert_eq!(entry.updated, entry.created);
+        assert!(root.path().join("agents/default/.lock").exists());
+        store
+            .create(
+                "general",
+                EntryDraft {
+                    project: None,
+                    ..draft()
+                },
+                Author::Agent,
+            )
+            .unwrap();
+        assert!(
+            !fs::read_to_string(store.entries_dir().join("general.md"))
+                .unwrap()
+                .contains("project:")
+        );
+    }
+    fn refuse(name: &str, d: EntryDraft) -> String {
+        let (_root, store) = setup();
+        store
+            .create(name, d, Author::Agent)
+            .unwrap_err()
+            .to_string()
+    }
+    #[test]
+    fn invalid_names_are_refused() {
+        for name in ["", "-abc", "Note", "a_b", "../note", &"x".repeat(65)] {
+            assert_eq!(
+                refuse(name, draft()),
+                "Memory names use lowercase letters, digits and hyphens, start with a letter or digit, and have at most 64 characters."
+            );
+        }
+    }
+    #[test]
+    fn invalid_descriptions_are_refused() {
+        for description in ["", "  ", "x\ny", "x\ry", &"字".repeat(121)] {
+            assert_eq!(
+                refuse(
+                    "note",
+                    EntryDraft {
+                        description: description.into(),
+                        ..draft()
+                    }
+                ),
+                "The description must be one non-empty line of at most 120 characters."
+            );
+        }
+    }
+
+    #[test]
+    fn hand_edited_descriptions_are_validated_before_indexing() {
+        let (_root, mut store) = setup();
+        store.create("healthy", draft(), Author::Person).unwrap();
+        clock(&mut store, LATER);
+        for (name, description) in [
+            ("long", "x".repeat(121)),
+            ("multiline", "first line\nsecond line".to_owned()),
+            ("huge", "x".repeat(13 * 1024)),
+        ] {
+            store.create(name, draft(), Author::Person).unwrap();
+            let (mut entry, _) = read_entry(&store, name);
+            entry.description = description;
+            let raw = frontmatter::render(&entry, &entry.body).unwrap();
+            fs::write(store.path(name), raw).unwrap();
+        }
+        let index = store.index(Some("git-root:repo")).unwrap().unwrap();
+        assert!(index.lines.contains("- healthy "));
+        assert_eq!(index.listed, 1);
+        for name in ["long", "multiline", "huge"] {
+            assert!(
+                matches!(store.read(name).unwrap(), Listed::Broken { reason, .. }
+                if reason == "invalid description")
+            );
+        }
+    }
+    #[test]
+    fn oversized_body_is_refused() {
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    body: "字".repeat(1366),
+                    ..draft()
+                }
+            ),
+            "The body must be at most 4 KiB."
+        );
+    }
+    #[test]
+    fn secrets_are_refused_in_each_field() {
+        let msg = "This looks like it contains a secret; memory does not keep secrets.";
+        let marker = ["sk", "fixture"].join("-");
+        assert_eq!(refuse(&marker, draft()), msg);
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    description: marker.clone(),
+                    ..draft()
+                }
+            ),
+            msg
+        );
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    body: marker,
+                    ..draft()
+                }
+            ),
+            msg
+        );
+    }
+    #[test]
+    fn description_is_checked_before_body() {
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    description: String::new(),
+                    body: "x".repeat(4097),
+                    ..draft()
+                }
+            ),
+            "The description must be one non-empty line of at most 120 characters."
+        );
+    }
+    #[test]
+    fn existing_name_is_refused() {
+        let (_root, store) = setup();
+        store.create("note", draft(), Author::Agent).unwrap();
+        assert_eq!(
+            store
+                .create("note", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "note exists already; read it and update it instead."
+        );
+    }
+    #[test]
+    fn missing_entry_is_refused() {
+        let (_root, store) = setup();
+        let msg = "There is no memory named note.";
+        assert_eq!(store.read("note").unwrap_err().to_string(), msg);
+        assert_eq!(
+            store
+                .update("note", draft(), [0; 32])
+                .unwrap_err()
+                .to_string(),
+            msg
+        );
+        assert_eq!(store.delete("note", None).unwrap_err().to_string(), msg);
+    }
+    #[test]
+    fn update_preserves_authorship_and_detects_a_stale_read() {
+        let (_root, mut store) = setup();
+        let seen = store.create("note", draft(), Author::Person).unwrap();
+        clock(&mut store, LATER);
+        let next = store
+            .update(
+                "note",
+                EntryDraft {
+                    body: "replacement".into(),
+                    ..draft()
+                },
+                seen,
+            )
+            .unwrap();
+        let (entry, digest) = read_entry(&store, "note");
+        assert_eq!(next, digest);
+        assert_eq!(entry.author, Author::Person);
+        assert_eq!(entry.created.to_rfc3339(), NOW);
+        assert_eq!(entry.updated.to_rfc3339(), LATER);
+        assert_eq!(entry.body, "replacement");
+        assert_eq!(
+            store.update("note", draft(), seen).unwrap_err().to_string(),
+            "note changed since you last read it, or you have not read it; read it again before changing it."
+        );
+    }
+    #[test]
+    fn delete_checks_the_expected_digest() {
+        let (_root, store) = setup();
+        store.create("note", draft(), Author::Agent).unwrap();
+        assert_eq!(
+            store.delete("note", Some([0; 32])).unwrap_err().to_string(),
+            "note changed since you last read it, or you have not read it; read it again before changing it."
+        );
+        store.delete("note", None).unwrap();
+        assert!(!store.entries_dir().join("note.md").exists());
+    }
+    #[test]
+    fn broken_entries_are_visible_readable_and_person_deletable() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        let path = store.entries_dir().join("note.md");
+        for (raw, reason) in [
+            ("old".into(), "missing front matter"),
+            (
+                FILE.replace("name: note", "name: ["),
+                "invalid front matter",
+            ),
+            (FILE.replace("name: note\n", ""), "missing field"),
+            (
+                FILE.replace("type: feedback", "type: other"),
+                "unknown type",
+            ),
+            (
+                FILE.replace("author: person", "author: other"),
+                "unknown author",
+            ),
+            (FILE.replace(NOW, "someday"), "invalid timestamp"),
+            (
+                FILE.replace("name: note", "name: other"),
+                "name does not match the file name",
+            ),
+            ("x".repeat(65537), "larger than 64 KiB"),
+        ] {
+            fs::write(&path, &raw).unwrap();
+            assert!(
+                matches!(store.list().unwrap().as_slice(),[Listed::Broken{name,reason:why,..}] if name=="note" && why==reason)
+            );
+            assert!(
+                matches!(store.read("note").unwrap(),Listed::Broken{raw:text,reason:why,..} if why==reason && text==raw[..raw.len().min(65536)])
+            );
+            assert!(store.search("note").unwrap().is_empty());
+            assert!(store.index(Some("git-root:repo")).unwrap().is_none());
+            let msg = format!(
+                "note is malformed ({reason}); the person can fix or delete it in /memory."
+            );
+            assert_eq!(
+                store
+                    .update("note", draft(), [0; 32])
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+            assert_eq!(
+                store.delete("note", Some([0; 32])).unwrap_err().to_string(),
+                msg
+            );
+            store.delete("note", None).unwrap();
+        }
+    }
+    #[test]
+    fn invalid_stems_reserve_the_name_and_can_be_removed() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        for name in ["Note.md", ".hidden.md", "other.txt"] {
+            fs::write(store.entries_dir().join(name), FILE).unwrap();
+        }
+        assert!(
+            matches!(store.list().unwrap().as_slice(),[Listed::Broken{name,reason,..}] if name=="Note" && reason=="the file name is not a valid memory name")
+        );
+        assert_eq!(
+            store
+                .create("note", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "note exists already; read it and update it instead."
+        );
+        for name in ["../Note", "a\\b", ".hidden", "bad\0name"] {
+            assert!(store.delete(name, None).is_err());
+        }
+        assert!(store.delete("Note", Some([0; 32])).is_err());
+        store.delete("Note", None).unwrap();
+        assert!(store.list().unwrap().is_empty());
+    }
+    #[test]
+    fn edited_crlf_and_extra_fields_are_accepted() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        let path = store.entries_dir().join("note.md");
+        fs::write(
+            &path,
+            FILE.replace("author:", "extra: abc\nauthor:")
+                .replace('\n', "\r\n"),
+        )
+        .unwrap();
+        let (entry, seen) = read_entry(&store, "note");
+        assert_eq!(entry.body, "first\nsecond");
+        store.update("note", draft(), seen).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), FILE);
+    }
+    #[test]
+    fn entries_sort_by_updated_then_name_and_broken_last() {
+        let (_root, mut store) = setup();
+        for name in ["b", "a"] {
+            store.create(name, draft(), Author::Agent).unwrap();
+        }
+        clock(&mut store, LATER);
+        store.create("z", draft(), Author::Agent).unwrap();
+        for name in ["broken-y", "broken-x"] {
+            fs::write(store.entries_dir().join(format!("{name}.md")), "broken").unwrap();
+        }
+        let names: Vec<_> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|item| match item {
+                Listed::Entry { entry, .. } => entry.name,
+                Listed::Broken { name, .. } => name,
+            })
+            .collect();
+        assert_eq!(names, ["z", "a", "b", "broken-x", "broken-y"]);
+    }
+    #[test]
+    fn only_well_formed_entries_count_toward_capacity() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        for i in 0..199 {
+            let name = format!("n-{i}");
+            fs::write(
+                store.entries_dir().join(format!("{name}.md")),
+                FILE.replace("name: note", &format!("name: {name}")),
+            )
+            .unwrap();
+        }
+        fs::write(store.entries_dir().join("bad.md"), "broken").unwrap();
+        store.create("last", draft(), Author::Agent).unwrap();
+        assert_eq!(
+            store
+                .create("another", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "Memory holds 200 entries already; merge or delete some first."
+        );
+        assert_eq!(
+            store
+                .create("last", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "last exists already; read it and update it instead."
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writes_refuse_a_symlink_destination() {
+        let (root, store) = setup();
+        let digest = store.create("note", draft(), Author::Person).unwrap();
+        let path = store.entries_dir().join("note.md");
+        let target = root.path().join("original");
+        fs::rename(&path, &target).unwrap();
+        tokio::fs::symlink(&target, &path).await.unwrap();
+        assert!(store.update("note", draft(), digest).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), FILE);
+        assert!(path.is_symlink());
+    }
+    #[test]
+    fn index_selects_scopes_marks_authorship_and_orders_by_time() {
+        let (_root, mut store) = setup();
+        store
+            .create(
+                "elsewhere",
+                EntryDraft {
+                    project: Some("other".into()),
+                    ..draft()
+                },
+                Author::Agent,
+            )
+            .unwrap();
+        assert!(store.index(None).unwrap().is_none());
+        store
+            .create(
+                "general",
+                EntryDraft {
+                    project: None,
+                    ..draft()
+                },
+                Author::Person,
+            )
+            .unwrap();
+        clock(&mut store, LATER);
+        store.create("here", draft(), Author::Person).unwrap();
+        let index = store.index(Some("git-root:repo")).unwrap().unwrap();
+        assert_eq!((index.listed, index.omitted), (2, 0));
+        assert_eq!(
+            index.lines,
+            "- here (feedback, this project, by person): Note: x\n- general (feedback, by person): Note: x"
+        );
+        assert_eq!(store.index(None).unwrap().unwrap().listed, 1);
+    }
+    #[test]
+    fn omission_line_counts_toward_the_index_budget() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        let desc = "界".repeat(120);
+        for i in 0..140 {
+            let name = format!("n-{i:03}");
+            fs::write(
+                store.path(&name),
+                FILE.replace("name: note", &format!("name: {name}"))
+                    .replace("'Note: x'", &desc),
+            )
+            .unwrap();
+        }
+        let index = store.index(Some("git-root:repo")).unwrap().unwrap();
+        assert!(index.omitted > 0);
+        assert_eq!(index.listed + index.omitted, 140);
+        let prefix = (0..index.listed)
+            .map(|i| format!("- n-{i:03} (feedback, this project, by person): {desc}\n"))
+            .collect::<String>();
+        let suffix = format!(
+            "{} more entries are not listed; search them with memory_read.",
+            index.omitted
+        );
+        assert_eq!(index.lines, format!("{prefix}{suffix}"));
+        assert!(index.lines.len() < INDEX_MAX_BYTES);
+        let next = format!(
+            "{prefix}- n-{:03} (feedback, this project, by person): {desc}\n{} more entries are not listed; search them with memory_read.\n",
+            index.listed,
+            index.omitted - 1
+        );
+        assert!(next.len() > INDEX_MAX_BYTES);
+    }
+    #[test]
+    fn search_checks_all_scopes_and_fields_with_a_sorted_limit() {
+        let (_root, mut store) = setup();
+        for i in 0..21 {
+            store
+                .create(
+                    &format!("topic-{i:02}"),
+                    EntryDraft {
+                        description: "中文 TOPIC".into(),
+                        project: Some("other".into()),
+                        ..draft()
+                    },
+                    Author::Agent,
+                )
+                .unwrap();
+        }
+        clock(&mut store, LATER);
+        store
+            .create(
+                "newest",
+                EntryDraft {
+                    description: "elsewhere".into(),
+                    body: "ToPiC 详情".into(),
+                    project: None,
+                    ..draft()
+                },
+                Author::Person,
+            )
+            .unwrap();
+        fs::write(store.path("topic-broken"), "topic").unwrap();
+        let results = store.search("TOPIC").unwrap();
+        assert_eq!(results.len(), 20);
+        assert_eq!(results[0].name, "newest");
+        assert_eq!(results[19].name, "topic-18");
+        assert_eq!(store.search("TOPIC-02").unwrap()[0].name, "topic-02");
+        assert_eq!(store.search("中文").unwrap().len(), 20);
+        assert_eq!(store.search("详情").unwrap()[0].name, "newest");
+    }
+    fn search_entry(
+        store: &mut AgentMemory,
+        minute: i64,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) {
+        let time = DateTime::parse_from_rfc3339(NOW).unwrap() + chrono::Duration::minutes(minute);
+        store.set_clock(Arc::new(move || time));
+        let draft = EntryDraft {
+            description: description.into(),
+            body: body.into(),
+            ..draft()
+        };
+        store.create(name, draft, Author::Agent).unwrap();
+    }
+    fn searched(store: &AgentMemory, query: &str) -> Vec<String> {
+        let results = store.search(query).unwrap();
+        results.into_iter().map(|entry| entry.name).collect()
+    }
+    #[test]
+    fn search_matches_any_word_and_ranks_by_the_words_found() {
+        let (_root, mut store) = setup();
+        // One word in each field.
+        search_entry(&mut store, 0, "alpha-x", "BETA", "gamma");
+        search_entry(&mut store, 1, "two-words", "alpha and beta", "x");
+        search_entry(&mut store, 2, "one-word-old", "y", "Alphabet");
+        search_entry(&mut store, 3, "no-word", "delta", "epsilon");
+        search_entry(&mut store, 4, "one-word-new", "z", "a GaMmA ray");
+        assert_eq!(
+            searched(&store, "Alpha beta GAMMA"),
+            ["alpha-x", "two-words", "one-word-new", "one-word-old"]
+        );
+    }
+    #[test]
+    fn search_finds_an_entry_holding_every_word_apart() {
+        let (_root, mut store) = setup();
+        search_entry(
+            &mut store,
+            0,
+            "timing-tests",
+            "计时断言测试：先重跑",
+            "不要放宽 50 ms 阈值；耗时由产品定。",
+        );
+        search_entry(&mut store, 1, "flaky-ci", "CI 不稳时先重跑", "x");
+        search_entry(&mut store, 2, "release", "Release after CI", "y");
+        search_entry(&mut store, 3, "test-words", "测试", "z");
+        assert_eq!(
+            searched(&store, "测试 重跑 耗时 断言 阈值"),
+            ["timing-tests", "test-words", "flaky-ci"]
+        );
+        search_entry(&mut store, 4, "release-test", "先测试再发布", "w");
+        assert_eq!(searched(&store, "发布 测试")[0], "release-test");
+        // Without a space, Chinese words are one string.
+        assert!(searched(&store, "发布测试").is_empty());
+    }
+    #[test]
+    fn search_drops_repeated_words_and_extra_whitespace() {
+        let (_root, mut store) = setup();
+        search_entry(&mut store, 0, "only-alpha", "alpha", "x");
+        search_entry(&mut store, 1, "only-beta", "beta", "y");
+        // Counting alpha three times would put the older entry first.
+        assert_eq!(
+            searched(&store, "  alpha\u{3000}ALPHA\t\nAlpha  beta "),
+            ["only-beta", "only-alpha"]
+        );
+        assert_eq!(searched(&store, " beta\n"), ["only-beta"]);
+        assert!(searched(&store, " \t\u{3000}").is_empty());
+    }
+    #[test]
+    fn search_ranks_before_it_keeps_twenty() {
+        let (_root, mut store) = setup();
+        search_entry(&mut store, 0, "both", "alpha", "beta");
+        for minute in 1..=22 {
+            let name = format!("alpha-{minute:02}");
+            search_entry(&mut store, minute, &name, "alpha", "x");
+        }
+        let mut expected = vec!["both".to_string()];
+        expected.extend((4..=22).rev().map(|minute| format!("alpha-{minute:02}")));
+        assert_eq!(searched(&store, "alpha beta"), expected);
+        assert_eq!(searched(&store, "alpha").len(), SEARCH_RESULTS_MAX);
+        assert_eq!(searched(&store, "alpha")[0], "alpha-22");
+    }
+    #[test]
+    fn remember_trims_and_deduplicates_the_whole_body() {
+        let (_root, store) = setup();
+        let text = "Alpha  \nBeta";
+        let expected = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        let saved = store.remember(&format!("\n  {text}\n"), None).unwrap();
+        assert!(
+            matches!(saved,Remembered::Saved{name,path} if name==expected && path==store.path(&expected))
+        );
+        let (entry, digest) = read_entry(&store, &expected);
+        assert_eq!(entry.body, text);
+        assert_eq!(entry.description, "Alpha");
+        assert_eq!(entry.kind, MemoryCategory::User);
+        assert_eq!(entry.author, Author::Person);
+        assert_eq!(entry.project, None);
+        assert!(
+            matches!(store.remember(text,None).unwrap(),Remembered::Already{name,path} if name==expected && path==store.path(&expected))
+        );
+        assert_eq!(read_entry(&store, &expected).1, digest);
+    }
+
+    #[test]
+    fn remember_deduplicates_lf_and_crlf_in_both_orders() {
+        let lf = "Alpha\nBeta";
+        let crlf = "Alpha\r\nBeta";
+        for (first, second) in [(crlf, lf), (lf, crlf)] {
+            let (_root, store) = setup();
+            let Remembered::Saved { name, path } = store.remember(first, None).unwrap() else {
+                panic!("expected the first note to be saved");
+            };
+            let repeated = store.remember(second, None).unwrap();
+            assert!(
+                matches!(&repeated, Remembered::Already { name: found, path: found_path }
+                    if found == &name && found_path == &path),
+                "remembering {second:?} after {first:?} returned {repeated:?}"
+            );
+            assert_eq!(store.list().unwrap().len(), 1);
+            assert_eq!(read_entry(&store, &name).0.body, lf);
+        }
+    }
+
+    #[test]
+    fn remember_finds_the_matching_scope_and_suffix() {
+        let (_root, store) = setup();
+        let text = "Same decision";
+        let a = || Some("git-root:a".into());
+        let b = || Some("git-root:b".into());
+        let Remembered::Saved { name: base, .. } = store.remember(text, a()).unwrap() else {
+            panic!("first project must get its own note");
+        };
+        let Remembered::Saved { name: suffix, path } = store.remember(text, b()).unwrap() else {
+            panic!("second project must get its own note");
+        };
+        assert_eq!(suffix, format!("{base}-2"));
+        let index = store.index(Some("git-root:b")).unwrap().unwrap();
+        assert_eq!(index.listed, 1);
+        assert!(index.lines.starts_with(&format!("- {suffix} ")));
+        assert!(
+            matches!(store.remember(text, b()).unwrap(), Remembered::Already { name, path: found }
+            if name == suffix && found == path)
+        );
+    }
+
+    #[test]
+    fn remember_finds_an_existing_suffix_after_the_base_is_deleted() {
+        let (_root, store) = setup();
+        let text = "Same decision";
+        let base = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        store.create(&base, draft(), Author::Person).unwrap();
+        let Remembered::Saved { name, path } = store.remember(text, None).unwrap() else {
+            panic!("the occupied base should force a suffix");
+        };
+        assert_eq!(name, format!("{base}-2"));
+        store.delete(&base, None).unwrap();
+        assert!(
+            matches!(store.remember(text, None).unwrap(), Remembered::Already { name: found, path: found_path }
+            if found == name && found_path == path)
+        );
+        assert!(!store.path(&base).exists());
+    }
+    #[test]
+    fn colliding_note_gets_a_suffix_and_unicode_project_description() {
+        let (_root, store) = setup();
+        let text = format!("{}\nrest", "界".repeat(123));
+        let base = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        store.create(&base, draft(), Author::Agent).unwrap();
+        let note = store.remember(&text, Some("repo".into())).unwrap();
+        let Remembered::Saved { name, .. } = note else {
+            panic!("new note")
+        };
+        assert_eq!(name, format!("{base}-2"));
+        let (entry, _) = read_entry(&store, &name);
+        assert_eq!(entry.description, "界".repeat(120));
+        assert_eq!(entry.project.as_deref(), Some("repo"));
+        assert_eq!(entry.kind, MemoryCategory::Project);
+        assert_eq!(entry.body, text);
+    }
+}
