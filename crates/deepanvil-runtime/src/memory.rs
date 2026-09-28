@@ -2140,3 +2140,717 @@ mod tests {
             "session-written-later",
             &cancel,
         )
+        .unwrap()
+        .expect("queued work");
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "call-1".into(),
+            name: deepanvil_core::tool_types::ToolName::MemoryWrite,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({
+                    "action": "create",
+                    "name": "timing-test-reruns",
+                    "description": "Rerun the timing test once when it fails",
+                    "type": "feedback",
+                    "project": "current",
+                    "body": "Call me only if it fails twice.",
+                })
+                .to_string(),
+            ),
+        };
+        let written = agent_tools::execute(
+            &request,
+            cwd.path(),
+            &crate::extension::ExtensionData::new("memory-test"),
+            true,
+            true,
+            None,
+        );
+        assert!(
+            written
+                .output
+                .as_deref()
+                .is_some_and(|output| output.starts_with("Remembered timing-test-reruns.\n")),
+            "{:?}",
+            written.output
+        );
+
+        assert_eq!(drain_automatic_memory_jobs(&work, &cancel), None);
+
+        let messages = request_messages(captured.join().unwrap());
+        assert_eq!(
+            messages[1].1,
+            "<existing_memory>\n\
+             Agent memory entries, newest first:\n\
+             - timing-test-reruns (feedback, this project): Rerun the timing test once when it fails\n\
+             </existing_memory>"
+        );
+    }
+
+    #[test]
+    fn a_job_queued_with_the_previous_prompt_runs_with_the_current_one() {
+        assert_eq!(AUTO_MEMORY_EXTRACTOR_PROMPT_VERSION, 3);
+        assert!(AUTO_MEMORY_EXTRACTOR_PROMPT.starts_with("AUTO_MEMORY_EXTRACTOR_V3\n"));
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir_in(home.path()).unwrap();
+        let project = project_memory_dir(&memory_root().unwrap(), cwd.path());
+        let path = enqueue_extraction(&project, EXTRACTOR_SOURCE, 2);
+
+        let messages = extract_next_job(&project, true);
+
+        assert_eq!(
+            messages,
+            [
+                (
+                    "system".to_string(),
+                    AUTO_MEMORY_EXTRACTOR_PROMPT.to_string()
+                ),
+                ("user".to_string(), EXTRACTOR_SOURCE.to_string()),
+            ]
+        );
+        let job = read_job_for_test(&path).unwrap();
+        assert_eq!(job.extractor_prompt_version, 3);
+    }
+
+    #[test]
+    fn worker_reschedules_after_a_job_store_read_failure() {
+        let dir = TempDir::new().unwrap();
+        let jobs_dir = dir.path().join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        fs::write(jobs_dir.join("corrupt.json"), "not valid json\n").unwrap();
+        let run_config = config();
+        let work = AutomaticMemoryWork {
+            project_root: dir.path().to_path_buf(),
+            provider_kind: ProviderKind::Mock,
+            provider_config: auto_memory_provider_config(&run_config),
+            agent_memory: false,
+        };
+
+        let retry = drain_automatic_memory_jobs(&work, &CancelToken::new());
+
+        assert_eq!(retry, Some(AUTO_MEMORY_WORKER_RETRY_DELAY));
+    }
+
+    #[test]
+    fn silent_provider_wait_renews_the_job_lease_by_wall_clock() {
+        let dir = TempDir::new().unwrap();
+        let cancel = CancelToken::new();
+        let path = jobs::enqueue(
+            dir.path(),
+            NewMemoryJob {
+                source: "[user]\nmock_stream_delay_ms 150",
+                source_digest: "digest-silent-provider",
+                turn_id: "turn-silent-provider",
+                session_id: "session-silent-provider",
+                extractor_provider: "mock",
+                extractor_model: "deepseek-flash",
+                extractor_prompt_version: AUTO_MEMORY_EXTRACTOR_PROMPT_VERSION,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .expect("job path");
+        let claimed = jobs::claim_next(dir.path(), "mock", "deepseek-flash", &cancel)
+            .unwrap()
+            .expect("claim");
+        let before = read_job_for_test(&path).unwrap();
+        let mut conversation = Conversation::new();
+        conversation.add_system(AUTO_MEMORY_EXTRACTOR_PROMPT.to_string());
+        conversation.add_user("mock_stream_delay_ms 150".to_string());
+        let provider_config = auto_memory_provider_config(&config());
+
+        let response = call_automatic_memory_provider(
+            ProviderKind::Mock,
+            &conversation,
+            &provider_config,
+            &cancel,
+            dir.path(),
+            &claimed,
+            Duration::from_millis(20),
+        )
+        .expect("silent provider completes");
+
+        let after = read_job_for_test(&path).unwrap();
+        assert!(response.assistant_content.is_some());
+        assert!(after.updated_at_ms > before.updated_at_ms);
+        assert!(after.lease_expires_at_ms > before.lease_expires_at_ms);
+    }
+
+    #[test]
+    fn cancelled_claim_is_released_without_consuming_a_retry() {
+        let dir = TempDir::new().unwrap();
+        let cancel = CancelToken::new();
+        let path = jobs::enqueue(
+            dir.path(),
+            NewMemoryJob {
+                source: "[user]\nRemember the durable cancellation boundary.",
+                source_digest: "digest-cancelled-job",
+                turn_id: "turn-cancelled-job",
+                session_id: "session-cancelled-job",
+                extractor_provider: "mock",
+                extractor_model: "deepseek-flash",
+                extractor_prompt_version: 1,
+            },
+            &cancel,
+        )
+        .unwrap()
+        .expect("job path");
+        let claimed = jobs::claim_next(dir.path(), "mock", "current-model", &cancel)
+            .unwrap()
+            .expect("claimed job");
+
+        jobs::release_cancelled(dir.path(), &claimed).unwrap();
+
+        let pending = read_job_for_test(&path).unwrap();
+        assert_eq!(pending.status, MemoryJobStatus::Pending);
+        assert_eq!(pending.attempts, 0);
+        assert!(
+            jobs::claim_next(dir.path(), "mock", "current-model", &cancel)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn provider_extraction_rejects_unclassified_candidates() {
+        let dir = TempDir::new().unwrap();
+
+        let result = persist_automatic_extraction_for_root(
+            dir.path(),
+            Some("- Durable but unclassified project fact."),
+            "turn-unclassified",
+            "session-unclassified",
+            "digest-unclassified",
+            &CancelToken::new(),
+        );
+
+        assert!(result.is_err());
+        assert!(!project_candidates_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn provider_extraction_rejects_classified_text_without_a_bullet() {
+        let dir = TempDir::new().unwrap();
+
+        let result = persist_automatic_extraction_for_root(
+            dir.path(),
+            Some("project: Durable but incorrectly formatted project fact."),
+            "turn-unbulleted",
+            "session-unbulleted",
+            "digest-unbulleted",
+            &CancelToken::new(),
+        );
+
+        assert!(result.is_err());
+        assert!(!project_candidates_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn explicit_project_memory_suppresses_the_same_automatic_candidate() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("memory.md"),
+            "- Release qualification requires a clean install smoke test.\n",
+        )
+        .unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            dir.path(),
+            Some("- project: Release qualification requires a clean install smoke test."),
+            "turn-explicit-wins",
+            "session-explicit-wins",
+            "digest-explicit-wins",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert!(path.is_none());
+        assert!(!project_candidates_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn automatic_capture_keeps_legacy_duplicate_checks_when_agent_entries_cannot_be_listed() {
+        let dir = TempDir::new().unwrap();
+        let project = project_memory_dir(dir.path(), dir.path());
+        let store = agent::AgentMemory::open(dir.path(), agent::DEFAULT_AGENT);
+        let entries = store.entries_dir();
+        fs::create_dir_all(entries.parent().unwrap()).unwrap();
+        fs::write(entries, "not a directory").unwrap();
+        assert!(store.entries().is_err());
+
+        fs::create_dir_all(&project).unwrap();
+        let duplicate = "Release qualification requires a clean install smoke test.";
+        let new_fact = "Registry publication requires a package installation check.";
+        fs::write(project.join("memory.md"), format!("- {duplicate}\n")).unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            &project,
+            Some(&format!("- project: {duplicate}\n- project: {new_fact}")),
+            "turn",
+            "session",
+            "digest",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert!(path.is_some());
+        let ledger = fs::read_to_string(project_candidates_path(&project)).unwrap();
+        assert_eq!(ledger.lines().count(), 1);
+        assert!(ledger.contains(new_fact));
+        assert!(!ledger.contains(duplicate));
+    }
+
+    #[test]
+    fn automatic_capture_checks_remembered_notes_in_its_own_project() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        for cwd in [project_a.path(), project_b.path()] {
+            fs::create_dir(cwd.join(".git")).unwrap();
+        }
+        let root = memory_root().unwrap();
+        let project = project_memory_dir(&root, project_a.path());
+        let fact = "Release qualification requires a clean install smoke test.";
+        let extraction = format!("- project: {fact}");
+        let capture = |turn, digest| {
+            let cancel = CancelToken::new();
+            persist_automatic_extraction_for_root(
+                &project,
+                Some(&extraction),
+                turn,
+                "session",
+                digest,
+                &cancel,
+            )
+            .unwrap()
+        };
+
+        let RememberedNote::Saved(other_path) = remember_project(project_b.path(), fact).unwrap()
+        else {
+            panic!("expected a saved note in project B");
+        };
+        assert!(capture("first", "first-digest").is_some());
+        fs::remove_file(project_candidates_path(&project)).unwrap();
+        fs::remove_file(other_path).unwrap();
+
+        remember_project(project_a.path(), fact).unwrap();
+        assert!(capture("second", "second-digest").is_none());
+        assert!(!project_candidates_path(&project).exists());
+    }
+
+    #[test]
+    fn automatic_capture_checks_general_and_agent_authored_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let project = project_memory_dir(&memory_root().unwrap(), cwd.path());
+        let scoped = "Release qualification requires a clean install smoke test.";
+        let general = "Use neutral language in status updates.";
+        remember_user(general).unwrap();
+        let store = agent::AgentMemory::open_default().unwrap();
+        store
+            .create(
+                "release-qualification",
+                agent::EntryDraft {
+                    description: "Release qualification".into(),
+                    kind: agent::MemoryCategory::Project,
+                    project: Some(project_identity(cwd.path())),
+                    body: scoped.into(),
+                },
+                agent::Author::Agent,
+            )
+            .unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            &project,
+            Some(&format!("- project: {scoped}\n- user: {general}")),
+            "turn",
+            "session",
+            "digest",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert!(path.is_none());
+        assert!(!project_candidates_path(&project).exists());
+    }
+
+    #[test]
+    fn committed_ledger_survives_projection_failure_and_repairs_on_next_write() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(project_auto_memory_path(dir.path())).unwrap();
+
+        let recorded = record_automatic_candidate_for_root(
+            dir.path(),
+            "Release qualification requires a clean install smoke test.",
+            "turn-projection-failed",
+            "source-projection-failed",
+        )
+        .expect("ledger commit remains successful");
+
+        assert!(recorded);
+        let ledger = fs::read_to_string(project_candidates_path(dir.path())).unwrap();
+        assert!(ledger.contains("clean install smoke test"));
+
+        fs::remove_dir(project_auto_memory_path(dir.path())).unwrap();
+        record_automatic_candidate_for_root(
+            dir.path(),
+            "Registry publication requires a package installation check.",
+            "turn-projection-repair",
+            "source-projection-repair",
+        )
+        .expect("next candidate repairs projection");
+        let projection = fs::read_to_string(project_auto_memory_path(dir.path())).unwrap();
+        assert!(projection.contains("clean install smoke test"));
+        assert!(projection.contains("package installation check"));
+    }
+
+    #[test]
+    fn corrupt_committed_candidate_record_fails_closed_without_overwriting_evidence() {
+        let dir = TempDir::new().unwrap();
+        record_automatic_candidate_for_root(
+            dir.path(),
+            "Release verification requires a workspace test suite.",
+            "turn-valid",
+            "source-valid",
+        )
+        .unwrap();
+        let path = project_candidates_path(dir.path());
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{original}not valid json\n")).unwrap();
+
+        let write = record_automatic_candidate_for_root(
+            dir.path(),
+            "Registry publication requires a smoke test.",
+            "turn-next",
+            "source-next",
+        );
+        let recall = recall_project_memory_for_root(dir.path(), "release verification");
+
+        assert!(write.is_err());
+        assert!(recall.is_err());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("{original}not valid json\n")
+        );
+    }
+
+    #[test]
+    fn load_for_cwd_from_fresh_root_does_not_write() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("memory");
+        let cwd = TempDir::new().unwrap();
+
+        assert!(load_for_cwd_from_root(&root, cwd.path()).is_empty());
+        assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn agent_memory_prompt_uses_the_existing_index_while_import_is_locked() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let store = agent::AgentMemory::open(root.path(), agent::DEFAULT_AGENT);
+        store.remember("Existing entry", None).unwrap();
+        fs::write(root.path().join("user.md"), "- Pending legacy note\n").unwrap();
+
+        thread::scope(|scope| {
+            let lock = store.lock().unwrap();
+            let (sender, receiver) = mpsc::channel();
+            let root = root.path();
+            let cwd = cwd.path();
+            scope.spawn(move || {
+                let _ = sender.send(load_for_cwd_from_root(root, cwd));
+            });
+            let result = receiver.recv_timeout(Duration::from_secs(2));
+            drop(lock);
+            let block = result.expect("loading the index should finish while the lock is held");
+            assert!(block.index.unwrap().contains("Existing entry"));
+            assert!(block.user.is_none());
+            assert!(block.project.is_none());
+            assert!(!store.directory().join("agent.json").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_memory_prompt_keeps_fallback_when_the_index_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let store = agent::AgentMemory::open(root.path(), agent::DEFAULT_AGENT);
+        let entries = store.entries_dir();
+        fs::create_dir_all(&entries).unwrap();
+        fs::write(store.directory().join("agent.json"), "{").unwrap();
+        fs::write(root.path().join("user.md"), "- Readable legacy note\n").unwrap();
+        let permissions = fs::metadata(&entries).unwrap().permissions();
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o000)).unwrap();
+        let index = store.index(None);
+        let block = load_for_cwd_from_root(root.path(), cwd.path());
+        fs::set_permissions(&entries, permissions).unwrap();
+        if index.is_ok() {
+            return; // Root can read the directory even with mode 000.
+        }
+        assert_eq!(
+            index.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(block.index.is_none());
+        assert_eq!(block.user.as_deref(), Some("- Readable legacy note"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_memory_prompt_fallback_skips_an_old_file_that_is_not_regular() {
+        // With agent.json broken, nothing is imported and the old files are
+        // read for the prompt instead. Reading a FIFO would block.
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let agent_dir = root.path().join("agents/default");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(agent_dir.join("agent.json"), "{").unwrap();
+        let user = std::ffi::CString::new(
+            root.path()
+                .join("user.md")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(user.as_ptr(), 0o600) }, 0);
+
+        let (sender, receiver) = mpsc::channel();
+        let (root_path, cwd_path) = (root.path().to_path_buf(), cwd.path().to_path_buf());
+        thread::spawn(move || sender.send(load_for_cwd_from_root(&root_path, &cwd_path)));
+        let block = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("loading memory blocked on the FIFO");
+        assert!(block.user.is_none());
+    }
+
+    #[test]
+    fn agent_memory_prompt_falls_back_only_for_failed_visible_files() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let store = agent::AgentMemory::open(root.path(), agent::DEFAULT_AGENT);
+        store.remember("Indexed", None).unwrap();
+        let body = "Unimportable";
+        let blocked = format!("note-{}.md", &sha256_hex(body.as_bytes())[..8]);
+        fs::create_dir(store.entries_dir().join(blocked)).unwrap();
+        fs::write(root.path().join("user.md"), format!("- {body}\n")).unwrap();
+        let other = root.path().join("projects/other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("memory.md"), "- Other project").unwrap();
+        let block = load_for_cwd_from_root(root.path(), cwd.path())
+            .to_system_prompt_block()
+            .unwrap();
+        assert!(block.contains(" (user, by person): Indexed\n<user>\n- Unimportable\n</user>"));
+        assert!(!block.contains("<project>"));
+        assert!(!block.contains("Other project"));
+    }
+
+    #[test]
+    fn manual_memory_injection_is_bounded_and_retains_oldest_and_newest_context() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let project = project_memory_path(root.path(), cwd.path());
+        fs::create_dir_all(project.parent().unwrap()).unwrap();
+        fs::write(
+            root.path().join("user.md"),
+            format!(
+                "oldest user preference\n{}\nnewest user preference",
+                "x".repeat(32 * 1024)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &project,
+            format!(
+                "oldest project decision\n{}\nnewest project decision",
+                "y".repeat(32 * 1024)
+            ),
+        )
+        .unwrap();
+
+        let agent_dir = root.path().join("agents/default");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(agent_dir.join("agent.json"), "{").unwrap();
+        let memory = load_for_cwd_from_root(root.path(), cwd.path());
+        let prompt = memory.to_system_prompt_block().unwrap();
+
+        assert!(prompt.len() <= 16 * 1024);
+        assert!(prompt.contains("oldest user preference"));
+        assert!(prompt.contains("newest user preference"));
+        assert!(prompt.contains("oldest project decision"));
+        assert!(prompt.contains("newest project decision"));
+    }
+
+    #[test]
+    fn project_identity_shares_memory_across_clones_of_the_same_origin() {
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        fs::create_dir_all(first.path().join(".git")).unwrap();
+        fs::create_dir_all(second.path().join(".git")).unwrap();
+        fs::write(
+            first.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:Chuanhui-Zheng/deepanvil-agent.git\n",
+        )
+        .unwrap();
+        fs::write(
+            second.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/Chuanhui-Zheng/deepanvil-agent.git\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_identity(first.path()),
+            project_identity(second.path())
+        );
+    }
+
+    #[test]
+    fn project_identity_never_persists_origin_credentials_or_query_secrets() {
+        let repository = TempDir::new().unwrap();
+        fs::create_dir(repository.path().join(".git")).unwrap();
+        fs::write(
+            repository.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://deploy:private@github.com/example/project.git?access_token=secret#main\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_identity(repository.path()),
+            "git-origin:github.com/example/project"
+        );
+    }
+
+    #[test]
+    fn origin_identity_normalizes_the_host_without_collapsing_case_sensitive_paths() {
+        assert_eq!(
+            normalize_git_origin("ssh://git@Git.EXAMPLE.com/Team/Repo.git"),
+            "git.example.com/Team/Repo"
+        );
+        assert_ne!(
+            normalize_git_origin("ssh://git@git.example.com/Team/Repo.git"),
+            normalize_git_origin("ssh://git@git.example.com/team/repo.git")
+        );
+    }
+
+    #[test]
+    fn project_identity_resolves_worktree_common_git_config() {
+        let repo = TempDir::new().unwrap();
+        let worktree = TempDir::new().unwrap();
+        let common_git = repo.path().join(".git");
+        let worktree_git = common_git.join("worktrees/feature");
+        fs::create_dir_all(&worktree_git).unwrap();
+        fs::write(
+            common_git.join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/Chuanhui-Zheng/deepanvil-agent.git\n",
+        )
+        .unwrap();
+        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree.path().join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_identity(repo.path()),
+            project_identity(worktree.path())
+        );
+    }
+
+    #[test]
+    fn project_identity_skips_non_key_lines_in_the_origin_section() {
+        let repository = TempDir::new().unwrap();
+        fs::create_dir(repository.path().join(".git")).unwrap();
+        fs::write(
+            repository.path().join(".git/config"),
+            "[remote \"origin\"]\n\t# keep this comment\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\turl = git@github.com:example/project.git\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_identity(repository.path()),
+            "git-origin:github.com/example/project"
+        );
+    }
+
+    #[test]
+    fn project_identity_keeps_unrelated_non_git_directories_isolated() {
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+
+        assert_ne!(
+            project_identity(first.path()),
+            project_identity(second.path())
+        );
+    }
+
+    #[test]
+    fn project_metadata_makes_the_hashed_directory_auditable() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let project_root = project_memory_dir(root.path(), cwd.path());
+
+        ensure_project_metadata(&project_root, cwd.path(), &CancelToken::new()).unwrap();
+
+        let metadata: ProjectMemoryMetadata =
+            serde_json::from_str(&fs::read_to_string(project_root.join("project.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            metadata.schema_version,
+            PROJECT_MEMORY_METADATA_SCHEMA_VERSION
+        );
+        assert_eq!(metadata.project_identity, project_identity(cwd.path()));
+        assert_eq!(
+            metadata.last_seen_cwd,
+            cwd.path().canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    #[test]
+    fn corrupt_project_metadata_fails_closed_without_overwriting_evidence() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let project_root = project_memory_dir(root.path(), cwd.path());
+        fs::create_dir_all(&project_root).unwrap();
+        let path = project_root.join("project.json");
+        fs::write(&path, "not valid json\n").unwrap();
+
+        let error = ensure_project_metadata(&project_root, cwd.path(), &CancelToken::new())
+            .expect_err("corrupt metadata must fail closed");
+
+        assert!(error.contains("invalid project memory metadata"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "not valid json\n");
+    }
+
+    #[test]
+    fn project_metadata_rechecks_for_corruption_after_lock_wait() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let project_root = project_memory_dir(root.path(), cwd.path());
+        fs::create_dir_all(&project_root).unwrap();
+        let path = project_root.join("project.json");
+        let lock = ExclusiveFileLock::acquire(&memory_lock_path(&path)).unwrap();
+        let writer_root = project_root.clone();
+        let writer_cwd = cwd.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            ensure_project_metadata(&writer_root, &writer_cwd, &CancelToken::new())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&path, "not valid json\n").unwrap();
+        drop(lock);
+
+        let error = writer
+            .join()
+            .unwrap()
+            .expect_err("corruption appearing during lock wait must be preserved");
+
+        assert!(error.contains("invalid project memory metadata"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "not valid json\n");
+    }
+}
