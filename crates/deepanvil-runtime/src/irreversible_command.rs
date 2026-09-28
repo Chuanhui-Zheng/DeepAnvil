@@ -938,3 +938,942 @@ impl Reader<'_> {
     fn resolve_pattern(
         &self,
         word: &ShellWord,
+        dialect: ShellDialect,
+        cwd: Option<&Path>,
+    ) -> Resolved {
+        let Some(text) = host_path_text(&word.text, dialect) else {
+            return Resolved::Unresolved;
+        };
+        let separators: &[char] = &['/', std::path::MAIN_SEPARATOR];
+        let components = text.split(separators).collect::<Vec<_>>();
+        let Some(first_wildcard) = components
+            .iter()
+            .position(|component| component.contains(['*', '?', '[']))
+        else {
+            return Resolved::Unresolved;
+        };
+        let mut pattern = components[first_wildcard..]
+            .iter()
+            .filter(|component| !component.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("/");
+        if pattern.split('/').any(|component| component == "..") {
+            return Resolved::Unresolved;
+        }
+        if text.ends_with(separators) {
+            pattern.push('/');
+        }
+        let base_text = components[..first_wildcard].join("/");
+        let base_word = ShellWord {
+            text: if base_text.is_empty() {
+                if text.starts_with(separators) {
+                    "/".into()
+                } else {
+                    "./".into()
+                }
+            } else {
+                format!("{base_text}/")
+            },
+            tilde: word.tilde,
+            ..ShellWord::default()
+        };
+        if dialect != ShellDialect::Posix && !cfg!(windows) && is_windows_absolute(&base_word.text)
+        {
+            return Resolved::Outside;
+        }
+        let Some(base) = self.path_of(&base_word, dialect, cwd) else {
+            return Resolved::Unresolved;
+        };
+        if !self.inside(&base) {
+            return Resolved::Outside;
+        }
+        // What it matches must stay below the base.
+        match expand_pattern(&base, &pattern) {
+            Ok(_) => Resolved::Inside(DeletionTarget::Pattern { base, pattern }),
+            Err(_) => Resolved::Unresolved,
+        }
+    }
+
+    fn inside(&self, path: &Path) -> bool {
+        self.roots
+            .iter()
+            .any(|root| deepanvil_platform::fs::path_starts_with(path, root))
+    }
+}
+
+/// What [`skip_prefixes`] found before the program.
+struct Prefixes {
+    /// Where the program is.
+    program: usize,
+    /// The folders a wrapper moves to before it runs the program
+    /// (`env -C dir`, `sudo -D dir`), in order.
+    directories: Vec<ShellWord>,
+    /// An `env -S` split string and the words its option takes up. When
+    /// there is one, `program` is where the option starts.
+    split_string: Option<(std::ops::Range<usize>, ShellWord)>,
+}
+
+/// Skips assignments, shell keywords, function heads, and wrappers that
+/// run the program after them (`sudo`, `env`, `nohup`, …), up to the
+/// program or an `env -S` split string.
+fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> Prefixes {
+    let mut index = 0;
+    let mut directories = Vec::new();
+    while let Some(word) = words.get(index) {
+        let text = word.text.as_str();
+        let lower = text.to_ascii_lowercase();
+        if dialect == ShellDialect::Posix && crate::shell_words::assignment_name(text).is_some() {
+            index += 1;
+            continue;
+        }
+        match lower.as_str() {
+            "!" | "{" | "}" | "then" | "do" | "else" | "elif" | "if" | "while" | "until"
+                if dialect == ShellDialect::Posix =>
+            {
+                index += 1;
+            }
+            // `function name { …; }`: the body follows the name.
+            "function" if dialect == ShellDialect::Posix => index += 2,
+            "call" | "@" if dialect == ShellDialect::Cmd => index += 1,
+            "." | "&" if dialect == ShellDialect::PowerShell => index += 1,
+            "command" | "builtin" | "exec" | "nohup" | "time" | "setsid" => {
+                index += 1;
+                while words
+                    .get(index)
+                    .is_some_and(|word| word.text.starts_with('-'))
+                {
+                    index += 1;
+                }
+            }
+            "sudo" | "doas" | "nice" | "timeout" | "stdbuf" | "ionice" => {
+                index += 1;
+                // The options of each wrapper that take a value as the next word.
+                let with_value: &[&str] = match lower.as_str() {
+                    "sudo" => &[
+                        "-u",
+                        "-g",
+                        "-C",
+                        "-D",
+                        "-p",
+                        "-r",
+                        "-R",
+                        "-t",
+                        "-U",
+                        "-T",
+                        "--user",
+                        "--group",
+                        "--chdir",
+                        "--chroot",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--other-user",
+                        "--command-timeout",
+                        "--close-from",
+                    ],
+                    "doas" => &["-u", "-C"],
+                    "nice" => &["-n", "--adjustment"],
+                    "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+                    "stdbuf" => &["-i", "-o", "-e"],
+                    _ => &[
+                        "-c",
+                        "-n",
+                        "-p",
+                        "-P",
+                        "-u",
+                        "--class",
+                        "--classdata",
+                        "--pid",
+                    ],
+                };
+                while let Some(word) = words.get(index) {
+                    if lower == "sudo"
+                        && let Some(directory) = option_value(words, index, "-D", "--chdir")
+                    {
+                        directories.push(directory);
+                    }
+                    if with_value.contains(&word.text.as_str()) {
+                        index += 2;
+                    } else if word.text.starts_with('-') {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // `timeout` takes a duration before the program.
+                if lower == "timeout"
+                    && words
+                        .get(index)
+                        .is_some_and(|word| word.text.starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    index += 1;
+                }
+            }
+            "env" => {
+                index += 1;
+                while let Some(word) = words.get(index) {
+                    if let Some(split_string) = env_split_string(words, index) {
+                        return Prefixes {
+                            program: index,
+                            directories,
+                            split_string: Some(split_string),
+                        };
+                    }
+                    if let Some(directory) = option_value(words, index, "-C", "--chdir") {
+                        directories.push(directory);
+                    }
+                    if matches!(word.text.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                        index += 2;
+                    } else if word.text.starts_with('-')
+                        || crate::shell_words::assignment_name(&word.text).is_some()
+                    {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    Prefixes {
+        program: index,
+        directories,
+        split_string: None,
+    }
+}
+
+/// The split string of `env` at `words[index]`, with the words it takes up:
+/// `-S string`, `-Sstring`, `--split-string string`, `--split-string=string`,
+/// or `-S` closing a group of options without a value (`-iS string`).
+fn env_split_string(
+    words: &[ShellWord],
+    index: usize,
+) -> Option<(std::ops::Range<usize>, ShellWord)> {
+    let word = words.get(index)?;
+    let text = word.text.as_str();
+    let attached = |value: &str| {
+        Some((
+            index..index + 1,
+            ShellWord {
+                text: value.to_string(),
+                ..word.clone()
+            },
+        ))
+    };
+    if text == "--split-string" {
+        return Some((index..index + 2, words.get(index + 1)?.clone()));
+    }
+    if let Some(value) = text.strip_prefix("--split-string=") {
+        return attached(value);
+    }
+    let group = text
+        .strip_prefix('-')
+        .filter(|group| !group.starts_with('-'))?;
+    let (flags, value) = group.split_once('S')?;
+    if !flags.chars().all(|flag| matches!(flag, 'i' | '0' | 'v')) {
+        return None;
+    }
+    if value.is_empty() {
+        Some((index..index + 2, words.get(index + 1)?.clone()))
+    } else {
+        attached(value)
+    }
+}
+
+/// The value of the option at `words[index]` when it is `short` or `long`:
+/// `-C dir`, `-Cdir`, `--chdir dir`, or `--chdir=dir`.
+fn option_value(words: &[ShellWord], index: usize, short: &str, long: &str) -> Option<ShellWord> {
+    let word = words.get(index)?;
+    let text = word.text.as_str();
+    if text == short || text == long {
+        return words.get(index + 1).cloned();
+    }
+    let value = text
+        .strip_prefix(long)
+        .and_then(|rest| rest.strip_prefix('='))
+        .or_else(|| text.strip_prefix(short).filter(|_| !text.starts_with("--")))?;
+    Some(ShellWord {
+        text: value.to_string(),
+        ..word.clone()
+    })
+}
+
+/// Whether this host's volumes usually ignore case, so `RM` runs `rm`.
+const CASE_INSENSITIVE_HOST: bool = cfg!(windows) || cfg!(target_os = "macos");
+
+/// The program a command runs: its file name, lowercased without a Windows
+/// executable suffix. Only sh on a host whose volumes keep case (Unix other
+/// than macOS) keeps the name as written.
+fn program_name(text: &str, dialect: ShellDialect) -> String {
+    program_name_on_host(text, dialect, CASE_INSENSITIVE_HOST)
+}
+
+fn program_name_on_host(text: &str, dialect: ShellDialect, case_insensitive: bool) -> String {
+    let name = text
+        .rsplit(|character| {
+            character == '/' || (dialect != ShellDialect::Posix && character == '\\')
+        })
+        .next()
+        .unwrap_or(text);
+    let name = if dialect == ShellDialect::Posix && !case_insensitive {
+        name.to_string()
+    } else {
+        name.to_ascii_lowercase()
+    };
+    [".exe", ".com", ".cmd", ".bat"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map(str::to_string)
+        .unwrap_or(name)
+}
+
+fn shown_command(program: &str, arguments: &[ShellWord]) -> String {
+    let mut shown = program.to_string();
+    for argument in arguments {
+        shown.push(' ');
+        shown.push_str(&argument.text);
+    }
+    shorten(shown)
+}
+
+fn shorten(text: String) -> String {
+    if text.chars().count() <= MAX_SHOWN_CHARS {
+        return text;
+    }
+    let mut short = text.chars().take(MAX_SHOWN_CHARS - 1).collect::<String>();
+    short.push('…');
+    short
+}
+
+fn joined(arguments: &[ShellWord]) -> String {
+    arguments
+        .iter()
+        .map(|argument| argument.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn positionals(arguments: &[ShellWord]) -> Vec<&str> {
+    arguments
+        .iter()
+        .map(|argument| argument.text.as_str())
+        .filter(|argument| !argument.starts_with('-'))
+        .collect()
+}
+
+fn first_positional(arguments: &[ShellWord]) -> Option<&str> {
+    positionals(arguments).into_iter().next()
+}
+
+fn has_word(arguments: &[ShellWord], word: &str) -> bool {
+    arguments.iter().any(|argument| argument.text == word)
+}
+
+/// `rm`'s operands: every word after `--`, and every word before it that is
+/// not an option.
+fn posix_delete_targets(arguments: &[ShellWord]) -> Vec<ShellWord> {
+    let mut targets = Vec::new();
+    let mut options_ended = false;
+    for argument in arguments {
+        if !options_ended && argument.text == "--" {
+            options_ended = true;
+        } else if options_ended || !(argument.text.starts_with('-') && argument.text.len() > 1) {
+            targets.push(argument.clone());
+        }
+    }
+    targets
+}
+
+/// `Remove-Item`'s paths, or `None` for `-WhatIf`, which deletes nothing.
+fn powershell_delete_targets(arguments: &[ShellWord]) -> Option<Vec<ShellWord>> {
+    let mut targets = Vec::new();
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        index += 1;
+        let Some(parameter) = argument
+            .text
+            .strip_prefix('-')
+            .filter(|name| !name.is_empty())
+        else {
+            targets.push(argument.clone());
+            continue;
+        };
+        let (name, inline) = match parameter.split_once(':') {
+            Some((name, value)) => (name.to_ascii_lowercase(), Some(value)),
+            None => (parameter.to_ascii_lowercase(), None),
+        };
+        let abbreviates =
+            |full: &str, shortest: usize| name.len() >= shortest && full.starts_with(&name);
+        if abbreviates("whatif", 2) {
+            return None;
+        }
+        let path = abbreviates("path", 1) || abbreviates("literalpath", 1);
+        let takes_value = path
+            || ["include", "exclude", "filter", "credential", "stream"]
+                .iter()
+                .any(|full| abbreviates(full, 3));
+        if !takes_value {
+            continue;
+        }
+        let value = match inline {
+            Some(value) => Some(ShellWord {
+                text: value.to_string(),
+                ..argument.clone()
+            }),
+            None => {
+                index += 1;
+                arguments.get(index - 1).cloned()
+            }
+        };
+        if path {
+            targets.extend(value);
+        }
+    }
+    Some(targets)
+}
+
+/// Whether a cmd command has the switch `/name`, alone or joined with
+/// others (`/s/q`).
+fn has_cmd_switch(arguments: &[ShellWord], name: &str) -> bool {
+    arguments.iter().any(|argument| {
+        argument.text.starts_with('/')
+            && argument
+                .text
+                .split('/')
+                .skip(1)
+                .any(|switch| switch.eq_ignore_ascii_case(name))
+    })
+}
+
+/// cmd reads `rd/s/q` as `rd /s/q`: splits the switches off a built-in
+/// command's name at `words[start]`.
+fn split_cmd_switches(words: &mut Vec<ShellWord>, start: usize) {
+    let Some(word) = words.get(start) else {
+        return;
+    };
+    let Some((name, switches)) = word.text.split_once('/') else {
+        return;
+    };
+    if !["rd", "rmdir", "del", "erase", "cd", "chdir"]
+        .iter()
+        .any(|builtin| name.eq_ignore_ascii_case(builtin))
+    {
+        return;
+    }
+    let switches = ShellWord {
+        text: format!("/{switches}"),
+        ..word.clone()
+    };
+    words[start].text = name.to_string();
+    words.insert(start + 1, switches);
+}
+
+/// Whether a Go-style boolean flag is set: `-name`, `--name`, or
+/// `-name=true`.
+fn has_go_flag(arguments: &[ShellWord], name: &str) -> bool {
+    arguments.iter().any(|argument| {
+        let Some(flag) = argument
+            .text
+            .strip_prefix("--")
+            .or_else(|| argument.text.strip_prefix('-'))
+        else {
+            return false;
+        };
+        match flag.split_once('=') {
+            None => flag == name,
+            Some((flag, value)) => {
+                flag == name && matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+            }
+        }
+    })
+}
+
+/// cmd's operands: the words that are not `/switches`.
+fn cmd_targets(arguments: &[ShellWord]) -> Vec<ShellWord> {
+    arguments
+        .iter()
+        .filter(|argument| !argument.text.starts_with('/'))
+        .cloned()
+        .collect()
+}
+
+/// Whether a `find` deletes what it finds.
+fn find_deletes(arguments: &[ShellWord]) -> bool {
+    arguments
+        .iter()
+        .enumerate()
+        .any(|(index, argument)| match argument.text.as_str() {
+            "-delete" => true,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => arguments
+                .get(index + 1)
+                .is_some_and(|program| deletes(&program_name(&program.text, ShellDialect::Posix))),
+            _ => false,
+        })
+}
+
+/// Whether an `xargs` runs a deletion.
+fn xargs_deletes(arguments: &[ShellWord]) -> bool {
+    xargs_program(arguments).is_some_and(|(index, _)| {
+        deletes(&program_name(&arguments[index].text, ShellDialect::Posix))
+    })
+}
+
+/// Where the program an `xargs` runs starts, and the text it replaces with
+/// each input (`-I`, `-J`, `-i`, `--replace`).
+fn xargs_program(arguments: &[ShellWord]) -> Option<(usize, Option<String>)> {
+    const WITH_VALUE: &[&str] = &[
+        "-I",
+        "-J",
+        "-R",
+        "-S",
+        "-L",
+        "-n",
+        "-P",
+        "-s",
+        "-d",
+        "-E",
+        "-a",
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-procs",
+    ];
+    let mut index = 0;
+    let mut placeholder = None;
+    while let Some(argument) = arguments.get(index) {
+        let text = argument.text.as_str();
+        if matches!(text, "-I" | "-J") {
+            placeholder = arguments.get(index + 1).map(|value| value.text.clone());
+        } else if let Some(value) = text.strip_prefix("--replace") {
+            placeholder = Some(value.strip_prefix('=').unwrap_or("{}").to_string());
+        } else if let Some(value) = text.strip_prefix("-i") {
+            placeholder = Some(if value.is_empty() { "{}" } else { value }.to_string());
+        }
+        if WITH_VALUE.contains(&text) {
+            index += 2;
+        } else if text.starts_with('-') {
+            index += 1;
+        } else {
+            return Some((index, placeholder));
+        }
+    }
+    None
+}
+
+/// The script of `xargs … sh -c 'script'`, with the text xargs replaces in
+/// it.
+fn xargs_shell_script(arguments: &[ShellWord]) -> Option<(String, Option<String>)> {
+    let (index, placeholder) = xargs_program(arguments)?;
+    if !is_posix_shell(&program_name(&arguments[index].text, ShellDialect::Posix)) {
+        return None;
+    }
+    match posix_shell_runs(&arguments[index + 1..]) {
+        ShellRuns::Script(script) => Some((script, placeholder)),
+        _ => None,
+    }
+}
+
+/// The scripts `find … -exec sh -c 'script' … ;` runs, each with whether it
+/// runs in find's folder (`-exec`, `-ok`) rather than in the folder of what
+/// it found (`-execdir`, `-okdir`).
+fn find_shell_scripts(arguments: &[ShellWord]) -> Vec<(String, bool)> {
+    let mut scripts = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let in_cwd = match argument.text.as_str() {
+            "-exec" | "-ok" => true,
+            "-execdir" | "-okdir" => false,
+            _ => continue,
+        };
+        let command = &arguments[index + 1..];
+        let end = command
+            .iter()
+            .position(|word| matches!(word.text.as_str(), ";" | "+"))
+            .unwrap_or(command.len());
+        let Some((program, rest)) = command[..end].split_first() else {
+            continue;
+        };
+        if is_posix_shell(&program_name(&program.text, ShellDialect::Posix))
+            && let ShellRuns::Script(script) = posix_shell_runs(rest)
+        {
+            scripts.push((script, in_cwd));
+        }
+    }
+    scripts
+}
+
+/// The script of `su -c 'script'`, and whether it runs in a login shell
+/// (`-`, `-l`), which starts in the user's home.
+fn su_script(arguments: &[ShellWord]) -> Option<(String, bool)> {
+    let mut login = false;
+    let mut script = None;
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        index += 1;
+        let text = argument.text.as_str();
+        match text {
+            "-" | "-l" | "--login" => login = true,
+            "-c" | "--command" | "--session-command" => {
+                script = arguments.get(index).map(|value| value.text.clone());
+                index += 1;
+            }
+            "-s"
+            | "--shell"
+            | "-g"
+            | "--group"
+            | "-G"
+            | "--supp-group"
+            | "-w"
+            | "--whitelist-environment" => index += 1,
+            _ => {
+                if let Some(value) = text
+                    .strip_prefix("--command=")
+                    .or_else(|| text.strip_prefix("--session-command="))
+                {
+                    script = Some(value.to_string());
+                } else if let Some(group) = text
+                    .strip_prefix('-')
+                    .filter(|group| !group.starts_with('-'))
+                {
+                    // A group of short options: `c` takes the rest or the
+                    // next word.
+                    login |= group
+                        .split('c')
+                        .next()
+                        .is_some_and(|before| before.contains('l'));
+                    if let Some((_, rest)) = group.split_once('c') {
+                        if rest.is_empty() {
+                            script = arguments.get(index).map(|value| value.text.clone());
+                            index += 1;
+                        } else {
+                            script = Some(rest.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    script.map(|script| (script, login))
+}
+
+fn is_posix_shell(program: &str) -> bool {
+    matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+
+fn deletes(program: &str) -> bool {
+    matches!(program, "rm" | "rmdir" | "unlink" | "shred")
+}
+
+/// What a `sh`, `bash`, `zsh`, `dash` or `ksh` call runs.
+enum ShellRuns {
+    /// The script of `-c 'script'`.
+    Script(String),
+    /// A script file, which DeepAnvil does not read.
+    File,
+    /// What it reads on its input: no script file was named, or `-s`.
+    Input,
+}
+
+/// Reads a POSIX shell's options the way the shell does: `-o`, `-O`, `+o`
+/// and `+O` take the next word, also at the end of a group such as `-euo`,
+/// and `-c` takes the first word after the options as its script.
+fn posix_shell_runs(arguments: &[ShellWord]) -> ShellRuns {
+    let mut index = 0;
+    let mut command = false;
+    let mut input = false;
+    while let Some(argument) = arguments.get(index) {
+        let text = argument.text.as_str();
+        if text == "--" || text == "-" {
+            index += 1;
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            index += 1 + usize::from(matches!(long, "rcfile" | "init-file"));
+            continue;
+        }
+        let Some(group) = text
+            .strip_prefix('-')
+            .or_else(|| text.strip_prefix('+'))
+            .filter(|group| !group.is_empty())
+        else {
+            break;
+        };
+        if text.starts_with('-') {
+            command |= group.contains('c');
+            input |= group.contains('s');
+        }
+        index += 1 + group
+            .chars()
+            .filter(|option| matches!(option, 'o' | 'O'))
+            .count();
+    }
+    let first = arguments.get(index).map(|argument| argument.text.clone());
+    match first {
+        Some(script) if command => ShellRuns::Script(script),
+        // `-c` without a script fails before it runs anything.
+        _ if command => ShellRuns::File,
+        Some(_) if !input => ShellRuns::File,
+        _ => ShellRuns::Input,
+    }
+}
+
+/// The script of `powershell -Command …`: everything after the option.
+fn powershell_script(arguments: &[ShellWord]) -> Option<String> {
+    let index = arguments.iter().position(|argument| {
+        let lower = argument.text.to_ascii_lowercase();
+        lower.len() >= 2 && "-command".starts_with(&lower)
+    })?;
+    Some(joined(&arguments[index + 1..]))
+}
+
+/// The script of `cmd /c …`: everything after the switch.
+fn cmd_script(arguments: &[ShellWord]) -> Option<String> {
+    let index = arguments.iter().position(|argument| {
+        argument.text.eq_ignore_ascii_case("/c") || argument.text.eq_ignore_ascii_case("/k")
+    })?;
+    Some(joined(&arguments[index + 1..]))
+}
+
+/// The word of a `git checkout` or `git switch` that makes it throw away
+/// uncommitted changes: `--<long>` for one of `longs`, or `-f` in a group of
+/// short options before one that takes the rest as its value (`with_value`,
+/// as in `-bfix`).
+fn forcing_word<'w>(rest: &[&'w str], longs: &[&str], with_value: &[char]) -> Option<&'w str> {
+    rest.iter()
+        .copied()
+        .find(|word| match word.strip_prefix("--") {
+            Some(long) => longs.contains(&long),
+            None => word.strip_prefix('-').is_some_and(|short| {
+                short
+                    .chars()
+                    .take_while(|option| !with_value.contains(option))
+                    .any(|option| option == 'f')
+            }),
+        })
+}
+
+/// The irreversible part of a git command run in `cwd`, with the command to
+/// show.
+fn git(arguments: &[ShellWord], cwd: Option<&Path>) -> Option<(IrreversibleKind, String)> {
+    const WITH_VALUE: &[&str] = &[
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--exec-path",
+        "--config-env",
+        "--super-prefix",
+        "--attr-source",
+    ];
+    let words = arguments
+        .iter()
+        .map(|argument| argument.text.as_str())
+        .collect::<Vec<_>>();
+    let mut index = 0;
+    // `-C dir` moves where git runs, one after another.
+    let mut git_cwd = cwd.map(Path::to_path_buf);
+    while let Some(word) = words.get(index) {
+        if !word.starts_with('-') {
+            break;
+        }
+        if *word == "-C" {
+            git_cwd = match arguments.get(index + 1) {
+                Some(directory) if !directory.expands && !directory.glob && !directory.brace => {
+                    git_cwd.map(|cwd| cwd.join(&directory.text))
+                }
+                _ => None,
+            };
+        }
+        index += if WITH_VALUE.contains(word) { 2 } else { 1 };
+    }
+    let subcommand = *words.get(index)?;
+    let rest = &words[index + 1..];
+    let shown = |part: &str| shorten(format!("git {subcommand} {part}"));
+    let option = |long: &str, short: char| {
+        rest.iter().copied().find(|word| {
+            word.split('=').next() == Some(long)
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains(short))
+        })
+    };
+    let dry_run = || option("--dry-run", 'n').is_some();
+    match subcommand {
+        "reset" if rest.contains(&"--hard") => {
+            Some((IrreversibleKind::DiscardChanges, shown("--hard")))
+        }
+        "checkout" => {
+            if let Some(separator) = rest.iter().position(|word| *word == "--")
+                && separator + 1 < rest.len()
+            {
+                return Some((
+                    IrreversibleKind::DiscardChanges,
+                    shown(&rest[separator..].join(" ")),
+                ));
+            }
+            if rest.contains(&".") {
+                return Some((IrreversibleKind::DiscardChanges, shown(".")));
+            }
+            if let Some(list) = rest
+                .iter()
+                .find(|word| word.starts_with("--pathspec-from-file"))
+            {
+                return Some((IrreversibleKind::DiscardChanges, shown(list)));
+            }
+            // `-f` switches over uncommitted changes, throwing them away.
+            if let Some(force) = forcing_word(rest, &["force"], &['b', 'B']) {
+                return Some((IrreversibleKind::DiscardChanges, shown(force)));
+            }
+            // A new or detached branch is not a path.
+            if rest.iter().any(|word| {
+                matches!(*word, "--orphan" | "--detach")
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word.contains(['b', 'B']))
+            }) {
+                return None;
+            }
+            // Without `--`, git reads the words after a commit as paths, and
+            // a lone word naming a file or folder as a path too.
+            let positionals = rest
+                .iter()
+                .copied()
+                .filter(|word| !word.starts_with('-'))
+                .collect::<Vec<_>>();
+            let path = match positionals.as_slice() {
+                [] => None,
+                [_, paths @ ..] if !paths.is_empty() => Some(paths.join(" ")),
+                [only] => match &git_cwd {
+                    Some(cwd) => std::fs::symlink_metadata(cwd.join(only))
+                        .is_ok()
+                        .then(|| only.to_string()),
+                    None => None,
+                },
+                _ => None,
+            };
+            path.map(|path| (IrreversibleKind::DiscardChanges, shown(&path)))
+        }
+        "switch" => forcing_word(rest, &["discard-changes", "force"], &['c', 'C'])
+            .map(|force| (IrreversibleKind::DiscardChanges, shown(force))),
+        "restore" => {
+            let staged = option("--staged", 'S').is_some();
+            let worktree = option("--worktree", 'W').is_some();
+            (!staged || worktree)
+                .then(|| (IrreversibleKind::DiscardChanges, shown(&rest.join(" "))))
+        }
+        "clean" => {
+            let force = option("--force", 'f')?;
+            (!dry_run()).then(|| (IrreversibleKind::CleanUntracked, shown(force)))
+        }
+        "stash" => match rest.iter().copied().find(|word| !word.starts_with('-')) {
+            Some(verb @ ("drop" | "clear")) => Some((IrreversibleKind::DropStash, shown(verb))),
+            _ => None,
+        },
+        "push" => {
+            if dry_run() {
+                return None;
+            }
+            if let Some(force) = option("--force", 'f').or_else(|| {
+                rest.iter()
+                    .copied()
+                    .find(|word| word.split('=').next() == Some("--force-with-lease"))
+            }) {
+                return Some((IrreversibleKind::ForcePush, shown(force)));
+            }
+            if rest.contains(&"--mirror") {
+                return Some((IrreversibleKind::MirrorPush, shown("--mirror")));
+            }
+            if let Some(delete) = option("--delete", 'd') {
+                return Some((IrreversibleKind::DeleteRemoteRef, shown(delete)));
+            }
+            // `-o <option>` and `--push-option <option>` take a value.
+            let mut positionals = Vec::new();
+            let mut skip = false;
+            for word in rest {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                if matches!(
+                    *word,
+                    "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
+                ) {
+                    skip = true;
+                } else if !word.starts_with('-') {
+                    positionals.push(*word);
+                }
+            }
+            positionals.iter().skip(1).find_map(|refspec| {
+                if refspec.starts_with('+') {
+                    Some((IrreversibleKind::ForcePush, shown(refspec)))
+                } else if refspec.starts_with(':') {
+                    Some((IrreversibleKind::DeleteRemoteRef, shown(refspec)))
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `text` as a path on this host: on a host that is not Windows, a Windows
+/// shell's backslashes become slashes.
+fn host_path_text(text: &str, dialect: ShellDialect) -> Option<String> {
+    if dialect != ShellDialect::Posix && !cfg!(windows) {
+        Some(text.replace('\\', "/"))
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// `C:…`.
+fn has_drive_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// A Windows path that names a drive, a share, or the root of the current
+/// drive, read on a host that is not Windows. A path starting with `/` is
+/// read as a path on this host.
+fn is_windows_absolute(text: &str) -> bool {
+    has_drive_prefix(text) || text.starts_with('\\')
+}
+
+/// The entry `path` names, with every link in its folders resolved; the last
+/// name is resolved too when `follow` is set (a trailing separator). Names
+/// below a missing folder are taken as written.
+fn physical_path(path: &Path, follow: bool) -> Option<PathBuf> {
+    use std::path::Component;
+    let components = path.components().collect::<Vec<_>>();
+    let last = components
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)));
+    let mut current = PathBuf::new();
+    let mut exists = true;
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if exists {
+                    current = current.join("..").canonicalize().ok()?;
+                } else {
+                    current.pop();
+                }
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if !exists {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        if Some(index) != last || follow {
+                            current = current.canonicalize().ok()?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => exists = false,
+                }
+            }
+        }
