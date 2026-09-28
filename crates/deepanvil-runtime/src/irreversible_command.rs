@@ -1877,3 +1877,942 @@ fn physical_path(path: &Path, follow: bool) -> Option<PathBuf> {
                 }
             }
         }
+    }
+    Some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{CommandScope, IrreversibleKind, assess};
+    use crate::shell_words::ShellDialect;
+
+    /// What a deletion at `/srv/x` is for a POSIX shell: outside the
+    /// workspace; on Windows, where the shell's `/` is a folder of its own,
+    /// such as Git's, DeepAnvil cannot tell where it is.
+    const AT_THE_ROOT: IrreversibleKind = if cfg!(windows) {
+        IrreversibleKind::DeleteUnresolved
+    } else {
+        IrreversibleKind::DeleteOutside
+    };
+
+    /// `path` as a POSIX shell takes it, on Windows too: `C:/Users/me`.
+    fn posix_text(path: &Path) -> String {
+        let text = path.display().to_string();
+        if cfg!(windows) {
+            text.trim_start_matches(r"\\?\").replace('\\', "/")
+        } else {
+            text
+        }
+    }
+
+    struct Workspace {
+        _root: tempfile::TempDir,
+        _home: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+    }
+
+    fn workspace() -> Workspace {
+        let root_dir = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("notes.txt"), "new").unwrap();
+        Workspace {
+            home: home_dir.path().canonicalize().unwrap(),
+            root,
+            _root: root_dir,
+            _home: home_dir,
+        }
+    }
+
+    fn kinds(
+        workspace: &Workspace,
+        cwd: &Path,
+        command: &str,
+        dialect: ShellDialect,
+    ) -> Vec<IrreversibleKind> {
+        let roots = [workspace.root.clone()];
+        assess(
+            command,
+            dialect,
+            &CommandScope {
+                cwd,
+                roots: &roots,
+                home: Some(&workspace.home),
+            },
+        )
+        .irreversible
+        .into_iter()
+        .map(|irreversible| irreversible.kind)
+        .collect()
+    }
+
+    /// The cases whose kinds differ from the expected ones, so one run shows
+    /// every miss.
+    fn mismatches(
+        workspace: &Workspace,
+        cwd: &Path,
+        cases: Vec<(ShellDialect, String, Vec<IrreversibleKind>)>,
+    ) -> Vec<String> {
+        cases
+            .into_iter()
+            .filter_map(|(dialect, command, expected)| {
+                let actual = kinds(workspace, cwd, &command, dialect);
+                (actual != expected).then(|| {
+                    format!("{dialect:?}: {command:?} gave {actual:?}, expected {expected:?}")
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn irreversible_commands_are_caught_and_ordinary_ones_are_not() {
+        use IrreversibleKind::*;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        let workspace = workspace();
+        let outside = posix_text(&workspace.home.join("project"));
+        let caught: Vec<(ShellDialect, String, IrreversibleKind)> = vec![
+            (Posix, "rm -rf ~/x".into(), DeleteOutside),
+            (Posix, format!("rm -rf {outside}"), DeleteOutside),
+            (Posix, "rm -rf ../sibling".into(), DeleteOutside),
+            (Posix, "rm -r src/../../sibling".into(), DeleteOutside),
+            (Posix, "rmdir /tmp/empty".into(), AT_THE_ROOT),
+            (Posix, "unlink /etc/hosts".into(), AT_THE_ROOT),
+            (Posix, "rm -rf \"$BUILD_DIR\"".into(), DeleteUnresolved),
+            (Posix, "rm -rf $(cat list)".into(), DeleteUnresolved),
+            (Posix, "rm -f `ls`".into(), DeleteUnresolved),
+            (Posix, "rm -rf ~other/x".into(), DeleteUnresolved),
+            (Posix, "rm -rf ../*".into(), DeleteOutside),
+            (Posix, "rm -rf */../../x".into(), DeleteUnresolved),
+            (Posix, "cd .. && rm -rf sibling".into(), DeleteOutside),
+            (Posix, "cd \"$X\" && rm -rf build".into(), DeleteUnresolved),
+            (Posix, "sudo rm -rf /var/lib/x".into(), AT_THE_ROOT),
+            (
+                Posix,
+                "env A=1 nohup time rm -rf /opt/x".into(),
+                AT_THE_ROOT,
+            ),
+            (Posix, "command rm -- -/x /srv".into(), AT_THE_ROOT),
+            (Posix, "cargo build; rm -rf /srv/data".into(), AT_THE_ROOT),
+            (
+                Posix,
+                "true && rm -rf /srv/data || echo no".into(),
+                AT_THE_ROOT,
+            ),
+            (Posix, "ls | xargs rm".into(), HiddenDelete),
+            (Posix, "find . -name '*.o' -delete".into(), HiddenDelete),
+            (Posix, "find . -type f -exec rm {} +".into(), HiddenDelete),
+            (Posix, "shred -u secrets.txt".into(), Shred),
+            (Posix, "sh -c 'rm -rf /srv/data'".into(), AT_THE_ROOT),
+            (
+                Posix,
+                "bash -lc \"git push --force origin main\"".into(),
+                ForcePush,
+            ),
+            (Posix, "echo $(git reset --hard)".into(), DiscardChanges),
+            (Posix, "git reset --hard HEAD~1".into(), DiscardChanges),
+            (Posix, "git -C sub reset --hard".into(), DiscardChanges),
+            (Posix, "git checkout -- src/lib.rs".into(), DiscardChanges),
+            (Posix, "git checkout HEAD -- .".into(), DiscardChanges),
+            (Posix, "git checkout .".into(), DiscardChanges),
+            (Posix, "git restore src/lib.rs".into(), DiscardChanges),
+            (
+                Posix,
+                "git restore --staged --worktree .".into(),
+                DiscardChanges,
+            ),
+            (Posix, "git clean -fd".into(), CleanUntracked),
+            (Posix, "git clean --force -x".into(), CleanUntracked),
+            (Posix, "git stash drop".into(), DropStash),
+            (Posix, "git stash clear".into(), DropStash),
+            (Posix, "git push --force origin main".into(), ForcePush),
+            (Posix, "git push -f".into(), ForcePush),
+            (Posix, "git push -uf origin main".into(), ForcePush),
+            (
+                Posix,
+                "git push --force-with-lease=main origin main".into(),
+                ForcePush,
+            ),
+            (Posix, "git push origin +main".into(), ForcePush),
+            (Posix, "git push --mirror backup".into(), MirrorPush),
+            (
+                Posix,
+                "git push origin --delete old".into(),
+                DeleteRemoteRef,
+            ),
+            (Posix, "git push -d origin old".into(), DeleteRemoteRef),
+            (Posix, "git push origin :old".into(), DeleteRemoteRef),
+            (Posix, "dd if=/dev/zero of=/dev/sda bs=1M".into(), RawWrite),
+            (Posix, "mkfs.ext4 /dev/sdb1".into(), EraseDisk),
+            (Posix, "diskutil eraseDisk APFS X disk2".into(), EraseDisk),
+            (
+                Posix,
+                "gh repo delete owner/repo --yes".into(),
+                DeleteRepository,
+            ),
+            (Posix, "gh release delete v1.0".into(), DeleteRelease),
+            (
+                Posix,
+                "kubectl -n prod delete pod web-1".into(),
+                DeleteKubernetes,
+            ),
+            (
+                Posix,
+                "terraform destroy -auto-approve".into(),
+                DestroyInfrastructure,
+            ),
+            (
+                Posix,
+                "terraform apply -destroy".into(),
+                DestroyInfrastructure,
+            ),
+            (Posix, "aws s3 rm s3://bucket/key".into(), DeleteS3Objects),
+            (
+                Posix,
+                "aws --profile p s3 rb s3://bucket --force".into(),
+                DeleteS3Bucket,
+            ),
+            (
+                PowerShell,
+                "Remove-Item -Recurse -Force Z:\\shared\\x".into(),
+                DeleteOutside,
+            ),
+            (PowerShell, "rm -r ..\\sibling".into(), DeleteOutside),
+            (PowerShell, "del $env:TEMP\\x".into(), DeleteUnresolved),
+            (PowerShell, "ri -Path ~\\x".into(), DeleteOutside),
+            (
+                PowerShell,
+                "Get-ChildItem | ForEach-Object { Remove-Item $_ }".into(),
+                DeleteUnresolved,
+            ),
+            (
+                PowerShell,
+                "Remove-Item -LiteralPath:\\\\server\\share\\x".into(),
+                DeleteOutside,
+            ),
+            (PowerShell, "git push --force origin main".into(), ForcePush),
+            (PowerShell, "Format-Volume -DriveLetter D".into(), EraseDisk),
+            (
+                PowerShell,
+                "cmd /c \"rd /s /q Z:\\x\"".into(),
+                DeleteOutside,
+            ),
+            (Cmd, "rd /s /q Z:\\x".into(), DeleteOutside),
+            (Cmd, "rmdir /S ..\\sibling".into(), DeleteOutside),
+            (Cmd, "del /f /q %TEMP%\\x".into(), DeleteUnresolved),
+            (Cmd, "erase Z:\\x.txt".into(), DeleteOutside),
+            (Cmd, "format D: /q".into(), EraseDisk),
+            (Cmd, "git clean -fdx".into(), CleanUntracked),
+        ];
+        for (dialect, command, kind) in caught {
+            assert_eq!(
+                kinds(&workspace, &workspace.root, &command, dialect),
+                [kind],
+                "{dialect:?}: {command}"
+            );
+        }
+        let ordinary: Vec<(ShellDialect, String)> = vec![
+            (Posix, "rm -rf target/".into()),
+            (Posix, "rm notes.txt".into()),
+            (Posix, "rm -f does-not-exist.txt".into()),
+            (Posix, format!("rm -rf {}/src", posix_text(&workspace.root))),
+            (Posix, "rm -rf src/*.o build/*".into()),
+            (Posix, "cd src && rm -rf gen".into()),
+            (Posix, "git rm --cached notes.txt".into()),
+            (Posix, "git reset --soft HEAD~1".into()),
+            (Posix, "git reset HEAD notes.txt".into()),
+            (Posix, "git push".into()),
+            (Posix, "git push -u origin feature".into()),
+            (Posix, "git push --force --dry-run".into()),
+            (Posix, "git checkout main".into()),
+            (Posix, "git checkout -b feature".into()),
+            (Posix, "git restore --staged notes.txt".into()),
+            (Posix, "git clean -n".into()),
+            (Posix, "git clean -fn".into()),
+            (Posix, "git stash".into()),
+            (Posix, "git stash pop".into()),
+            (Posix, "cargo clean".into()),
+            (Posix, "echo rm -rf / && printf 'git push --force'".into()),
+            (Posix, "find . -name '*.rs'".into()),
+            (Posix, "dd if=/dev/zero bs=1 count=1".into()),
+            (Posix, "kubectl get pods".into()),
+            (Posix, "terraform plan".into()),
+            (Posix, "aws s3 ls s3://bucket".into()),
+            (Posix, "gh repo view".into()),
+            (
+                Posix,
+                "cat > clean.sh <<'EOF'\nrm -rf \"$TMP\"\ngit push --force\nEOF".into(),
+            ),
+            (Posix, "format notes.txt".into()),
+            (PowerShell, "Remove-Item -Recurse -Force target".into()),
+            (PowerShell, "rm notes.txt".into()),
+            (PowerShell, "Remove-Item Z:\\x -WhatIf".into()),
+            (PowerShell, "Get-ChildItem src".into()),
+            (Cmd, "del /q notes.txt".into()),
+            (Cmd, "rd /s /q target".into()),
+            (Cmd, "rd Z:\\empty".into()),
+            (Cmd, "git status".into()),
+        ];
+        for (dialect, command) in ordinary {
+            assert_eq!(
+                kinds(&workspace, &workspace.root, &command, dialect),
+                [],
+                "{dialect:?}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_target_follows_the_working_directory_and_its_links() {
+        let workspace = workspace();
+        let src = workspace.root.join("src");
+        assert_eq!(
+            kinds(&workspace, &src, "rm -rf ../target", ShellDialect::Posix),
+            []
+        );
+        assert_eq!(
+            kinds(&workspace, &src, "rm -rf ../../x", ShellDialect::Posix),
+            [IrreversibleKind::DeleteOutside]
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&workspace.home, workspace.root.join("home-link")).unwrap();
+            // The link itself is inside; what it points to is not.
+            assert_eq!(
+                kinds(
+                    &workspace,
+                    &workspace.root,
+                    "rm home-link",
+                    ShellDialect::Posix
+                ),
+                []
+            );
+            assert_eq!(
+                kinds(
+                    &workspace,
+                    &workspace.root,
+                    "rm -rf home-link/",
+                    ShellDialect::Posix
+                ),
+                [IrreversibleKind::DeleteOutside]
+            );
+            assert_eq!(
+                kinds(
+                    &workspace,
+                    &workspace.root,
+                    "rm -rf home-link/x",
+                    ShellDialect::Posix
+                ),
+                [IrreversibleKind::DeleteOutside]
+            );
+        }
+    }
+
+    #[test]
+    fn in_workspace_deletions_are_listed_with_their_command() {
+        use super::{Deletion, DeletionTarget};
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let assessment = assess(
+            "rm -rf src build/*.o && git push",
+            ShellDialect::Posix,
+            &CommandScope {
+                cwd: &workspace.root,
+                roots: &roots,
+                home: Some(&workspace.home),
+            },
+        );
+        assert_eq!(assessment.irreversible, []);
+        assert_eq!(
+            assessment.deletions,
+            [
+                Deletion {
+                    command: "rm -rf src build/*.o".into(),
+                    written: "rm -rf src build/*.o".into(),
+                    target: DeletionTarget::Path(workspace.root.join("src")),
+                },
+                Deletion {
+                    command: "rm -rf src build/*.o".into(),
+                    written: "rm -rf src build/*.o".into(),
+                    target: DeletionTarget::Pattern {
+                        base: workspace.root.join("build"),
+                        pattern: "*.o".into(),
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_confirmation_and_the_denial_say_what_and_why() {
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let assessment = assess(
+            "git push --force origin main",
+            ShellDialect::Posix,
+            &CommandScope {
+                cwd: &workspace.root,
+                roots: &roots,
+                home: None,
+            },
+        );
+        let [irreversible] = assessment.irreversible.as_slice() else {
+            panic!("{assessment:?}");
+        };
+        assert_eq!(
+            irreversible.confirmation(),
+            "Irreversible: git push --force rewrites the remote branch."
+        );
+        assert_eq!(
+            irreversible.denial(),
+            "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push."
+        );
+    }
+
+    #[test]
+    fn program_names_ignore_case_where_the_filesystem_does() {
+        use super::program_name_on_host;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        // macOS and Windows volumes ignore case: `RM` runs rm.
+        assert_eq!(program_name_on_host("RM", Posix, true), "rm");
+        assert_eq!(program_name_on_host("/bin/GIT", Posix, true), "git");
+        assert_eq!(
+            program_name_on_host("Remove-Item", PowerShell, false),
+            "remove-item"
+        );
+        assert_eq!(program_name_on_host("RD.EXE", Cmd, false), "rd");
+        // Other Unix volumes keep case: `RM` is another program.
+        assert_eq!(program_name_on_host("RM", Posix, false), "RM");
+    }
+
+    #[test]
+    fn brace_lists_and_ansi_c_quotes_are_not_read_as_plain_paths() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "rm -rf {/srv/outside,x}".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "rm -rf {..,.}/sibling".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "rm -rf src/*.o build/{a,b}".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (Posix, "rm -rf x{1..3}".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf $'/srv/outside'".into(), vec![AT_THE_ROOT]),
+                (Posix, "rm -rf $'\\x2fsrv'".into(), vec![AT_THE_ROOT]),
+                (Posix, "rm -rf $'..'/sibling".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf \"$'..'\"/x".into(), vec![]),
+                // Not a brace list: bash keeps these words as written.
+                (Posix, "rm -f 'a{b,c}' x{} y{z}".into(), vec![]),
+                (Posix, "rm -f $'notes.txt' $\"src\"".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_nested_shell_script_is_read_past_options_and_from_a_heredoc() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "bash -o pipefail -c 'rm -rf /srv/x'".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "bash -euo pipefail -c 'rm -rf /srv/x'".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "bash -O extglob -c 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "bash +o posix -ec 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "bash <<'EOF'\nrm -rf /srv/x\nEOF".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "sh <<EOF\ngit push --force\nEOF".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "zsh <<-END\n\trm -rf /srv/x\n\tEND\necho done".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "bash -s <<\"EOF\"\nrm -rf /srv/x\nEOF".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (Posix, "bash <<< 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                // An unquoted heredoc runs its substitutions as it is read.
+                (
+                    Posix,
+                    "cat <<EOF\n$(git push --force)\nEOF".into(),
+                    vec![ForcePush],
+                ),
+                // Neither runs the heredoc as a script.
+                (Posix, "cat <<'EOF'\nrm -rf /srv/x\nEOF".into(), vec![]),
+                (Posix, "cat <<'EOF'\n$(rm -rf /srv/x)\nEOF".into(), vec![]),
+                (
+                    Posix,
+                    "bash -c 'echo hi' <<'EOF'\nrm -rf /srv/x\nEOF".into(),
+                    vec![],
+                ),
+                (Posix, "bash -o pipefail build.sh".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn each_irreversible_part_keeps_the_command_it_was_written_in() {
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let written = |command: &str| {
+            let assessment = assess(
+                command,
+                ShellDialect::Posix,
+                &CommandScope {
+                    cwd: &workspace.root,
+                    roots: &roots,
+                    home: Some(&workspace.home),
+                },
+            );
+            assessment
+                .irreversible
+                .into_iter()
+                .map(|part| part.written)
+                .chain(assessment.deletions.into_iter().map(|part| part.written))
+                .collect::<Vec<_>>()
+        };
+        // Each simple command of a line, with its prefixes.
+        assert_eq!(
+            written("cargo build && git push --force origin main"),
+            ["git push --force origin main"]
+        );
+        assert_eq!(
+            written("echo start; sudo rm -rf /srv/x"),
+            ["sudo rm -rf /srv/x"]
+        );
+        assert_eq!(written("echo start; rm -rf src"), ["rm -rf src"]);
+        // A line that is one command is kept as written.
+        assert_eq!(
+            written("git push --force origin 'main' 2>&1"),
+            ["git push --force origin 'main' 2>&1"]
+        );
+        // A nested script's commands are their own.
+        assert_eq!(
+            written("bash -c 'git push --force'; rm -rf /srv/x"),
+            ["git push --force", "rm -rf /srv/x"]
+        );
+    }
+
+    #[test]
+    fn functions_and_wrappers_are_read_through() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "function f { rm -rf /srv/x; }; f".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "function f() { git push --force; }".into(),
+                    vec![ForcePush],
+                ),
+                (Posix, "f() { rm -rf /srv/x; }; f".into(), vec![AT_THE_ROOT]),
+                (Posix, "f(){ rm -rf /srv/x;}".into(), vec![AT_THE_ROOT]),
+                (
+                    Posix,
+                    "env -C .. rm -rf sibling".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "env --chdir=.. rm -rf sibling".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "env -C/usr rm -rf data".into(), vec![AT_THE_ROOT]),
+                (Posix, "env -C src rm -rf gen".into(), vec![]),
+                (Posix, "setsid rm -rf /srv/x".into(), vec![AT_THE_ROOT]),
+                (Posix, "setsid -f git push --force".into(), vec![ForcePush]),
+                (Posix, "su -c 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                (
+                    Posix,
+                    "su - root -c 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "su --command='rm -rf /srv/x' root".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (Posix, "su -lc 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                (Posix, "xargs -J % rm %".into(), vec![HiddenDelete]),
+                (
+                    Posix,
+                    "xargs --replace rm -rf {}".into(),
+                    vec![HiddenDelete],
+                ),
+                (Posix, "xargs -R 2 -J % rm -rf %".into(), vec![HiddenDelete]),
+                (
+                    Posix,
+                    "xargs -I % sh -c 'rm -rf %'".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "xargs sh -c 'git push --force \"$@\"' _".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "su - root -c 'rm -rf build'".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (Posix, "sudo -D / rm -rf srv".into(), vec![AT_THE_ROOT]),
+                (
+                    Posix,
+                    "find . -exec sh -c 'rm -rf /srv/x' \\;".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "find . -name '*.tmp' -exec sh -c 'rm -f {}' \\;".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "find . -execdir bash -c 'git push --force' \\;".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "find . -exec sh -c 'echo \"$1\"' _ {} \\;".into(),
+                    vec![],
+                ),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn listed_forms_the_first_reading_missed_are_caught() {
+        use IrreversibleKind::*;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    PowerShell,
+                    "Get-ChildItem *.log | Remove-Item".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    PowerShell,
+                    "ls | rm -Recurse -Force".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (PowerShell, "Remove-Item -WhatIf".into(), vec![]),
+                (Cmd, "rd /s/q Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rmdir /S/Q ..\\sibling".into(), vec![DeleteOutside]),
+                (Cmd, "rd /q/s Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rd/s/q Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rd /s/q target".into(), vec![]),
+                (Cmd, "rd /q Z:\\empty".into(), vec![]),
+                (
+                    Posix,
+                    "terraform apply --destroy".into(),
+                    vec![DestroyInfrastructure],
+                ),
+                (
+                    Posix,
+                    "terraform apply -destroy=true -auto-approve".into(),
+                    vec![DestroyInfrastructure],
+                ),
+                (Posix, "terraform apply -destroy=false".into(), vec![]),
+                (Posix, "git checkout notes.txt".into(), vec![DiscardChanges]),
+                (Posix, "git checkout src".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout HEAD~1 notes.txt".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git -C src checkout ../notes.txt".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git checkout main".into(), vec![]),
+                (
+                    Posix,
+                    "git checkout --pathspec-from-file=list".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "cd \"$X\" && git checkout HEAD a b".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "cd \"$X\" && git checkout main".into(), vec![]),
+                (Posix, "git checkout -b notes.txt".into(), vec![]),
+                (Posix, "git checkout -B feature origin/main".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn an_env_split_string_is_read_as_the_command() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "env -S 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                (
+                    Posix,
+                    "env -S \"git push --force origin main\"".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "env --split-string='git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "env --split-string 'rm -rf /srv/x'".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (Posix, "env -S'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                (Posix, "env -iS 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                // The split string starts the command; the words after it
+                // follow.
+                (Posix, "env -S 'rm -rf' /srv/x".into(), vec![AT_THE_ROOT]),
+                (
+                    Posix,
+                    "env -S 'FOO=1 sudo git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "env -S 'bash -c \"rm -rf /srv/x\"'".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (
+                    Posix,
+                    "env -C .. -S 'rm -rf sibling'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "env -S 'env -S \"rm -rf /srv/x\"'".into(),
+                    vec![AT_THE_ROOT],
+                ),
+                (Posix, "env -S 'rm -rf src/gen'".into(), vec![]),
+                (Posix, "env -S 'echo rm -rf /srv/x'".into(), vec![]),
+                (Posix, "env -u -S git push --force".into(), vec![ForcePush]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_forced_checkout_or_switch_discards_changes_like_a_reset() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "git checkout -f main".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout --force main".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git checkout -f".into(), vec![DiscardChanges]),
+                (Posix, "git checkout -qf main".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout -f -b feature".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git -C src checkout -f main".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git switch --discard-changes main".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git switch -f main".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git switch --force main".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git switch -fc feature".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "bash -c 'git switch -f main'".into(),
+                    vec![DiscardChanges],
+                ),
+                // A value that holds an `f` is not the option.
+                (Posix, "git checkout -bfix".into(), vec![]),
+                (Posix, "git switch -cfix".into(), vec![]),
+                (Posix, "git switch -c feature".into(), vec![]),
+                (Posix, "git switch main".into(), vec![]),
+                (Posix, "git switch --detach v1.0".into(), vec![]),
+                (Posix, "git checkout main".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+        let roots = [workspace.root.clone()];
+        let scope = CommandScope {
+            cwd: &workspace.root,
+            roots: &roots,
+            home: Some(&workspace.home),
+        };
+        let shown = |command: &str| {
+            assess(command, ShellDialect::Posix, &scope)
+                .irreversible
+                .into_iter()
+                .map(|irreversible| irreversible.confirmation())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown("git switch --discard-changes main"),
+            ["Irreversible: git switch --discard-changes discards uncommitted changes."]
+        );
+        assert_eq!(
+            shown("git checkout -f main"),
+            ["Irreversible: git checkout -f discards uncommitted changes."]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wildcard_or_a_cd_through_a_link_is_not_read_as_inside() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let outside = workspace.home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.log"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.root.join("ext")).unwrap();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "rm -f */*.log".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -f e*/a.log".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf */".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf .*/x".into(), vec![DeleteUnresolved]),
+                (Posix, "cd ext && rm -rf *".into(), vec![DeleteOutside]),
+                (Posix, "cd ext/ && rm -f *.log".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "cd missing && rm -rf x".into(),
+                    vec![DeleteUnresolved],
+                ),
+                // The link itself is inside.
+                (Posix, "rm -rf *".into(), vec![]),
+                (Posix, "rm -f src/*.rs".into(), vec![]),
+                (Posix, "cd src && rm -rf *".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_deletion_with_targets_outside_still_lists_the_ones_inside() {
+        use super::{Deletion, DeletionTarget};
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        for (command, kind) in [
+            ("rm -rf /srv/outside src notes.txt", AT_THE_ROOT),
+            (
+                "rm -rf \"$X\" src notes.txt",
+                IrreversibleKind::DeleteUnresolved,
+            ),
+        ] {
+            let assessment = assess(
+                command,
+                ShellDialect::Posix,
+                &CommandScope {
+                    cwd: &workspace.root,
+                    roots: &roots,
+                    home: Some(&workspace.home),
+                },
+            );
+            assert_eq!(
+                assessment
+                    .irreversible
+                    .iter()
+                    .map(|irreversible| irreversible.kind.clone())
+                    .collect::<Vec<_>>(),
+                [kind],
+                "{command}"
+            );
+            assert_eq!(
+                assessment
+                    .deletions
+                    .iter()
+                    .map(|Deletion { target, .. }| target.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    DeletionTarget::Path(workspace.root.join("src")),
+                    DeletionTarget::Path(workspace.root.join("notes.txt")),
+                ],
+                "{command}"
+            );
+        }
+    }
+}
