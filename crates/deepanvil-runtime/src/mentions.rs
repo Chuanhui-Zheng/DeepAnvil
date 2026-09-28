@@ -805,3 +805,810 @@ impl MentionBindings {
             return None;
         }
         if let Some(replaced) = replaced
+            && let Some(put_end) = self.replaced_by(next, &replaced)
+        {
+            let edit = PlacedEdit {
+                removed: replaced.clone(),
+                put: replaced.start..put_end,
+            };
+            let put = next[edit.put.clone()].to_string();
+            self.replace_range(replaced, &put);
+            return Some(edit);
+        }
+        self.reconcile_placed(next, Some(cursor))
+    }
+
+    /// Where what replaced `replaced` ends in `next`, when `next` is the
+    /// text with that range replaced.
+    fn replaced_by(&self, next: &str, replaced: &std::ops::Range<usize>) -> Option<usize> {
+        let previous = self.text.as_str();
+        let kept_after = previous.len().checked_sub(replaced.end)?;
+        let put_end = next.len().checked_sub(kept_after)?;
+        (replaced.start <= replaced.end
+            && replaced.start <= put_end
+            && previous.is_char_boundary(replaced.start)
+            && previous.is_char_boundary(replaced.end)
+            && next.is_char_boundary(replaced.start)
+            && next.is_char_boundary(put_end)
+            && next.as_bytes()[..replaced.start] == previous.as_bytes()[..replaced.start]
+            && next.as_bytes()[put_end..] == previous.as_bytes()[replaced.end..])
+            .then_some(put_end)
+    }
+
+    fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) -> Option<PlacedEdit> {
+        if self.text == next {
+            return None;
+        }
+        let (old_start, old_end, new_end) = self.placed_change(next, cursor);
+        let edit = PlacedEdit {
+            removed: old_start..old_end,
+            put: old_start..new_end,
+        };
+        let (kept, placed) =
+            self.untyped_kept_through(old_start, old_end, &next[old_start..new_end]);
+        // A change DeepAnvil cannot place as one edit, such as line breaks that
+        // changed in several places, may hold any of the untyped text it
+        // cuts: all it put in stays untyped. Only the person's edit, read at
+        // its cursor, is theirs.
+        let kept = if cursor.is_none() && !placed && new_end > old_start {
+            vec![(old_start, new_end)]
+        } else {
+            kept
+        };
+        self.apply_edit(old_start, old_end, new_end, next);
+        if !kept.is_empty() {
+            self.untyped_ranges.extend(kept);
+            self.retain_valid_untyped();
+        }
+        Some(edit)
+    }
+
+    /// Where the one edit that makes `next` of the text is. The place
+    /// [`changed_range`] finds is the last the same change can read at: a
+    /// change next to text like its own, such as `$lint ` typed before a
+    /// `$`, reads at places before it too. Of those, the one that ends at
+    /// the cursor, else the first that cuts the fewest untyped ranges and
+    /// bindings, and then untyped words.
+    fn placed_change(&self, next: &str, cursor: Option<usize>) -> (usize, usize, usize) {
+        let previous = self.text.as_str();
+        let found = changed_range(previous, next);
+        let (start, old_end, new_end) = found;
+        let (removed, inserted) = (old_end - start, new_end - start);
+        let mut best = (self.cuts(start, old_end), found);
+        if cursor == Some(new_end) || (cursor.is_none() && best.0 == (0, 0)) {
+            return found;
+        }
+        let (old, new) = (previous.as_bytes(), next.as_bytes());
+        let mut at = start;
+        while at > 0 && old[at - 1 + removed] == new[at - 1 + inserted] {
+            at -= 1;
+            let placement = (at, at + removed, at + inserted);
+            if !previous.is_char_boundary(placement.0)
+                || !previous.is_char_boundary(placement.1)
+                || !next.is_char_boundary(placement.2)
+            {
+                continue;
+            }
+            if cursor == Some(placement.2) {
+                return placement;
+            }
+            let cuts = self.cuts(placement.0, placement.1);
+            if cuts < best.0 {
+                best = (cuts, placement);
+            }
+        }
+        best.1
+    }
+
+    /// How many untyped ranges and bindings a change of `start..end` of the
+    /// text cuts into, and then at how many of its ends it cuts an untyped
+    /// word.
+    fn cuts(&self, start: usize, end: usize) -> (usize, usize) {
+        let cuts_into = |from: usize, to: usize| end > from && start < to;
+        let ranges = self
+            .untyped_ranges
+            .iter()
+            .filter(|&&(from, to)| cuts_into(from, to))
+            .count()
+            + self
+                .bindings
+                .iter()
+                .filter(|binding| cuts_into(binding.start, binding.end))
+                .count();
+        let text = self.text.as_str();
+        let inside_a_word = |at: usize| {
+            self.untyped_ranges
+                .iter()
+                .any(|&(from, to)| from < at && at < to)
+                && text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+                && text[at..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace())
+        };
+        let words =
+            usize::from(inside_a_word(start)) + usize::from(end != start && inside_a_word(end));
+        (ranges, words)
+    }
+
+    /// Replaces `range` of the text with `replacement`: an edit whose place
+    /// is known, such as a trim's or an expanded paste's. What it puts in
+    /// is typed, as a binding's text typed over is.
+    pub fn replace_range(&mut self, range: std::ops::Range<usize>, replacement: &str) {
+        if range.start > range.end
+            || self.text.get(range.clone()).is_none()
+            || (range.is_empty() && replacement.is_empty())
+        {
+            return;
+        }
+        let mut next = self.text.clone();
+        next.replace_range(range.clone(), replacement);
+        self.apply_edit(
+            range.start,
+            range.end,
+            range.start + replacement.len(),
+            &next,
+        );
+    }
+
+    /// Trims white space from both ends of the text, as [`str::trim`] does:
+    /// two edits, one at each end.
+    pub fn trim(&mut self) {
+        let end = self.text.trim_end().len();
+        self.replace_range(end..self.text.len(), "");
+        let start = self.text.len() - self.text.trim_start().len();
+        self.replace_range(0..start, "");
+    }
+
+    /// Makes each line break of the text `\n`, as the input holds it: a
+    /// `\r\n` and a lone `\r` become `\n`, each untyped where the break it
+    /// replaces was, and the ranges and bindings move along.
+    pub fn normalize_line_breaks(&mut self) {
+        if !self.text.contains('\r') {
+            return;
+        }
+        // Where each `\r\n` that loses its `\r` is.
+        let pairs = self
+            .text
+            .match_indices("\r\n")
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        let gone_before = |at: usize| pairs.partition_point(|&pair| pair + 1 < at);
+        let inside_a_pair = |at: usize| at > 0 && pairs.binary_search(&(at - 1)).is_ok();
+        // A start between `\r` and `\n` moves to before the break, an end
+        // there to after it.
+        let start = |at: usize| at - gone_before(at) - usize::from(inside_a_pair(at));
+        let end = |at: usize| at - gone_before(at);
+        for range in &mut self.untyped_ranges {
+            *range = (start(range.0), end(range.1));
+        }
+        for binding in &mut self.bindings {
+            binding.start = start(binding.start);
+            binding.end = end(binding.end);
+        }
+        self.text = normalize_line_breaks(&self.text);
+        self.retain_valid();
+    }
+
+    /// What of the untyped text the change of `old_start..old_end` into
+    /// `inserted` keeps whole, in the new text: the same text typed around
+    /// on both sides, a whole untyped range found again, or the rest when
+    /// only white space went at either end. And whether that places all the
+    /// untyped text the change cuts: what it removes, or the range it puts
+    /// text inside of.
+    fn untyped_kept_through(
+        &self,
+        old_start: usize,
+        old_end: usize,
+        inserted: &str,
+    ) -> (Vec<(usize, usize)>, bool) {
+        let removed = &self.text[old_start..old_end];
+        if inserted.is_empty() {
+            return (Vec::new(), true);
+        }
+        if removed.is_empty() {
+            let inside = self
+                .untyped_ranges
+                .iter()
+                .any(|&(start, end)| start < old_start && old_start < end);
+            return (Vec::new(), !inside);
+        }
+        let pieces = self
+            .untyped_ranges
+            .iter()
+            .map(|&(start, end)| (start.max(old_start), end.min(old_end), start, end))
+            .filter(|&(start, end, ..)| start < end)
+            .collect::<Vec<_>>();
+        if pieces.is_empty() {
+            return (Vec::new(), true);
+        }
+        // Typed on both sides of it.
+        if let Some(offset) = inserted.find(removed) {
+            let kept = pieces
+                .iter()
+                .map(|&(start, end, ..)| (start + offset, end + offset))
+                .collect();
+            return (kept, true);
+        }
+        // Only white space went at either end, as a trim takes it.
+        if let Some(offset) = removed
+            .match_indices(inserted)
+            .map(|(offset, _)| offset)
+            .find(|&offset| {
+                removed[..offset].trim().is_empty()
+                    && removed[offset + inserted.len()..].trim().is_empty()
+            })
+        {
+            let (kept_start, kept_end) = (old_start + offset, old_start + offset + inserted.len());
+            let kept = pieces
+                .iter()
+                .map(|&(start, end, ..)| {
+                    (start.max(kept_start) - offset, end.min(kept_end) - offset)
+                })
+                .filter(|&(start, end)| start < end)
+                .collect();
+            return (kept, true);
+        }
+        // A whole untyped range found again, in the same order.
+        let mut from = 0;
+        let mut kept = Vec::new();
+        let mut placed = true;
+        for &(start, end, range_start, range_end) in &pieces {
+            if (start, end) != (range_start, range_end) {
+                placed = false;
+                continue;
+            }
+            let text = &self.text[start..end];
+            if let Some(found) = inserted[from..].find(text) {
+                let at = old_start + from + found;
+                kept.push((at, at + text.len()));
+                from += found + text.len();
+            } else {
+                placed = false;
+            }
+        }
+        (kept, placed)
+    }
+
+    /// Replaces `old_start..old_end` of the text with what `next` has at
+    /// `old_start..new_end`, `next` being the whole new text.
+    fn apply_edit(&mut self, old_start: usize, old_end: usize, new_end: usize, next: &str) {
+        let removed = old_end.saturating_sub(old_start);
+        let inserted = new_end.saturating_sub(old_start);
+        let delta = inserted as isize - removed as isize;
+        self.bindings.retain_mut(|binding| {
+            if old_end <= binding.start {
+                binding.start = binding.start.saturating_add_signed(delta);
+                binding.end = binding.end.saturating_add_signed(delta);
+                true
+            } else {
+                old_start >= binding.end
+            }
+        });
+        // What the person did not type moves as a binding does. Text they
+        // type before or after it, or in place of some of it, is theirs: an
+        // edit inside it leaves the rest of it untyped, and one over all of
+        // it removes it.
+        let mut untyped = Vec::with_capacity(self.untyped_ranges.len() + 1);
+        for &(start, end) in &self.untyped_ranges {
+            if old_end <= start {
+                untyped.push((
+                    start.saturating_add_signed(delta),
+                    end.saturating_add_signed(delta),
+                ));
+            } else if old_start >= end {
+                untyped.push((start, end));
+            } else {
+                untyped.push((start, old_start));
+                untyped.push((new_end, end.saturating_add_signed(delta)));
+            }
+        }
+        self.untyped_ranges = untyped;
+        self.text.clear();
+        self.text.push_str(next);
+        self.retain_valid();
+    }
+
+    pub fn apply_selection(&mut self, previous: &str, edit: &MentionEdit, target: MentionTarget) {
+        self.reconcile(previous);
+        // The person's choice, put in place of their token: one edit, from
+        // the token's start to where the text after it begins again.
+        let start = edit.replacement_start;
+        let kept_after = previous
+            .bytes()
+            .rev()
+            .zip(edit.text.bytes().rev())
+            .take_while(|(left, right)| left == right)
+            .count()
+            .min(previous.len().saturating_sub(start))
+            .min(edit.text.len().saturating_sub(edit.replacement_end));
+        let (old_end, new_end) = (previous.len() - kept_after, edit.text.len() - kept_after);
+        if previous.get(..start) == edit.text.get(..start)
+            && previous.is_char_boundary(old_end)
+            && edit.text.is_char_boundary(new_end)
+        {
+            self.replace_range(start..old_end, &edit.text[start..new_end]);
+        }
+        self.reconcile(&edit.text);
+        let visible = edit.text[edit.replacement_start..edit.replacement_end].to_string();
+        self.bindings.push(MentionBinding {
+            start: edit.replacement_start,
+            end: edit.replacement_end,
+            visible,
+            target,
+        });
+        self.bindings.sort_by_key(|binding| binding.start);
+        self.retain_valid();
+    }
+
+    fn retain_valid_untyped(&mut self) {
+        let text = &self.text;
+        let mut ranges = std::mem::take(&mut self.untyped_ranges)
+            .into_iter()
+            .filter(|&(start, end)| {
+                start < end
+                    && end <= text.len()
+                    && text.is_char_boundary(start)
+                    && text.is_char_boundary(end)
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        for (start, end) in ranges {
+            match self.untyped_ranges.last_mut() {
+                Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+                _ => self.untyped_ranges.push((start, end)),
+            }
+        }
+    }
+
+    fn retain_valid(&mut self) {
+        self.retain_valid_untyped();
+        self.bindings.retain(|binding| {
+            binding.start < binding.end
+                && binding.end <= self.text.len()
+                && self.text.is_char_boundary(binding.start)
+                && self.text.is_char_boundary(binding.end)
+                && self.text[binding.start..binding.end] == binding.visible
+        });
+        self.bindings.sort_by_key(|binding| binding.start);
+        let mut previous_end = 0;
+        self.bindings.retain(|binding| {
+            if binding.start < previous_end {
+                return false;
+            }
+            previous_end = binding.end;
+            true
+        });
+    }
+}
+
+/// `text` with each line break as `\n`, as the input holds it: a `\r\n` and
+/// a lone `\r` become `\n`.
+pub fn normalize_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn changed_range(previous: &str, next: &str) -> (usize, usize, usize) {
+    let prefix = previous
+        .bytes()
+        .zip(next.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut prefix = prefix;
+    while !previous.is_char_boundary(prefix) || !next.is_char_boundary(prefix) {
+        prefix = prefix.saturating_sub(1);
+    }
+    let old_tail = &previous[prefix..];
+    let new_tail = &next[prefix..];
+    let suffix = old_tail
+        .bytes()
+        .rev()
+        .zip(new_tail.bytes().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut old_end = previous.len().saturating_sub(suffix);
+    let mut new_end = next.len().saturating_sub(suffix);
+    while !previous.is_char_boundary(old_end) || !next.is_char_boundary(new_end) {
+        old_end = old_end.saturating_add(1).min(previous.len());
+        new_end = new_end.saturating_add(1).min(next.len());
+    }
+    (prefix, old_end, new_end)
+}
+
+/// The tool a mentioned MCP resource is marked with, as `read_mcp_resource`
+/// marks the same read.
+const RESOURCE_READ_TOOL: &str = "read_mcp_resource";
+
+/// What the MCP resources a person mentioned brought into a prompt from
+/// outside the workspace. Other marked text in a prompt, such as a recurring
+/// run's notes, was counted where DeepAnvil wrote it and is not counted again.
+pub(crate) fn mentioned_resource_reads(
+    prompt: &str,
+) -> Vec<deepanvil_core::external_content::ExternalSource> {
+    // Every closed block counts, one inside another too: workspace files
+    // mentioned around a resource could otherwise forge a block around it.
+    deepanvil_core::external_content::sources_marked_anywhere(prompt)
+        .into_iter()
+        .filter(|source| {
+            source
+                .label()
+                .strip_prefix(RESOURCE_READ_TOOL)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+        .collect()
+}
+
+/// What of an expanded prompt a person typed, when not all of it: the input,
+/// which expansion puts first, with what the mentions attached after it,
+/// less what `bindings` say they did not type of the input.
+pub fn expansion_typed_parts(
+    input: &str,
+    bindings: &MentionBindings,
+    expanded: &str,
+) -> Option<deepanvil_core::conversation::TypedParts> {
+    use deepanvil_core::conversation::TypedParts;
+    let typed_input = if bindings.untyped_ranges.is_empty() {
+        None
+    } else if bindings.text == input {
+        bindings.typed_parts()
+    } else {
+        // Bindings kept for another text move onto this one as an edit
+        // moves them.
+        let mut moved = bindings.clone();
+        moved.reconcile(input);
+        moved.typed_parts()
+    };
+    if let Some(typed_input) = typed_input {
+        Some(if expanded.starts_with(input) {
+            typed_input
+        } else {
+            TypedParts::none()
+        })
+    } else if expanded == input {
+        None
+    } else if expanded.starts_with(input) {
+        Some(TypedParts::one(0..input.len()))
+    } else {
+        Some(TypedParts::none())
+    }
+}
+
+pub fn expand_mentions(
+    input: &str,
+    bindings: &MentionBindings,
+    cwd: &Path,
+    workspace_roots: &[PathBuf],
+    mcp_registry: &deepanvil_mcp::McpRegistry,
+) -> Result<String, String> {
+    let (deepanvil_home, agents_home) = skill_discovery_dirs_from_env();
+    expand_mentions_with_skill_dirs(
+        input,
+        bindings,
+        cwd,
+        workspace_roots,
+        mcp_registry,
+        deepanvil_home.as_deref(),
+        agents_home.as_deref(),
+    )
+}
+
+pub fn expand_mentions_for_model(
+    input: &str,
+    bindings: &MentionBindings,
+    cwd: &Path,
+    workspace_roots: &[PathBuf],
+    mcp_registry: &deepanvil_mcp::McpRegistry,
+) -> Result<ExpandedPrompt, String> {
+    let (deepanvil_home, agents_home) = skill_discovery_dirs_from_env();
+    let valid_bindings = bindings.bindings().iter().filter(|binding| {
+        binding.end <= input.len()
+            && input.is_char_boundary(binding.start)
+            && input.is_char_boundary(binding.end)
+            && input[binding.start..binding.end] == binding.visible
+    });
+    let mut text_blocks = Vec::new();
+    let mut images = Vec::new();
+    let mut inline_image_bytes = 0usize;
+    let mut seen_targets = std::collections::HashSet::new();
+    for binding in valid_bindings {
+        if !seen_targets.insert(binding.target.stable_id()) {
+            continue;
+        }
+        if let Some(image) = image_input_for_target(&binding.target, cwd, workspace_roots)? {
+            if let ImageSource::Base64 { data, .. } = &image.source {
+                inline_image_bytes =
+                    inline_image_bytes.saturating_add(data.len().saturating_mul(3) / 4);
+                if inline_image_bytes > MAX_INLINE_IMAGE_BYTES {
+                    return Err(format!(
+                        "attached images exceed DeepAnvil's {} MiB inline limit",
+                        MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
+                    ));
+                }
+            }
+            images.push(image);
+            text_blocks.push(format!("[Attached image: {}]", binding.visible));
+        } else {
+            text_blocks.push(expand_bound_target(
+                &binding.target,
+                cwd,
+                workspace_roots,
+                mcp_registry,
+                deepanvil_home.as_deref(),
+                agents_home.as_deref(),
+            )?);
+        }
+    }
+    let text = append_mention_blocks(input, text_blocks)?;
+    Ok(ExpandedPrompt {
+        typed: expansion_typed_parts(input, bindings, &text),
+        text,
+        images,
+    })
+}
+
+fn image_input_for_target(
+    target: &MentionTarget,
+    cwd: &Path,
+    workspace_roots: &[PathBuf],
+) -> Result<Option<ImageInput>, String> {
+    let MentionTarget::File { root, path, kind } = target else {
+        return Ok(None);
+    };
+    if *kind != MentionFileKind::File {
+        return Ok(None);
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("failed to resolve mention root: {error}"))?;
+    if !allowed_workspace_roots(cwd, workspace_roots).contains(&root) {
+        return Err(format!(
+            "bound mention root {} is outside the active workspaces",
+            root.display()
+        ));
+    }
+    let resolved = root
+        .join(path)
+        .canonicalize()
+        .map_err(|error| format!("failed to resolve bound @{path}: {error}"))?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
+        return Err(format!("bound @{path} is not a file inside its workspace"));
+    }
+    // The kind of file comes before the image limit: a large text or log
+    // file is no image, and the text path attaches it cut short.
+    let mut head = Vec::with_capacity(IMAGE_SIGNATURE_BYTES);
+    fs::File::open(&resolved)
+        .and_then(|file| {
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, IMAGE_SIGNATURE_BYTES as u64),
+                &mut head,
+            )
+        })
+        .map_err(|error| format!("failed to read bound @{path}: {error}"))?;
+    if sniff_image_media_type(&head).is_none() {
+        return Ok(None);
+    }
+    let metadata = fs::metadata(&resolved)
+        .map_err(|error| format!("failed to inspect bound @{path}: {error}"))?;
+    if metadata.len() > MAX_INLINE_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "bound image @{path} exceeds DeepAnvil's {} MiB inline limit",
+            MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes =
+        fs::read(&resolved).map_err(|error| format!("failed to read bound @{path}: {error}"))?;
+    let Some(media_type) = sniff_image_media_type(&bytes) else {
+        return Ok(None);
+    };
+    Ok(Some(ImageInput {
+        source: ImageSource::Base64 {
+            media_type: media_type.to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+        detail: ImageDetail::High,
+    }))
+}
+
+fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn expand_mentions_with_skill_dirs(
+    input: &str,
+    bindings: &MentionBindings,
+    cwd: &Path,
+    workspace_roots: &[PathBuf],
+    mcp_registry: &deepanvil_mcp::McpRegistry,
+    deepanvil_home: Option<&Path>,
+    agents_home: Option<&Path>,
+) -> Result<String, String> {
+    let valid_bindings = bindings.bindings().iter().filter(|binding| {
+        binding.end <= input.len()
+            && input.is_char_boundary(binding.start)
+            && input.is_char_boundary(binding.end)
+            && input[binding.start..binding.end] == binding.visible
+    });
+    let mut blocks = Vec::new();
+    let mut seen_targets = std::collections::HashSet::new();
+    for binding in valid_bindings {
+        if seen_targets.insert(binding.target.stable_id()) {
+            blocks.push(expand_bound_target(
+                &binding.target,
+                cwd,
+                workspace_roots,
+                mcp_registry,
+                deepanvil_home,
+                agents_home,
+            )?);
+        }
+    }
+    append_mention_blocks(input, blocks)
+}
+
+fn append_mention_blocks(input: &str, blocks: Vec<String>) -> Result<String, String> {
+    if blocks.is_empty() {
+        return Ok(input.to_string());
+    }
+    Ok(format!("{}\n\n{}", input, blocks.join("\n\n")))
+}
+
+fn expand_bound_target(
+    target: &MentionTarget,
+    cwd: &Path,
+    workspace_roots: &[PathBuf],
+    mcp_registry: &deepanvil_mcp::McpRegistry,
+    deepanvil_home: Option<&Path>,
+    agents_home: Option<&Path>,
+) -> Result<String, String> {
+    match target {
+        MentionTarget::File { root, path, kind } => {
+            if *kind != MentionFileKind::File {
+                return Err(format!("@{path} is a directory, not an attachable file"));
+            }
+            let root = root
+                .canonicalize()
+                .map_err(|error| format!("failed to resolve mention root: {error}"))?;
+            let allowed = allowed_workspace_roots(cwd, workspace_roots);
+            if !allowed.contains(&root) {
+                return Err(format!(
+                    "bound mention root {} is outside the active workspaces",
+                    root.display()
+                ));
+            }
+            let resolved = root
+                .join(path)
+                .canonicalize()
+                .map_err(|error| format!("failed to resolve bound @{path}: {error}"))?;
+            if !resolved.starts_with(&root) || !resolved.is_file() {
+                return Err(format!("bound @{path} is not a file inside its workspace"));
+            }
+            file_block(path, &resolved, path, Some(&root))
+        }
+        MentionTarget::Skill { id, path } => {
+            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let mut selected = None;
+            for root in allowed_workspace_roots(cwd, workspace_roots) {
+                if let Ok(skills) = deepanvil_tools::skills::discover(&root, deepanvil_home, agents_home)
+                    && let Some(skill) = skills.into_iter().find(|skill| {
+                        skill.id == *id
+                            && skill.path.canonicalize().unwrap_or(skill.path.clone()) == path
+                    })
+                {
+                    selected = Some(skill);
+                    break;
+                }
+            }
+            let skill =
+                selected.ok_or_else(|| format!("bound skill is no longer available: {id}"))?;
+            deepanvil_tools::skills::format_skills_prompt_block(&[skill])
+                .ok_or_else(|| format!("bound skill is empty: {id}"))
+        }
+        MentionTarget::Plugin {
+            name,
+            manifest_path,
+        } => {
+            let manifest_path = manifest_path
+                .canonicalize()
+                .unwrap_or_else(|_| manifest_path.clone());
+            if !plugin_manifest_allowed(&manifest_path, cwd, workspace_roots) {
+                return Err(format!(
+                    "bound plugin manifest is outside configured plugin roots: {}",
+                    manifest_path.display()
+                ));
+            }
+            let content = deepanvil_tools::file_admission::read_text_file_with_limit(
+                &manifest_path,
+                MAX_PLUGIN_MANIFEST_BYTES,
+                || false,
+            )
+            .map_err(|error| {
+                format!(
+                    "failed to read bound plugin manifest {}: {error}",
+                    manifest_path.display()
+                )
+            })?;
+            let manifest: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                format!(
+                    "invalid bound plugin manifest {}: {error}",
+                    manifest_path.display()
+                )
+            })?;
+            if manifest.get("name").and_then(serde_json::Value::as_str) != Some(name.as_str()) {
+                return Err(format!("bound plugin identity changed: {name}"));
+            }
+            let rendered = serde_json::to_string_pretty(&manifest)
+                .map_err(|error| format!("failed to render plugin manifest: {error}"))?;
+            let (rendered, truncated) = truncate_content(&rendered);
+            Ok(format!(
+                "<plugin name=\"{}\" manifest=\"{}\">\n{}{}\n</plugin>",
+                escape_attr(name),
+                escape_attr(&manifest_path.display().to_string()),
+                rendered,
+                if truncated {
+                    "\n[... truncated ...]"
+                } else {
+                    ""
+                }
+            ))
+        }
+        MentionTarget::Resource { server, uri } => {
+            let resource = mcp_registry.read_resource(server, uri)?;
+            let rendered = serde_json::to_string_pretty(&resource)
+                .map_err(|error| format!("failed to render MCP resource {uri}: {error}"))?;
+            let (rendered, truncated) = truncate_content(&rendered);
+            // Marked as `read_mcp_resource` marks it, so the turn counts the
+            // read and the body cannot close the block it sits in.
+            let source = deepanvil_core::external_content::ExternalSource::new(
+                RESOURCE_READ_TOOL,
+                Some(&format!("{uri} from MCP server {server}")),
+            );
+            Ok(format!(
+                "<mcp_resource server=\"{}\" uri=\"{}\">\n{}{}\n</mcp_resource>",
+                escape_attr(server),
+                escape_attr(uri),
+                deepanvil_core::external_content::mark(&source, rendered),
+                if truncated {
+                    "\n[... truncated ...]"
+                } else {
+                    ""
+                }
+            ))
+        }
+        MentionTarget::ResourceTemplate {
+            server,
+            uri_template,
+        } => {
+            let templates = mcp_registry
+                .list_resource_templates(Some(server))
+                .map_err(|error| {
+                    format!(
+                        "failed to revalidate bound MCP resource template {server} {uri_template}: {error}"
+                    )
+                })?;
+            if !templates
+                .iter()
+                .any(|template| template.uri_template == *uri_template)
+            {
+                return Err(format!(
+                    "bound MCP resource template is no longer available: {server} {uri_template}"
+                ));
+            }
+            Ok(format!(
+                "<mcp_resource_template server=\"{}\" uri_template=\"{}\" />",
+                escape_attr(server),
+                escape_attr(uri_template)
+            ))
+        }
