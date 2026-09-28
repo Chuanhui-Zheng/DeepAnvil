@@ -856,3 +856,861 @@ mod tests {
         assert_eq!(result.status, ToolStatus::Completed);
         crate::session::record_tool_result_for_agent(
             conversation,
+            writer.as_deref_mut(),
+            &result,
+            false,
+        )
+        .unwrap();
+        instructions.append_nested_for_touches(conversation, writer);
+    }
+
+    fn nested_messages(conversation: &Conversation) -> Vec<&str> {
+        conversation
+            .internal_context
+            .get(NESTED_CONTEXT)
+            .map(|fragment| vec![fragment.content.as_str()])
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn startup_includes_the_trusted_instruction_chain_to_the_working_directory() {
+        let (project, home, _) = nested_project();
+        let src = project.path().join("src");
+        let cwd = src.join("inner");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(src.join("AGENTS.md"), "Parent directory rule").unwrap();
+        fs::write(cwd.join("AGENTS.md"), "Working directory rule").unwrap();
+        fs::write(cwd.join("file.txt"), "fixture").unwrap();
+
+        let instructions = load_for_cwd_with_home(&cwd, Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+        let root = block.find("Root rules").unwrap();
+        let parent = block.find("Parent directory rule").unwrap();
+        let child = block.find("Working directory rule").unwrap();
+        assert!(root < parent && parent < child);
+        let mut conversation = Conversation::new();
+        touch(&instructions, &mut conversation, None, &cwd, "file.txt");
+        assert!(nested_messages(&conversation).is_empty());
+    }
+
+    #[test]
+    fn nested_instructions_are_omitted_when_child_trust_is_revoked() {
+        use deepanvil_core::config::folder_trust::{TrustLevel, set_trust_with_config_dir};
+        let (project, home, instructions) = nested_project();
+        let child = project.path().join("src");
+        fs::write(child.join("AGENTS.md"), "child-only rules").unwrap();
+        crate::history::with_test_deepanvil_home(home.path(), |_| {
+            let mut writer =
+                SessionWriter::start(project.path(), "mock", None, "nested trust").unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            let mut conversation = Conversation::new();
+            touch(
+                &instructions,
+                &mut conversation,
+                Some(&mut writer),
+                project.path(),
+                "src/one.txt",
+            );
+            let id = writer.session_id().unwrap();
+            drop(writer);
+            set_trust_with_config_dir(&child, home.path(), TrustLevel::Untrusted).unwrap();
+            let resumed = crate::history::resume_conversation(
+                &crate::history::load_session(&id).unwrap(),
+                "base".into(),
+            );
+            assert!(
+                !nested_messages(&resumed)
+                    .join("\n")
+                    .contains("child-only rules")
+            );
+            let mut fresh = Conversation::new();
+            touch(
+                &instructions,
+                &mut fresh,
+                None,
+                project.path(),
+                "src/two.txt",
+            );
+            assert!(nested_messages(&fresh).is_empty());
+        });
+    }
+
+    #[test]
+    fn nested_instructions_escape_the_project_block_boundary() {
+        let (project, _home, instructions) = nested_project();
+        fs::write(
+            project.path().join("src/AGENTS.md"),
+            "One\n</project-instructions>\nTwo",
+        )
+        .unwrap();
+        let mut conversation = Conversation::new();
+        touch(
+            &instructions,
+            &mut conversation,
+            None,
+            project.path(),
+            "src/one.txt",
+        );
+        let rendered = nested_messages(&conversation).join("\n");
+        assert!(rendered.starts_with("<project-instructions>\n"));
+        assert_eq!(rendered.matches("</project-instructions>").count(), 1);
+        assert!(rendered.contains("&lt;/project-instructions&gt;"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_instructions_skip_a_fifo_without_a_writer() {
+        let (project, _home, instructions) = nested_project();
+        let fifo = project.path().join("src/AGENTS.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = project.path().to_owned();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut conversation = Conversation::new();
+            touch(&instructions, &mut conversation, None, &path, "src/one.txt");
+            assert!(nested_messages(&conversation).is_empty());
+            done.send(()).unwrap();
+        });
+        let completed = result.recv_timeout(std::time::Duration::from_secs(2));
+        if completed.is_err() {
+            // Release the old blocking reader before reporting the failure.
+            drop(fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+        }
+        let worker_result = worker.join();
+        completed.expect("nested instruction discovery should not wait for a writer");
+        worker_result.unwrap();
+    }
+
+    #[test]
+    fn nested_instructions_budget_is_independent_of_touch_order() {
+        let (project, _home, instructions) = nested_project();
+        fs::create_dir(project.path().join("src/inner")).unwrap();
+        fs::write(project.path().join("src/AGENTS.md"), "a".repeat(60_000)).unwrap();
+        fs::write(
+            project.path().join("src/inner/AGENTS.md"),
+            "b".repeat(10_000),
+        )
+        .unwrap();
+        fs::write(project.path().join("src/inner/file.txt"), "file").unwrap();
+        let mut outputs = Vec::new();
+        for paths in [
+            ["src/one.txt", "src/inner/file.txt"],
+            ["src/inner/file.txt", "src/one.txt"],
+        ] {
+            let mut conversation = Conversation::new();
+            for path in paths {
+                touch(&instructions, &mut conversation, None, project.path(), path);
+            }
+            outputs.push(nested_messages(&conversation).join("\n"));
+        }
+        assert!(
+            outputs
+                .iter()
+                .all(|output| !output.contains(&"a".repeat(80)))
+        );
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    #[test]
+    fn nested_instructions_dedup_across_redaction_and_a_manual_snapshot() {
+        use deepanvil_core::config::{HistoryMode, ModelRuntimeConfig, ProviderKind, RunConfig};
+        use deepanvil_core::conversation::CutShort;
+        let (project, home, instructions) = nested_project();
+        let cwd = project.path();
+        let rule = "Keep this rule. api_key=sample-value";
+        fs::write(cwd.join("src/AGENTS.md"), rule).unwrap();
+        crate::history::with_test_deepanvil_home(home.path(), |_| {
+            let config = RunConfig {
+                cwd: Some(cwd.to_owned()),
+                history_mode: HistoryMode::Record,
+                provider: ProviderKind::Mock,
+                model_runtime: ModelRuntimeConfig {
+                    soft_compact_token_limit: Some(4_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut session = crate::session::InteractiveSession::new_with_preloaded(
+                &config,
+                "nested snapshot",
+                None,
+            )
+            .unwrap();
+            let mut conversation =
+                std::mem::replace(session.conversation_mut(), Conversation::new());
+            let writer = session.writer_mut().unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            let old = "old history marker ".repeat(3_500);
+            writer.append_message(&Message::user(old.clone())).unwrap();
+            conversation.add_user(old);
+            touch(
+                &instructions,
+                &mut conversation,
+                Some(writer),
+                cwd,
+                "src/one.txt",
+            );
+            let id = writer.session_id().unwrap();
+            let transcript = crate::history::load_session(&id).unwrap();
+            assert!(transcript.nested_instructions[0].identity.digest.is_empty());
+            assert_eq!(
+                transcript.nested_instructions[0].identity.workspace,
+                cwd.canonicalize().unwrap()
+            );
+            let mut ordinary = crate::history::resume_conversation(&transcript, "base".into());
+            let before_touch = nested_messages(&ordinary).join("\n");
+            touch(
+                &instructions,
+                &mut ordinary,
+                Some(writer),
+                cwd,
+                "src/two.txt",
+            );
+            assert_eq!(nested_messages(&ordinary), [before_touch.as_str()]);
+            assert_eq!(
+                crate::history::load_session(&id).unwrap().messages.len(),
+                transcript.messages.len()
+            );
+            writer
+                .append_message(&Message::user("retained tail".into()))
+                .unwrap();
+            conversation.add_user("retained tail".into());
+            let kept_reply = Message::Assistant {
+                content: Some("kept reply".into()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                cut_short: Some(CutShort::OutputLimit),
+                pinned: false,
+            };
+            writer.append_message(&kept_reply).unwrap();
+            conversation.messages.push(kept_reply);
+            *session.conversation_mut() = conversation;
+            let identity = crate::session::ManualCompactionPersistenceIdentity {
+                operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .unwrap(),
+                snapshot_id: uuid::Uuid::now_v7().to_string(),
+            };
+            let operation_id = identity.operation_id.clone();
+            let outcome = session
+                .compact(
+                    &config,
+                    cwd,
+                    &crate::extension::ExtensionData::new(&id),
+                    &deepanvil_core::cancel::CancelToken::new(),
+                    |_| Ok(identity),
+                )
+                .unwrap();
+            assert!(outcome.before.messages.iter().any(|msg| {
+                msg.content_str()
+                    .is_some_and(|text| text.starts_with("old history marker"))
+            }));
+            assert!(!outcome.after.messages.iter().any(|msg| {
+                msg.content_str()
+                    .is_some_and(|text| text.starts_with("old history marker"))
+            }));
+            let snapshot = session
+                .manual_compaction_snapshot(&operation_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.conversation.nested_instructions.versions.len(), 1);
+            let mut resumed = crate::history::resume_conversation(
+                &crate::history::load_session(&id).unwrap(),
+                "base".into(),
+            );
+            let before = nested_messages(&resumed).join("\n");
+            let count = crate::history::load_session(&id).unwrap().messages.len();
+            touch(
+                &instructions,
+                &mut resumed,
+                session.writer_mut(),
+                cwd,
+                "src/two.txt",
+            );
+            assert!(before.contains(rule));
+            assert_eq!(nested_messages(&resumed), [before.as_str()]);
+            for conversation in [&outcome.after, &snapshot.conversation, &resumed] {
+                assert!(conversation.messages.iter().any(|message| matches!(
+                    message,
+                    Message::Assistant {
+                        content: Some(content),
+                        cut_short: Some(CutShort::OutputLimit),
+                        ..
+                    } if content == "kept reply"
+                )));
+            }
+            assert_eq!(
+                crate::history::load_session(&id).unwrap().messages.len(),
+                count
+            );
+        });
+    }
+
+    #[test]
+    fn touching_a_file_below_a_nested_agents_md_appends_it_once() {
+        let (project, _home, instructions) = nested_project();
+        fs::write(project.path().join("src/AGENTS.md"), "Nested rules").unwrap();
+        let mut conversation = Conversation::new();
+        for _ in 0..2 {
+            touch(
+                &instructions,
+                &mut conversation,
+                None,
+                project.path(),
+                "src/one.txt",
+            );
+        }
+        assert_eq!(
+            nested_messages(&conversation),
+            [
+                "<project-instructions>\n# Additional instructions for src/ from src/AGENTS.md:\nNested rules\n</project-instructions>"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_instructions_are_appended_once_per_file_version() {
+        let (project, _home, instructions) = nested_project();
+        let mut conversation = Conversation::new();
+        for body in ["First version", "Second version"] {
+            fs::write(project.path().join("src/AGENTS.md"), body).unwrap();
+            for path in ["src/one.txt", "src/two.txt"] {
+                touch(&instructions, &mut conversation, None, project.path(), path);
+            }
+        }
+        let messages = nested_messages(&conversation).join("\n");
+        assert!(!messages.contains("First version"));
+        assert_eq!(messages.matches("Second version").count(), 1);
+    }
+
+    #[test]
+    fn an_updated_nested_agents_md_is_appended_as_updated() {
+        let (project, _home, instructions) = nested_project();
+        let mut conversation = Conversation::new();
+        for body in ["Before", "After"] {
+            fs::write(project.path().join("src/AGENTS.md"), body).unwrap();
+            touch(
+                &instructions,
+                &mut conversation,
+                None,
+                project.path(),
+                "src/one.txt",
+            );
+        }
+        assert_eq!(
+            nested_messages(&conversation)[0],
+            "<project-instructions>\n# Updated instructions for src/ from src/AGENTS.md:\nAfter\n</project-instructions>"
+        );
+    }
+
+    #[test]
+    fn an_agents_md_the_model_wrote_is_appended_once() {
+        let (project, _home, instructions) = nested_project();
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "write-agents".into(),
+            name: deepanvil_core::tool_types::ToolName::WriteFile,
+            action: deepanvil_core::approval_types::ActionKind::Write,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({"path":"src/AGENTS.md","content":"Written rule"}).to_string(),
+            ),
+        };
+        let result = deepanvil_tools::registry::default_tool_registry()
+            .execute(&request, &deepanvil_tools::ToolContext::new(project.path()));
+        assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Completed);
+        let mut conversation = Conversation::new();
+        crate::session::record_tool_result_for_agent(&mut conversation, None, &result, false)
+            .unwrap();
+        instructions.append_nested_for_touches(&mut conversation, None);
+        assert!(nested_messages(&conversation).is_empty());
+        for path in ["src/one.txt", "src/AGENTS.md", "src/two.txt"] {
+            touch(&instructions, &mut conversation, None, project.path(), path);
+        }
+        assert_eq!(
+            nested_messages(&conversation),
+            [
+                "<project-instructions>\n# Updated instructions for src/ from src/AGENTS.md:\nWritten rule\n</project-instructions>"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_patch_discovers_nested_instructions_and_defers_its_own_write() {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::tool_types::{ToolName, ToolRequest, ToolStatus};
+
+        let (project, _home, instructions) = nested_project();
+        fs::write(project.path().join("src/AGENTS.md"), "Existing rule").unwrap();
+        let request = ToolRequest {
+            id: "patch-nested".into(),
+            name: ToolName::ApplyPatch,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(serde_json::json!({
+                "input": "*** Begin Patch\n*** Delete File: src/one.txt\n*** Add File: lib/AGENTS.md\n+Written rule\n*** Add File: lib/new.txt\n+fixture\n*** End Patch"
+            }).to_string()),
+        };
+        let result = deepanvil_tools::apply_patch::prepare(&request, project.path(), || false)
+            .unwrap()
+            .commit(&request, || false);
+        assert_eq!(result.status, ToolStatus::Completed);
+        let mut conversation = Conversation::new();
+        crate::session::record_tool_result_for_agent(&mut conversation, None, &result, false)
+            .unwrap();
+        instructions.append_nested_for_touches(&mut conversation, None);
+        let rendered = nested_messages(&conversation).join("\n");
+        assert!(rendered.contains("Existing rule"));
+        assert!(!rendered.contains("Written rule"));
+
+        touch(
+            &instructions,
+            &mut conversation,
+            None,
+            project.path(),
+            "lib/new.txt",
+        );
+        let rendered = nested_messages(&conversation).join("\n");
+        assert!(rendered.contains("Updated instructions for lib/ from lib/AGENTS.md"));
+        assert_eq!(rendered.matches("Written rule").count(), 1);
+    }
+
+    #[test]
+    fn each_instruction_chain_has_its_own_budget() {
+        let (project, home, _) = nested_project();
+        fs::write(home.path().join("AGENTS.md"), "User instructions").unwrap();
+        fs::write(project.path().join("AGENTS.md"), "é".repeat(50_000)).unwrap();
+        let instructions = load_for_cwd_with_home(project.path(), Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+        assert!(block.contains("User instructions"));
+        assert!(block.len() < 66_000, "{} bytes", block.len());
+        assert!(block.contains("Cut") && block.contains("AGENTS.md"));
+        let child = project.path().join("src/inner");
+        fs::create_dir(&child).unwrap();
+        fs::write(project.path().join("src/AGENTS.md"), "a".repeat(60_000)).unwrap();
+        fs::write(child.join("AGENTS.md"), "b".repeat(10_000)).unwrap();
+        fs::write(child.join("one.txt"), "one").unwrap();
+        let mut conversation = Conversation::new();
+        touch(
+            &instructions,
+            &mut conversation,
+            None,
+            project.path(),
+            "src/inner/one.txt",
+        );
+        let messages = nested_messages(&conversation).join("\n");
+        assert!(!messages.contains(&"a".repeat(80)));
+        assert!(messages.contains(&"b".repeat(10_000)) && messages.contains("src/AGENTS.md"));
+    }
+
+    #[test]
+    fn the_root_chain_is_unchanged_when_it_fits() {
+        let (project, home, _) = nested_project();
+        fs::create_dir_all(project.path().join(RULES_DIR)).unwrap();
+        fs::write(
+            project.path().join(RULES_DIR).join("build.md"),
+            "  Build rules  ",
+        )
+        .unwrap();
+        let block = load_for_cwd_with_home(project.path(), Some(home.path()))
+            .unwrap()
+            .to_system_prompt_block()
+            .unwrap();
+        assert_eq!(
+            block,
+            format!(
+                "<project-instructions>\n# {}\nRoot rules\n\n# {}\nBuild rules\n</project-instructions>",
+                project.path().join("AGENTS.md").display(),
+                project
+                    .path()
+                    .join(".deepanvil")
+                    .join("rules")
+                    .join("build.md")
+                    .display()
+            )
+        );
+    }
+
+    #[test]
+    fn root_instructions_preserve_the_full_provider_request() {
+        fn request_body(conversation: &Conversation) -> Vec<u8> {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+            use std::time::{Duration, Instant};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let stop = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < stop =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("provider fixture: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let reply = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                body
+            });
+            let config = deepanvil_provider::ProviderConfig {
+                api_key: Some("local-fixture".into()),
+                base_url: Some(url),
+                model: Some("deepseek-flash".into()),
+                tools_override: Some(vec![]),
+                reasoning_effort: Default::default(),
+                mcp_registry: None,
+                external_tools: vec![],
+                max_output_tokens: Some(1024),
+            };
+            let result = deepanvil_provider::deepseek_http::call(conversation, &config);
+            assert_eq!(result.assistant_content.as_deref(), Some("ok"));
+            server.join().unwrap()
+        }
+
+        let (project, _home, instructions) = nested_project();
+        let startup = |instructions| {
+            crate::agent_common::build_agent_system_prompt(
+                project.path(),
+                0,
+                &deepanvil_core::subagent_types::SubagentType::General,
+                instructions,
+                deepanvil_core::approval_types::ApprovalMode::Suggest,
+                None,
+            )
+        };
+        let base = startup(None);
+        let plain = crate::system_prompt::build_system_prompt_for_tools(project.path(), None);
+        assert!(base.starts_with(&plain));
+        let boundary = plain.len();
+        let expected = format!(
+            "{}\n\n<project-instructions>\n# {}\nRoot rules\n</project-instructions>{}",
+            &base[..boundary],
+            project.path().join("AGENTS.md").display(),
+            &base[boundary..]
+        );
+        let conversation = |system| {
+            let mut conversation = Conversation::new();
+            conversation.add_system(system);
+            conversation.add_user("Check the project".into());
+            conversation
+        };
+        assert_eq!(
+            request_body(&conversation(startup(Some(&instructions)))),
+            request_body(&conversation(expected))
+        );
+    }
+
+    #[test]
+    fn nested_instructions_survive_resume_without_repeating() {
+        let (project, home, instructions) = nested_project();
+        fs::write(project.path().join("src/AGENTS.md"), "Keep this rule").unwrap();
+        crate::history::with_test_deepanvil_home(home.path(), |_| {
+            let mut writer =
+                SessionWriter::start(project.path(), "mock", None, "instructions").unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            let mut conversation = Conversation::new();
+            touch(
+                &instructions,
+                &mut conversation,
+                Some(&mut writer),
+                project.path(),
+                "src/one.txt",
+            );
+            let id = writer.session_id().unwrap();
+            let path = writer.path().to_path_buf();
+            drop(writer);
+            let mut resumed = crate::history::resume_conversation(
+                &crate::history::load_session(&id).unwrap(),
+                "base".into(),
+            );
+            resumed.messages.remove(0);
+            assert_eq!(nested_messages(&resumed).len(), 1);
+            let mut writer = SessionWriter::append_to_existing(path.clone()).unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            touch(
+                &instructions,
+                &mut resumed,
+                Some(&mut writer),
+                project.path(),
+                "src/two.txt",
+            );
+            assert_eq!(nested_messages(&resumed).len(), 1);
+            assert_eq!(crate::history::load_session(&id).unwrap().messages.len(), 1);
+        });
+    }
+
+    #[test]
+    fn nested_instructions_accept_a_directory_containing_the_header_separator() {
+        let (project, _home, instructions) = nested_project();
+        let directory = project.path().join("src/ from generated");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("AGENTS.md"), "Generated rules").unwrap();
+        fs::write(directory.join("file.txt"), "sample").unwrap();
+        let mut conversation = Conversation::new();
+        touch(
+            &instructions,
+            &mut conversation,
+            None,
+            project.path(),
+            "src/ from generated/file.txt",
+        );
+        assert_eq!(nested_messages(&conversation).len(), 1);
+        touch(
+            &instructions,
+            &mut conversation,
+            None,
+            project.path(),
+            "src/ from generated/file.txt",
+        );
+        assert_eq!(nested_messages(&conversation).len(), 1);
+    }
+
+    #[test]
+    fn nested_instructions_remain_after_compaction_and_resume() {
+        let (project, home, instructions) = nested_project();
+        fs::write(project.path().join("src/AGENTS.md"), "Keep this rule").unwrap();
+        crate::history::with_test_deepanvil_home(home.path(), |_| {
+            let mut writer =
+                SessionWriter::start(project.path(), "mock", None, "instructions").unwrap();
+            let id = writer.session_id().unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            let mut conversation = Conversation::new();
+            writer
+                .append_message(&Message::system("base".into()))
+                .unwrap();
+            writer
+                .append_message(&Message::user("old prompt".into()))
+                .unwrap();
+            touch(
+                &instructions,
+                &mut conversation,
+                Some(&mut writer),
+                project.path(),
+                "src/one.txt",
+            );
+            writer.append_compaction(3, 2).unwrap();
+            drop(writer);
+            let mut resumed = crate::history::resume_conversation(
+                &crate::history::load_session(&id).unwrap(),
+                "base".into(),
+            );
+            touch(
+                &instructions,
+                &mut resumed,
+                None,
+                project.path(),
+                "src/two.txt",
+            );
+            assert_eq!(
+                nested_messages(&resumed),
+                [
+                    "<project-instructions>\n# Additional instructions for src/ from src/AGENTS.md:\nKeep this rule\n</project-instructions>"
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn nested_instructions_remember_a_model_write_before_the_next_touch() {
+        let (project, _home, instructions) = nested_project();
+        crate::history::with_redirected_deepanvil_home("nested-write-resume", |_| {
+            use deepanvil_core::{
+                approval_types::ActionKind,
+                conversation::RawToolCall,
+                tool_types::{ToolName, ToolRequest},
+            };
+            let mut writer =
+                SessionWriter::start(project.path(), "mock", None, "instructions").unwrap();
+            let id = writer.session_id().unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            let arguments =
+                serde_json::json!({"path":"src/AGENTS.md","content":"Written rule"}).to_string();
+            let request = ToolRequest {
+                id: "write-agents".into(),
+                name: ToolName::WriteFile,
+                action: ActionKind::Write,
+                target: None,
+                raw_arguments: Some(arguments.clone()),
+            };
+            writer
+                .append_message(&Message::Assistant {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![RawToolCall {
+                        id: request.id.clone(),
+                        function_name: "write_file".into(),
+                        arguments,
+                    }],
+                    cut_short: None,
+                    pinned: false,
+                })
+                .unwrap();
+            let result = deepanvil_tools::registry::default_tool_registry()
+                .execute(&request, &deepanvil_tools::ToolContext::new(project.path()));
+            let mut conversation = Conversation::new();
+            crate::session::record_tool_result_for_agent(
+                &mut conversation,
+                Some(&mut writer),
+                &result,
+                true,
+            )
+            .unwrap();
+            instructions.append_nested_for_touches(&mut conversation, Some(&mut writer));
+            assert!(nested_messages(&conversation).is_empty());
+            drop(writer);
+            let mut resumed = crate::history::resume_conversation(
+                &crate::history::load_session(&id).unwrap(),
+                "base".into(),
+            );
+            touch(
+                &instructions,
+                &mut resumed,
+                None,
+                project.path(),
+                "src/one.txt",
+            );
+            assert_eq!(
+                nested_messages(&resumed),
+                [
+                    "<project-instructions>\n# Updated instructions for src/ from src/AGENTS.md:\nWritten rule\n</project-instructions>"
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn project_rules_prefer_deepanvil_with_deepanvil_fallback() {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let legacy = project.path().join(".deepanvil/rules");
+        let current = project.path().join(".deepanvil/rules");
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = 'test'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(legacy.join("010-review.md"), "Legacy review").unwrap();
+        fs::write(legacy.join("020-audit.md"), "Legacy audit").unwrap();
+        fs::write(current.join("010-review.md"), "Current review").unwrap();
+        trust_project(home.path(), project.path());
+        let instructions = load_for_cwd_with_home(project.path(), Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+        assert!(!block.contains("Legacy review"));
+        assert!(block.find("Current review").unwrap() < block.find("Legacy audit").unwrap());
+    }
+
+    #[test]
+    fn loads_agents_file_and_sorted_project_rules() {
+        let dir = TempDir::new().expect("temp dir");
+        let home = TempDir::new().expect("temp home");
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(dir.path().join(INSTRUCTIONS_FILE), "Root instructions\n").unwrap();
+        fs::create_dir_all(dir.path().join(RULES_DIR)).unwrap();
+        fs::write(
+            dir.path().join(".deepanvil/rules/020-second.md"),
+            "Second rule\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".deepanvil/rules/010-first.md"), "First rule\n").unwrap();
+        trust_project(home.path(), dir.path());
+
+        let instructions = load_for_cwd_with_home(dir.path(), Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+
+        assert!(block.contains("<project-instructions>"));
+        let root_index = block.find("Root instructions").unwrap();
+        let first_index = block.find("First rule").unwrap();
+        let second_index = block.find("Second rule").unwrap();
+        assert!(root_index < first_index);
+        assert!(first_index < second_index);
+    }
+
+    #[test]
+    fn expands_relative_includes() {
+        let dir = TempDir::new().expect("temp dir");
+        let home = TempDir::new().expect("temp home");
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(dir.path().join("shared.md"), "Shared instruction\n").unwrap();
+        fs::write(
+            dir.path().join(INSTRUCTIONS_FILE),
+            "Before\n@include ./shared.md\nAfter\n",
+        )
+        .unwrap();
+        trust_project(home.path(), dir.path());
+
+        let instructions = load_for_cwd_with_home(dir.path(), Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+
+        assert!(block.contains("Before\nShared instruction\nAfter"));
+    }
+
+    #[test]
+    fn include_rejects_path_traversal_outside_project_root() {
+        let dir = TempDir::new().expect("temp dir");
+        let home = TempDir::new().expect("temp home");
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(
+            dir.path().join(INSTRUCTIONS_FILE),
+            "@include ../../etc/passwd\n",
+        )
+        .unwrap();
+        trust_project(home.path(), dir.path());
+
+        let result = load_for_cwd_with_home(dir.path(), Some(home.path()));
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("escapes project root"));
+    }
+
+    #[test]
+    fn untrusted_project_instructions_are_not_loaded() {
+        let dir = TempDir::new().expect("temp dir");
+        let home = TempDir::new().expect("temp home");
+        fs::write(home.path().join(INSTRUCTIONS_FILE), "User instructions\n").unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(
+            dir.path().join(INSTRUCTIONS_FILE),
+            "Untrusted project instructions\n",
+        )
+        .unwrap();
+
+        let instructions = load_for_cwd_with_home(dir.path(), Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+
+        assert!(block.contains("User instructions"));
+        assert!(!block.contains("Untrusted project instructions"));
+    }
+}
