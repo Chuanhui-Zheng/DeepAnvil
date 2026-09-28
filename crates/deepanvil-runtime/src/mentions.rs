@@ -2419,3 +2419,809 @@ mod tests {
         let pasted = "Review it, then $lint:src";
         let mut bindings = MentionBindings::untyped(server);
         bindings.reconcile_replacing(pasted, selected.clone(), pasted.len());
+        assert_eq!(untyped_of(&bindings, pasted), ["Review it, then "]);
+        // Read at the cursor, the `$` both have stays untyped.
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(pasted, pasted.len());
+        assert_eq!(untyped_of(&bindings, pasted), ["Review it, then $"]);
+        // Not that edit: the text changed elsewhere too.
+        let elsewhere = "Review this, then $lint:src";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(elsewhere, selected.clone(), elsewhere.len());
+        let mut at_cursor = MentionBindings::untyped(server);
+        at_cursor.reconcile_at(elsewhere, elsewhere.len());
+        assert_eq!(bindings, at_cursor);
+        // Nothing changed: nothing becomes typed.
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(server, selected, server.len());
+        assert!(bindings.is_untyped());
+    }
+
+    /// Line breaks made `\n` move what is untyped along: a range that starts
+    /// or ends inside a `\r\n` takes the whole break, and a lone `\r` keeps
+    /// its place.
+    #[test]
+    fn line_breaks_made_newlines_move_what_is_untyped_along() {
+        let text = "ab\r\n$deploy\r\ntail\rend";
+        let mut bindings = MentionBindings::new(text).with_untyped_ranges([3..12, 14..17, 18..21]);
+        bindings.normalize_line_breaks();
+        let normalized = "ab\n$deploy\ntail\nend";
+        assert_eq!(bindings.text(), normalized);
+        assert_eq!(
+            untyped_of(&bindings, normalized),
+            ["\n$deploy\n", "ail", "end"]
+        );
+    }
+
+    #[test]
+    fn multimodal_expansion_attaches_recognized_image_without_text_inlining() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.png");
+        fs::write(&image, b"\x89PNG\r\n\x1a\n\x00\x00").unwrap();
+        let input = "inspect @image.png";
+        let bindings = MentionBindings::from_bindings(
+            input,
+            vec![MentionBinding {
+                start: 8,
+                end: input.len(),
+                visible: "@image.png".to_string(),
+                target: MentionTarget::File {
+                    root: dir.path().to_path_buf(),
+                    path: "image.png".to_string(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        );
+
+        let expanded = expand_mentions_for_model(
+            input,
+            &bindings,
+            dir.path(),
+            &[dir.path().to_path_buf()],
+            &deepanvil_mcp::McpRegistry::default(),
+        )
+        .unwrap();
+
+        assert!(expanded.text.contains("[Attached image: @image.png]"));
+        assert_eq!(typed_of(input, &expanded.text), input);
+        assert_eq!(
+            expanded.typed,
+            expansion_typed_parts(input, &bindings, &expanded.text)
+        );
+        assert!(matches!(
+            expanded.images.as_slice(),
+            [ImageInput {
+                source: ImageSource::Base64 { media_type, .. },
+                detail: ImageDetail::High,
+            }] if media_type == "image/png"
+        ));
+    }
+
+    /// Where the same change reads at more than one place and nothing says
+    /// which, the reading that cuts no untyped word wins: `$lint ` before an
+    /// untyped `$deploy:prod` reads as put in before its `$`, not as `lint $`
+    /// after it. Not the person's edit, what it puts inside untyped text
+    /// stays untyped; read at the person's cursor, it is typed.
+    #[test]
+    fn a_change_that_reads_at_more_than_one_place_keeps_untyped_words_whole() {
+        let server = "Review it, then $deploy:prod";
+        let typed_before = "Review it, then $lint $deploy:prod";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile(typed_before);
+        assert_eq!(untyped_of(&bindings, typed_before), [typed_before]);
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(typed_before, "Review it, then $lint ".len());
+        assert_eq!(
+            untyped_of(&bindings, typed_before),
+            ["Review it, then ", "$deploy:prod"]
+        );
+
+        // An untyped range the change could read as inside of or before
+        // stays whole.
+        let mut bindings =
+            MentionBindings::new("run $x").with_untyped_ranges(std::iter::once(4..6));
+        bindings.reconcile("run $y $x");
+        assert_eq!(
+            bindings
+                .untyped_ranges()
+                .map(|range| (range.start, range.end))
+                .collect::<Vec<_>>(),
+            [(7, 9)]
+        );
+
+        // With the cursor, the change is where the cursor says, inside a
+        // word too: a `$` typed after the `$` there is typed after it.
+        let doubled = "Review it, then $$deploy:prod";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(doubled, 18);
+        assert_eq!(
+            untyped_of(&bindings, doubled),
+            ["Review it, then $", "deploy:prod"]
+        );
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(doubled, 17);
+        assert_eq!(
+            untyped_of(&bindings, doubled),
+            ["Review it, then ", "$deploy:prod"]
+        );
+        // Deleting with the cursor before what is deleted, and after it.
+        let mut bindings =
+            MentionBindings::new(doubled).with_untyped_ranges(std::iter::once(17..29));
+        bindings.reconcile_at(server, 16);
+        assert_eq!(untyped_of(&bindings, server), ["$deploy:prod"]);
+        let mut bindings =
+            MentionBindings::new(doubled).with_untyped_ranges(std::iter::once(17..29));
+        bindings.reconcile_at(server, 17);
+        assert_eq!(untyped_of(&bindings, server), ["deploy:prod"]);
+    }
+
+    /// `@b ` typed before a bound `@a.rs` reads as typed before its `@`,
+    /// and the mention stays bound.
+    #[test]
+    fn a_mention_stays_bound_through_text_like_its_own_typed_before_it() {
+        let binding = |start| MentionBinding {
+            start,
+            end: start + "@a.rs".len(),
+            visible: "@a.rs".to_string(),
+            target: MentionTarget::File {
+                root: PathBuf::from("/workspace"),
+                path: "a.rs".to_string(),
+                kind: MentionFileKind::File,
+            },
+        };
+        let mut bindings = MentionBindings::from_bindings("see @a.rs", vec![binding(4)]);
+        bindings.reconcile("see @b @a.rs");
+        assert_eq!(bindings.bindings(), [binding(7)]);
+    }
+
+    #[test]
+    fn a_large_text_file_is_attached_cut_short_and_only_an_image_meets_the_image_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let over_image_limit = MAX_INLINE_IMAGE_BYTES + 1024 * 1024;
+        fs::write(
+            dir.path().join("big.log"),
+            "log line\n".repeat(over_image_limit / 9),
+        )
+        .unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(over_image_limit, 0);
+        fs::write(dir.path().join("big.png"), png).unwrap();
+        let expand = |name: &str| {
+            let input = format!("look at @{name}");
+            let bindings = MentionBindings::from_bindings(
+                &input,
+                vec![MentionBinding {
+                    start: 8,
+                    end: input.len(),
+                    visible: format!("@{name}"),
+                    target: MentionTarget::File {
+                        root: dir.path().to_path_buf(),
+                        path: name.to_string(),
+                        kind: MentionFileKind::File,
+                    },
+                }],
+            );
+            expand_mentions_for_model(
+                &input,
+                &bindings,
+                dir.path(),
+                &[dir.path().to_path_buf()],
+                &deepanvil_mcp::McpRegistry::default(),
+            )
+        };
+
+        let text = expand("big.log").unwrap();
+        assert!(text.images.is_empty());
+        assert!(
+            text.text.contains(r#"<file path="big.log""#),
+            "{}",
+            &text.text[..200]
+        );
+        assert!(text.text.ends_with("[... truncated ...]</file>"));
+
+        let error = expand("big.png").unwrap_err();
+        assert_eq!(
+            error,
+            "bound image @big.png exceeds DeepAnvil's 5 MiB inline limit"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_and_non_regular_file_mentions_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("oversized.txt");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len((MAX_MENTION_SOURCE_BYTES + 1) as u64)
+            .unwrap();
+
+        let oversized_error =
+            file_block("oversized.txt", &oversized, "oversized.txt", None).unwrap_err();
+        assert!(oversized_error.contains("file is too large"));
+
+        let directory_error = file_block("folder", dir.path(), "folder", None).unwrap_err();
+        assert!(directory_error.contains("not a regular file"));
+    }
+
+    #[test]
+    fn completes_quoted_mention() {
+        let completed = complete_file_mention_from_candidates(
+            r#"read @"my dir/no"#,
+            &["my dir/notes.txt".to_string()],
+        )
+        .unwrap();
+
+        assert!(completed.contains("my dir/notes.txt"));
+    }
+
+    #[test]
+    fn current_token_exposes_range_query_and_quote_state() {
+        let token = current_mention_token(r#"review @"src/ma"#).unwrap();
+
+        assert_eq!(
+            token,
+            MentionToken {
+                start: 7,
+                end: 15,
+                query: "src/ma".to_string(),
+                quoted: true,
+                sigil: MentionSigil::At,
+            }
+        );
+    }
+
+    #[test]
+    fn dollar_token_selection_preserves_skill_sigil() {
+        let token = current_mention_token("$code-rev").unwrap();
+
+        assert_eq!(token.query, "code-rev");
+        assert_eq!(token.sigil, MentionSigil::Dollar);
+
+        let edit = apply_mention_selection_at_cursor("$code-rev", "$code-rev".len(), "code-review")
+            .unwrap();
+        assert_eq!(edit.text, "$code-review ");
+        assert_eq!(edit.cursor, edit.text.len());
+    }
+
+    #[test]
+    fn token_at_cursor_owns_the_earlier_mention_instead_of_the_final_token() {
+        let input = "compare @src/lib.rs with @README.md";
+        let cursor = input.find("lib.rs").unwrap() + 3;
+
+        let token = mention_token_at_cursor(input, cursor).unwrap();
+
+        assert_eq!(token.start, 8);
+        assert_eq!(token.query, "src/lib.rs");
+    }
+
+    #[test]
+    fn closed_quoted_mention_is_inactive_after_the_closing_quote() {
+        let input = r#"review @"my dir/file.rs" "#;
+
+        assert!(mention_token_at_cursor(input, input.len()).is_none());
+        assert_eq!(
+            mention_token_at_cursor(input, input.find("file.rs").unwrap() + 2)
+                .unwrap()
+                .query,
+            "my dir/file.rs"
+        );
+    }
+
+    #[test]
+    fn selection_at_an_earlier_cursor_preserves_the_remaining_composer_text() {
+        let input = "compare @sr with @README.md";
+        let edit = apply_mention_selection_at_cursor(input, 11, "src/lib.rs").unwrap();
+
+        assert_eq!(edit.text, "compare @src/lib.rs with @README.md");
+        assert_eq!(&edit.text[..edit.cursor], "compare @src/lib.rs ");
+    }
+
+    #[test]
+    fn completes_from_existing_snapshot_without_searching() {
+        let completed = complete_file_mention_from_candidates(
+            "review @src/m",
+            &["src/main.rs".to_string(), "src/match.rs".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(completed, "review @src/ma");
+    }
+
+    #[test]
+    fn selecting_a_directory_keeps_the_mention_open_for_browsing() {
+        assert_eq!(apply_mention_selection("review @s", "src/"), "review @src/");
+        assert_eq!(
+            apply_mention_selection(r#"review @"my"#, "my dir/"),
+            r#"review @"my dir/"#
+        );
+    }
+
+    #[test]
+    fn selecting_a_quoted_file_closes_the_token_and_moves_past_whitespace() {
+        let edit = apply_mention_selection_at_cursor(r#"review @"my" later"#, 11, "my dir/file.rs")
+            .unwrap();
+
+        assert_eq!(edit.text, r#"review @"my dir/file.rs" later"#);
+        assert!(mention_token_at_cursor(&edit.text, edit.cursor).is_none());
+    }
+
+    #[test]
+    fn atomic_binding_rebases_before_edits_and_invalidates_inner_edits() {
+        let root = PathBuf::from("/workspace");
+        let input = "review @ma";
+        let edit = apply_mention_selection_at_cursor(input, input.len(), "main.rs").unwrap();
+        let mut bindings = MentionBindings::new(input);
+        bindings.apply_selection(
+            input,
+            &edit,
+            MentionTarget::File {
+                root: root.clone(),
+                path: "main.rs".to_string(),
+                kind: MentionFileKind::File,
+            },
+        );
+
+        bindings.reconcile("please review @main.rs ");
+        assert_eq!(bindings.bindings().len(), 1);
+        assert_eq!(bindings.bindings()[0].start, 14);
+        assert!(
+            bindings.bindings()[0]
+                .target
+                .stable_id()
+                .starts_with("file:")
+        );
+
+        bindings.reconcile("please review @main-old.rs ");
+        assert!(bindings.bindings().is_empty());
+    }
+
+    #[test]
+    fn stable_ids_do_not_collide_when_components_contain_separators() {
+        let first = MentionTarget::File {
+            root: std::env::temp_dir().join("a"),
+            path: "b:c".to_string(),
+            kind: MentionFileKind::File,
+        };
+        let second = MentionTarget::File {
+            root: std::env::temp_dir().join("a:b"),
+            path: "c".to_string(),
+            kind: MentionFileKind::File,
+        };
+
+        assert_ne!(first.stable_id(), second.stable_id());
+    }
+
+    #[test]
+    fn bound_file_identity_selects_the_exact_root_when_paths_collide() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        fs::write(first.path().join("same.txt"), "first root").unwrap();
+        fs::write(second.path().join("same.txt"), "second root").unwrap();
+        let input = "read @same.txt";
+        let bindings = MentionBindings::from_bindings(
+            input,
+            vec![MentionBinding {
+                start: 5,
+                end: input.len(),
+                visible: "@same.txt".to_string(),
+                target: MentionTarget::File {
+                    root: second.path().canonicalize().unwrap(),
+                    path: "same.txt".to_string(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        );
+
+        let expanded = expand_mentions(
+            input,
+            &bindings,
+            first.path(),
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            &deepanvil_mcp::McpRegistry::default(),
+        )
+        .unwrap();
+
+        assert!(expanded.contains("second root"));
+        assert!(!expanded.contains("first root"));
+        assert_eq!(typed_of(input, &expanded), input);
+    }
+
+    #[test]
+    fn all_kind_search_does_not_truncate_skill_results() {
+        let candidates = (0..30)
+            .map(|index| {
+                let id = format!("skill-{index:02}");
+                let target = MentionTarget::Skill {
+                    id: id.clone(),
+                    path: PathBuf::from(format!("/skills/{id}/SKILL.md")),
+                };
+                MentionCandidate {
+                    id: target.stable_id(),
+                    kind: MentionKind::Skill,
+                    display: id,
+                    description: "Skill".to_string(),
+                    score: 0,
+                    indices: Vec::new(),
+                    target,
+                }
+            })
+            .collect();
+        let catalog = MentionCatalog {
+            candidates,
+            errors: Vec::new(),
+        };
+
+        assert_eq!(catalog.search_all_kind("", MentionKind::Skill).len(), 30);
+    }
+
+    #[test]
+    fn project_plugins_prefer_deepanvil_with_deepanvil_fallback() {
+        let project = tempfile::tempdir().unwrap();
+        let project_root = project.path().canonicalize().unwrap();
+        for (directory, name) in [
+            (".deepanvil", "review"),
+            (".deepanvil", "audit"),
+            (".deepanvil", "review"),
+        ] {
+            let manifest = project_root
+                .join(directory)
+                .join("plugins")
+                .join(name)
+                .join(".codex-plugin/plugin.json");
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            fs::write(&manifest, serde_json::json!({"name": name}).to_string()).unwrap();
+        }
+        let (plugins, errors) = discover_plugins(std::slice::from_ref(&project_root));
+        assert!(errors.is_empty());
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[0].name, "audit");
+        assert_eq!(plugins[1].name, "review");
+        let current = project_root.join(".deepanvil/plugins/review/.codex-plugin/plugin.json");
+        assert_eq!(plugins[1].manifest_path, current);
+        assert!(plugin_manifest_allowed(&current, &project_root, &[]));
+        assert!(plugin_manifest_allowed(
+            &plugins[0].manifest_path,
+            &project_root,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn unified_catalog_discovers_skills_and_codex_compatible_plugins() {
+        let project = tempfile::tempdir().unwrap();
+        let deepanvil_home = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname='mentions-test'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let skill_dir = project.path().join(".deepanvil/skills/review");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Review\ndescription: Review changes safely\n---\n\nRead the diff.\n",
+        )
+        .unwrap();
+        let plugin_dir = project.path().join(".deepanvil/plugins/github/.codex-plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{"name":"github","description":"GitHub workflows","interface":{"displayName":"GitHub","shortDescription":"Review pull requests"}}"#,
+        )
+        .unwrap();
+
+        let untrusted_catalog = MentionCatalog::discover_with_skill_dirs(
+            &[project.path().to_path_buf()],
+            &deepanvil_mcp::McpRegistry::default(),
+            Some(deepanvil_home.path()),
+            None,
+        );
+        assert!(!untrusted_catalog.candidates().iter().any(|candidate| {
+            candidate.kind == MentionKind::Skill && candidate.display == "review"
+        }));
+
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            deepanvil_home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let skills_catalog = MentionCatalog::discover_skills_with_dirs(
+            &[project.path().to_path_buf()],
+            Some(deepanvil_home.path()),
+            None,
+        );
+        assert!(skills_catalog.candidates().iter().any(|candidate| {
+            candidate.kind == MentionKind::Skill && candidate.display == "review"
+        }));
+        assert!(
+            !skills_catalog
+                .candidates()
+                .iter()
+                .any(|candidate| candidate.kind == MentionKind::Plugin)
+        );
+
+        let catalog = MentionCatalog::discover_with_skill_dirs(
+            &[project.path().to_path_buf()],
+            &deepanvil_mcp::McpRegistry::default(),
+            Some(deepanvil_home.path()),
+            None,
+        );
+
+        assert!(catalog.candidates().iter().any(|candidate| {
+            candidate.kind == MentionKind::Skill && candidate.display == "review"
+        }));
+        assert!(catalog.candidates().iter().any(|candidate| {
+            candidate.kind == MentionKind::Plugin && candidate.display == "GitHub"
+        }));
+        assert_eq!(catalog.search("review", 8)[0].kind, MentionKind::Skill);
+        assert!(
+            catalog
+                .search_kind("", MentionKind::Skill, 8)
+                .iter()
+                .all(|candidate| candidate.kind == MentionKind::Skill)
+        );
+    }
+
+    #[test]
+    fn unified_catalog_rejects_oversized_plugin_manifests_before_parsing() {
+        let project = tempfile::tempdir().unwrap();
+        let plugin_dir = project.path().join(".deepanvil/plugins/huge/.codex-plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::File::create(plugin_dir.join("plugin.json"))
+            .unwrap()
+            .set_len((MAX_PLUGIN_MANIFEST_BYTES + 1) as u64)
+            .unwrap();
+
+        let catalog = MentionCatalog::discover(
+            &[project.path().to_path_buf()],
+            &deepanvil_mcp::McpRegistry::default(),
+        );
+
+        assert!(
+            catalog
+                .errors()
+                .iter()
+                .any(|error| error.contains("file is too large"))
+        );
+        assert!(
+            !catalog
+                .candidates()
+                .iter()
+                .any(|candidate| candidate.kind == MentionKind::Plugin)
+        );
+    }
+
+    #[test]
+    fn same_visible_name_expands_the_bound_skill_or_plugin_target() {
+        let project = tempfile::tempdir().unwrap();
+        let deepanvil_home = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname='mention-collision-test'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let skill_dir = project.path().join(".deepanvil/skills/review");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Review\ndescription: Skill review instructions\n---\n\nUse the skill target.\n",
+        )
+        .unwrap();
+        let plugin_dir = project.path().join(".deepanvil/plugins/review/.codex-plugin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            r#"{"name":"review-plugin","description":"Plugin review instructions","interface":{"displayName":"review"}}"#,
+        )
+        .unwrap();
+
+        let registry = deepanvil_mcp::McpRegistry::default();
+        let roots = vec![project.path().to_path_buf()];
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            deepanvil_home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let catalog = MentionCatalog::discover_with_skill_dirs(
+            &roots,
+            &registry,
+            Some(deepanvil_home.path()),
+            None,
+        );
+        let skill = catalog
+            .candidates()
+            .iter()
+            .find(|candidate| candidate.kind == MentionKind::Skill && candidate.display == "review")
+            .expect("skill candidate");
+        let plugin = catalog
+            .candidates()
+            .iter()
+            .find(|candidate| {
+                candidate.kind == MentionKind::Plugin && candidate.display == "review"
+            })
+            .expect("plugin candidate");
+        assert_ne!(skill.id, plugin.id);
+
+        let input = "use @review";
+        let bind = |target: MentionTarget| {
+            MentionBindings::from_bindings(
+                input,
+                vec![MentionBinding {
+                    start: 4,
+                    end: input.len(),
+                    visible: "@review".to_string(),
+                    target,
+                }],
+            )
+        };
+        let skill_expanded = expand_mentions_with_skill_dirs(
+            input,
+            &bind(skill.target.clone()),
+            project.path(),
+            &roots,
+            &registry,
+            Some(deepanvil_home.path()),
+            None,
+        )
+        .unwrap();
+        let plugin_expanded = expand_mentions_with_skill_dirs(
+            input,
+            &bind(plugin.target.clone()),
+            project.path(),
+            &roots,
+            &registry,
+            Some(deepanvil_home.path()),
+            None,
+        )
+        .unwrap();
+
+        assert!(skill_expanded.contains("<skills>"));
+        assert!(skill_expanded.contains("Use the skill target."));
+        assert!(!skill_expanded.contains("<plugin"));
+        assert!(plugin_expanded.contains("<plugin name=\"review-plugin\""));
+        assert!(plugin_expanded.contains("Plugin review instructions"));
+        assert!(!plugin_expanded.contains("<skills>"));
+        // What was typed comes first, the blocks after it.
+        assert_eq!(typed_of(input, &skill_expanded), input);
+        assert_eq!(typed_of(input, &plugin_expanded), input);
+    }
+
+    #[test]
+    fn unified_catalog_and_atomic_expansion_include_mcp_resources_and_templates() {
+        struct ResourceTransport;
+
+        impl deepanvil_mcp::transport::McpTransport for ResourceTransport {
+            fn initialize(&self) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({"capabilities": {"resources": {}}}))
+            }
+
+            fn list_tools(&self, _cursor: Option<&str>) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({"tools": []}))
+            }
+
+            fn call_tool(
+                &self,
+                _name: &str,
+                _arguments: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                Err("not used".to_string())
+            }
+
+            fn list_resources(&self, _cursor: Option<&str>) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({
+                    "resources": [{
+                        "uri": "memo://one",
+                        "name": "project memo",
+                        "description": "Current project notes"
+                    }]
+                }))
+            }
+
+            fn list_resource_templates(
+                &self,
+                _cursor: Option<&str>,
+            ) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "memo://{id}",
+                        "name": "project memo template",
+                        "description": "Parameterized project notes"
+                    }]
+                }))
+            }
+
+            fn read_resource(&self, uri: &str) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({
+                    "contents": [{"uri": uri, "text": "resource body"}]
+                }))
+            }
+        }
+
+        let registry = deepanvil_mcp::McpRegistry::from_resource_transports_for_test([(
+            "notes".to_string(),
+            Box::new(ResourceTransport) as Box<dyn deepanvil_mcp::transport::McpTransport>,
+        )]);
+        let cwd = tempfile::tempdir().unwrap();
+        let catalog = MentionCatalog::discover(&[cwd.path().to_path_buf()], &registry);
+        let resource = catalog
+            .candidates()
+            .iter()
+            .find(|candidate| candidate.kind == MentionKind::Resource)
+            .expect("resource candidate");
+        assert_eq!(resource.display, "project memo");
+
+        let input = "use @\"project memo\"";
+        let bindings = MentionBindings::from_bindings(
+            input,
+            vec![MentionBinding {
+                start: 4,
+                end: input.len(),
+                visible: "@\"project memo\"".to_string(),
+                target: resource.target.clone(),
+            }],
+        );
+        let expanded = expand_mentions(
+            input,
+            &bindings,
+            cwd.path(),
+            &[cwd.path().to_path_buf()],
+            &registry,
+        )
+        .unwrap();
+
+        assert!(expanded.contains("<mcp_resource"));
+        assert!(expanded.contains("resource body"));
+
+        let template = catalog
+            .candidates()
+            .iter()
+            .find(|candidate| matches!(candidate.target, MentionTarget::ResourceTemplate { .. }))
+            .expect("resource template candidate");
+        let template_input = "use @template";
+        let template_bindings = MentionBindings::from_bindings(
+            template_input,
+            vec![MentionBinding {
+                start: 4,
+                end: template_input.len(),
+                visible: "@template".to_string(),
+                target: template.target.clone(),
+            }],
+        );
+        let template_expanded = expand_mentions(
+            template_input,
+            &template_bindings,
+            cwd.path(),
+            &[cwd.path().to_path_buf()],
+            &registry,
+        )
+        .unwrap();
+        assert!(template_expanded.contains("<mcp_resource_template"));
+        assert!(template_expanded.contains("memo://{id}"));
+        assert_eq!(typed_of(input, &expanded), input);
+        assert_eq!(typed_of(template_input, &template_expanded), template_input);
+
+        let stale_bindings = MentionBindings::from_bindings(
+            template_input,
+            vec![MentionBinding {
+                start: 4,
+                end: template_input.len(),
+                visible: "@template".to_string(),
+                target: MentionTarget::ResourceTemplate {
+                    server: "notes".to_string(),
+                    uri_template: "memo://missing/{id}".to_string(),
+                },
+            }],
+        );
+        let error = expand_mentions(
+            template_input,
+            &stale_bindings,
+            cwd.path(),
+            &[cwd.path().to_path_buf()],
+            &registry,
+        )
+        .unwrap_err();
+        assert!(error.contains("bound MCP resource template is no longer available"));
+    }
+}
