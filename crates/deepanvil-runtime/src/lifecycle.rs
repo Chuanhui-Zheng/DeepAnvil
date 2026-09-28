@@ -874,3 +874,879 @@ impl<'a> RuntimeTaskActor<'a> {
             shell_timeout_secs,
             task_registry,
             cancel,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_normal_tool_with_roots_and_cancel(
+        &mut self,
+        config: &RunConfig,
+        request: &ToolRequest,
+        cwd: &Path,
+        additional_roots: &[PathBuf],
+        mcp_registry: &McpRegistry,
+        external_tools: &[ExternalToolConfig],
+        output_truncation: ToolOutputTruncation,
+        shell_timeout_secs: u64,
+        task_registry: Option<&TaskRegistry>,
+        cancel: Option<&CancelToken>,
+        permission_handler: Option<&dyn RuntimePermissionRequestHandler>,
+    ) -> ToolResult {
+        let invocation = RuntimeNormalToolInvocation::snapshot(
+            config,
+            request,
+            cwd,
+            additional_roots,
+            mcp_registry,
+            external_tools,
+            output_truncation,
+            shell_timeout_secs,
+            task_registry,
+            TurnPermissionOverlay::default(),
+        );
+        let fallback_cancel = CancelToken::new();
+        let parent_cancel = cancel.unwrap_or(&fallback_cancel);
+        let runtime = RuntimeToolCallRuntime::for_normal_execution();
+        match runtime.execute_normal(
+            invocation,
+            parent_cancel,
+            RuntimeNormalToolInteractions {
+                output_handler: None,
+                output_idle: None,
+                permission_handler,
+                mcp_elicitation_handler: None,
+            },
+        ) {
+            Ok(output) => output.result,
+            Err(error) => ToolResult::failed_before_start(
+                request,
+                format!("failed to execute normal tool: {error}"),
+                None,
+            ),
+        }
+    }
+
+    pub fn execute_user_input_tool(
+        &mut self,
+        request: &ToolRequest,
+        handler: &dyn RuntimeUserInputHandler,
+    ) -> io::Result<ToolResult> {
+        match crate::runtime_user_input::execute_user_input_tool(request, handler) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                Ok(ToolResult::invalid_input(request, error.to_string()))
+            }
+            // No attached client can answer: say what to do instead.
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(ToolResult::failed(
+                request,
+                deepanvil_tools::registry::ASK_USER_QUESTION_UNANSWERED,
+                None,
+            )),
+            result => result,
+        }
+    }
+
+    pub fn record_usage(
+        &mut self,
+        usage: Usage,
+        cost_tracker: &mut CostTracker,
+        max_cost_usd_micros: Option<u64>,
+    ) -> Result<deepanvil_core::cost_types::UsageTotals, RuntimeTurnStartError> {
+        let totals = cost_tracker.add_usage(usage);
+        let spent_usd_micros = crate::cost::usd_to_micros(totals.estimated_cost_usd);
+        if let Some(max_cost_usd_micros) = max_cost_usd_micros
+            && spent_usd_micros > max_cost_usd_micros
+        {
+            return Err(RuntimeTurnStartError {
+                status: RunStatus::Failed,
+                reason: TurnEndReason::CostBudgetExhausted,
+                message: format!(
+                    "budget stopped: estimated cost ${:.6} exceeded limit ${:.6}",
+                    totals.estimated_cost_usd,
+                    max_cost_usd_micros as f64 / 1_000_000.0
+                ),
+                max_cost_usd_micros,
+                terminal: None,
+            });
+        }
+        if let Some(max_cost_usd_micros) = max_cost_usd_micros
+            && let Some(reminder) = crate::budget_soft_landing::pending_cost_budget_reminder(
+                max_cost_usd_micros,
+                spent_usd_micros,
+                self.cost_budget_reminder_index,
+            )
+        {
+            self.cost_budget_reminder_index = reminder.reminder_index;
+            self.pending_cost_budget_soft_landing = Some(
+                crate::budget_soft_landing::format_soft_landing_message(&reminder),
+            );
+        }
+        Ok(totals)
+    }
+}
+
+impl ThreadSteerHandle {
+    fn state(&self) -> std::sync::MutexGuard<'_, SteerState> {
+        self.state.0.lock().expect("thread steer handle lock")
+    }
+
+    /// Hands `input` to the running turn: `false` when the turn has already
+    /// decided to end and would never show it to the model.
+    pub fn push(&self, input: impl Into<String>) -> bool {
+        let mut state = self.state();
+        if state.closed {
+            return false;
+        }
+        state.pending.push_back(SteerInput {
+            text: input.into(),
+            item: None,
+        });
+        true
+    }
+
+    pub(crate) fn commit_steer(
+        &self,
+        input_id: SurfaceItemId,
+        turn_id: deepanvil_core::thread_identity::TurnId,
+        text: String,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        {
+            let mut state = self.state();
+            if state.closed || !state.reserved.insert(input_id.clone()) {
+                return Ok(false);
+            }
+        }
+        let _admission = SteerAdmission {
+            handle: self,
+            input_id: input_id.clone(),
+        };
+        commit()?;
+        self.state().pending.push_back(SteerInput {
+            text,
+            item: Some((input_id, turn_id)),
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn consume_next(
+        &self,
+        append: impl FnOnce(&SteerInput) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let mut state = self.state();
+        let Some(text) = state.pending.front() else {
+            return Ok(false);
+        };
+        append(text)?;
+        state.pending.pop_front();
+        Ok(true)
+    }
+
+    pub fn drain(&self) -> Vec<String> {
+        self.drain_inputs()
+            .into_iter()
+            .map(|input| input.text)
+            .collect()
+    }
+
+    pub(crate) fn drain_inputs(&self) -> Vec<SteerInput> {
+        self.state().pending.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_next_wait(
+        &self,
+        entered: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.state().wait_probe = Some(SteerWaitProbe { entered, resume });
+    }
+
+    pub fn has_pending(&self) -> bool {
+        #[cfg(test)]
+        {
+            let probe = self.state().wait_probe.take();
+            if let Some(probe) = probe {
+                probe.entered.send(()).unwrap();
+                probe
+                    .resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+        }
+        !self.state().pending.is_empty()
+    }
+
+    /// For a turn about to end on its own: `true` while input is pending,
+    /// which the turn answers first; otherwise refuses any later input. Both
+    /// happen under one lock, so no input slips in between.
+    pub(crate) fn close_unless_pending(&self) -> bool {
+        let mut state = self
+            .state
+            .1
+            .wait_while(self.state(), |state| {
+                state.pending.is_empty() && !state.reserved.is_empty()
+            })
+            .expect("thread steer handle lock");
+        if state.pending.is_empty() {
+            state.closed = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Refuses later input; what is already pending stays for the operation.
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+    }
+
+    /// Accepts input again, for the operation's next generation.
+    pub(crate) fn reopen(&self) {
+        self.state().closed = false;
+    }
+}
+
+impl<'a> AgentLoopContext<'a> {
+    pub fn new(
+        cwd: &'a Path,
+        prompt: &'a str,
+        subagent_depth: u32,
+        emit_deltas: bool,
+        subagent_type: &'a SubagentType,
+    ) -> Self {
+        Self {
+            turn_context: RuntimeTurnContext::new(
+                cwd,
+                prompt,
+                subagent_depth,
+                emit_deltas,
+                subagent_type,
+            ),
+            turn_deps: None,
+            turn_state: None,
+            turn_execution: None,
+        }
+    }
+
+    pub fn with_services(
+        mut self,
+        instructions: &'a ProjectInstructions,
+        memory: &'a MemoryBlock,
+        mcp_registry: &'a McpRegistry,
+        hooks: &'a HookRunner,
+    ) -> Self {
+        self.turn_deps = Some(RuntimeTurnDeps::new(
+            instructions,
+            memory,
+            mcp_registry,
+            hooks,
+        ));
+        self
+    }
+
+    pub fn with_turn_id(mut self, turn_id: TurnId) -> Self {
+        self.turn_context = self.turn_context.with_turn_id(turn_id);
+        self
+    }
+
+    pub(crate) fn with_deferred_cancel_terminal(mut self, defer: bool) -> Self {
+        self.turn_context = self.turn_context.with_deferred_cancel_terminal(defer);
+        self
+    }
+
+    pub(crate) fn with_root_task_id(mut self, root_task_id: Option<&'a str>) -> Self {
+        self.turn_context = self.turn_context.with_root_task_id(root_task_id);
+        self
+    }
+
+    /// Records this agent's own durable task id on the turn context.
+    pub(crate) fn with_task_id(mut self, task_id: Option<&str>) -> Self {
+        self.turn_context = self.turn_context.with_task_id(task_id);
+        self
+    }
+
+    pub fn with_runtime(
+        mut self,
+        cost_tracker: &'a mut CostTracker,
+        cancel: &'a CancelToken,
+        task_registry: &'a TaskRegistry,
+    ) -> Self {
+        self.turn_state = Some(RuntimeTurnState::new(cost_tracker, cancel, task_registry));
+        self
+    }
+
+    pub(crate) fn with_runtime_thread_extensions(
+        mut self,
+        cost_tracker: &'a mut CostTracker,
+        cancel: &'a CancelToken,
+        task_registry: &'a TaskRegistry,
+        thread_extensions: Arc<ExtensionData>,
+        turn_extension_id: impl Into<String>,
+    ) -> Self {
+        self.turn_state = Some(RuntimeTurnState::new_with_thread_extensions(
+            cost_tracker,
+            cancel,
+            task_registry,
+            thread_extensions,
+            turn_extension_id,
+        ));
+        self
+    }
+
+    pub(crate) fn with_execution(
+        mut self,
+        background_workflows: &'a mut Vec<BackgroundWorkflowRun>,
+        workflow_ipc: Option<&'a WorkflowIpcContext>,
+        lifecycle: Option<&'a mut RuntimeSessionLifecycle>,
+    ) -> Self {
+        self.turn_execution = Some(RuntimeTurnExecution::new(
+            background_workflows,
+            workflow_ipc,
+            lifecycle,
+        ));
+        self
+    }
+
+    pub(crate) fn with_steer_handle(mut self, steer_handle: Option<&'a ThreadSteerHandle>) -> Self {
+        self.turn_context = self.turn_context.with_steer_handle(steer_handle);
+        self
+    }
+
+    pub(crate) fn with_execution_policy(
+        mut self,
+        execution_policy: Option<&'a RuntimeExecutionPolicyHandle>,
+    ) -> Self {
+        self.turn_context = self.turn_context.with_execution_policy(execution_policy);
+        self
+    }
+
+    pub(crate) fn with_provider_suspension_control(
+        mut self,
+        control: Option<&'a dyn RuntimeProviderSuspensionControl>,
+    ) -> Self {
+        self.turn_context = self.turn_context.with_provider_suspension_control(control);
+        self
+    }
+
+    pub(crate) fn with_owned_permission_handler(
+        mut self,
+        handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+    ) -> Self {
+        self.turn_context = self.turn_context.with_owned_permission_handler(handler);
+        self
+    }
+
+    pub(crate) fn with_provider_response_ingress(
+        mut self,
+        ingress: Option<&'a dyn RuntimeProviderResponseIngress>,
+    ) -> Self {
+        self.turn_context = self.turn_context.with_provider_response_ingress(ingress);
+        self
+    }
+
+    pub(crate) fn with_workflow_lifecycle_ingress(
+        mut self,
+        ingress: Option<&'a dyn RuntimeWorkflowLifecycleIngress>,
+    ) -> Self {
+        self.turn_context = self.turn_context.with_workflow_lifecycle_ingress(ingress);
+        self
+    }
+
+    pub(crate) fn with_wait_for_background_workflows(mut self, wait: bool) -> Self {
+        self.turn_context = self.turn_context.with_wait_for_background_workflows(wait);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_initial_response(mut self, response: ProviderResponse) -> Self {
+        let turn_id = self.turn_context.turn_id.clone();
+        self.turn_context = self
+            .turn_context
+            .with_continuation(RuntimeTurnContinuation::from_response(response, turn_id));
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_turn_continuation(mut self, continuation: RuntimeTurnContinuation) -> Self {
+        self.turn_context = self.turn_context.with_continuation(continuation);
+        self
+    }
+
+    pub(crate) fn with_permission_handler(
+        mut self,
+        permission_handler: Option<&'a (dyn RuntimePermissionRequestHandler + Send + Sync)>,
+    ) -> Self {
+        self.turn_deps = Some(
+            self.turn_deps
+                .expect("agent loop turn deps")
+                .with_permission_handler(permission_handler),
+        );
+        self
+    }
+
+    pub(crate) fn with_approval_handler(
+        mut self,
+        approval_handler: Option<&'a (dyn RuntimeApprovalHandler + Send + Sync)>,
+    ) -> Self {
+        self.turn_deps = Some(
+            self.turn_deps
+                .expect("agent loop turn deps")
+                .with_approval_handler(approval_handler),
+        );
+        self
+    }
+
+    pub(crate) fn with_user_input_handler(
+        mut self,
+        user_input_handler: Option<&'a dyn RuntimeUserInputHandler>,
+    ) -> Self {
+        self.turn_deps = Some(
+            self.turn_deps
+                .expect("agent loop turn deps")
+                .with_user_input_handler(user_input_handler),
+        );
+        self
+    }
+
+    pub(crate) fn with_mcp_elicitation_handler(
+        mut self,
+        mcp_elicitation_handler: Option<&'a (dyn McpElicitationHandler + Send + Sync)>,
+    ) -> Self {
+        self.turn_deps = Some(
+            self.turn_deps
+                .expect("agent loop turn deps")
+                .with_mcp_elicitation_handler(mcp_elicitation_handler),
+        );
+        self
+    }
+}
+
+impl<'a> RuntimeTurnContext<'a> {
+    pub(crate) fn new(
+        cwd: &'a Path,
+        prompt: &'a str,
+        subagent_depth: u32,
+        emit_deltas: bool,
+        subagent_type: &'a SubagentType,
+    ) -> Self {
+        Self {
+            turn_id: TurnId::new(),
+            cwd,
+            prompt,
+            subagent_depth,
+            task_id: None,
+            emit_deltas,
+            subagent_type,
+            root_task_id: None,
+            continuation: None,
+            steer_handle: None,
+            execution_policy: None,
+            provider_suspension_control: None,
+            provider_response_ingress: None,
+            workflow_lifecycle_ingress: None,
+            wait_for_background_workflows: true,
+            defer_cancel_terminal: false,
+            permission_handler_owned: None,
+        }
+    }
+
+    pub(crate) fn with_turn_id(mut self, turn_id: TurnId) -> Self {
+        self.turn_id = turn_id;
+        self
+    }
+
+    pub(crate) fn with_owned_permission_handler(
+        mut self,
+        handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+    ) -> Self {
+        self.permission_handler_owned = handler;
+        self
+    }
+
+    pub(crate) fn permission_handler_owned(
+        &self,
+    ) -> Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>> {
+        self.permission_handler_owned.clone()
+    }
+
+    pub(crate) fn with_root_task_id(mut self, root_task_id: Option<&'a str>) -> Self {
+        self.root_task_id = root_task_id;
+        self
+    }
+
+    /// Records this agent's own durable task id.
+    pub(crate) fn with_task_id(mut self, task_id: Option<&str>) -> Self {
+        self.task_id = task_id.map(str::to_string);
+        self
+    }
+
+    pub(crate) fn with_continuation(mut self, continuation: RuntimeTurnContinuation) -> Self {
+        self.continuation = Some(continuation);
+        self
+    }
+
+    pub(crate) fn with_steer_handle(mut self, steer_handle: Option<&'a ThreadSteerHandle>) -> Self {
+        self.steer_handle = steer_handle;
+        self
+    }
+
+    pub(crate) fn with_execution_policy(
+        mut self,
+        execution_policy: Option<&'a RuntimeExecutionPolicyHandle>,
+    ) -> Self {
+        self.execution_policy = execution_policy;
+        self
+    }
+
+    pub(crate) fn with_provider_suspension_control(
+        mut self,
+        control: Option<&'a dyn RuntimeProviderSuspensionControl>,
+    ) -> Self {
+        self.provider_suspension_control = control;
+        self
+    }
+
+    pub(crate) fn with_provider_response_ingress(
+        mut self,
+        ingress: Option<&'a dyn RuntimeProviderResponseIngress>,
+    ) -> Self {
+        self.provider_response_ingress = ingress;
+        self
+    }
+
+    pub(crate) fn provider_response_ingress(
+        &self,
+    ) -> Option<&'a dyn RuntimeProviderResponseIngress> {
+        self.provider_response_ingress
+    }
+
+    pub(crate) fn with_workflow_lifecycle_ingress(
+        mut self,
+        ingress: Option<&'a dyn RuntimeWorkflowLifecycleIngress>,
+    ) -> Self {
+        self.workflow_lifecycle_ingress = ingress;
+        self
+    }
+
+    pub(crate) fn workflow_lifecycle_ingress(
+        &self,
+    ) -> Option<&'a dyn RuntimeWorkflowLifecycleIngress> {
+        self.workflow_lifecycle_ingress
+    }
+
+    pub(crate) fn with_wait_for_background_workflows(mut self, wait: bool) -> Self {
+        self.wait_for_background_workflows = wait;
+        self
+    }
+
+    pub(crate) fn with_deferred_cancel_terminal(mut self, defer: bool) -> Self {
+        self.defer_cancel_terminal = defer;
+        self
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn steer_handle(&self) -> Option<&'a ThreadSteerHandle> {
+        self.steer_handle
+    }
+}
+
+impl<'a> RuntimeTurnDeps<'a> {
+    pub(crate) fn new(
+        instructions: &'a ProjectInstructions,
+        memory: &'a MemoryBlock,
+        mcp_registry: &'a McpRegistry,
+        hooks: &'a HookRunner,
+    ) -> Self {
+        Self {
+            instructions,
+            memory,
+            mcp_registry,
+            hooks,
+            turn_interactions: RuntimeTurnInteractionState::new(),
+        }
+    }
+
+    pub(crate) fn with_permission_handler(
+        mut self,
+        permission_handler: Option<&'a (dyn RuntimePermissionRequestHandler + Send + Sync)>,
+    ) -> Self {
+        self.turn_interactions = self
+            .turn_interactions
+            .with_permission_handler(permission_handler);
+        self
+    }
+
+    pub(crate) fn with_approval_handler(
+        mut self,
+        approval_handler: Option<&'a (dyn RuntimeApprovalHandler + Send + Sync)>,
+    ) -> Self {
+        self.turn_interactions = self
+            .turn_interactions
+            .with_approval_handler(approval_handler);
+        self
+    }
+
+    pub(crate) fn with_user_input_handler(
+        mut self,
+        user_input_handler: Option<&'a dyn RuntimeUserInputHandler>,
+    ) -> Self {
+        self.turn_interactions = self
+            .turn_interactions
+            .with_user_input_handler(user_input_handler);
+        self
+    }
+
+    pub(crate) fn with_mcp_elicitation_handler(
+        mut self,
+        mcp_elicitation_handler: Option<&'a (dyn McpElicitationHandler + Send + Sync)>,
+    ) -> Self {
+        self.turn_interactions = self
+            .turn_interactions
+            .with_mcp_elicitation_handler(mcp_elicitation_handler);
+        self
+    }
+}
+
+impl<'a> RuntimeTurnInteractionState<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            approval_handler: None,
+            permission_handler: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+        }
+    }
+
+    pub(crate) fn with_approval_handler(
+        mut self,
+        approval_handler: Option<&'a (dyn RuntimeApprovalHandler + Send + Sync)>,
+    ) -> Self {
+        self.approval_handler = approval_handler;
+        self
+    }
+
+    pub(crate) fn approval_handler(
+        &self,
+    ) -> Option<&'a (dyn RuntimeApprovalHandler + Send + Sync)> {
+        self.approval_handler
+    }
+
+    pub(crate) fn with_permission_handler(
+        mut self,
+        permission_handler: Option<&'a (dyn RuntimePermissionRequestHandler + Send + Sync)>,
+    ) -> Self {
+        self.permission_handler = permission_handler;
+        self
+    }
+
+    pub(crate) fn permission_handler(
+        &self,
+    ) -> Option<&'a (dyn RuntimePermissionRequestHandler + Send + Sync)> {
+        self.permission_handler
+    }
+
+    pub(crate) fn with_user_input_handler(
+        mut self,
+        user_input_handler: Option<&'a dyn RuntimeUserInputHandler>,
+    ) -> Self {
+        self.user_input_handler = user_input_handler;
+        self
+    }
+
+    pub(crate) fn user_input_handler(&self) -> Option<&'a dyn RuntimeUserInputHandler> {
+        self.user_input_handler
+    }
+
+    pub(crate) fn with_mcp_elicitation_handler(
+        mut self,
+        mcp_elicitation_handler: Option<&'a (dyn McpElicitationHandler + Send + Sync)>,
+    ) -> Self {
+        self.mcp_elicitation_handler = mcp_elicitation_handler;
+        self
+    }
+
+    pub(crate) fn mcp_elicitation_handler(
+        &self,
+    ) -> Option<&'a (dyn McpElicitationHandler + Send + Sync)> {
+        self.mcp_elicitation_handler
+    }
+}
+
+impl<'a> RuntimeTurnState<'a> {
+    pub(crate) fn new(
+        cost_tracker: &'a mut CostTracker,
+        cancel: &'a CancelToken,
+        task_registry: &'a TaskRegistry,
+    ) -> Self {
+        Self::new_with_thread_extensions(
+            cost_tracker,
+            cancel,
+            task_registry,
+            Arc::new(ExtensionData::new(task_registry.session_id())),
+            task_registry.session_id(),
+        )
+    }
+
+    pub(crate) fn new_with_thread_extensions(
+        cost_tracker: &'a mut CostTracker,
+        cancel: &'a CancelToken,
+        task_registry: &'a TaskRegistry,
+        thread_extensions: Arc<ExtensionData>,
+        turn_extension_id: impl Into<String>,
+    ) -> Self {
+        let extension_builder = ExtensionRegistryBuilder::new();
+        Self {
+            cost_tracker,
+            cancel,
+            task_registry,
+            directive_state: RuntimeDirectiveState::default(),
+            extension_registry: extension_builder.build(),
+            thread_extensions,
+            turn_extensions: Arc::new(ExtensionData::new(turn_extension_id)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_directive(&mut self, directive: RuntimeDirective) {
+        RuntimeTurnReducer::new(self.thread_extensions.as_ref(), &self.turn_extensions)
+            .apply_directive(&mut self.directive_state, directive);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn extension_context(&self) -> RuntimeExtensionContext<'_> {
+        Self::extension_context_from_parts(
+            &self.extension_registry,
+            self.thread_extensions.as_ref(),
+            &self.turn_extensions,
+        )
+    }
+
+    pub(crate) fn extension_context_from_parts<'extensions>(
+        extension_registry: &'extensions ExtensionRegistry,
+        thread_extensions: &'extensions ExtensionData,
+        turn_extensions: &'extensions ExtensionData,
+    ) -> RuntimeExtensionContext<'extensions> {
+        RuntimeExtensionContext::new(
+            extension_registry,
+            RuntimeExtensionStores::new(thread_extensions, turn_extensions),
+        )
+    }
+
+    pub(crate) fn into_loop_state(self) -> RuntimeTurnLoopState<'a> {
+        let kernel = RuntimeTurnKernel::new(
+            self.thread_extensions.as_ref(),
+            self.turn_extensions.as_ref(),
+        );
+        kernel.turn_loop_state(
+            self.directive_state,
+            self.cost_tracker,
+            self.cancel,
+            self.task_registry,
+            self.extension_registry,
+            Arc::clone(&self.thread_extensions),
+            Arc::clone(&self.turn_extensions),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thread_extensions(&self) -> &ExtensionData {
+        self.thread_extensions.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turn_extensions(&self) -> &ExtensionData {
+        &self.turn_extensions
+    }
+}
+
+impl RuntimeTurnExtensionState {
+    pub(crate) fn new(
+        extension_registry: ExtensionRegistry,
+        thread_extensions: Arc<ExtensionData>,
+        turn_extensions: Arc<ExtensionData>,
+    ) -> Self {
+        Self {
+            extension_registry,
+            thread_extensions,
+            turn_extensions,
+        }
+    }
+
+    pub(crate) fn extension_context(&self) -> RuntimeExtensionContext<'_> {
+        RuntimeTurnState::extension_context_from_parts(
+            &self.extension_registry,
+            self.thread_extensions.as_ref(),
+            &self.turn_extensions,
+        )
+    }
+}
+
+impl<'a> RuntimeTurnLoopState<'a> {
+    pub(crate) fn tool_policy<'state>(
+        &'state self,
+        tool_policy: AgentToolPolicyContext<'state>,
+    ) -> AgentToolPolicyContext<'state> {
+        tool_policy.replace_allowed_tools(
+            self.directive_state.allowed_tools(),
+            "runtime directive tool policy",
+        )
+    }
+
+    pub(crate) fn iteration_state<'state>(
+        &'state mut self,
+        tool_policy: AgentToolPolicyContext<'state>,
+    ) -> RuntimeTurnLoopIterationState<'state> {
+        let directive_state = &self.directive_state;
+        let runtime = &mut self.runtime;
+        RuntimeTurnLoopIterationState {
+            runtime_system_messages: directive_state.pending_system_messages(),
+            model_override: directive_state.model_override(),
+            tool_policy: tool_policy.replace_allowed_tools(
+                directive_state.allowed_tools(),
+                "runtime directive tool policy",
+            ),
+            cost_tracker: &mut *runtime.cost_tracker,
+            cancel: runtime.cancel,
+            task_registry: runtime.task_registry,
+            extensions: runtime.extensions.extension_context(),
+        }
+    }
+}
+
+impl<'a> RuntimeTurnExecution<'a> {
+    pub(crate) fn new(
+        background_workflows: &'a mut Vec<BackgroundWorkflowRun>,
+        workflow_ipc: Option<&'a WorkflowIpcContext>,
+        lifecycle: Option<&'a mut RuntimeSessionLifecycle>,
+    ) -> Self {
+        Self {
+            background_workflows,
+            workflow_ipc,
+            lifecycle,
+        }
+    }
+}
+
+fn attach_shell_task_to_tool_event(
+    event: EventDraft,
+    request: &ToolRequest,
+    status: RuntimeTaskStatus,
+) -> EventDraft {
+    if request.action != deepanvil_core::approval_types::ActionKind::Shell {
+        return event;
+    }
+
+    RuntimeTaskLifecycle::new_snapshot(shell_task_id(request), RuntimeTaskKind::Shell, status, 1)
+        .attach_to_event(event)
+}
+
+fn shell_task_id(request: &ToolRequest) -> String {
+    format!("shell-{}:task-1", request.id)
+}
+
+impl RuntimeActorStartedTurn {
+    pub fn turn(&self) -> u32 {
+        self.turn
+    }
