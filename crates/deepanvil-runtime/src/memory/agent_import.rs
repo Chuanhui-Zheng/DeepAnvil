@@ -1548,3 +1548,778 @@ mod import_tests {
 
         let edited = original.replace("first", "edited");
         fs::write(&source, &edited).unwrap();
+        check(&reopened, &edited);
+        assert_eq!(note(&reopened, "edited").body, "edited");
+    }
+
+    #[test]
+    fn identical_skipped_text_is_recorded_separately_for_each_source() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let text = format!("- {}\n", ["sk", "fixture"].join("-"));
+        let user = legacy(root.path(), "user.md", &text);
+        let project = legacy(root.path(), "projects/one/memory.md", &text);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert_eq!(store.import_legacy().len(), 2);
+        let mut sources: Vec<_> = store
+            .import_legacy()
+            .into_iter()
+            .map(|f| f.source)
+            .collect();
+        sources.sort();
+        assert_eq!(sources, [project.clone(), user.clone()]);
+        let native = root.path().join("projects").join("one").join("memory.md");
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.as_os_str() == native.as_os_str()),
+            "skipped project note should display with native separators: {sources:?}"
+        );
+
+        fs::remove_dir_all(project.parent().unwrap()).unwrap();
+        let failures = store.import_legacy();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].item);
+        assert_eq!(failures[0].source, user);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        assert_eq!(checkpoint.skipped.len(), 1);
+        assert_eq!(checkpoint.skipped[0].source, "user.md");
+
+        fs::remove_file(&user).unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+
+        fs::write(user, text).unwrap();
+        assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
+    }
+
+    #[test]
+    fn a_github_token_in_prose_is_refused_and_skipped() {
+        use super::super::agent::EntryDraft;
+
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let line = format!("部署机器的 token 是 ghp_{}", "Xy9".repeat(12));
+        let draft = EntryDraft {
+            description: "Deploy machine".into(),
+            kind: MemoryCategory::User,
+            project: None,
+            body: line.clone(),
+        };
+        assert!(matches!(
+            store.create("deploy-machine", draft, Author::Agent),
+            Err(MemoryError::Secret)
+        ));
+
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {line}\n- 部署机器在上海\n"),
+        );
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert!(skip.item);
+        assert_eq!(skip.source, source);
+        assert_eq!(skip.reason, MemoryError::Secret.to_string());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(note(&store, "部署机器在上海").body, "部署机器在上海");
+    }
+
+    fn import_with_skipped_note(root: &Path) -> (AgentMemory, PathBuf) {
+        let store = AgentMemory::open(root, DEFAULT_AGENT);
+        let source = legacy(
+            root,
+            "user.md",
+            &format!("- {}\n", ["sk", "fixture"].join("-")),
+        );
+        assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
+        (store, source)
+    }
+
+    #[test]
+    fn replacing_a_skipped_note_clears_its_record() {
+        let root = tempdir().unwrap();
+        let (store, source) = import_with_skipped_note(root.path());
+        fs::write(source, "- corrected\n").unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        assert_eq!(note(&store, "corrected").body, "corrected");
+    }
+
+    #[test]
+    fn appending_a_note_keeps_an_earlier_skip_and_imports_the_tail() {
+        let root = tempdir().unwrap();
+        let (store, source) = import_with_skipped_note(root.path());
+        let before = Checkpoint::read(&state(&store)).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(source)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+        assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
+        let after = Checkpoint::read(&state(&store)).unwrap();
+        assert_eq!(after.skipped.len(), 1);
+        assert_eq!(after.skipped[0].sha256, before.skipped[0].sha256);
+        assert_eq!(note(&store, "appended").body, "appended");
+    }
+
+    fn secret(n: u32) -> String {
+        format!("{}-fixture-{n}", "sk")
+    }
+
+    /// Imports `content` as user.md and returns the id of its one note
+    /// skipped as a secret.
+    fn skipped_secret(store: &AgentMemory, root: &Path, content: &str) -> (PathBuf, String) {
+        let source = legacy(root, "user.md", content);
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert!(skip.item);
+        assert_eq!(skip.source, source);
+        let id = skip.removable.clone().expect("a secret can be removed");
+        (source, id)
+    }
+
+    #[test]
+    fn removing_a_skipped_secret_keeps_every_other_byte() {
+        let s = secret(1);
+        for (content, expected) in [
+            (format!("- first\n- {s}\n- last\n"), "- first\n- last\n"),
+            (format!("- first\n- last\n- {s}"), "- first\n- last\n"),
+            (
+                format!("- first\r\n- {s}\r\n- last\r\n"),
+                "- first\r\n- last\r\n",
+            ),
+            (format!("- first\r\n- {s}\r\n- last"), "- first\r\n- last"),
+            (
+                format!("- first\n- note with\n  {s}\n\n- last"),
+                "- first\n- last",
+            ),
+            (format!("header {s}\n- first\n"), "- first\n"),
+            (
+                format!("- {s}\n- first\n-  {s} \n- last\n"),
+                "- first\n- last\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let (source, id) = skipped_secret(&store, root.path(), &content);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let entries = store.list().unwrap().len();
+
+            assert_eq!(
+                store.remove_skipped_note(&source, &id).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), expected);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&source).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o640);
+            }
+            let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+            assert!(checkpoint.skipped.is_empty());
+            assert!(
+                checkpoint.imports["user.md"]
+                    == Progress {
+                        bytes: expected.len(),
+                        sha256: sha256_hex(expected.as_bytes()),
+                        pending: None,
+                    }
+            );
+            let before = fs::read(state(&store)).unwrap();
+            assert!(store.import_legacy().is_empty());
+            assert_eq!(fs::read(state(&store)).unwrap(), before);
+            assert_eq!(store.list().unwrap().len(), entries);
+        }
+    }
+
+    #[test]
+    fn after_removal_the_import_neither_reimports_nor_restores_deleted_entries() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- old\n- {}\n- kept\n", secret(1));
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        let old = note(&store, "old").name;
+        store.delete(&old, None).unwrap();
+
+        store.remove_skipped_note(&source, &id).unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(store.read(&old).is_err());
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(store.read(&old).is_err());
+        assert_eq!(note(&store, "appended").body, "appended");
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_tail_appended_while_the_file_cannot_be_imported_is_imported_once() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let source = legacy(root.path(), "projects/one/memory.md", &content);
+        let failures = store.import_legacy();
+        let id = failures[0].removable.clone().unwrap();
+        // While the project metadata is broken the source is not imported, so
+        // the tail appended meanwhile stays for the next import, and the note
+        // is not removed.
+        legacy(root.path(), "projects/one/project.json", "{");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+        let before = fs::read(state(&store)).unwrap();
+        assert!(matches!(
+            store.remove_skipped_note(&source, &id),
+            Err(SkippedNoteError::NotRemoved(_))
+        ));
+        assert!(fs::read(state(&store)).unwrap() == before);
+
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert_eq!(store.import_legacy().len(), 1);
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        let kept = "- first\n- last\n- appended\n";
+        assert!(
+            Checkpoint::read(&state(&store)).unwrap().imports["projects/one/memory.md"]
+                == Progress {
+                    bytes: kept.len(),
+                    sha256: sha256_hex(kept.as_bytes()),
+                    pending: None,
+                }
+        );
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(note(&store, "appended").project.as_deref(), Some("repo"));
+        assert_eq!(store.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn removal_finds_a_note_an_older_deepanvil_appended_without_a_line_break() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let before = "- first\n- last";
+        let source = legacy(root.path(), "user.md", before);
+        assert!(store.import_legacy().is_empty());
+        // An older DeepAnvil appends "- note\n" even when the file has no final
+        // newline, so the note starts in the middle of the last line.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(format!("- {}\n", secret(1)).as_bytes())
+            .unwrap();
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        let id = skip.removable.clone().unwrap();
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), before);
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removing_an_earlier_note_keeps_a_later_tail_note_removable() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {}\n- first\n- last", secret(1)),
+        );
+        let failures = store.import_legacy();
+        let first = failures[0].removable.clone().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(format!("- {}\n", secret(2)).as_bytes())
+            .unwrap();
+        let failures = store.import_legacy();
+        let second = failures
+            .iter()
+            .filter_map(|f| f.removable.clone())
+            .find(|id| *id != first)
+            .unwrap();
+
+        store.remove_skipped_note(&source, &first).unwrap();
+        assert_eq!(
+            store.remove_skipped_note(&source, &second).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "- first\n- last");
+        assert!(store.import_legacy().is_empty());
+    }
+
+    /// Appends as an older DeepAnvil did, without first ending the last line.
+    fn append(source: &Path, text: &str) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(source)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// Removes the note `id` and checks that the file reads `expected`, that
+    /// the import counts all of it as imported, and that nothing is skipped
+    /// or imported again.
+    fn assert_removed(store: &AgentMemory, source: &Path, id: &str, expected: &str) {
+        let entries = store.list().unwrap().len();
+        assert_eq!(
+            store.remove_skipped_note(source, id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(source).unwrap(), expected);
+        let checkpoint = Checkpoint::read(&state(store)).unwrap();
+        assert!(checkpoint.skipped.is_empty());
+        assert!(
+            checkpoint.imports["user.md"]
+                == Progress {
+                    bytes: expected.len(),
+                    sha256: sha256_hex(expected.as_bytes()),
+                    pending: None,
+                }
+        );
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), entries);
+    }
+
+    #[test]
+    fn removal_takes_out_a_second_copy_glued_to_the_previous_line() {
+        let s = secret(1);
+        for (appended, expected) in [
+            // The glued copy ends the file: the file is as before the append.
+            (format!("- {s}\n"), "- first\n- last"),
+            // A note follows: the line break stays, so the notes stay apart.
+            (format!("- {s}\n- next\n"), "- first\n- last\n- next\n"),
+            (
+                format!("- {s}\r\n- next\r\n"),
+                "- first\n- last\r\n- next\r\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let (source, id) =
+                skipped_secret(&store, root.path(), &format!("- {s}\n- first\n- last"));
+            append(&source, &appended);
+            // The import keeps one record for both copies.
+            let failures = store.import_legacy();
+            let [skip] = failures.as_slice() else {
+                panic!("expected one skipped note: {failures:?}");
+            };
+            assert_eq!(skip.removable.as_deref(), Some(id.as_str()));
+
+            assert_removed(&store, &source, &id, expected);
+        }
+    }
+
+    #[test]
+    fn removing_a_glued_note_keeps_the_next_note_on_its_own_line() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", "- first\n- last");
+        assert!(store.import_legacy().is_empty());
+        append(&source, &format!("- {}\n", secret(1)));
+        let failures = store.import_legacy();
+        let id = failures[0].removable.clone().unwrap();
+        append(&source, "- next\n");
+        assert_eq!(store.import_legacy().len(), 1);
+
+        assert_removed(&store, &source, &id, "- first\n- last\n- next\n");
+        assert_eq!(note(&store, "next").body, "next");
+    }
+
+    #[test]
+    fn removal_takes_the_note_out_of_a_longer_note_that_holds_it() {
+        // The longer note holds the secret as well, so its copy is removed
+        // too. The rest of the longer note stays in the file.
+        let s = secret(1);
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {s}\n- deploy with {s} on Fridays\n- kept\n"),
+        );
+        let failures = store.import_legacy();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        let id = sha256_hex(s.as_bytes());
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+
+        // The longer note's record goes too: that note is no longer in the file.
+        assert_removed(&store, &source, &id, "- deploy with  on Fridays\n- kept\n");
+    }
+
+    /// Writes `content` as user.md, with the agent.json v0.6.3 left after
+    /// importing all of it and skipping `skipped` as a secret. v0.6.3 did not
+    /// record where the import of an appended tail began, so the record has
+    /// no `start`.
+    fn v063_skip(root: &Path, content: &str, skipped: &str) -> (AgentMemory, PathBuf, String) {
+        let (store, source, mut ids) = v063_skips(root, content, &[skipped]);
+        (store, source, ids.remove(0))
+    }
+
+    /// Writes `content` as user.md, imported by v0.6.3 with `skipped` skipped
+    /// as secrets, with no saved split, and returns the notes' ids.
+    fn v063_skips(
+        root: &Path,
+        content: &str,
+        skipped: &[&str],
+    ) -> (AgentMemory, PathBuf, Vec<String>) {
+        let store = AgentMemory::open(root, DEFAULT_AGENT);
+        let source = legacy(root, "user.md", content);
+        let ids: Vec<String> = skipped.iter().map(|s| sha256_hex(s.as_bytes())).collect();
+        let records: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"source": "user.md", "sha256": id, "reason": MemoryError::Secret.to_string()}))
+            .collect();
+        legacy(
+            root,
+            "agents/default/agent.json",
+            &serde_json::json!({
+                "schema_version": 1,
+                "imports": {"user.md": {"bytes": content.len(), "sha256": sha256_hex(content.as_bytes())}},
+                "skipped": records,
+            })
+            .to_string(),
+        );
+        let failures = store.import_legacy();
+        let listed: Vec<_> = failures
+            .iter()
+            .filter_map(|f| f.removable.clone())
+            .collect();
+        assert_eq!(listed, ids, "{failures:?}");
+        (store, source, ids)
+    }
+
+    #[test]
+    fn removal_lists_what_is_left_of_a_glued_v063_note_that_held_the_note() {
+        // An older DeepAnvil appended L after "- base" with no line break, and
+        // v0.6.3 did not save where it split the file to skip L.
+        let (s, t) = (secret(1), secret(2));
+        let l = format!("deploy with {s} and {t}");
+        let root = tempdir().unwrap();
+        let content = format!("- {s}\n- base- {l}\n");
+        let (store, source, ids) = v063_skips(root.path(), &content, &[&s, &l]);
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &ids[0]).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("- base- deploy with  and {t}\n")
+        );
+        // L's record goes, and what is left of L, which holds T, is listed.
+        let rest = sha256_hex(format!("deploy with  and {t}").as_bytes());
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert_eq!(skip.removable.as_deref(), Some(rest.as_str()));
+        assert_removed(&store, &source, &rest, "- base");
+    }
+
+    #[test]
+    fn a_glued_v063_record_that_stays_keeps_where_its_note_starts() {
+        let (s, t) = (secret(1), secret(2));
+        let root = tempdir().unwrap();
+        let content = format!("- {s}\n- base- {t}\n");
+        let (store, source, ids) = v063_skips(root.path(), &content, &[&s, &t]);
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &ids[0]).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        let kept = format!("- base- {t}\n");
+        assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        let [skip] = checkpoint.skipped.as_slice() else {
+            panic!("expected one record");
+        };
+        assert_eq!((skip.sha256.as_str(), skip.start), (ids[1].as_str(), 6));
+        // So T is found where it starts, with no search.
+        assert_eq!(
+            store
+                .remove_skipped_note_searching(&source, &ids[1], 0)
+                .unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "- base");
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_the_search_for_a_glued_record_runs_out() {
+        let (s, t) = (secret(1), secret(2));
+        let l = format!("deploy with {s} and {t}");
+        for (content, budget) in [
+            // The note is found where the import split the file, but L's
+            // item after "- base" is longer than the budget.
+            (format!("- {s}\n- base- {l}\n"), 30),
+            // The note is glued too: looking for it reads its own item, 15
+            // bytes, and looking for L reads that item again and L's, 44
+            // bytes. Each fits in 60; together they do not.
+            (format!("- a- {s}\n- base- {l}\n"), 60),
+        ] {
+            let root = tempdir().unwrap();
+            let (store, source, ids) = v063_skips(root.path(), &content, &[&s, &l]);
+            let before = fs::read(state(&store)).unwrap();
+
+            let error = store
+                .remove_skipped_note_searching(&source, &ids[0], budget)
+                .unwrap_err();
+            assert!(
+                matches!(error, SkippedNoteError::TooLargeToSearch),
+                "{error:?}"
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), content);
+            assert_eq!(fs::read(state(&store)).unwrap(), before);
+            let failures = store.import_legacy();
+            let listed: Vec<_> = failures
+                .iter()
+                .filter_map(|f| f.removable.clone())
+                .collect();
+            assert_eq!(listed, ids);
+            // With the whole budget, the note goes.
+            assert_eq!(
+                store.remove_skipped_note(&source, &ids[0]).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+        }
+    }
+
+    #[test]
+    fn removal_finds_a_v063_note_whose_only_copy_is_glued_to_a_line() {
+        // No split the record knows of starts at the glued note, so it is
+        // found by trying each "- " in the middle of a line.
+        let s = secret(1);
+        for (content, expected) in [
+            (format!("- first\n- last- {s}\n"), "- first\n- last"),
+            (
+                format!("- first\n- last- {s}\n- next\n"),
+                "- first\n- last\n- next\n",
+            ),
+            (
+                format!("- a - b\n- last- {s}\r\n- next\r\n"),
+                "- a - b\n- last\r\n- next\r\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let (store, source, id) = v063_skip(root.path(), &content, &s);
+            assert_removed(&store, &source, &id, expected);
+        }
+    }
+
+    #[test]
+    fn removal_finds_a_glued_note_longer_than_an_entry() {
+        let s = secret(1);
+        let long = format!("{s}\n{}", "more about the deploy\n".repeat(4000));
+        assert!(long.len() > 64 * 1024);
+        // A note is checked for secrets before its size, so a note this long
+        // is skipped as a secret and can be removed.
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        skipped_secret(&store, root.path(), &format!("- {long}"));
+
+        let root = tempdir().unwrap();
+        let content = format!("- first\n- last- {long}- next\n");
+        let (store, source, id) = v063_skip(root.path(), &content, long.trim());
+        assert_removed(&store, &source, &id, "- first\n- last\n- next\n");
+    }
+
+    #[test]
+    fn removal_of_a_note_that_nothing_matches_is_gone() {
+        let content = "- first\n- last- other\n";
+        // The one "- " in the middle of a line starts "- other\n", eight
+        // bytes, so a budget of eight is not used up.
+        for budget in [GLUED_SEARCH_BUDGET, 8] {
+            let root = tempdir().unwrap();
+            let (store, source, id) = v063_skip(root.path(), content, &secret(1));
+            assert_eq!(
+                store
+                    .remove_skipped_note_searching(&source, &id, budget)
+                    .unwrap(),
+                SkippedNoteRemoval::Gone
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), content);
+            assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_the_search_for_a_glued_copy_runs_out() {
+        for content in [
+            // One item after a "- " in the middle of a line is longer than
+            // the budget.
+            format!("- first\n- last- {}\n", "x".repeat(64)),
+            // Each one fits, but together they pass it.
+            "- note - x\n".repeat(10),
+        ] {
+            let root = tempdir().unwrap();
+            let (store, source, id) = v063_skip(root.path(), &content, &secret(1));
+            let before = fs::read(state(&store)).unwrap();
+
+            let error = store
+                .remove_skipped_note_searching(&source, &id, 30)
+                .unwrap_err();
+            assert!(
+                matches!(error, SkippedNoteError::TooLargeToSearch),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.message("user.md"),
+                "user.md is too large to search for the note, so the file was not changed. Remove the note by hand if it is still there."
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), content);
+            assert_eq!(fs::read(state(&store)).unwrap(), before);
+            // The record stays, so the page still lists the note.
+            assert!(
+                store
+                    .import_legacy()
+                    .iter()
+                    .any(|f| f.removable.as_deref() == Some(id.as_str()))
+            );
+        }
+    }
+
+    /// Sets what a removal on this thread does at each of its steps.
+    fn on_step(hook: impl FnMut(Step) -> io::Result<()> + 'static) {
+        STEP.set(Some(Box::new(hook)));
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_the_file_changes_meanwhile() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n", secret(1));
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        let before = fs::read(state(&store)).unwrap();
+        // Another program writes the file after the removal read it.
+        let written = source.clone();
+        on_step(move |step| {
+            if step == Step::Reread {
+                append(&written, "- appended\n");
+            }
+            Ok(())
+        });
+
+        let error = store.remove_skipped_note(&source, &id).unwrap_err();
+        assert!(matches!(error, SkippedNoteError::Changed), "{error:?}");
+        assert_eq!(
+            error.message("user.md"),
+            "user.md changed while the note was being removed, so it was not changed. Try again."
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("{content}- appended\n")
+        );
+        assert_eq!(fs::read(state(&store)).unwrap(), before);
+
+        // The record stays, so trying again removes the note.
+        on_step(|_| Ok(()));
+        assert!(
+            store
+                .import_legacy()
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "- first\n- appended\n"
+        );
+    }
+
+    #[test]
+    fn a_replacement_that_fails_after_the_rename_still_removes_the_note() {
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let kept = "- first\n- last\n";
+        let place = |text: &str| (text.len(), sha256_hex(text.as_bytes()));
+        for rename_lost in [false, true] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let (source, id) = skipped_secret(&store, root.path(), &content);
+            let entries = store.list().unwrap().len();
+            // Syncing the directory fails after the file was replaced, and
+            // again when it is tried once more.
+            on_step(|step| match step {
+                Step::Replaced | Step::Sync => Err(io::Error::other("sync failed")),
+                _ => Ok(()),
+            });
+            assert_eq!(
+                store.remove_skipped_note(&source, &id).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+            // The rename may not last a crash, so agent.json keeps the old
+            // place in the file and the new one.
+            let both_kept = || {
+                let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+                let progress = &checkpoint.imports["user.md"];
+                assert_eq!((progress.bytes, progress.sha256.clone()), place(&content));
+                let pending = progress.pending.as_ref().expect("the new place is kept");
+                assert_eq!((pending.bytes, pending.sha256.clone()), place(kept));
+                assert!(pending.skipped.is_empty());
+                assert_eq!(checkpoint.skipped.len(), 1);
+            };
+            both_kept();
+            // While the directory cannot be synced, the import keeps both
+            // places too, and says it could not import the file. Another
+            // file it imports meanwhile makes it save agent.json.
+            legacy(
+                root.path(),
+                "projects/one/project.json",
+                r#"{"project_identity":"one"}"#,
+            );
+            legacy(root.path(), "projects/one/memory.md", "- other\n");
+            let failures = store.import_legacy();
+            let failed = failures
+                .iter()
