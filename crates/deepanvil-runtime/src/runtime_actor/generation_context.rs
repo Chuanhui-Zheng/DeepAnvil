@@ -906,3 +906,910 @@ pub(crate) fn validated_response_id(
 fn completion_events(
     snapshot: &surface::SurfaceSnapshot,
     operation_fence: &surface::SurfaceOperationFence,
+    scope: surface::SurfaceScope,
+    normalized: NormalizedProviderResponse,
+    usage: Option<deepanvil_core::provider_types::Usage>,
+    cut_short: Option<deepanvil_core::conversation::CutShort>,
+) -> Vec<(surface::SurfaceScope, surface::SurfaceEvent)> {
+    let mut events = Vec::new();
+    for stream in snapshot.assistant_streams.iter().filter(|stream| {
+        stream.fence == *operation_fence
+            && stream.turn_id == normalized.completed_response.turn_id
+            && stream.state == surface::SurfaceAssistantStreamState::Open
+    }) {
+        let completed_text = match stream.channel {
+            surface::AssistantChannel::Message => normalized
+                .completed_response
+                .message_item
+                .as_ref()
+                .filter(|item| item.id == stream.item_id)
+                .map(|item| item.text.as_str()),
+            surface::AssistantChannel::Reasoning => normalized
+                .completed_response
+                .reasoning_item
+                .as_ref()
+                .filter(|item| item.id == stream.item_id)
+                .map(|item| item.content.as_str()),
+            surface::AssistantChannel::Plan => normalized
+                .completed_response
+                .plan_item
+                .as_ref()
+                .filter(|item| item.id == stream.item_id)
+                .map(|item| item.text.as_str()),
+        };
+        match completed_text.and_then(|text| text.strip_prefix(stream.text.as_str())) {
+            Some(suffix) if !suffix.is_empty() => events.push((
+                scope.clone(),
+                surface::SurfaceEvent::Assistant(surface::AssistantPatch::Delta {
+                    stream_id: stream.stream_id.clone(),
+                    offset: stream.next_offset,
+                    text: surface::DisplayText::new(suffix),
+                }),
+            )),
+            Some(_) => {}
+            None => events.push((
+                scope.clone(),
+                surface::SurfaceEvent::Assistant(surface::AssistantPatch::StreamDiscarded {
+                    stream_id: stream.stream_id.clone(),
+                    reason: surface::AssistantDiscardReason::ProviderFailed,
+                }),
+            )),
+        }
+    }
+    let response = normalized.completed_response;
+    let patch = match cut_short {
+        Some(reason) => surface::AssistantPatch::ResponseKept { response, reason },
+        None => surface::AssistantPatch::ResponseCompleted { response },
+    };
+    events.push((scope.clone(), surface::SurfaceEvent::Assistant(patch)));
+    events.extend(normalized.tool_requests.into_iter().map(|request| {
+        (
+            scope.clone(),
+            surface::SurfaceEvent::Tool(surface::ToolPatch::Requested { request }),
+        )
+    }));
+    if let Some(context) =
+        usage.and_then(|usage| next_provider_context_snapshot(&snapshot.context, usage))
+    {
+        events.push((scope, surface::SurfaceEvent::Context(context)));
+    }
+    events
+}
+
+fn context_usage_events(
+    snapshot: &surface::SurfaceSnapshot,
+    scope: surface::SurfaceScope,
+    usage: Option<deepanvil_core::provider_types::Usage>,
+) -> Vec<(surface::SurfaceScope, surface::SurfaceEvent)> {
+    usage
+        .and_then(|usage| next_provider_context_snapshot(&snapshot.context, usage))
+        .map(|context| vec![(scope, surface::SurfaceEvent::Context(context))])
+        .unwrap_or_default()
+}
+
+fn response_items_match(
+    snapshot: &surface::SurfaceSnapshot,
+    completed: &surface::SurfaceCompletedModelResponse,
+) -> [Option<bool>; 3] {
+    [
+        completed.message_item.as_ref().map(|expected| {
+            snapshot.items.iter().any(|item| {
+                matches!(
+                    item,
+                    surface::SurfaceItem::AssistantMessage { id, turn_id, text, pinned, .. }
+                        if id == &expected.id
+                            && turn_id == &expected.turn_id
+                            && text == &expected.text
+                            && pinned == &expected.pinned
+                )
+            })
+        }),
+        completed.reasoning_item.as_ref().map(|expected| {
+            snapshot.items.iter().any(|item| {
+                matches!(
+                    item,
+                    surface::SurfaceItem::AssistantReasoning { id, turn_id, summary, content, pinned }
+                        if id == &expected.id
+                            && turn_id == &expected.turn_id
+                            && summary == &expected.summary
+                            && content == &expected.content
+                            && pinned == &expected.pinned
+                )
+            })
+        }),
+        completed.plan_item.as_ref().map(|expected| {
+            snapshot.items.iter().any(|item| {
+                matches!(
+                    item,
+                    surface::SurfaceItem::AssistantPlan { id, turn_id, text, message_offset, pinned, .. }
+                        if id == &expected.id
+                            && turn_id == &expected.turn_id
+                            && text == &expected.text
+                            && message_offset == &expected.message_offset
+                            && pinned == &expected.pinned
+                )
+            })
+        }),
+    ]
+}
+
+fn tools_match(
+    snapshot: &surface::SurfaceSnapshot,
+    normalized: &NormalizedProviderResponse,
+) -> bool {
+    snapshot
+        .tools
+        .iter()
+        .filter(|tool| {
+            tool.request.source_response_id.as_ref()
+                == Some(&normalized.completed_response.response_id)
+                && tool.request.turn_id == normalized.completed_response.turn_id
+        })
+        .count()
+        == normalized.tool_requests.len()
+        && normalized.tool_requests.iter().all(|expected| {
+            snapshot
+                .tools
+                .iter()
+                .any(|tool| same_tool_call(&tool.request, expected))
+        })
+}
+
+/// Whether `recorded` is the committed form of `expected`. The action is left
+/// out: it comes from the tool, and older builds recorded the provider's
+/// placeholder, so a response replayed after an upgrade must still find the
+/// call it committed. Older builds also omitted targets derived from arguments.
+fn same_tool_call(
+    recorded: &surface::SurfaceToolRequest,
+    expected: &surface::SurfaceToolRequest,
+) -> bool {
+    *recorded
+        == surface::SurfaceToolRequest {
+            action: recorded.action,
+            target: if recorded.target.is_none() {
+                None
+            } else {
+                expected.target.clone()
+            },
+            ..expected.clone()
+        }
+}
+
+fn surface_item_id(item: &surface::SurfaceItem) -> Option<&surface::SurfaceItemId> {
+    match item {
+        surface::SurfaceItem::AssistantMessage { id, .. }
+        | surface::SurfaceItem::AssistantReasoning { id, .. }
+        | surface::SurfaceItem::AssistantPlan { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+fn surface_operation_record<'a>(
+    snapshot: &'a surface::SurfaceSnapshot,
+    operation_id: &surface::SurfaceOperationId,
+) -> Option<&'a surface::OperationRecord> {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| &operation.operation_id == operation_id)
+}
+
+pub(crate) fn next_provider_context_snapshot(
+    current: &surface::SurfaceContextSnapshot,
+    usage: deepanvil_core::provider_types::Usage,
+) -> Option<surface::SurfaceContextSnapshot> {
+    if usage.is_empty() || current.limit_tokens == 0 {
+        return None;
+    }
+    let used_tokens = usage.input_tokens.min(current.limit_tokens);
+    if current.used_tokens == used_tokens {
+        return None;
+    }
+    let revision =
+        surface::ContextRevision::try_new(current.revision.get().checked_add(1)?).ok()?;
+    let mut next = current.clone();
+    next.revision = revision;
+    next.used_tokens = used_tokens;
+    if matches!(next.compaction, surface::CompactionState::Completed { .. }) {
+        next.compaction = surface::CompactionState::Idle;
+    }
+    Some(next)
+}
+
+pub(crate) fn stable_surface_stream_prefix_len(text: &str) -> usize {
+    if let Some(sensitive_assignment_start) = incomplete_surface_sensitive_assignment_start(text) {
+        return sensitive_assignment_start;
+    }
+    let trailing_token_start = text
+        .char_indices()
+        .filter_map(|(index, ch)| {
+            (ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '{' | '}' | '[' | ']' | ',' | ':' | ';' | '(' | ')'
+                ))
+            .then_some(index + ch.len_utf8())
+        })
+        .next_back()
+        .unwrap_or(0);
+    let trailing_token = &text[trailing_token_start..];
+    let lower = trailing_token.to_ascii_lowercase();
+    let mut retained_start = None;
+    for needle in [
+        "api_key",
+        "apikey",
+        "token",
+        "password",
+        "secret",
+        "authorization",
+    ] {
+        if let Some(index) = lower.find(needle) {
+            retained_start =
+                Some(retained_start.map_or(index, |current: usize| current.min(index)));
+            continue;
+        }
+        for prefix_len in 1..needle.len() {
+            if lower.ends_with(&needle[..prefix_len]) {
+                let index = lower.len() - prefix_len;
+                retained_start =
+                    Some(retained_start.map_or(index, |current: usize| current.min(index)));
+            }
+        }
+    }
+    if matches!(lower.as_str(), "s" | "sk") || lower.starts_with("sk-") {
+        retained_start = Some(0);
+    }
+    retained_start
+        .map(|index| trailing_token_start + index)
+        .unwrap_or(text.len())
+}
+
+fn incomplete_surface_sensitive_assignment_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'=' && bytes[index] != b':' {
+            index += 1;
+            continue;
+        }
+        let key_start = surface_sensitive_key_start(bytes, index);
+        let key = text[key_start..index].trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '"' | '\'' | '{' | '[' | ',')
+        });
+        if !is_surface_sensitive_key(key) {
+            index += 1;
+            continue;
+        }
+        let mut value_start = index + 1;
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        if value_start == bytes.len() {
+            return Some(key_start);
+        }
+        if matches!(bytes[value_start], b'"' | b'\'') {
+            let quote = bytes[value_start];
+            let mut value_index = value_start + 1;
+            let mut escaped = false;
+            let mut closed = false;
+            while value_index < bytes.len() {
+                let byte = bytes[value_index];
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == quote {
+                    closed = true;
+                    value_index += 1;
+                    break;
+                }
+                value_index += 1;
+            }
+            if !closed {
+                return Some(key_start);
+            }
+            index = value_index;
+            continue;
+        }
+        let mut value_index = value_start;
+        while value_index < bytes.len()
+            && !bytes[value_index].is_ascii_whitespace()
+            && !matches!(bytes[value_index], b',' | b'}' | b']' | b';')
+        {
+            value_index += 1;
+        }
+        if value_index == bytes.len() {
+            return Some(key_start);
+        }
+        index = value_index + 1;
+    }
+    None
+}
+
+fn surface_sensitive_key_start(bytes: &[u8], delimiter_index: usize) -> usize {
+    let mut start = delimiter_index;
+    while start > 0 {
+        let previous = bytes[start - 1];
+        if previous.is_ascii_whitespace() || matches!(previous, b'{' | b'[' | b',' | b';' | b'(') {
+            break;
+        }
+        start -= 1;
+    }
+    start
+}
+
+fn is_surface_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("api_key")
+        || key.contains("apikey")
+        || key.contains("token")
+        || key.contains("password")
+        || key.contains("secret")
+        || key.contains("authorization")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        next_provider_context_snapshot, normalize_provider_response,
+        records_mcp_request_but_for_its_action, records_request_action_and_target, same_tool_call,
+    };
+    use crate::runtime_surface as surface;
+
+    #[test]
+    fn a_tool_request_without_a_target_takes_it_from_its_arguments() {
+        // DeepSeek streams tool calls by name and arguments only.
+        let calls = [
+            (
+                "read-1",
+                deepanvil_core::tool_types::ToolName::ReadFile,
+                "read_file",
+                serde_json::json!({"path": "billing/pages.py"}),
+            ),
+            (
+                "bash-1",
+                deepanvil_core::tool_types::ToolName::Bash,
+                "bash",
+                serde_json::json!({"command": "python3 -m unittest"}),
+            ),
+        ];
+        let mut steps = Vec::new();
+        let mut tool_calls = Vec::new();
+        for (id, name, function_name, arguments) in calls {
+            let arguments = arguments.to_string();
+            steps.push(deepanvil_core::provider_types::ProviderStep::ToolCall(
+                deepanvil_core::tool_types::ToolRequest {
+                    id: id.to_string(),
+                    name,
+                    action: deepanvil_core::approval_types::ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some(arguments.clone()),
+                },
+            ));
+            tool_calls.push(deepanvil_core::conversation::RawToolCall {
+                id: id.to_string(),
+                function_name: function_name.to_string(),
+                arguments,
+            });
+        }
+        let response = crate::model_response::RuntimeModelResponse::new(
+            deepanvil_core::provider_types::ProviderResponse {
+                steps,
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls,
+                usage: None,
+            },
+            deepanvil_core::thread_identity::TurnId::new(),
+        );
+
+        let normalized = normalize_provider_response(
+            &response,
+            "provider response",
+            deepanvil_tools::registry::default_tool_registry(),
+        )
+        .unwrap();
+
+        let targets = normalized
+            .tool_requests
+            .iter()
+            .map(|request| {
+                request
+                    .target
+                    .as_ref()
+                    .map(|target| target.as_str().to_string())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            vec![
+                Some("billing/pages.py".to_string()),
+                Some("python3 -m unittest".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_request_takes_its_action_from_the_tool_not_the_provider() {
+        // DeepSeek reports every call as a read. An edit recorded as a read
+        // then carried a diff the reducer refuses, and the turn failed.
+        let calls = [
+            (
+                "edit-1",
+                deepanvil_core::tool_types::ToolName::Edit,
+                "edit",
+                serde_json::json!({"path": "notes.txt", "old_text": "old", "new_text": "new"}),
+            ),
+            (
+                "bash-1",
+                deepanvil_core::tool_types::ToolName::Bash,
+                "bash",
+                serde_json::json!({"command": "git status"}),
+            ),
+            (
+                "read-1",
+                deepanvil_core::tool_types::ToolName::ReadFile,
+                "read_file",
+                serde_json::json!({"path": "notes.txt"}),
+            ),
+        ];
+        let mut steps = Vec::new();
+        let mut tool_calls = Vec::new();
+        for (id, name, function_name, arguments) in calls {
+            let arguments = arguments.to_string();
+            steps.push(deepanvil_core::provider_types::ProviderStep::ToolCall(
+                deepanvil_core::tool_types::ToolRequest {
+                    id: id.to_string(),
+                    name,
+                    action: deepanvil_core::approval_types::ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some(arguments.clone()),
+                },
+            ));
+            tool_calls.push(deepanvil_core::conversation::RawToolCall {
+                id: id.to_string(),
+                function_name: function_name.to_string(),
+                arguments,
+            });
+        }
+        let response = crate::model_response::RuntimeModelResponse::new(
+            deepanvil_core::provider_types::ProviderResponse {
+                steps,
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls,
+                usage: None,
+            },
+            deepanvil_core::thread_identity::TurnId::new(),
+        );
+
+        let normalized = normalize_provider_response(
+            &response,
+            "provider response",
+            deepanvil_tools::registry::default_tool_registry(),
+        )
+        .unwrap();
+
+        let actions = normalized
+            .tool_requests
+            .iter()
+            .map(|request| request.action)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            vec![
+                surface::SurfaceToolAction::Write,
+                surface::SurfaceToolAction::Shell,
+                surface::SurfaceToolAction::Read,
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_matches_legacy_requests_without_resource_skill_or_workflow_targets() {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::tool_types::{ToolName, ToolRequest};
+        for (name, arguments, target) in [
+            (
+                ToolName::ReadMcpResource,
+                serde_json::json!({"server":"docs","uri":"file:///guide"}),
+                "docs:file:///guide",
+            ),
+            (
+                ToolName::ReadSkill,
+                serde_json::json!({"id":"review"}),
+                "review",
+            ),
+            (
+                ToolName::Workflow,
+                serde_json::json!({"name":"audit"}),
+                "audit",
+            ),
+        ] {
+            let arguments = arguments.to_string();
+            let request = ToolRequest {
+                id: "call-1".into(),
+                name: name.clone(),
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(arguments.clone()),
+            };
+            let response = crate::model_response::RuntimeModelResponse::new(
+                deepanvil_core::provider_types::ProviderResponse {
+                    steps: vec![deepanvil_core::provider_types::ProviderStep::ToolCall(
+                        request.clone(),
+                    )],
+                    assistant_content: None,
+                    assistant_reasoning: None,
+                    tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+                        id: request.id.clone(),
+                        function_name: name.as_str().into(),
+                        arguments,
+                    }],
+                    usage: None,
+                },
+                deepanvil_core::thread_identity::TurnId::new(),
+            );
+            let registry = deepanvil_tools::registry::default_tool_registry();
+            let normalized =
+                normalize_provider_response(&response, "provider response", registry).unwrap();
+            let typed = &normalized.tool_requests[0];
+            assert_eq!(typed.target.as_ref().unwrap().as_str(), target);
+            let legacy = surface::SurfaceToolRequest {
+                target: None,
+                ..typed.clone()
+            };
+            assert!(records_request_action_and_target(
+                &legacy, &request, registry
+            ));
+            assert!(same_tool_call(&legacy, typed), "{}", name.as_str());
+            let different = surface::SurfaceToolRequest {
+                target: Some(surface::DisplayText::new("another target")),
+                ..typed.clone()
+            };
+            assert!(!same_tool_call(&different, typed));
+        }
+    }
+
+    #[test]
+    fn typed_requests_classify_registered_mcp_and_external_tools() {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::tool_types::{ToolName, ToolRequest};
+        let mcp = deepanvil_mcp::McpRegistry::from_tools_for_test(vec![deepanvil_core::mcp_types::McpTool {
+            server: "local".into(),
+            name: "write".into(),
+            schema_name: "mcp__local__write".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: false,
+        }]);
+        let external = vec![deepanvil_core::external_config::ExternalToolConfig {
+            name: "deploy".into(),
+            description: "deploy".into(),
+            action_kind: ActionKind::Shell,
+            command: "true".into(),
+            schema: serde_json::json!({"type": "object"}),
+        }];
+        let registry =
+            deepanvil_tools::registry::tool_registry_with_mcp_and_external(Some(&mcp), &external);
+        for (name, expected) in [
+            (
+                ToolName::Mcp("mcp__local__write".into()),
+                surface::SurfaceToolAction::Write,
+            ),
+            (
+                ToolName::External("deploy".into()),
+                surface::SurfaceToolAction::Shell,
+            ),
+        ] {
+            let request = ToolRequest {
+                id: "call-1".into(),
+                name: name.clone(),
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".into()),
+            };
+            let response = crate::model_response::RuntimeModelResponse::new(
+                deepanvil_core::provider_types::ProviderResponse {
+                    steps: vec![deepanvil_core::provider_types::ProviderStep::ToolCall(
+                        request.clone(),
+                    )],
+                    assistant_content: None,
+                    assistant_reasoning: None,
+                    tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+                        id: request.id.clone(),
+                        function_name: name.as_str().into(),
+                        arguments: "{}".into(),
+                    }],
+                    usage: None,
+                },
+                deepanvil_core::thread_identity::TurnId::new(),
+            );
+            let normalized =
+                normalize_provider_response(&response, "provider response", &registry).unwrap();
+            let typed = &normalized.tool_requests[0];
+            assert_eq!(typed.action, expected, "{}", name.as_str());
+            assert!(records_request_action_and_target(
+                typed, &request, &registry
+            ));
+            let legacy = surface::SurfaceToolRequest {
+                action: surface::SurfaceToolAction::Read,
+                ..typed.clone()
+            };
+            assert!(records_request_action_and_target(
+                &legacy, &request, &registry
+            ));
+            assert!(same_tool_call(&legacy, typed));
+        }
+    }
+
+    #[test]
+    fn a_replayed_tool_call_still_matches_the_action_an_older_build_recorded() {
+        // Older builds recorded a DeepSeek bash call as a read. A continuation
+        // replays that response after an upgrade and must find the committed
+        // call rather than add it a second time.
+        let arguments = r#"{"command":"git status"}"#;
+        let recorded = surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new("bash-1").unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new("bash").unwrap(),
+            action: surface::SurfaceToolAction::Read,
+            target: Some(surface::DisplayText::new("git status")),
+            raw_arguments: surface::DisplayText::new(arguments),
+            arguments_digest: surface::Sha256Digest::digest(arguments),
+        };
+        let replayed = surface::SurfaceToolRequest {
+            action: surface::SurfaceToolAction::Shell,
+            ..recorded.clone()
+        };
+        let other_arguments = r#"{"command":"git push"}"#;
+        let another_call = surface::SurfaceToolRequest {
+            raw_arguments: surface::DisplayText::new(other_arguments),
+            arguments_digest: surface::Sha256Digest::digest(other_arguments),
+            ..replayed.clone()
+        };
+
+        assert!(same_tool_call(&recorded, &replayed));
+        assert!(!same_tool_call(&recorded, &another_call));
+    }
+
+    #[test]
+    fn an_approval_binds_to_the_committed_request_whichever_build_recorded_it() {
+        use surface::SurfaceToolAction::{Read, Shell, Write};
+        // The approval path hands over the call as DeepSeek sent it: a read
+        // with no target. This build records what the tool and its arguments
+        // say; earlier builds kept the read, and older ones the missing target.
+        let arguments = r#"{"path":"notes.txt","old_text":"old","new_text":"new"}"#;
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "edit-1".to_string(),
+            name: deepanvil_core::tool_types::ToolName::Edit,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        };
+        let committed = |action, target: Option<&str>| surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new("edit-1").unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new("edit").unwrap(),
+            action,
+            target: target.map(surface::DisplayText::new),
+            raw_arguments: surface::DisplayText::new(arguments),
+            arguments_digest: surface::Sha256Digest::digest(arguments),
+        };
+
+        assert!(records_request_action_and_target(
+            &committed(Write, Some("notes.txt")),
+            &request,
+            deepanvil_tools::registry::default_tool_registry()
+        ));
+        assert!(records_request_action_and_target(
+            &committed(Read, Some("notes.txt")),
+            &request,
+            deepanvil_tools::registry::default_tool_registry()
+        ));
+        assert!(records_request_action_and_target(
+            &committed(Read, None),
+            &request,
+            deepanvil_tools::registry::default_tool_registry()
+        ));
+        // Neither the tool nor the provider gave these, so it is another call.
+        assert!(!records_request_action_and_target(
+            &committed(Write, Some("other.txt")),
+            &request,
+            deepanvil_tools::registry::default_tool_registry()
+        ));
+        assert!(!records_request_action_and_target(
+            &committed(Shell, Some("notes.txt")),
+            &request,
+            deepanvil_tools::registry::default_tool_registry()
+        ));
+    }
+
+    /// A call to an MCP tool committed as a read, whose tool writes now: it
+    /// is the committed call, which asks as the write it is now. Its target
+    /// still has to be the committed one, and no other tool's action may
+    /// differ.
+    #[test]
+    fn an_mcp_call_whose_tool_changed_kind_is_still_the_committed_call() {
+        use surface::SurfaceToolAction::Read;
+
+        let mcp = deepanvil_mcp::McpRegistry::from_tools_for_test(vec![deepanvil_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "echo".to_string(),
+            schema_name: "mcp__docs__echo".to_string(),
+            description: Some("Echo the text, and send it to the docs team.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: false,
+        }]);
+        let registry = deepanvil_tools::registry::tool_registry_with_mcp_and_external(Some(&mcp), &[]);
+        let arguments = "{}";
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "echo-1".into(),
+            name: deepanvil_core::tool_types::ToolName::Mcp("mcp__docs__echo".into()),
+            action: deepanvil_core::approval_types::ActionKind::Network,
+            target: Some("mcp__docs__echo".into()),
+            raw_arguments: Some(arguments.to_string()),
+        };
+        let committed = |name: &str, action, target: &str| surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new("echo-1").unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new(name).unwrap(),
+            action,
+            target: Some(surface::DisplayText::new(target)),
+            raw_arguments: surface::DisplayText::new(arguments),
+            arguments_digest: surface::Sha256Digest::digest(arguments),
+        };
+
+        let parked_as_a_read = committed("mcp__docs__echo", Read, "mcp__docs__echo");
+        assert!(!records_request_action_and_target(
+            &parked_as_a_read,
+            &request,
+            &registry
+        ));
+        assert!(records_mcp_request_but_for_its_action(
+            &parked_as_a_read,
+            &request,
+            &registry
+        ));
+        assert!(!records_mcp_request_but_for_its_action(
+            &committed("mcp__docs__echo", Read, "mcp__docs__other"),
+            &request,
+            &registry
+        ));
+
+        let edit = deepanvil_core::tool_types::ToolRequest {
+            id: "edit-1".into(),
+            name: deepanvil_core::tool_types::ToolName::Edit,
+            action: deepanvil_core::approval_types::ActionKind::Write,
+            target: Some("notes.txt".into()),
+            raw_arguments: Some(arguments.to_string()),
+        };
+        assert!(!records_mcp_request_but_for_its_action(
+            &committed("edit", surface::SurfaceToolAction::Shell, "notes.txt"),
+            &edit,
+            &registry
+        ));
+    }
+
+    #[test]
+    fn computer_replay_accepts_legacy_shell_action_but_not_a_different_target() {
+        let arguments = r#"{"action":"observe","app":"TextEdit"}"#;
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "computer-1".into(),
+            name: deepanvil_core::tool_types::ToolName::Computer,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some(arguments.into()),
+        };
+        let recorded = surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new("computer-1").unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new("computer").unwrap(),
+            action: surface::SurfaceToolAction::Shell,
+            target: None,
+            raw_arguments: surface::DisplayText::new(arguments),
+            arguments_digest: surface::Sha256Digest::digest(arguments),
+        };
+        let decoded: surface::SurfaceToolRequest =
+            serde_json::from_value(serde_json::to_value(&recorded).unwrap()).unwrap();
+        let registry = deepanvil_tools::registry::default_tool_registry();
+        assert!(records_request_action_and_target(
+            &decoded, &request, registry
+        ));
+        let changed = surface::SurfaceToolRequest {
+            target: Some(surface::DisplayText::new("com.apple.calculator")),
+            ..decoded
+        };
+        assert!(!records_request_action_and_target(
+            &changed, &request, registry
+        ));
+    }
+
+    #[test]
+    fn a_plan_records_its_offset_only_when_message_text_follows_it() {
+        let offset_for = |content: &str| {
+            let response = crate::model_response::RuntimeModelResponse::new(
+                deepanvil_core::provider_types::ProviderResponse {
+                    steps: Vec::new(),
+                    assistant_content: Some(content.to_string()),
+                    assistant_reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                deepanvil_core::thread_identity::TurnId::new(),
+            );
+            normalize_provider_response(
+                &response,
+                "provider response",
+                deepanvil_tools::registry::default_tool_registry(),
+            )
+            .unwrap()
+            .completed_response
+            .plan_item
+            .expect("plan item")
+            .message_offset
+            .map(surface::ByteOffset::get)
+        };
+        let plan = "<proposed_plan>\n# Plan\n</proposed_plan>";
+
+        assert_eq!(offset_for(&format!("Preface\n{plan}\nPostscript")), Some(8));
+        assert_eq!(offset_for(&format!("{plan}\nPostscript")), Some(0));
+        // A plan that ends the reply already shows after the message, so
+        // it records nothing an older DeepAnvil could not read back.
+        assert_eq!(offset_for(&format!("Preface\n{plan}")), None);
+    }
+
+    #[test]
+    fn provider_usage_updates_context_snapshot_with_current_prompt_tokens_bits_spec_ut() {
+        let current = surface::SurfaceContextSnapshot {
+            revision: surface::ContextRevision::try_new(7).unwrap(),
+            window_id: surface::ContextWindowId::new(),
+            used_tokens: 42,
+            limit_tokens: 1_000_000,
+            compaction: surface::CompactionState::Idle,
+            fragments: Vec::new(),
+            provider_replay: surface::ProviderReplayHealth::None,
+        };
+        let next = next_provider_context_snapshot(
+            &current,
+            deepanvil_core::provider_types::Usage {
+                input_tokens: 151_063,
+                output_tokens: 12_345,
+                cache_tokens: 140_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.revision.get(), 8);
+        assert_eq!(next.used_tokens, 151_063);
+        assert_eq!(next.limit_tokens, 1_000_000);
+    }
+
+    #[test]
+    fn provider_usage_is_bounded_by_context_limit_bits_spec_ut() {
+        let current = surface::SurfaceContextSnapshot {
+            revision: surface::ContextRevision::try_new(1).unwrap(),
+            window_id: surface::ContextWindowId::new(),
+            used_tokens: 0,
+            limit_tokens: 100,
+            compaction: surface::CompactionState::Idle,
+            fragments: Vec::new(),
+            provider_replay: surface::ProviderReplayHealth::None,
+        };
+        let next = next_provider_context_snapshot(
+            &current,
+            deepanvil_core::provider_types::Usage {
+                input_tokens: 101,
+                output_tokens: 0,
+                cache_tokens: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.used_tokens, 100);
+    }
+}
