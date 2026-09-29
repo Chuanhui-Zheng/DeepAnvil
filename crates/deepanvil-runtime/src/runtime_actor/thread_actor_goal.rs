@@ -935,3 +935,939 @@ impl ThreadActor {
             move || prepare_interrupted_goal_recovery_worker(work),
             move |actor, result| {
                 actor.continue_surface_goal_recovery_after_interrupted(active, message, result);
+            },
+        );
+        debug_assert!(
+            spawned.is_ok(),
+            "Goal interrupted-continuation recovery was prevalidated"
+        );
+    }
+
+    pub(super) fn continue_surface_goal_recovery_after_interrupted(
+        &mut self,
+        active: ActiveOperation,
+        message: String,
+        result: Result<InterruptedGoalRecoveryResult, RuntimeHostError>,
+    ) {
+        let InterruptedGoalRecoveryResult {
+            control,
+            pending,
+            superseded,
+            replacement,
+        } = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.retain_surface_goal_completion_recovery(active, format!("{message}; {error}"));
+                return;
+            }
+        };
+        if let Some(replacement) = replacement
+            && let Err(error) = self.settle_goal_surface_mutation(&control.runtime, &replacement)
+        {
+            self.retain_surface_goal_completion_recovery(active, format!("{message}; {error}"));
+            return;
+        }
+        for mutation in pending {
+            if superseded.contains(&mutation.receipt.store_commit_id) {
+                continue;
+            }
+            if let Err(error) = self.settle_goal_surface_mutation(&control.runtime, &mutation) {
+                self.retain_surface_goal_completion_recovery(active, format!("{message}; {error}"));
+                return;
+            }
+        }
+        let operation_id = active
+            .surface_operation
+            .as_ref()
+            .map(|fence| fence.operation_id.clone())
+            .expect("Goal recovery operation was prevalidated");
+        let work = GoalRunRecoveryWork {
+            control,
+            snapshot: self.resident_surface.coordinator.state().snapshot().clone(),
+            operation_id,
+            message: message.clone(),
+        };
+        if self.goal_controller.is_blocking() {
+            self.retain_surface_goal_completion_recovery(active, message);
+            return;
+        }
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal run recovery",
+            GoalBlockingCompletionKind::Recovery,
+            move || prepare_goal_run_recovery_worker(work),
+            move |actor, result| {
+                actor.finish_surface_goal_completion_recovery(active, message, result);
+            },
+        );
+        debug_assert!(spawned.is_ok(), "Goal run recovery was prevalidated");
+    }
+
+    pub(super) fn finish_surface_goal_completion_recovery(
+        &mut self,
+        mut active: ActiveOperation,
+        message: String,
+        result: Result<GoalRunRecoveryResult, RuntimeHostError>,
+    ) {
+        let result = result.and_then(|prepared| {
+            if let Some(mutation) = prepared.mutation {
+                self.settle_goal_surface_mutation(&prepared.runtime, &mutation)?;
+            }
+            self.terminalize_surface_goal_completion_recovery(&mut active, &message)
+        });
+        if let Err(error) = result {
+            self.retain_surface_goal_completion_recovery(active, format!("{message}; {error}"));
+        }
+    }
+
+    pub(super) fn prepare_typed_goal_run_operation(
+        &self,
+        snapshot: &surface::SurfaceSnapshot,
+        request_id: surface::SurfaceRequestId,
+        goal_id: surface::SurfaceGoalId,
+        goal_run_id: surface::SurfaceGoalRunId,
+        objective_revision: surface::GoalObjectiveRevision,
+        request: surface::SurfaceInputRequest,
+    ) -> Result<
+        (
+            surface::OperationRecord,
+            surface::SurfaceOperationId,
+            surface::SurfaceAdmissionLeaseId,
+        ),
+        surface::SurfaceClientCommandError,
+    > {
+        if resolve_surface_input(&request).is_none() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let operation_id =
+            surface::SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let lease = surface::ReservationLease::new(
+            surface::SurfaceAdmissionLeaseId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            operation_id.clone(),
+            surface::SequenceNumber::new(snapshot.queued_operations.len() as u64 + 1),
+            self.resident_surface
+                .hub
+                .authority()
+                .host_incarnation()
+                .clone(),
+            surface::MonotonicInstant {
+                clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7"),
+                tick: surface::MonotonicTick::new(0),
+            },
+        );
+        let admission_lease_id = lease.lease_id.clone();
+        let request_digest = surface_sha256(
+            &serde_json::to_vec(&request).expect("Goal input request is serializable"),
+        );
+        let operation = surface::OperationRecord {
+            operation_id: operation_id.clone(),
+            request_id,
+            intent: surface::OperationIntent {
+                origin: surface::OperationOrigin::TuiUser,
+                kind: surface::OperationKind::GoalRun {
+                    goal_id,
+                    goal_run_id,
+                    initial_objective_revision: objective_revision,
+                },
+                initial_replayability: surface::Replayability::Replayable {
+                    capsule_digest: request_digest.clone(),
+                    request: Some(request),
+                    request_digest: Some(request_digest),
+                    cwd: snapshot.settings.effective.cwd.clone(),
+                    workspace_roots: snapshot.settings.effective.workspace_roots.clone(),
+                    settings_revision: snapshot.settings.thread_revision,
+                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                    tool_schema_digest: surface_sha256(
+                        &serde_json::to_vec(&snapshot.tools)
+                            .expect("surface tools are serializable"),
+                    ),
+                },
+                busy_disposition: surface::BusyDisposition::Queue,
+                interrupt_settlement: surface::InterruptSettlement::SuspendUntilExplicitControl,
+                legacy_visibility: surface::LegacyVisibility::PublishAfterAdmitted,
+                settings_revision: snapshot.settings.thread_revision,
+                policy_epoch: snapshot.settings.effective.policy_epoch,
+                required_capabilities: Default::default(),
+                capability_fingerprint: crate::runtime_host::surface_capability_fingerprint(
+                    &snapshot.settings.effective,
+                    &snapshot.tools,
+                ),
+                settings_receipt: surface::OperationSettingsPreparationReceipt::Current {
+                    settings_revision: snapshot.settings.thread_revision,
+                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                },
+            },
+            phase: surface::OperationPhase::Requested,
+            reservation: lease,
+            ready_for_admission: false,
+            initial_logical_turn_id: None,
+            initial_input_item_id: None,
+            generations: Vec::new(),
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        };
+        Ok((operation, operation_id, admission_lease_id))
+    }
+
+    pub(super) fn dispatch_goal_mutation_command(
+        &mut self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::GoalMutationAction,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let Some(runtime) = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.initialized_goal_runtime_handle())
+        else {
+            self.goal_controller
+                .defer(ThreadCommand::SurfaceGoalMutation {
+                    client,
+                    request_id,
+                    action,
+                    reply,
+                });
+            let (open_reply, _receive) = mpsc::sync_channel(1);
+            self.open_goal_runtime_off_actor(open_reply);
+            return;
+        };
+        match action {
+            surface::GoalMutationAction::Edit {
+                fence,
+                objective,
+                token_budget,
+            } => self.dispatch_typed_goal_edit(
+                runtime,
+                request_id,
+                fence,
+                objective,
+                token_budget,
+                reply,
+            ),
+            surface::GoalMutationAction::Clear { fence } => {
+                self.dispatch_typed_goal_clear(runtime, request_id, fence, reply);
+            }
+            surface::GoalMutationAction::SetAndRun {
+                expected_goal,
+                objective,
+                token_budget,
+                input,
+            } => match expected_goal {
+                surface::ExpectedGoal::Exact(fence) => self.dispatch_typed_goal_replace_and_run(
+                    runtime,
+                    client,
+                    request_id,
+                    fence,
+                    objective,
+                    token_budget,
+                    input,
+                    reply,
+                ),
+                _ => self.dispatch_typed_goal_create_and_run(
+                    runtime,
+                    client,
+                    request_id,
+                    objective,
+                    token_budget,
+                    input,
+                    reply,
+                ),
+            },
+            surface::GoalMutationAction::ResumeAndRun { fence, input } => {
+                self.dispatch_typed_goal_resume_and_run(
+                    runtime, client, request_id, fence, input, reply,
+                );
+            }
+        }
+    }
+
+    pub(super) fn dispatch_typed_goal_create_and_run(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        objective: surface::NonEmptyText,
+        token_budget: Option<i64>,
+        input: surface::GoalRunInput,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let prepared = (|| {
+            let surface::GoalRunInput::Supplied { request } = input else {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            };
+            let session_id = self
+                .handle
+                .session_id
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            if snapshot.goal.is_some() {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+            let goal_id = deepanvil_core::goal_runtime::GoalId::new();
+            let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+            let surface_goal_id = surface::SurfaceGoalId::try_new(goal_id.to_string())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let surface_goal_run_id =
+                surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let (operation, operation_id, admission_lease_id) = self
+                .prepare_typed_goal_run_operation(
+                    &snapshot,
+                    request_id.clone(),
+                    surface_goal_id,
+                    surface_goal_run_id,
+                    surface::GoalObjectiveRevision::new(1),
+                    request.clone(),
+                )?;
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&(
+                    "goal_set_and_run",
+                    request_id.as_bytes(),
+                    objective.as_str(),
+                    token_budget,
+                    &request,
+                    operation_id.as_bytes(),
+                ))
+                .expect("Goal set-and-run digest input is serializable"),
+            )
+            .as_bytes();
+            Ok((
+                session_id.clone(),
+                TypedGoalSurfaceWork::CreateAndRun {
+                    input: CreateGoalAndPrepareRunForSurfaceInput {
+                        goal: CreateGoalInput {
+                            session_id,
+                            objective: objective.as_str().to_string(),
+                            token_budget,
+                            now: chrono::Utc::now().timestamp(),
+                        },
+                        goal_id,
+                        goal_run_id,
+                        operation: Box::new(operation),
+                        origin: deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+                    },
+                    context: GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest,
+                        goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                    },
+                },
+                operation_id,
+                admission_lease_id,
+            ))
+        })();
+        let (session_id, work, operation_id, admission_lease_id) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let failure_reply = reply.clone();
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal create-and-run",
+            GoalBlockingCompletionKind::SurfaceMutation,
+            move || prepare_typed_goal_surface_worker(runtime, session_id, work),
+            move |actor, result| match result {
+                Ok(worker) => actor.dispatch_typed_goal_run_preparation(
+                    client,
+                    request_id,
+                    operation_id,
+                    admission_lease_id,
+                    worker,
+                    reply,
+                ),
+                Err(_) => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+            },
+        );
+        if spawned.is_err() {
+            let _ = failure_reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        }
+    }
+
+    pub(super) fn dispatch_typed_goal_replace_and_run(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        fence: surface::SurfaceGoalFence,
+        objective: surface::NonEmptyText,
+        token_budget: Option<i64>,
+        input: surface::GoalRunInput,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let prepared = (|| {
+            let session_id = self
+                .handle
+                .session_id
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .filter(|goal| {
+                    goal.goal_id == fence.goal_id
+                        && goal.goal_revision == fence.goal_revision
+                        && goal.goal_owner_epoch == fence.goal_owner_epoch
+                        && goal.current_run.is_none()
+                        && !matches!(goal.state, surface::SurfaceGoalState::Complete { .. })
+                })
+                .cloned()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let request = match input {
+                surface::GoalRunInput::Supplied { request } => request,
+                surface::GoalRunInput::DerivedFromGoal {
+                    goal_id,
+                    objective_revision,
+                    goal_receipt_digest,
+                } => {
+                    if goal_id != goal.goal_id
+                        || objective_revision != goal.objective_revision
+                        || goal_receipt_digest != goal.receipt_digest
+                    {
+                        return Err(surface::SurfaceClientCommandError::Unauthorized);
+                    }
+                    surface::SurfaceInputRequest {
+                        blocks: surface::NonEmptyVec::try_new(vec![
+                            surface::SurfaceInputRequestBlock::Text {
+                                text: surface::DisplayText::new(objective.as_str()),
+                            },
+                        ])
+                        .expect("Goal objective produces one input block"),
+                        typed: None,
+                    }
+                }
+            };
+            let expected_receipt_digest = *goal.receipt_digest.as_bytes();
+            let goal_id = deepanvil_core::goal_runtime::GoalId::parse(goal.goal_id.as_str())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+            let surface_goal_run_id =
+                surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let objective_revision = if goal.objective.as_str() == objective.as_str() {
+                goal.objective_revision
+            } else {
+                surface::GoalObjectiveRevision::new(
+                    goal.objective_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                )
+            };
+            let (operation, operation_id, admission_lease_id) = self
+                .prepare_typed_goal_run_operation(
+                    &snapshot,
+                    request_id.clone(),
+                    goal.goal_id,
+                    surface_goal_run_id,
+                    objective_revision,
+                    request.clone(),
+                )?;
+            let expected_goal_revision = u32::try_from(fence.goal_revision.get())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let common_digest = (
+                "goal_replace_and_run",
+                request_id.as_bytes(),
+                &fence,
+                objective.as_str(),
+                token_budget,
+                &request,
+                operation_id.as_bytes(),
+            );
+            let contexts = [
+                GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest: *surface_sha256(
+                        &serde_json::to_vec(&(&common_digest, "edit"))
+                            .expect("Goal replacement edit digest input is serializable"),
+                    )
+                    .as_bytes(),
+                    goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                },
+                GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest: *surface_sha256(
+                        &serde_json::to_vec(&(&common_digest, "run"))
+                            .expect("Goal replacement run digest input is serializable"),
+                    )
+                    .as_bytes(),
+                    goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                },
+            ];
+            Ok((
+                session_id.clone(),
+                TypedGoalSurfaceWork::EditAndRun {
+                    input: EditGoalAndPrepareRunForSurfaceInput {
+                        session_id,
+                        expected_goal_id: goal_id,
+                        expected_goal_revision,
+                        expected_receipt_digest,
+                        objective: objective.as_str().to_string(),
+                        token_budget,
+                        goal_run_id,
+                        operation: Box::new(operation),
+                        origin: deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+                        started_at: chrono::Utc::now().timestamp(),
+                    },
+                    contexts,
+                },
+                operation_id,
+                admission_lease_id,
+            ))
+        })();
+        let (session_id, work, operation_id, admission_lease_id) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let failure_reply = reply.clone();
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal replace-and-run",
+            GoalBlockingCompletionKind::SurfaceMutation,
+            move || prepare_typed_goal_surface_worker(runtime, session_id, work),
+            move |actor, result| match result {
+                Ok(worker) => actor.dispatch_typed_goal_run_preparation(
+                    client,
+                    request_id,
+                    operation_id,
+                    admission_lease_id,
+                    worker,
+                    reply,
+                ),
+                Err(_) => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+            },
+        );
+        if spawned.is_err() {
+            let _ = failure_reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        }
+    }
+
+    pub(super) fn dispatch_typed_goal_resume_and_run(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        fence: surface::SurfaceGoalFence,
+        input: surface::GoalRunInput,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let prepared = (|| {
+            let session_id = self
+                .handle
+                .session_id
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .filter(|goal| {
+                    goal.goal_id == fence.goal_id
+                        && goal.goal_revision == fence.goal_revision
+                        && goal.goal_owner_epoch == fence.goal_owner_epoch
+                        && goal.current_run.is_none()
+                        && !matches!(goal.state, surface::SurfaceGoalState::Complete { .. })
+                })
+                .cloned()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let request = match input {
+                surface::GoalRunInput::Supplied { request } => request,
+                surface::GoalRunInput::DerivedFromGoal {
+                    goal_id,
+                    objective_revision,
+                    goal_receipt_digest,
+                } => {
+                    if goal_id != goal.goal_id
+                        || objective_revision != goal.objective_revision
+                        || goal_receipt_digest != goal.receipt_digest
+                    {
+                        return Err(surface::SurfaceClientCommandError::Unauthorized);
+                    }
+                    surface::SurfaceInputRequest {
+                        blocks: surface::NonEmptyVec::try_new(vec![
+                            surface::SurfaceInputRequestBlock::Text {
+                                text: surface::DisplayText::new(goal.objective.as_str()),
+                            },
+                        ])
+                        .expect("Goal objective produces one input block"),
+                        typed: None,
+                    }
+                }
+            };
+            let expected_receipt_digest = *goal.receipt_digest.as_bytes();
+            let goal_id = deepanvil_core::goal_runtime::GoalId::parse(goal.goal_id.as_str())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+            let surface_goal_run_id =
+                surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let (operation, operation_id, admission_lease_id) = self
+                .prepare_typed_goal_run_operation(
+                    &snapshot,
+                    request_id.clone(),
+                    goal.goal_id,
+                    surface_goal_run_id,
+                    goal.objective_revision,
+                    request.clone(),
+                )?;
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&(
+                    "goal_resume_and_run",
+                    request_id.as_bytes(),
+                    &fence,
+                    &request,
+                    operation_id.as_bytes(),
+                ))
+                .expect("Goal resume digest input is serializable"),
+            )
+            .as_bytes();
+            Ok((
+                session_id.clone(),
+                TypedGoalSurfaceWork::PrepareRun {
+                    input: PrepareGoalRunForSurfaceInput {
+                        session_id,
+                        expected_goal_id: goal_id,
+                        expected_goal_revision: u32::try_from(fence.goal_revision.get())
+                            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                        expected_receipt_digest,
+                        goal_run_id,
+                        operation: Box::new(operation),
+                        origin: deepanvil_core::goal_runtime::GoalTurnOrigin::Resume,
+                        started_at: chrono::Utc::now().timestamp(),
+                    },
+                    context: GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest,
+                        goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                    },
+                },
+                operation_id,
+                admission_lease_id,
+            ))
+        })();
+        let (session_id, work, operation_id, admission_lease_id) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let failure_reply = reply.clone();
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal resume-and-run",
+            GoalBlockingCompletionKind::SurfaceMutation,
+            move || prepare_typed_goal_surface_worker(runtime, session_id, work),
+            move |actor, result| match result {
+                Ok(worker) => actor.dispatch_typed_goal_run_preparation(
+                    client,
+                    request_id,
+                    operation_id,
+                    admission_lease_id,
+                    worker,
+                    reply,
+                ),
+                Err(_) => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+            },
+        );
+        if spawned.is_err() {
+            let _ = failure_reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        }
+    }
+
+    pub(super) fn dispatch_typed_goal_edit(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        request_id: surface::SurfaceRequestId,
+        fence: surface::SurfaceGoalFence,
+        objective: surface::NonEmptyText,
+        token_budget: surface::GoalTokenBudgetUpdate,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let prepared = (|| {
+            let session_id = self
+                .handle
+                .session_id
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .filter(|goal| {
+                    goal.goal_id == fence.goal_id
+                        && goal.goal_revision == fence.goal_revision
+                        && goal.goal_owner_epoch == fence.goal_owner_epoch
+                        && goal.current_run.is_none()
+                })
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let goal_id = deepanvil_core::goal_runtime::GoalId::parse(goal.goal_id.as_str())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let expected_revision = u32::try_from(fence.goal_revision.get())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let budget_update = match token_budget {
+                surface::GoalTokenBudgetUpdate::Keep => GoalSurfaceTokenBudgetUpdate::Keep,
+                surface::GoalTokenBudgetUpdate::Set(budget) => {
+                    GoalSurfaceTokenBudgetUpdate::Set(budget)
+                }
+            };
+            let budget_digest = match token_budget {
+                surface::GoalTokenBudgetUpdate::Keep => (false, None),
+                surface::GoalTokenBudgetUpdate::Set(budget) => (true, budget),
+            };
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&(
+                    "goal_edit",
+                    request_id.as_bytes(),
+                    &fence,
+                    objective.as_str(),
+                    budget_digest,
+                ))
+                .expect("Goal edit digest input is serializable"),
+            )
+            .as_bytes();
+            Ok((
+                session_id.clone(),
+                TypedGoalSurfaceWork::Edit {
+                    session_id,
+                    goal_id,
+                    expected_revision,
+                    objective: objective.as_str().to_string(),
+                    token_budget: budget_update,
+                    at: chrono::Utc::now().timestamp(),
+                    context: GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest,
+                        goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                    },
+                },
+            ))
+        })();
+        let (session_id, work) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        self.dispatch_typed_goal_single_mutation(
+            runtime,
+            session_id,
+            work,
+            "typed Goal edit",
+            request_id,
+            reply,
+        );
+    }
+
+    pub(super) fn dispatch_typed_goal_clear(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        request_id: surface::SurfaceRequestId,
+        fence: surface::SurfaceGoalFence,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let prepared = (|| {
+            let session_id = self
+                .handle
+                .session_id
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let goal = snapshot
+                .goal
+                .as_ref()
+                .filter(|goal| {
+                    goal.goal_id == fence.goal_id
+                        && goal.goal_revision == fence.goal_revision
+                        && goal.goal_owner_epoch == fence.goal_owner_epoch
+                        && goal.current_run.is_none()
+                })
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let goal_id = deepanvil_core::goal_runtime::GoalId::parse(goal.goal_id.as_str())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let expected_revision = u32::try_from(fence.goal_revision.get())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&("goal_clear", request_id.as_bytes(), &fence))
+                    .expect("Goal clear digest input is serializable"),
+            )
+            .as_bytes();
+            Ok((
+                session_id.clone(),
+                TypedGoalSurfaceWork::Clear {
+                    session_id,
+                    goal_id,
+                    expected_revision,
+                    context: GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest,
+                        goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                    },
+                },
+            ))
+        })();
+        let (session_id, work) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        self.dispatch_typed_goal_single_mutation(
+            runtime,
+            session_id,
+            work,
+            "typed Goal clear",
+            request_id,
+            reply,
+        );
+    }
+
+    pub(super) fn dispatch_typed_goal_single_mutation(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        session_id: String,
+        work: TypedGoalSurfaceWork,
+        operation: &'static str,
+        request_id: surface::SurfaceRequestId,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let failure_reply = reply.clone();
+        let spawned = self.spawn_goal_blocking(
+            operation,
+            GoalBlockingCompletionKind::SurfaceMutation,
+            move || prepare_typed_goal_surface_worker(runtime, session_id, work),
+            move |actor, result| {
+                let result = result
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    .and_then(|worker| {
+                        let (primary, batch) = actor
+                            .settle_typed_goal_surface_worker(worker)
+                            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                        let [mutation] = primary.as_slice() else {
+                            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+                        };
+                        actor.goal_mutation_reply(request_id, mutation, &batch, None, None)
+                    });
+                let _ = reply.send(result);
+            },
+        );
+        if spawned.is_err() {
+            let _ = failure_reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        }
+    }
+
+    pub(super) fn goal_mutation_reply(
+        &self,
+        request_id: surface::SurfaceRequestId,
+        mutation: &GoalSurfaceMutationRecord,
+        batch: &surface::SurfaceCommitBatch,
+        operation_id: Option<surface::SurfaceOperationId>,
+        waiter: Option<surface::OperationWaiterHandle>,
+    ) -> Result<
+        surface::MutationReply<surface::GoalMutationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let (_, _, _, _, event) =
+            surface_goal_mutation_event(mutation, batch.cursor_after.thread_id.clone())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let surface::SurfaceEvent::Goal(goal_event) = event else {
+            unreachable!("Goal mutation projects a Goal event")
+        };
+        let acknowledgements = batch
+            .events
+            .as_slice()
+            .iter()
+            .filter_map(|event| {
+                let family = match &event.event {
+                    surface::SurfaceEvent::Goal(_) => surface::SurfaceFactFamily::Goal,
+                    surface::SurfaceEvent::Operation(_) => surface::SurfaceFactFamily::Operation,
+                    _ => return None,
+                };
+                Some(surface::MutationCommitAck::ThreadLocalCursor {
+                    cursor: batch.cursor_after.clone(),
+                    family,
+                    event_id: event.event_id.clone(),
+                    commit_class: batch.commit_class.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Goal {
+                    goal_id: goal_event.receipt.goal_id.clone(),
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(acknowledgements)
+                    .expect("Goal mutation has one acknowledgement"),
+            },
+            value: surface::GoalMutationOutput {
+                goal: self
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .goal
+                    .clone(),
+                goal_receipt: goal_event.receipt,
+                change_cursor: batch.cursor_after.clone(),
+                operation_id,
+                waiter,
+            },
+        })
+    }
+}
