@@ -831,3 +831,835 @@ impl Submission {
                     crate::prompt_queue::QueuedSubmissionId::parse(value.unwrap_or_default())
                         .map_err(|message| DecodeError {
                             id: wire.id.clone(),
+                            message,
+                        })
+                };
+                let action = match method {
+                    "thread/queue/list" => crate::prompt_queue::PromptQueueAction::List,
+                    "thread/queue/add" => crate::prompt_queue::PromptQueueAction::Add {
+                        input: match params.input {
+                            Some(WireInputParam::Text(value)) => value.into(),
+                            _ => crate::prompt_queue::PromptQueueInput::text(""),
+                        },
+                    },
+                    "thread/queue/update" => crate::prompt_queue::PromptQueueAction::Update {
+                        expected_revision: required_queue_revision(
+                            &wire.id,
+                            params.expected_revision,
+                        )?,
+                        id: parse_id(params.queue_id)?,
+                        input: match params.input {
+                            Some(WireInputParam::Text(value)) => value.into(),
+                            _ => crate::prompt_queue::PromptQueueInput::text(""),
+                        },
+                    },
+                    "thread/queue/delete" => crate::prompt_queue::PromptQueueAction::Delete {
+                        expected_revision: required_queue_revision(
+                            &wire.id,
+                            params.expected_revision,
+                        )?,
+                        id: parse_id(params.queue_id)?,
+                    },
+                    "thread/queue/reorder" => crate::prompt_queue::PromptQueueAction::Reorder {
+                        expected_revision: required_queue_revision(
+                            &wire.id,
+                            params.expected_revision,
+                        )?,
+                        ordered_ids: params
+                            .ordered_ids
+                            .into_iter()
+                            .map(crate::prompt_queue::QueuedSubmissionId::parse)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|message| DecodeError {
+                                id: wire.id.clone(),
+                                message,
+                            })?,
+                    },
+                    "thread/queue/pause" => crate::prompt_queue::PromptQueueAction::Pause {
+                        expected_revision: required_queue_revision(
+                            &wire.id,
+                            params.expected_revision,
+                        )?,
+                    },
+                    "thread/queue/start" => crate::prompt_queue::PromptQueueAction::Start {
+                        expected_revision: required_queue_revision(
+                            &wire.id,
+                            params.expected_revision,
+                        )?,
+                    },
+                    _ => unreachable!(),
+                };
+                Ok(Self {
+                    id: wire.id,
+                    op: ClientOp::ThreadQueue {
+                        thread_id: params.thread_id.unwrap_or_default(),
+                        action,
+                    },
+                })
+            }
+            (_, Some("turn/interrupt")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::TurnInterrupt {
+                    thread_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.thread_id.clone()),
+                    turn_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.turn_id.clone())
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("turn/resume")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::TurnResume {
+                    thread_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.thread_id.clone()),
+                    turn_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.turn_id.clone())
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("turn/steer")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::TurnSteer {
+                    thread_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.thread_id.clone()),
+                    turn_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.turn_id.clone())
+                        .unwrap_or_default(),
+                    input: prompt_from_turn_start_params(wire.params),
+                },
+            }),
+            (_, Some("permission/respond")) => {
+                let params = wire.params.as_ref();
+                let Some(request_id) = params
+                    .and_then(|params| params.request_id.clone())
+                    .filter(|request_id| !request_id.is_empty())
+                else {
+                    return Err(DecodeError {
+                        id: wire.id,
+                        message: "permission/respond params.requestId is required".to_string(),
+                    });
+                };
+                Ok(Self {
+                    id: wire.id,
+                    op: ClientOp::PermissionRespond {
+                        request_id,
+                        decision: params
+                            .and_then(|params| params.decision)
+                            .unwrap_or(PermissionResponseDecision::Deny),
+                        scope: params.and_then(|params| params.scope).unwrap_or_default(),
+                        permissions: params
+                            .and_then(|params| params.permissions.clone())
+                            .unwrap_or_default()
+                            .normalize_file_system_entries(),
+                        strict_auto_review: params
+                            .map(|params| params.strict_auto_review)
+                            .unwrap_or(false),
+                    },
+                })
+            }
+            (_, Some("user_input/respond")) => {
+                let params = wire.params.as_ref();
+                let Some(request_id) = params
+                    .and_then(|params| params.request_id.clone())
+                    .filter(|request_id| !request_id.is_empty())
+                else {
+                    return Err(DecodeError {
+                        id: wire.id,
+                        message: "user_input/respond params.requestId is required".to_string(),
+                    });
+                };
+                let answer = params.and_then(|params| params.answer.clone());
+                let answers = params.and_then(|params| params.answers.clone());
+                let chat = params.and_then(|params| params.chat.clone());
+                if usize::from(answer.is_some())
+                    + usize::from(answers.is_some())
+                    + usize::from(chat.is_some())
+                    > 1
+                {
+                    return Err(DecodeError {
+                        id: wire.id,
+                        message:
+                            "user_input/respond accepts only one of params.answer, params.answers, or params.chat"
+                                .to_string(),
+                    });
+                }
+                let response = if let Some(answers) = answers {
+                    UserInputResponse::Submitted { answers }
+                } else if let Some(chat) = chat {
+                    UserInputResponse::Chat(chat)
+                } else if let Some(answer) = answer {
+                    UserInputResponse::Answer(answer)
+                } else {
+                    UserInputResponse::Cancel
+                };
+                Ok(Self {
+                    id: wire.id,
+                    op: ClientOp::UserInputRespond {
+                        request_id,
+                        response,
+                    },
+                })
+            }
+            (_, Some("mcp_elicitation/respond")) => {
+                let params = wire.params.as_ref();
+                let Some(request_id) = params
+                    .and_then(|params| params.request_id.clone())
+                    .filter(|request_id| !request_id.is_empty())
+                else {
+                    return Err(DecodeError {
+                        id: wire.id,
+                        message: "mcp_elicitation/respond params.requestId is required".to_string(),
+                    });
+                };
+                Ok(Self {
+                    id: wire.id,
+                    op: ClientOp::McpElicitationRespond {
+                        request_id,
+                        accepted: params.map(|params| params.accepted).unwrap_or(false),
+                        content_json: params.and_then(|params| params.content_json.clone()),
+                    },
+                })
+            }
+            (_, Some("shell/start")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellStart {
+                    thread_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.thread_id.clone()),
+                    command: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| command_text_from_wire(params.command.as_ref()))
+                        .unwrap_or_default(),
+                    description: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.description.clone()),
+                    terminal: wire
+                        .params
+                        .as_ref()
+                        .map(shell_terminal_mode_from_params)
+                        .unwrap_or_else(ShellTerminalMode::pipe),
+                },
+            }),
+            (_, Some("shell/capabilities")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellCapabilities,
+            }),
+            (_, Some("command/exec")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::CommandExec {
+                    thread_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.thread_id.clone()),
+                    command: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| command_args_from_wire(params.command.as_ref()))
+                        .unwrap_or_default(),
+                    command_is_argv: wire
+                        .params
+                        .as_ref()
+                        .is_some_and(|params| command_is_argv_from_wire(params.command.as_ref())),
+                    process_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.process_id.clone()),
+                    cwd: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| command_cwd_from_wire(params.cwd.as_ref())),
+                    env: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.env.clone())
+                        .unwrap_or_default(),
+                    options: wire
+                        .params
+                        .as_ref()
+                        .map(command_exec_options_from_params)
+                        .unwrap_or_default(),
+                    terminal: wire
+                        .params
+                        .as_ref()
+                        .map(shell_terminal_mode_from_params)
+                        .unwrap_or_else(ShellTerminalMode::pipe),
+                },
+            }),
+            (_, Some("command/exec/list")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::CommandExecList,
+            }),
+            (_, Some("command/exec/write")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::CommandExecWrite {
+                    process_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.process_id.clone())
+                        .unwrap_or_default(),
+                    delta_base64: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.delta_base64.clone()),
+                    close_stdin: wire
+                        .params
+                        .as_ref()
+                        .map(|params| params.close_stdin)
+                        .unwrap_or(false),
+                },
+            }),
+            (_, Some("command/exec/read")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::CommandExecRead {
+                    process_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.process_id.clone())
+                        .unwrap_or_default(),
+                    timeout_ms: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.timeout_ms)
+                        .and_then(|timeout_ms| u64::try_from(timeout_ms).ok())
+                        .unwrap_or(100),
+                    output_bytes_cap: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.output_bytes_cap)
+                        .and_then(|cap| usize::try_from(cap).ok()),
+                },
+            }),
+            (_, Some("command/exec/resize")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::CommandExecResize {
+                    process_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.process_id.clone())
+                        .unwrap_or_default(),
+                    cols: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.size.as_ref().map(|size| size.cols))
+                        .or_else(|| wire.params.as_ref().and_then(|params| params.cols))
+                        .unwrap_or_default(),
+                    rows: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.size.as_ref().map(|size| size.rows))
+                        .or_else(|| wire.params.as_ref().and_then(|params| params.rows))
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("command/exec/terminate")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::CommandExecTerminate {
+                    process_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.process_id.clone())
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("shell/write")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellWrite {
+                    shell_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.shell_id.clone())
+                        .unwrap_or_default(),
+                    input: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| match &params.input {
+                            Some(WireInputParam::Text(input)) => Some(input.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("shell/update")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellUpdate {
+                    shell_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.shell_id.clone())
+                        .unwrap_or_default(),
+                    description: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.description.clone()),
+                },
+            }),
+            (_, Some("shell/close")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellClose {
+                    shell_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.shell_id.clone())
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("shell/resize")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellResize {
+                    shell_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.shell_id.clone())
+                        .unwrap_or_default(),
+                    cols: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.cols)
+                        .unwrap_or_default(),
+                    rows: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.rows)
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("shell/list")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellList,
+            }),
+            (_, Some("shell/read")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellRead {
+                    shell_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.shell_id.clone())
+                        .unwrap_or_default(),
+                    timeout_ms: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.timeout_ms)
+                        .and_then(|timeout_ms| u64::try_from(timeout_ms).ok())
+                        .unwrap_or(120_000),
+                    output_bytes_cap: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.output_bytes_cap)
+                        .and_then(|cap| usize::try_from(cap).ok()),
+                },
+            }),
+            (_, Some("shell/kill")) => Ok(Self {
+                id: wire.id,
+                op: ClientOp::ShellKill {
+                    shell_id: wire
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.shell_id.clone())
+                        .unwrap_or_default(),
+                },
+            }),
+            (_, Some("turn/start")) => {
+                let params = wire.params;
+                let permissions = params
+                    .as_ref()
+                    .map(permission_profile_override)
+                    .unwrap_or_default();
+                let thread_id = params.as_ref().and_then(|params| params.thread_id.clone());
+                let input = turn_start_input_from_params(params);
+                Ok(Self {
+                    id: wire.id,
+                    op: if input.bindings.is_empty() {
+                        ClientOp::Submit {
+                            thread_id,
+                            prompt: input.prompt,
+                            permissions,
+                        }
+                    } else {
+                        ClientOp::SubmitWithMentions {
+                            thread_id,
+                            prompt: input.prompt,
+                            bindings: input.bindings,
+                            permissions,
+                        }
+                    },
+                })
+            }
+            (Some(op), _) => Err(DecodeError {
+                id: wire.id,
+                message: format!("unsupported op: {op}"),
+            }),
+            (_, Some(method)) => Err(DecodeError {
+                id: wire.id,
+                message: format!("unsupported method: {method}"),
+            }),
+            (None, None) => Err(DecodeError {
+                id: wire.id,
+                message: "missing op or method".to_string(),
+            }),
+        }
+    }
+}
+
+fn permission_profile_override(params: &WireParams) -> PermissionProfileOverride {
+    PermissionProfileOverride {
+        active_permission_profile: params.active_permission_profile.clone(),
+        approval_mode: params
+            .approval_mode
+            .or_else(|| params.approval_policy.as_ref().map(|policy| policy.mode)),
+        runtime_workspace_roots: params
+            .runtime_workspace_roots
+            .clone()
+            .map(normalize_runtime_workspace_roots),
+        permission_rules: params.permission_rules.clone(),
+        permission_updates: params
+            .permission_updates
+            .iter()
+            .filter_map(wire_permission_update)
+            .collect(),
+    }
+}
+
+fn normalize_runtime_workspace_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots
+        .into_iter()
+        .filter(|root| root.is_absolute())
+        .fold(Vec::new(), |mut unique, root| {
+            let normalized = normalize_path_components(root);
+            if !unique.contains(&normalized) {
+                unique.push(normalized);
+            }
+            unique
+        })
+}
+
+fn normalize_path_components(path: PathBuf) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR.to_string()),
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+        }
+    }
+    normalized
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum WirePermissionUpdate {
+    AddRules {
+        destination: String,
+        behavior: WirePermissionBehavior,
+        rules: Vec<WirePermissionRuleValue>,
+    },
+    ReplaceRules {
+        destination: String,
+        behavior: WirePermissionBehavior,
+        rules: Vec<WirePermissionRuleValue>,
+    },
+    RemoveRules {
+        destination: String,
+        behavior: WirePermissionBehavior,
+        rules: Vec<WirePermissionRuleValue>,
+    },
+    SetMode {
+        destination: String,
+        mode: WirePermissionMode,
+    },
+    AddDirectories {
+        directories: Vec<PathBuf>,
+        destination: String,
+    },
+    RemoveDirectories {
+        directories: Vec<PathBuf>,
+        destination: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WirePermissionBehavior {
+    Allow,
+    Deny,
+    Ask,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePermissionRuleValue {
+    tool_name: String,
+    rule_content: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WirePermissionMode {
+    AcceptEdits,
+    BypassPermissions,
+    Default,
+    DontAsk,
+    Plan,
+}
+
+fn wire_permission_update(update: &WirePermissionUpdate) -> Option<PermissionUpdate> {
+    match update {
+        WirePermissionUpdate::AddRules {
+            destination,
+            behavior,
+            rules,
+        } => Some(PermissionUpdate::AddRules {
+            destination: destination.clone(),
+            behavior: wire_permission_behavior(*behavior),
+            rules: wire_permission_rules(rules),
+        }),
+        WirePermissionUpdate::ReplaceRules {
+            destination,
+            behavior,
+            rules,
+        } => Some(PermissionUpdate::ReplaceRules {
+            destination: destination.clone(),
+            behavior: wire_permission_behavior(*behavior),
+            rules: wire_permission_rules(rules),
+        }),
+        WirePermissionUpdate::RemoveRules {
+            destination,
+            behavior,
+            rules,
+        } => Some(PermissionUpdate::RemoveRules {
+            destination: destination.clone(),
+            behavior: wire_permission_behavior(*behavior),
+            rules: wire_permission_rules(rules),
+        }),
+        WirePermissionUpdate::SetMode { destination, mode } => Some(PermissionUpdate::SetMode {
+            destination: destination.clone(),
+            mode: wire_permission_mode(*mode),
+        }),
+        WirePermissionUpdate::AddDirectories {
+            directories,
+            destination,
+        } => Some(PermissionUpdate::AddDirectories {
+            directories: directories
+                .iter()
+                .map(|directory| {
+                    AdditionalWorkingDirectory::new(directory.clone(), destination.clone())
+                })
+                .collect(),
+        }),
+        WirePermissionUpdate::RemoveDirectories {
+            directories,
+            destination,
+        } => Some(PermissionUpdate::RemoveDirectories {
+            destination: destination.clone(),
+            directories: directories.clone(),
+        }),
+    }
+}
+
+fn wire_permission_rules(rules: &[WirePermissionRuleValue]) -> Vec<PermissionRuleValue> {
+    rules
+        .iter()
+        .map(|rule| {
+            PermissionRuleValue::new(
+                normalize_package3_tool_name(&rule.tool_name),
+                rule.rule_content.clone(),
+            )
+        })
+        .collect()
+}
+
+fn wire_permission_behavior(
+    behavior: WirePermissionBehavior,
+) -> deepanvil_core::approval_types::Decision {
+    match behavior {
+        WirePermissionBehavior::Allow => deepanvil_core::approval_types::Decision::Allow,
+        WirePermissionBehavior::Deny => deepanvil_core::approval_types::Decision::Deny,
+        WirePermissionBehavior::Ask => deepanvil_core::approval_types::Decision::Prompt,
+    }
+}
+
+fn wire_permission_mode(mode: WirePermissionMode) -> deepanvil_core::approval_types::ApprovalMode {
+    match mode {
+        WirePermissionMode::AcceptEdits => deepanvil_core::approval_types::ApprovalMode::AutoEdit,
+        WirePermissionMode::BypassPermissions | WirePermissionMode::DontAsk => {
+            deepanvil_core::approval_types::ApprovalMode::FullAuto
+        }
+        WirePermissionMode::Default => deepanvil_core::approval_types::ApprovalMode::Suggest,
+        WirePermissionMode::Plan => deepanvil_core::approval_types::ApprovalMode::Plan,
+    }
+}
+
+fn normalize_package3_tool_name(tool_name: &str) -> String {
+    match tool_name {
+        "Bash" => "bash".to_string(),
+        "Read" => "read_file".to_string(),
+        "Write" => "write_file".to_string(),
+        "Edit" => "edit".to_string(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AppServerApprovalPolicy {
+    mode: deepanvil_core::approval_types::ApprovalMode,
+}
+
+impl<'de> Deserialize<'de> for AppServerApprovalPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let mode = match value {
+            Value::String(value) => parse_app_server_approval_policy(&value),
+            Value::Object(map) => map
+                .get("granular")
+                .map(|_| deepanvil_core::approval_types::ApprovalMode::Suggest)
+                .ok_or_else(|| {
+                    serde::de::Error::custom("unsupported approvalPolicy object shape")
+                })?,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "approvalPolicy must be a string or granular object",
+                ));
+            }
+        };
+        Ok(Self { mode })
+    }
+}
+
+fn parse_app_server_approval_policy(value: &str) -> deepanvil_core::approval_types::ApprovalMode {
+    match value {
+        "never" => deepanvil_core::approval_types::ApprovalMode::FullAuto,
+        "on-request" | "untrusted" => deepanvil_core::approval_types::ApprovalMode::Suggest,
+        "suggest" => deepanvil_core::approval_types::ApprovalMode::Suggest,
+        "auto-edit" => deepanvil_core::approval_types::ApprovalMode::AutoEdit,
+        "full-auto" => deepanvil_core::approval_types::ApprovalMode::FullAuto,
+        "plan" => deepanvil_core::approval_types::ApprovalMode::Plan,
+        _ => deepanvil_core::approval_types::ApprovalMode::Suggest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_preserves_the_request_id_when_params_are_malformed() {
+        for line in [
+            r#"{"id":"c-limit","method":"thread/list","params":{"limit":"ten"}}"#,
+            r#"{"id":"c-params","method":"thread/start","params":[]}"#,
+            r#"{"id":"c-decision","method":"permission/respond","params":{"requestId":"x","decision":"maybe"}}"#,
+            r#"{"id":"c-thread","method":"turn/start","params":{"threadId":42,"input":[]}}"#,
+            r#"{"id":7,"method":"thread/list","params":{"limit":"ten"}}"#,
+        ] {
+            let error = Submission::decode(line).expect_err("malformed params must be refused");
+            let expected = serde_json::from_str::<Value>(line).unwrap()["id"].clone();
+            assert_eq!(error.id, expected, "id lost for {line}");
+        }
+    }
+
+    #[test]
+    fn decode_reports_a_null_id_only_when_the_line_has_none() {
+        for line in [
+            "{oops",
+            "null",
+            "[]",
+            r#"{"method":"thread/start","params":{}}"#,
+        ] {
+            let error = Submission::decode(line).expect_err("unparsable line must be refused");
+            assert_eq!(error.id, Value::Null, "unexpected id for {line}");
+        }
+    }
+
+    use std::collections::BTreeMap;
+
+    use crate::protocol::{
+        CommandSandboxPolicy, NetworkAccess, RequestFileSystemPermissions, ServerEvent,
+        legacy_json_event, map_runtime_event_line,
+    };
+    use crate::thread_store::ThreadRelationFilter;
+    use serde_json::json;
+
+    fn test_absolute_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
+    fn test_protocol_path(value: &str) -> PathBuf {
+        PathBuf::from(value)
+    }
+
+    #[test]
+    fn submission_decodes_submit_wire_shape() {
+        let submission =
+            Submission::decode(r#"{"id":1,"op":"submit","prompt":"hello"}"#).expect("submission");
+
+        assert_eq!(submission.id, Value::from(1));
+        assert_eq!(
+            submission.op,
+            ClientOp::Submit {
+                thread_id: None,
+                prompt: "hello".to_string(),
+                permissions: PermissionProfileOverride::default()
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_turn_start_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"req-1","method":"turn/start","params":{"input":[{"type":"text","text":"hello from method"}]}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("req-1"));
+        assert_eq!(
+            submission.op,
+            ClientOp::Submit {
+                thread_id: None,
+                prompt: "hello from method".to_string(),
+                permissions: PermissionProfileOverride::default()
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_turn_start_approval_policy_override() {
+        let submission = Submission::decode(
+            r#"{"id":"req-1","method":"turn/start","params":{"threadId":"thread-1","approvalPolicy":"never","activePermissionProfile":{"id":"locked-down","extends":":workspace"},"permissionRules":{"rules":[{"tool":"bash","pattern":"cargo test *","decision":"prompt"}]},"input":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .expect("submission");
+
+        match submission.op {
+            ClientOp::Submit {
+                thread_id,
+                prompt,
+                permissions,
+            } => {
+                assert_eq!(thread_id, Some("thread-1".to_string()));
+                assert_eq!(prompt, "hello");
+                assert_eq!(
+                    permissions.approval_mode,
+                    Some(deepanvil_core::approval_types::ApprovalMode::FullAuto)
+                );
+                assert_eq!(
+                    permissions.active_permission_profile,
+                    Some(crate::server::ActivePermissionProfile::new(
