@@ -4766,3 +4766,797 @@ impl ThreadActor {
                 capability_revision: route.capability_revision,
                 policy_epoch: operation.intent.policy_epoch,
                 kind: surface::SurfaceCapabilityCallKind::TerminalCreate,
+                arguments_digest: surface_sha256(&arguments),
+                owning_tool_call_id: tool.tool_call_id,
+                state: surface::SurfaceCapabilityCallState::Prepared,
+            };
+            let batch = self.capability_call_batch(call.clone());
+            self.commit_surface_generation_batch_with_retry(fence.clone(), &batch)?;
+            self.resident_surface.capability.register_call(
+                call_id.clone(),
+                ResidentSurfaceCapabilityCall::new(
+                    route.attachment_id.clone(),
+                    route.capability_revision,
+                    false,
+                    None,
+                    Some(ResidentSurfaceCapabilityWaiter::TerminalCreate(
+                        reply.clone(),
+                    )),
+                ),
+            );
+            let dispatch = surface::AcpTerminalCreateDispatch {
+                call_id: call_id.clone(),
+                acp_session_id: session_id.clone(),
+                capability_revision: route.capability_revision,
+                command,
+                args,
+                env,
+                cwd,
+                output_byte_limit,
+            };
+            if let Err(error) = self
+                .resident_surface
+                .hub
+                .dispatch_acp_terminal_create(&route, dispatch)
+            {
+                let diagnostic = surface::SafeDiagnosticText::try_new(format!(
+                    "ACP terminal create dispatch failed: {error:?}"
+                ))
+                .expect("bounded fixed capability diagnostic");
+                let mut failed = call;
+                failed.state =
+                    surface::SurfaceCapabilityCallState::FailedBeforeWrite { error: diagnostic };
+                let failed_batch = self.capability_call_batch(failed);
+                let waiter_error = io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "ACP terminal create dispatch failed before write",
+                );
+                if self
+                    .commit_surface_generation_batch_with_retry(fence.clone(), &failed_batch)
+                    .is_err()
+                {
+                    self.resident_surface.capability.retain_transition(
+                        call_id,
+                        fence,
+                        failed_batch,
+                        Some(
+                            ResidentCapabilityController::terminal_create_waiter_outcome(Err(
+                                waiter_error,
+                            )),
+                        ),
+                    );
+                    return Ok(());
+                }
+                self.resident_surface.capability.discard_call(&call_id);
+                return Err(waiter_error);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = reply.send(Err(error));
+        }
+    }
+
+    pub(super) fn permit_surface_acp_terminal_create_delivery(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if call.kind != surface::SurfaceCapabilityCallKind::TerminalCreate
+            || call.state != surface::SurfaceCapabilityCallState::Prepared
+            || self.resident_surface.capability.has_transition(&call_id)
+            || self
+                .resident_surface
+                .capability
+                .call_write_claimed(&call_id)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        call.state = surface::SurfaceCapabilityCallState::DeliveryPossible;
+        let fence = call.fence.clone();
+        let batch = self.capability_call_batch(call);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface
+                .capability
+                .retain_transition(call_id, fence, batch, None);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if !self.resident_surface.capability.try_claim_write(&call_id) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_surface_acp_terminal_create_written(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if call.kind != surface::SurfaceCapabilityCallKind::TerminalCreate {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.resident_surface.capability.has_transition(&call_id) {
+            return self
+                .retry_surface_capability_transition(&call_id, true)
+                .then_some(())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if call.state != surface::SurfaceCapabilityCallState::DeliveryPossible
+            || !self
+                .resident_surface
+                .capability
+                .call_write_claimed(&call_id)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        call.state = surface::SurfaceCapabilityCallState::WrittenAwaitingResponse;
+        let fence = call.fence.clone();
+        let batch = self.capability_call_batch(call);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface
+                .capability
+                .retain_transition(call_id, fence, batch, None);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        self.resident_surface.capability.release_write(&call_id);
+        Ok(())
+    }
+
+    pub(super) fn settle_surface_acp_terminal_create(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalCreateSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if call.kind != surface::SurfaceCapabilityCallKind::TerminalCreate {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.resident_surface.capability.has_transition(&call_id) {
+            if self
+                .resident_surface
+                .capability
+                .set_deferred_settlement(
+                    &call_id,
+                    PendingSurfaceCapabilitySettlement::TerminalCreate {
+                        client: client.clone(),
+                        capability_revision,
+                        settlement,
+                    },
+                )
+                .is_err()
+            {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            return self
+                .retry_surface_capability_transition(&call_id, false)
+                .then_some(())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let outcome = crate::runtime_actor::capability::settle_acp_terminal_create_call(
+            &mut call, settlement,
+        )?;
+        let waiter_result = outcome.waiter_result;
+        let completed_terminal_id = outcome.completed_terminal_id;
+        let fence = call.fence.clone();
+        let batch = if let Some(terminal_id) = completed_terminal_id {
+            self.terminal_create_completed_batch(call, terminal_id)
+        } else if matches!(
+            &call.state,
+            surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                effect_kind: surface::ExternalEffectKind::TerminalCreate,
+                ..
+            }
+        ) {
+            self.ambiguous_terminal_create_capability_batch(call)?
+        } else {
+            self.capability_call_batch(call)
+        };
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface.capability.retain_transition(
+                call_id,
+                fence,
+                batch,
+                Some(ResidentCapabilityController::terminal_create_waiter_outcome(waiter_result)),
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        apply_optional_runtime_actor_reply_effect(
+            self.resident_surface.capability.apply_committed_transition(
+                &call_id,
+                Some(ResidentCapabilityController::terminal_create_waiter_outcome(waiter_result)),
+                false,
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn request_surface_acp_terminal_observation(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        terminal_id: String,
+        kind: surface::SurfaceCapabilityCallKind,
+        reply: SyncSender<io::Result<RuntimeAcpTerminalObservation>>,
+    ) {
+        let result = (|| -> io::Result<()> {
+            if active.surface_operation.as_ref() != Some(&fence)
+                || Self::surface_interaction_admission_closed(active)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime capability generation fence is stale",
+                ));
+            }
+            if !matches!(
+                kind,
+                surface::SurfaceCapabilityCallKind::TerminalOutput
+                    | surface::SurfaceCapabilityCallKind::TerminalWaitForExit
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid ACP terminal observation kind",
+                ));
+            }
+            let terminal_id =
+                surface::SurfaceRemoteTerminalId::try_new(terminal_id).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid ACP terminal identity")
+                })?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let tool =
+                self.surface_tool_for_runtime_request(&snapshot, &fence, &request, &active.config)?;
+            let has_live_lease = snapshot
+                .tools
+                .iter()
+                .find(|candidate| candidate.request.tool_call_id == tool.tool_call_id)
+                .is_some_and(|tool| {
+                    tool.terminal_leases.iter().any(|lease| {
+                        matches!(
+                            &lease.state,
+                            surface::SurfaceRemoteTerminalLeaseState::Live {
+                                terminal_id: lease_terminal_id,
+                                owner_fence,
+                            } if lease_terminal_id == &terminal_id && owner_fence == &fence
+                        )
+                    })
+                });
+            if !has_live_lease {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "ACP terminal observation requires the exact live runtime lease",
+                ));
+            }
+            let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "operation missing"))?;
+            let surface::OperationOrigin::AcpPrompt { session_id, .. } = &operation.intent.origin
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "ACP terminal observation requires an ACP prompt operation",
+                ));
+            };
+            let origin_attachment = self
+                .resident_surface
+                .interactions
+                .operation_origin_attachments
+                .get(&fence.operation_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "ACP operation origin attachment is unavailable",
+                    )
+                })?;
+            let route = self
+                .resident_surface
+                .hub
+                .select_acp_capability_attachment(kind, origin_attachment)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "ACP terminal observation capability route is unavailable",
+                    )
+                })?;
+            let call_id =
+                surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let call = surface::SurfaceCapabilityCall {
+                call_id: call_id.clone(),
+                acp_session_id: session_id.clone(),
+                fence: fence.clone(),
+                capability_revision: route.capability_revision,
+                policy_epoch: operation.intent.policy_epoch,
+                kind,
+                arguments_digest: surface_sha256(terminal_id.as_str().as_bytes()),
+                owning_tool_call_id: tool.tool_call_id,
+                state: surface::SurfaceCapabilityCallState::Prepared,
+            };
+            let batch = self.capability_call_batch(call.clone());
+            self.commit_surface_generation_batch_with_retry(fence.clone(), &batch)?;
+            self.resident_surface.capability.register_call(
+                call_id.clone(),
+                ResidentSurfaceCapabilityCall::new(
+                    route.attachment_id.clone(),
+                    route.capability_revision,
+                    false,
+                    None,
+                    Some(ResidentSurfaceCapabilityWaiter::TerminalObservation(
+                        reply.clone(),
+                    )),
+                ),
+            );
+            let dispatch = surface::AcpTerminalObservationDispatch {
+                call_id: call_id.clone(),
+                acp_session_id: session_id.clone(),
+                capability_revision: route.capability_revision,
+                terminal_id,
+                kind,
+            };
+            if let Err(error) = self
+                .resident_surface
+                .hub
+                .dispatch_acp_terminal_observation(&route, dispatch)
+            {
+                let diagnostic = surface::SafeDiagnosticText::try_new(format!(
+                    "ACP terminal observation dispatch failed: {error:?}"
+                ))
+                .expect("bounded fixed capability diagnostic");
+                let mut failed = call;
+                failed.state =
+                    surface::SurfaceCapabilityCallState::FailedBeforeWrite { error: diagnostic };
+                let failed_batch = self.capability_call_batch(failed);
+                let waiter_error = io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "ACP terminal observation dispatch failed before write",
+                );
+                if self
+                    .commit_surface_generation_batch_with_retry(fence.clone(), &failed_batch)
+                    .is_err()
+                {
+                    self.resident_surface.capability.retain_transition(
+                        call_id,
+                        fence,
+                        failed_batch,
+                        Some(
+                            ResidentCapabilityController::terminal_observation_waiter_outcome(Err(
+                                waiter_error,
+                            )),
+                        ),
+                    );
+                    return Ok(());
+                }
+                self.resident_surface.capability.discard_call(&call_id);
+                return Err(waiter_error);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = reply.send(Err(error));
+        }
+    }
+
+    pub(super) fn claim_surface_acp_terminal_observation_write(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if !matches!(
+            call.kind,
+            surface::SurfaceCapabilityCallKind::TerminalOutput
+                | surface::SurfaceCapabilityCallKind::TerminalWaitForExit
+        ) || call.state != surface::SurfaceCapabilityCallState::Prepared
+            || self.resident_surface.capability.has_transition(&call_id)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if !self.resident_surface.capability.try_claim_write(&call_id) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        call.state = surface::SurfaceCapabilityCallState::WrittenAwaitingResponse;
+        let fence = call.fence.clone();
+        let batch = self.capability_call_batch(call);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface
+                .capability
+                .retain_transition(call_id, fence, batch, None);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_surface_acp_terminal_observation_written(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if !matches!(
+            call.kind,
+            surface::SurfaceCapabilityCallKind::TerminalOutput
+                | surface::SurfaceCapabilityCallKind::TerminalWaitForExit
+        ) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.resident_surface.capability.has_transition(&call_id) {
+            return self
+                .retry_surface_capability_transition(&call_id, true)
+                .then_some(())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if call.state != surface::SurfaceCapabilityCallState::WrittenAwaitingResponse
+            || !self
+                .resident_surface
+                .capability
+                .call_write_claimed(&call_id)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        self.resident_surface.capability.release_write(&call_id);
+        Ok(())
+    }
+
+    pub(super) fn settle_surface_acp_terminal_observation(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalObservationSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if !matches!(
+            call.kind,
+            surface::SurfaceCapabilityCallKind::TerminalOutput
+                | surface::SurfaceCapabilityCallKind::TerminalWaitForExit
+        ) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.resident_surface.capability.has_transition(&call_id) {
+            if self
+                .resident_surface
+                .capability
+                .set_deferred_settlement(
+                    &call_id,
+                    PendingSurfaceCapabilitySettlement::TerminalObservation {
+                        client: client.clone(),
+                        capability_revision,
+                        settlement,
+                    },
+                )
+                .is_err()
+            {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            return self
+                .retry_surface_capability_transition(&call_id, false)
+                .then_some(())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let accepted_state = match &settlement {
+            surface::AcpTerminalObservationSettlement::FailedBeforeWrite { .. } => {
+                call.state == surface::SurfaceCapabilityCallState::Prepared
+            }
+            _ => matches!(
+                call.state,
+                surface::SurfaceCapabilityCallState::Prepared
+                    | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse
+            ),
+        };
+        if !accepted_state {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let physically_written_transition = (call.state
+            == surface::SurfaceCapabilityCallState::Prepared
+            && !matches!(
+                &settlement,
+                surface::AcpTerminalObservationSettlement::FailedBeforeWrite { .. }
+            ))
+        .then(|| {
+            let mut written = call.clone();
+            written.state = surface::SurfaceCapabilityCallState::WrittenAwaitingResponse;
+            written
+        });
+        let waiter_result = match settlement {
+            surface::AcpTerminalObservationSettlement::Output {
+                output,
+                truncated,
+                exit_status,
+            } if call.kind == surface::SurfaceCapabilityCallKind::TerminalOutput => {
+                match surface::AcpCapabilityText::try_new(output) {
+                    Ok(output) => {
+                        let result = surface::CapabilityCallResult::TerminalOutputObserved {
+                            output: output.clone(),
+                            truncated,
+                            exit_status: exit_status.clone(),
+                        };
+                        match serde_json::to_vec(&result) {
+                            Ok(canonical)
+                                if canonical.len() as u64
+                                    <= surface::ACP_CAPABILITY_RESULT_CANONICAL_BYTE_LIMIT =>
+                            {
+                                call.state = surface::SurfaceCapabilityCallState::Completed {
+                                    response_digest: surface_sha256(&canonical),
+                                    result,
+                                };
+                                Ok(RuntimeAcpTerminalObservation::Output(
+                                    RuntimeAcpTerminalOutput {
+                                        output: output.as_str().to_string(),
+                                        truncated,
+                                        exit_status: exit_status.map(runtime_terminal_exit_status),
+                                    },
+                                ))
+                            }
+                            _ => {
+                                let message =
+                                    "ACP terminal output exceeded the durable result limit";
+                                call.state =
+                                    surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                                        error: surface::SafeDiagnosticText::try_new(message)
+                                            .expect("fixed capability diagnostic is bounded"),
+                                    };
+                                Err(io::Error::new(io::ErrorKind::InvalidData, message))
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let message = "ACP terminal output was invalid or too large";
+                        call.state = surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                            error: surface::SafeDiagnosticText::try_new(message)
+                                .expect("fixed capability diagnostic is bounded"),
+                        };
+                        Err(io::Error::new(io::ErrorKind::InvalidData, message))
+                    }
+                }
+            }
+            surface::AcpTerminalObservationSettlement::Exit { exit_status }
+                if call.kind == surface::SurfaceCapabilityCallKind::TerminalWaitForExit =>
+            {
+                let result = surface::CapabilityCallResult::TerminalExitObserved {
+                    exit_status: exit_status.clone(),
+                };
+                match serde_json::to_vec(&result) {
+                    Ok(canonical)
+                        if canonical.len() as u64
+                            <= surface::ACP_CAPABILITY_RESULT_CANONICAL_BYTE_LIMIT =>
+                    {
+                        call.state = surface::SurfaceCapabilityCallState::Completed {
+                            response_digest: surface_sha256(&canonical),
+                            result,
+                        };
+                        Ok(RuntimeAcpTerminalObservation::Exit(
+                            runtime_terminal_exit_status(exit_status),
+                        ))
+                    }
+                    _ => {
+                        let message =
+                            "ACP terminal wait response exceeded the durable result limit";
+                        call.state = surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                            error: surface::SafeDiagnosticText::try_new(message)
+                                .expect("fixed capability diagnostic is bounded"),
+                        };
+                        Err(io::Error::new(io::ErrorKind::InvalidData, message))
+                    }
+                }
+            }
+            surface::AcpTerminalObservationSettlement::RemoteError { code, message } => {
+                let code = surface::AcpCapabilityIdentifier::try_new(code).unwrap_or_else(|_| {
+                    surface::AcpCapabilityIdentifier::try_new("unknown")
+                        .expect("fixed capability error code is bounded")
+                });
+                let message = surface::SafeDiagnosticText::try_new(message).unwrap_or_else(|_| {
+                    surface::SafeDiagnosticText::try_new(
+                        "ACP terminal observation returned an invalid remote diagnostic",
+                    )
+                    .expect("fixed capability diagnostic is bounded")
+                });
+                let waiter_error = format!("ACP terminal observation failed: {}", message.as_str());
+                let result = surface::CapabilityCallResult::RemoteError {
+                    code,
+                    message: message.clone(),
+                };
+                let canonical = serde_json::to_vec(&result)
+                    .expect("bounded capability error result is serializable");
+                call.state = surface::SurfaceCapabilityCallState::Completed {
+                    response_digest: surface_sha256(&canonical),
+                    result,
+                };
+                Err(io::Error::other(waiter_error))
+            }
+            surface::AcpTerminalObservationSettlement::FailedBeforeWrite { message } => {
+                let diagnostic =
+                    surface::SafeDiagnosticText::try_new(message).unwrap_or_else(|_| {
+                        surface::SafeDiagnosticText::try_new(
+                            "ACP terminal observation failed before write",
+                        )
+                        .expect("fixed capability diagnostic is bounded")
+                    });
+                let waiter_error = diagnostic.as_str().to_string();
+                call.state =
+                    surface::SurfaceCapabilityCallState::FailedBeforeWrite { error: diagnostic };
+                Err(io::Error::new(io::ErrorKind::NotConnected, waiter_error))
+            }
+            surface::AcpTerminalObservationSettlement::ObservationUnavailable { message } => {
+                let diagnostic =
+                    surface::SafeDiagnosticText::try_new(message).unwrap_or_else(|_| {
+                        surface::SafeDiagnosticText::try_new(
+                            "ACP terminal observation response was unavailable",
+                        )
+                        .expect("fixed capability diagnostic is bounded")
+                    });
+                let waiter_error = diagnostic.as_str().to_string();
+                call.state = surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                    error: diagnostic,
+                };
+                Err(io::Error::new(io::ErrorKind::NotConnected, waiter_error))
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let fence = call.fence.clone();
+        let mut transitions = physically_written_transition
+            .into_iter()
+            .collect::<Vec<_>>();
+        transitions.push(call);
+        let batch = self.capability_call_transition_batch(transitions);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface.capability.retain_transition(
+                call_id,
+                fence,
+                batch,
+                Some(
+                    ResidentCapabilityController::terminal_observation_waiter_outcome(
+                        waiter_result,
+                    ),
+                ),
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        apply_optional_runtime_actor_reply_effect(
+            self.resident_surface.capability.apply_committed_transition(
+                &call_id,
+                Some(
+                    ResidentCapabilityController::terminal_observation_waiter_outcome(
+                        waiter_result,
+                    ),
+                ),
+                false,
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn request_surface_acp_terminal_cleanup(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        terminal_id: String,
+        reply: SyncSender<io::Result<()>>,
+    ) {
+        let result = (|| -> io::Result<()> {
+            if active.surface_operation.as_ref() != Some(&fence)
+                || Self::surface_interaction_admission_closed(active)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime terminal cleanup generation fence is stale",
+                ));
+            }
+            let terminal_id =
+                surface::SurfaceRemoteTerminalId::try_new(terminal_id).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "runtime terminal cleanup identity is invalid",
+                    )
+                })?;
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let tool =
+                self.surface_tool_for_runtime_request(&snapshot, &fence, &request, &active.config)?;
+            let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "operation missing"))?;
+            let surface::OperationOrigin::AcpPrompt { session_id, .. } = &operation.intent.origin
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "ACP terminal cleanup requires an ACP prompt operation",
+                ));
+            };
+            let lease = snapshot
+                .tools
+                .iter()
+                .find(|candidate| candidate.request.tool_call_id == tool.tool_call_id)
+                .and_then(|candidate| {
+                    candidate.terminal_leases.iter().find(|lease| {
+                        matches!(
+                            &lease.state,
+                            surface::SurfaceRemoteTerminalLeaseState::Live {
+                                terminal_id: live_terminal_id,
+                                owner_fence,
+                            } if live_terminal_id == &terminal_id && owner_fence == &fence
+                        )
+                    })
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "runtime-owned live terminal lease is unavailable",
+                    )
+                })?;
+            let origin_attachment = self
+                .resident_surface
+                .interactions
+                .operation_origin_attachments
+                .get(&fence.operation_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "ACP operation origin attachment is unavailable",
+                    )
+                })?;
+            let route = self
+                .resident_surface
+                .hub
+                .select_acp_capability_attachment(
+                    surface::SurfaceCapabilityCallKind::TerminalKill,
+                    origin_attachment,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "ACP terminal cleanup route is unavailable",
+                    )
+                })?;
+            let call_id =
+                surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let call = surface::SurfaceCapabilityCall {
+                call_id: call_id.clone(),
+                acp_session_id: session_id.clone(),
+                fence: fence.clone(),
+                capability_revision: route.capability_revision,
+                policy_epoch: operation.intent.policy_epoch,
+                kind: surface::SurfaceCapabilityCallKind::TerminalKill,
+                arguments_digest: surface_sha256(terminal_id.as_str().as_bytes()),
+                owning_tool_call_id: tool.tool_call_id,
+                state: surface::SurfaceCapabilityCallState::Prepared,
+            };
+            let mut kill_pending_lease = lease;
+            kill_pending_lease.state = surface::SurfaceRemoteTerminalLeaseState::KillPending {
+                terminal_id: terminal_id.clone(),
+                owner_fence: fence.clone(),
+            };
+            let cleanup_lease_id = kill_pending_lease.lease_id.clone();
+            let batch = self.terminal_cleanup_started_batch(call.clone(), kill_pending_lease);
+            self.resident_surface.capability.register_call(
+                call_id.clone(),
+                ResidentSurfaceCapabilityCall::new(
+                    route.attachment_id.clone(),
+                    route.capability_revision,
