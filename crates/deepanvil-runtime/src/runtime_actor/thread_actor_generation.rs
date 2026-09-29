@@ -2383,3 +2383,798 @@ impl ThreadActor {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "plan update generation fence is stale or terminalizing",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        if !operation
+            .generations
+            .iter()
+            .any(|generation| generation.fence == fence)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "surface generation missing",
+            ));
+        }
+        let revision =
+            snapshot.plan.revision.get().checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "plan revision overflow")
+            })?;
+        let items = update
+            .plan
+            .iter()
+            .map(|item| {
+                Ok(surface::SurfacePlanItem {
+                    step: surface::NonEmptyText::try_new(item.step.clone()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "plan step is empty")
+                    })?,
+                    priority: surface::SurfacePlanPriority::Medium,
+                    status: match item.status {
+                        deepanvil_core::plan_types::PlanStatus::Pending => {
+                            surface::SurfacePlanStatus::Pending
+                        }
+                        deepanvil_core::plan_types::PlanStatus::InProgress => {
+                            surface::SurfacePlanStatus::InProgress
+                        }
+                        deepanvil_core::plan_types::PlanStatus::Completed => {
+                            surface::SurfacePlanStatus::Completed
+                        }
+                    },
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let plan = surface::SurfacePlanSnapshot {
+            revision: surface::PlanRevision::try_new(revision).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "plan revision is invalid")
+            })?,
+            explanation: update
+                .explanation
+                .as_deref()
+                .map(surface_persisted_display_text),
+            items,
+            causative_generation: Some(fence.clone()),
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Plan(plan),
+            )],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)
+            .map_err(|_| io::Error::other("failed to commit plan update facts"))
+    }
+
+    pub(super) fn surface_completed_tool_result(
+        tool: &surface::SurfaceToolView,
+        result: &deepanvil_core::tool_types::ToolResult,
+        cwd: &surface::CanonicalPath,
+    ) -> io::Result<(surface::SurfaceToolResult, surface::DisplayText)> {
+        if tool.request.name.as_str() != result.name.as_str() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tool completion name differs from the committed provider tool",
+            ));
+        }
+        let kind = match result.kind {
+            deepanvil_core::tool_types::ToolResultKind::Success
+            | deepanvil_core::tool_types::ToolResultKind::Empty
+            | deepanvil_core::tool_types::ToolResultKind::NoMatches
+            | deepanvil_core::tool_types::ToolResultKind::Truncated => {
+                surface::SurfaceToolResultKind::Success
+            }
+            deepanvil_core::tool_types::ToolResultKind::Running => {
+                surface::SurfaceToolResultKind::Success
+            }
+            deepanvil_core::tool_types::ToolResultKind::PermissionDenied => {
+                surface::SurfaceToolResultKind::Denied
+            }
+            deepanvil_core::tool_types::ToolResultKind::InvalidInput => {
+                surface::SurfaceToolResultKind::InvalidArguments
+            }
+            deepanvil_core::tool_types::ToolResultKind::RuntimeError => {
+                surface::SurfaceToolResultKind::Failed
+            }
+            deepanvil_core::tool_types::ToolResultKind::Cancelled => {
+                surface::SurfaceToolResultKind::Cancelled
+            }
+            deepanvil_core::tool_types::ToolResultKind::Indeterminate => {
+                surface::SurfaceToolResultKind::ExternalEffectAmbiguous
+            }
+        };
+        let source = match result.source {
+            deepanvil_core::tool_types::ToolTerminalSource::Observed => {
+                surface::ToolTerminalSource::Observed
+            }
+            deepanvil_core::tool_types::ToolTerminalSource::CompatibilityRepair => {
+                surface::ToolTerminalSource::CompatibilityRepair
+            }
+        };
+        let invocation_started = match result.started {
+            deepanvil_core::tool_types::ToolInvocationStarted::Yes => {
+                surface::ToolInvocationStarted::Yes
+            }
+            deepanvil_core::tool_types::ToolInvocationStarted::No => surface::ToolInvocationStarted::No,
+            deepanvil_core::tool_types::ToolInvocationStarted::Unknown => {
+                surface::ToolInvocationStarted::Unknown
+            }
+        };
+        let terminal = surface::SurfaceToolTerminal {
+            kind,
+            source,
+            invocation_started,
+        };
+        let output = result.output_preview().map(surface_persisted_display_text);
+        let error = result.error.as_deref().map(surface_persisted_display_text);
+        let content = output
+            .clone()
+            .or_else(|| error.clone())
+            .unwrap_or_else(|| surface::DisplayText::new("(no output)"));
+        let (output, error) = if output.is_none() && error.is_none() {
+            if matches!(terminal.kind, surface::SurfaceToolResultKind::Success) {
+                (Some(content.clone()), None)
+            } else {
+                (None, Some(content.clone()))
+            }
+        } else {
+            (output, error)
+        };
+        Ok((
+            surface::SurfaceToolResult {
+                tool_call_id: tool.request.tool_call_id.clone(),
+                name: tool.request.name.clone(),
+                terminal,
+                output,
+                error,
+                exit_code: if matches!(tool.request.action, surface::SurfaceToolAction::Shell) {
+                    result.exit_code
+                } else {
+                    None
+                },
+                truncated: result.truncated,
+                // The reducer takes a diff only from a write. Sessions from
+                // older builds recorded DeepSeek edits as reads; theirs is lost
+                // rather than failing the turn after the edit has landed.
+                file_change: if matches!(tool.request.action, surface::SurfaceToolAction::Write) {
+                    result.file_change_preview.as_deref().and_then(|preview| {
+                        surface_file_change(
+                            preview,
+                            tool.request.target.as_ref().map(|target| target.as_str()),
+                            cwd,
+                        )
+                    })
+                } else {
+                    None
+                },
+            },
+            content,
+        ))
+    }
+
+    pub(super) fn commit_surface_tool_results(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        results: &[deepanvil_core::tool_types::ToolResult],
+    ) -> io::Result<()> {
+        if active.surface_operation.as_ref() != Some(&fence) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tool result generation fence is stale",
+            ));
+        }
+        if results.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool completion batch is empty",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let scope = surface::SurfaceScope::Generation {
+            fence: fence.clone(),
+        };
+        let mut seen = BTreeSet::new();
+        let mut events = Vec::with_capacity(results.len() * 2);
+        let mut external_history = Vec::new();
+        for result in results {
+            let tool_call_id = surface::SurfaceToolCallId::try_new(result.id.clone())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "empty tool call id"))?;
+            if !seen.insert(tool_call_id.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tool completion batch repeats a tool call id",
+                ));
+            }
+            let tool = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == tool_call_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "tool completion lacks a committed provider tool identity",
+                    )
+                })?;
+            if tool.request.turn_id != generation.logical_turn_id || tool.result.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "tool completion differs from the active committed provider tool",
+                ));
+            }
+            let (completed, content) =
+                Self::surface_completed_tool_result(tool, result, &snapshot.thread.cwd)?;
+            if let Some(provenance) =
+                surface::StoredExternalToolHistory::for_result(result, content.as_str())
+            {
+                external_history.push((tool_call_id.clone(), provenance));
+            }
+            let terminal = completed.terminal.clone();
+            // What the tool wrote while it ran is recorded with its result,
+            // so the conversation still holds it when it is read back: all
+            // of it, or what follows the part recorded while the tool ran.
+            // Output the view holds that is not the start of it came some
+            // other way, and nothing recorded after it could be replayed.
+            if let Some(chunk) = result.streamed_output.as_deref().and_then(|streamed| {
+                unrecorded_tool_output(tool.streamed_output.as_str(), streamed)
+            }) {
+                events.push((
+                    scope.clone(),
+                    surface::SurfaceEvent::Tool(surface::ToolPatch::OutputDelta {
+                        tool_call_id: tool_call_id.clone(),
+                        offset: surface::ByteOffset::new(tool.output_bytes.get()),
+                        chunk,
+                    }),
+                ));
+            }
+            events.push((
+                scope.clone(),
+                surface::SurfaceEvent::Tool(surface::ToolPatch::Completed { result: completed }),
+            ));
+            events.push((
+                scope.clone(),
+                surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+                    item: surface::SurfaceItem::ToolResultMessage {
+                        id: surface::SurfaceItemId::new(),
+                        turn_id: tool.request.turn_id.clone(),
+                        tool_call_id,
+                        content,
+                        terminal,
+                        pinned: false,
+                    },
+                }),
+            ));
+        }
+        let batch = self.surface_event_batch_with_commit_id(events, None);
+        self.resident_surface
+            .coordinator
+            .ledger_mut()
+            .set_prepared_tool_history(&batch, external_history);
+        let result = self.commit_surface_generation_batch_with_retry(fence, &batch);
+        self.resident_surface
+            .coordinator
+            .ledger_mut()
+            .set_prepared_tool_history(&batch, Vec::new());
+        result
+    }
+
+    /// Records what a running tool wrote, after what is already recorded for
+    /// it, so a surface shows it before the tool ends.
+    pub(super) fn commit_surface_tool_output(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        tool_call_id: &str,
+        chunk: &str,
+    ) -> io::Result<()> {
+        if active.surface_operation.as_ref() != Some(&fence) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tool output generation fence is stale",
+            ));
+        }
+        let tool_call_id = surface::SurfaceToolCallId::try_new(tool_call_id.to_string())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "empty tool call id"))?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == tool_call_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tool output lacks a committed provider tool identity",
+                )
+            })?;
+        if tool.result.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tool output follows the tool's result",
+            ));
+        }
+        let chunk = surface_persisted_display_text(chunk);
+        if chunk.as_str().is_empty() {
+            return Ok(());
+        }
+        let events = vec![(
+            surface::SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            surface::SurfaceEvent::Tool(surface::ToolPatch::OutputDelta {
+                tool_call_id,
+                offset: surface::ByteOffset::new(tool.output_bytes.get()),
+                chunk,
+            }),
+        )];
+        let batch = self.surface_event_batch_with_commit_id(events, None);
+        self.commit_surface_generation_batch_with_retry(fence, &batch)
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a previously validated durable tool intent, its historical
+    ///   generation fence, matching recovered execution fingerprint, approved
+    ///   interaction receipt, and complete execution dependencies.
+    /// - Output: dispatches through the normal tool execution stack while
+    ///   skipping only the completed approval gate, then commits the result to
+    ///   the historical generation.
+    /// - Errors: rejects missing/mismatched projected tools, stale fences,
+    ///   non-requested state, existing start receipts, or any start/result
+    ///   commit failure before exposing success.
+    /// - State changes and external calls: commits durable InvocationStarted
+    ///   before tool dispatch and never creates or mutates `ActiveOperation`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn dispatch_recovered_tool_intent<W: io::Write>(
+        &mut self,
+        config: &RunConfig,
+        events: &mut EventFactory,
+        sink: &mut EventSink<W>,
+        intent: &surface::ToolInvocationIntent,
+        fence: &surface::SurfaceOperationFence,
+        expected_execution_context_fingerprint: &surface::Sha256Digest,
+        observed_execution_context_fingerprint: &surface::Sha256Digest,
+        approval_receipt: &surface::SurfaceInteractionResolutionReceipt,
+        dependencies: RecoveredToolExecutionDependencies<'_>,
+        subagent_child_executor: crate::agent_child::ChildAgentExecutor<io::Sink>,
+        workflow_child_executor: crate::agent_child::ChildAgentExecutor<
+            crate::workflow::runner::SharedEventBuffer,
+        >,
+    ) -> io::Result<ToolExecutionCompletion> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == *fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == *intent.invocation_id())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "recovered tool intent lacks a committed provider tool",
+                )
+            })?;
+        if tool.request != *intent.request()
+            || tool.request.turn_id != generation.logical_turn_id
+            || tool.state != surface::SurfaceToolViewState::Requested
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovered tool intent does not match its requested historical projection",
+            ));
+        }
+        let existing_started_receipt = tool.invocation_started.clone();
+        let mut committer = RuntimeOwnedRecoveredToolCommitter { actor: self };
+        execute_recovered_tool_intent(
+            config,
+            events,
+            sink,
+            intent,
+            RecoveredToolInvocationAuthorization {
+                fence,
+                expected_execution_context_fingerprint,
+                observed_execution_context_fingerprint,
+                approval_receipt,
+                existing_started_receipt: existing_started_receipt.as_ref(),
+            },
+            dependencies,
+            subagent_child_executor,
+            workflow_child_executor,
+            &mut committer,
+        )
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a validated durable pre-side-effect permission retry intent,
+    ///   its historical fence/fingerprint, durable allow receipt and exact
+    ///   permission response, plus rebuilt execution dependencies.
+    /// - Output: re-dispatches the bound tool once without repeating approval,
+    ///   consuming only the persisted permission answer.
+    /// - Errors: rejects stale tools/fences, started projections, fingerprint
+    ///   mismatch, non-allow receipts, or start/result commit failures.
+    /// - State changes and external calls: commits `InvocationStarted` before
+    ///   hooks/router/tool execution and never recreates an active operation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_recovered_permission_retry<W: io::Write>(
+        &mut self,
+        config: &RunConfig,
+        events: &mut EventFactory,
+        sink: &mut EventSink<W>,
+        intent: &surface::PermissionRetryIntent,
+        fence: &surface::SurfaceOperationFence,
+        expected_execution_context_fingerprint: &surface::Sha256Digest,
+        observed_execution_context_fingerprint: &surface::Sha256Digest,
+        permission_receipt: &surface::SurfaceInteractionResolutionReceipt,
+        permission_response: &crate::runtime_permission::RuntimePermissionResponse,
+        dependencies: RecoveredToolExecutionDependencies<'_>,
+        subagent_child_executor: crate::agent_child::ChildAgentExecutor<io::Sink>,
+        workflow_child_executor: crate::agent_child::ChildAgentExecutor<
+            crate::workflow::runner::SharedEventBuffer,
+        >,
+    ) -> io::Result<ToolExecutionCompletion> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == *fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == *intent.invocation_id())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "recovered permission intent lacks a committed provider tool",
+                )
+            })?;
+        if tool.request != *intent.tool()
+            || tool.request.turn_id != generation.logical_turn_id
+            || tool.state != surface::SurfaceToolViewState::Requested
+            || tool.result.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovered permission intent does not match its not-started historical tool",
+            ));
+        }
+        let existing_started_receipt = tool.invocation_started.clone();
+        let mut committer = RuntimeOwnedRecoveredToolCommitter { actor: self };
+        execute_recovered_permission_retry_intent(
+            config,
+            events,
+            sink,
+            intent,
+            RecoveredPermissionRetryAuthorization {
+                fence,
+                expected_execution_context_fingerprint,
+                observed_execution_context_fingerprint,
+                permission_receipt,
+                permission_response,
+                existing_started_receipt: existing_started_receipt.as_ref(),
+            },
+            dependencies,
+            subagent_child_executor,
+            workflow_child_executor,
+            &mut committer,
+        )
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a cold-recovery authority bound to one historical generation,
+    ///   invocation id, durable `InvocationStarted` receipt revision, and one
+    ///   completed observed tool result.
+    /// - Output: commits only that tool terminal result and its paired durable
+    ///   result item; an identical already-committed result succeeds
+    ///   idempotently.
+    /// - Errors: rejects stale fences/revisions, wrong invocation identities,
+    ///   missing start receipts, non-observed/non-started terminals, and
+    ///   conflicting repeated results without changing durable state.
+    /// - State changes and external calls: may append one recorded historical
+    ///   result batch; it does not create or mutate `ActiveOperation`, dispatch
+    ///   a tool, or replay a provider response.
+    #[allow(dead_code)]
+    pub(super) fn commit_recovery_authorized_historical_tool_result(
+        &mut self,
+        authority: &surface::HistoricalToolResultCommitAuthority,
+        result: &deepanvil_core::tool_types::ToolResult,
+    ) -> io::Result<()> {
+        let fence = authority.historical_fence();
+        let invocation_id = authority.invocation_id();
+        let result_invocation_id = surface::SurfaceToolCallId::try_new(result.id.clone())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "empty tool call id"))?;
+        if &result_invocation_id != invocation_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovered tool result invocation id differs from its authority",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = Self::surface_operation_record(&snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == *fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == *invocation_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "recovered tool completion lacks a committed provider tool identity",
+                )
+            })?;
+        let receipt_matches = tool.invocation_started.as_ref().is_some_and(|receipt| {
+            receipt.invocation_id() == invocation_id
+                && receipt.fence() == fence
+                && receipt.revision() == authority.expected_projection_revision()
+        });
+        if tool.request.turn_id != generation.logical_turn_id || !receipt_matches {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovered tool completion has a stale fence or invocation projection revision",
+            ));
+        }
+        let (completed, content) =
+            Self::surface_completed_tool_result(tool, result, &snapshot.thread.cwd)?;
+        if !matches!(
+            &completed.terminal,
+            surface::SurfaceToolTerminal {
+                source: surface::ToolTerminalSource::Observed,
+                invocation_started: surface::ToolInvocationStarted::Yes,
+                ..
+            }
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovered tool completion must be observed after a durable invocation start",
+            ));
+        }
+        if let Some(existing) = &tool.result {
+            return if existing == &completed {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "recovered tool completion conflicts with the durable terminal result",
+                ))
+            };
+        }
+        if tool.state != surface::SurfaceToolViewState::Running {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "recovered tool completion is stale for the projected invocation state",
+            ));
+        }
+        let terminal = completed.terminal.clone();
+        let scope = surface::SurfaceScope::Generation {
+            fence: fence.clone(),
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    scope.clone(),
+                    surface::SurfaceEvent::Tool(surface::ToolPatch::Completed {
+                        result: completed,
+                    }),
+                ),
+                (
+                    scope,
+                    surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+                        item: surface::SurfaceItem::ToolResultMessage {
+                            id: surface::SurfaceItemId::new(),
+                            turn_id: tool.request.turn_id.clone(),
+                            tool_call_id: invocation_id.clone(),
+                            content,
+                            terminal,
+                            pinned: false,
+                        },
+                    }),
+                ),
+            ],
+            None,
+        );
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            match self
+                .resident_surface
+                .coordinator
+                .commit_historical_tool_result_batch(authority, &batch)
+            {
+                Ok(_) => return Ok(()),
+                Err(surface::SurfaceCommitError::Ledger(error))
+                    if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS
+                        && matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) => {}
+                Err(error) => {
+                    return Err(io::Error::other(format!(
+                        "failed to commit recovered historical tool result: {error:?}"
+                    )));
+                }
+            }
+        }
+        Err(io::Error::other(
+            "recovered historical tool result did not commit after bounded retries",
+        ))
+    }
+
+    pub(super) fn commit_surface_workflow_started(
+        &mut self,
+        active: &ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        started: &surface::RuntimeWorkflowStarted,
+    ) -> io::Result<surface::RuntimeWorkflowIngressReceipt> {
+        if active.surface_operation.as_ref() != Some(&fence)
+            || Self::surface_interaction_admission_closed(active)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workflow start generation fence is stale or terminalizing",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let operation = Self::surface_operation_record(snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == started.tool_call_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workflow start lacks a committed provider tool identity",
+                )
+            })?;
+        if tool.request.turn_id != generation.logical_turn_id
+            || !matches!(
+                tool.request.name.as_str(),
+                "Workflow" | "WorkflowDraftAction"
+            )
+            || tool.result.is_some()
+            || snapshot
+                .tasks
+                .iter()
+                .any(|task| task.task_id == started.task_id)
+            || snapshot
+                .workflows
+                .iter()
+                .any(|workflow| workflow.workflow_run_id == started.workflow_run_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workflow start differs from the active committed provider tool",
+            ));
+        }
+
+        let task_revision = surface::TaskRevision::try_new(1).expect("one is valid");
+        let workflow_revision = surface::WorkflowRevision::try_new(1).expect("one is valid");
+        let task = surface::SurfaceTask {
+            task_id: started.task_id.clone(),
+            revision: task_revision,
+            task_type: surface::SurfaceTaskType::Workflow,
+            status: surface::SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: surface::DisplayText::new(started.name.as_str()),
+            created_at: started.created_at,
+            started_at: Some(started.created_at),
+            completed_at: None,
+            parent_operation: Some(fence.operation_id.clone()),
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: Some(started.workflow_run_id.clone()),
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        let workflow = surface::SurfaceWorkflow {
+            workflow_run_id: started.workflow_run_id.clone(),
+            task_id: started.task_id.clone(),
+            revision: workflow_revision,
+            name: started.name.clone(),
+            status: surface::SurfaceWorkflowStatus::Running,
+            phases: started
+                .phases
+                .iter()
+                .cloned()
+                .map(|name| surface::SurfaceWorkflowPhase {
+                    name,
+                    status: surface::SurfaceWorkflowStatus::Queued,
+                    started_at: None,
+                    completed_at: None,
+                    agent_count: 0,
+                    summary: None,
+                    error: None,
+                })
+                .collect(),
+            agents: Vec::new(),
+            result: None,
+            error: None,
+            parent: Some(fence.clone()),
+        };
+        let receipt = surface::RuntimeWorkflowIngressReceipt {
+            workflow: surface::SurfaceWorkflowFence {
+                workflow_run_id: started.workflow_run_id.clone(),
+                workflow_revision,
+                parent: Some(fence.clone()),
+            },
+            task: surface::SurfaceTaskFence {
+                task_id: started.task_id.clone(),
+                task_revision,
+                background_owner: None,
+            },
+            tool_call_id: started.tool_call_id.clone(),
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                        expected_revision: None,
+                        task,
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Workflow(surface::WorkflowPatch::Started { workflow }),
+                ),
+            ],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)
+            .map_err(|_| io::Error::other("failed to commit workflow start facts"))?;
+        Ok(receipt)
+    }
+
+    pub(super) fn commit_surface_workflow_progress(
+        &mut self,
+        fence: surface::SurfaceOperationFence,
+        progress: &surface::RuntimeWorkflowProgress,
+    ) -> io::Result<()> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == progress.task_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workflow task missing"))?;
+        let workflow = snapshot
+            .workflows
+            .iter()
+            .find(|workflow| workflow.workflow_run_id == progress.workflow_run_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workflow missing"))?;
+        if task.workflow_run_id.as_ref() != Some(&progress.workflow_run_id)
+            || workflow.task_id != progress.task_id
+            || workflow.parent.as_ref() != Some(&fence)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
