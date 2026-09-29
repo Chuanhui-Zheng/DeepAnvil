@@ -1663,3 +1663,835 @@ mod tests {
                 assert_eq!(
                     permissions.active_permission_profile,
                     Some(crate::server::ActivePermissionProfile::new(
+                        "locked-down",
+                        Some(":workspace")
+                    ))
+                );
+                let rules = permissions.permission_rules.expect("permission rules");
+                assert_eq!(rules.rules.len(), 1);
+                assert_eq!(rules.rules[0].pattern.as_deref(), Some("cargo test *"));
+            }
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_package3_permission_updates() {
+        let submission = Submission::decode(
+            r#"{"id":"req-1","method":"turn/start","params":{"threadId":"thread-1","permissionUpdates":[{"type":"setMode","mode":"bypassPermissions","destination":"session"},{"type":"addRules","behavior":"allow","destination":"session","rules":[{"toolName":"Bash","ruleContent":"cargo test *"}]},{"type":"removeRules","behavior":"deny","destination":"session","rules":[{"toolName":"Bash","ruleContent":"rm -rf *"}]},{"type":"replaceRules","behavior":"ask","destination":"session","rules":[{"toolName":"Write","ruleContent":"/workspace/**"}]},{"type":"addDirectories","destination":"projectSettings","directories":["/tmp/extra"]},{"type":"removeDirectories","destination":"session","directories":["/tmp/old"]}],"input":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .expect("submission");
+
+        match submission.op {
+            ClientOp::Submit { permissions, .. } => {
+                assert_eq!(permissions.permission_updates.len(), 6);
+                assert_eq!(
+                    permissions.permission_updates[0],
+                    crate::server::PermissionUpdate::SetMode {
+                        destination: "session".to_string(),
+                        mode: deepanvil_core::approval_types::ApprovalMode::FullAuto
+                    }
+                );
+                assert_eq!(
+                    permissions.permission_updates[1],
+                    crate::server::PermissionUpdate::AddRules {
+                        destination: "session".to_string(),
+                        behavior: deepanvil_core::approval_types::Decision::Allow,
+                        rules: vec![crate::server::PermissionRuleValue::new(
+                            "bash",
+                            Some("cargo test *")
+                        )]
+                    }
+                );
+                assert_eq!(
+                    permissions.permission_updates[3],
+                    crate::server::PermissionUpdate::ReplaceRules {
+                        destination: "session".to_string(),
+                        behavior: deepanvil_core::approval_types::Decision::Prompt,
+                        rules: vec![crate::server::PermissionRuleValue::new(
+                            "write_file",
+                            Some("/workspace/**")
+                        )]
+                    }
+                );
+                assert_eq!(
+                    permissions.permission_updates[4],
+                    crate::server::PermissionUpdate::AddDirectories {
+                        directories: vec![crate::server::AdditionalWorkingDirectory::new(
+                            "/tmp/extra",
+                            "projectSettings"
+                        )]
+                    }
+                );
+                assert_eq!(
+                    permissions.permission_updates[5],
+                    crate::server::PermissionUpdate::RemoveDirectories {
+                        destination: "session".to_string(),
+                        directories: vec![test_protocol_path("/tmp/old")]
+                    }
+                );
+            }
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_codex_special_file_system_entries() {
+        let submission = Submission::decode(
+            r#"{"id":"permission-response","method":"permission/respond","params":{"requestId":"permission-turn-1-request","decision":"allow","scope":"session","permissions":{"fileSystem":{"read":null,"write":null,"entries":[{"path":{"type":"special","value":{"kind":"project_roots","subpath":"docs"}},"access":"write"}]},"network":null}}}"#,
+        )
+        .expect("submission");
+
+        match submission.op {
+            ClientOp::PermissionRespond { permissions, .. } => {
+                let file_system = permissions.file_system.expect("file system permissions");
+                assert_eq!(
+                    file_system.write,
+                    Some(vec![PathBuf::from(":workspace_roots/docs")])
+                );
+                assert_eq!(file_system.entries, None);
+            }
+            other => panic!("expected permission respond, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_normalizes_special_file_system_subpath_inside_workspace_roots_label() {
+        let submission = Submission::decode(
+            r#"{"id":"permission-response","method":"permission/respond","params":{"requestId":"permission-turn-1-request","decision":"allow","scope":"session","permissions":{"fileSystem":{"read":null,"write":null,"entries":[{"path":{"type":"special","value":{"kind":"project_roots","subpath":"/tmp/../docs"}},"access":"write"}]},"network":null}}}"#,
+        )
+        .expect("submission");
+
+        match submission.op {
+            ClientOp::PermissionRespond { permissions, .. } => {
+                let file_system = permissions.file_system.expect("file system permissions");
+                assert_eq!(
+                    file_system.write,
+                    Some(vec![PathBuf::from(":workspace_roots/tmp/docs")])
+                );
+            }
+            other => panic!("expected permission respond, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_thread_start_wire_shape() {
+        let submission =
+            Submission::decode(r#"{"id":"req-thread","method":"thread/start","params":{}}"#)
+                .expect("submission");
+
+        assert_eq!(submission.id, Value::from("req-thread"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadStart {
+                runtime_workspace_roots: None
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_start_runtime_workspace_roots() {
+        let roots = vec![
+            test_absolute_path("workspace-one"),
+            test_absolute_path("workspace-two"),
+        ];
+        let wire = json!({
+            "id": "req-thread",
+            "method": "thread/start",
+            "params": { "runtimeWorkspaceRoots": roots },
+        });
+        let submission = Submission::decode(&wire.to_string()).expect("submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadStart {
+                runtime_workspace_roots: Some(roots)
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_fuzzy_file_search_session_operations() {
+        let roots = vec![test_absolute_path("one"), test_absolute_path("two")];
+        let wire = json!({
+            "id": "search-start",
+            "method": "fuzzyFileSearch/sessionStart",
+            "params": {
+                "sessionId": "files-1",
+                "roots": roots,
+                "exclude": ["target/**"],
+                "respectGitignore": false,
+                "resultLimit": 24,
+            },
+        });
+        let start = Submission::decode(&wire.to_string()).expect("start submission");
+        assert_eq!(
+            start.op,
+            ClientOp::FuzzyFileSearchSessionStart {
+                session_id: "files-1".to_string(),
+                roots,
+                exclude: vec!["target/**".to_string()],
+                respect_gitignore: false,
+                result_limit: 24,
+            }
+        );
+
+        let update = Submission::decode(
+            r#"{"id":"search-update","method":"fuzzyFileSearch/sessionUpdate","params":{"sessionId":"files-1","query":"src/mai"}}"#,
+        )
+        .expect("update submission");
+        assert_eq!(
+            update.op,
+            ClientOp::FuzzyFileSearchSessionUpdate {
+                session_id: "files-1".to_string(),
+                query: "src/mai".to_string(),
+            }
+        );
+
+        let stop = Submission::decode(
+            r#"{"id":"search-stop","method":"fuzzyFileSearch/sessionStop","params":{"sessionId":"files-1"}}"#,
+        )
+        .expect("stop submission");
+        assert_eq!(
+            stop.op,
+            ClientOp::FuzzyFileSearchSessionStop {
+                session_id: "files-1".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_unified_mention_search_session_operations() {
+        let start = Submission::decode(
+            r#"{"id":"mention-start","method":"mention/search/start","params":{"sessionId":"mentions-1","threadId":"thread-1","exclude":["target/**"],"respectGitignore":false,"resultLimit":24}}"#,
+        )
+        .expect("mention search start");
+        assert_eq!(
+            start.op,
+            ClientOp::MentionSearchSessionStart {
+                session_id: "mentions-1".to_string(),
+                thread_id: "thread-1".to_string(),
+                exclude: vec!["target/**".to_string()],
+                respect_gitignore: false,
+                result_limit: 24,
+            }
+        );
+
+        let update = Submission::decode(
+            r#"{"id":"mention-update","method":"mention/search/update","params":{"sessionId":"mentions-1","query":"review"}}"#,
+        )
+        .expect("mention search update");
+        assert_eq!(
+            update.op,
+            ClientOp::MentionSearchSessionUpdate {
+                session_id: "mentions-1".to_string(),
+                query: "review".to_string(),
+            }
+        );
+
+        let stop = Submission::decode(
+            r#"{"id":"mention-stop","method":"mention/search/stop","params":{"sessionId":"mentions-1"}}"#,
+        )
+        .expect("mention search stop");
+        assert_eq!(
+            stop.op,
+            ClientOp::MentionSearchSessionStop {
+                session_id: "mentions-1".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn turn_start_string_input_shorthand_delivers_the_prompt() {
+        let submission = Submission::decode(
+            r#"{"id":"t","method":"turn/start","params":{"threadId":"thread-1","input":"deliver this"}}"#,
+        )
+        .expect("string input shorthand must decode");
+        let ClientOp::Submit { prompt, .. } = submission.op else {
+            panic!("expected a plain submit");
+        };
+        assert_eq!(prompt, "deliver this");
+    }
+
+    #[test]
+    fn turn_start_block_input_still_delivers_the_prompt() {
+        let submission = Submission::decode(
+            r#"{"id":"t","method":"turn/start","params":{"threadId":"thread-1","input":[{"type":"text","text":"blocks"}]}}"#,
+        )
+        .expect("block input must decode");
+        let ClientOp::Submit { prompt, .. } = submission.op else {
+            panic!("expected a plain submit");
+        };
+        assert_eq!(prompt, "blocks");
+    }
+
+    #[test]
+    fn submission_decodes_atomic_mention_input() {
+        let submission = Submission::decode(
+            r#"{"id":"turn","method":"turn/start","params":{"threadId":"thread-1","input":[{"type":"text","text":"read "},{"type":"mention","name":"same.txt","target":{"type":"file","root":"/tmp/two","path":"same.txt","kind":"file"}}]}}"#,
+        )
+        .expect("mention submission");
+
+        let ClientOp::SubmitWithMentions {
+            thread_id,
+            prompt,
+            bindings,
+            ..
+        } = submission.op
+        else {
+            panic!("expected bound mention submit");
+        };
+        assert_eq!(thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(prompt, "read @same.txt");
+        assert_eq!(bindings.bindings().len(), 1);
+        assert_eq!(
+            bindings.bindings()[0].target,
+            crate::mentions::MentionTarget::File {
+                root: test_protocol_path("/tmp/two"),
+                path: "same.txt".to_string(),
+                kind: crate::mentions::MentionFileKind::File,
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_resume_and_fork_wire_shapes() {
+        let resume = Submission::decode(
+            r#"{"id":"resume-thread","method":"thread/resume","params":{"threadId":"thread-1"}}"#,
+        )
+        .expect("resume submission");
+        assert_eq!(
+            resume.op,
+            ClientOp::ThreadResume {
+                thread_id: "thread-1".to_string(),
+                permissions: PermissionProfileOverride::default(),
+            }
+        );
+
+        let fork = Submission::decode(
+            r#"{"id":"fork-thread","method":"thread/fork","params":{"threadId":"thread-1"}}"#,
+        )
+        .expect("fork submission");
+        assert_eq!(
+            fork.op,
+            ClientOp::ThreadFork {
+                thread_id: "thread-1".to_string(),
+                permissions: PermissionProfileOverride::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_resume_and_fork_permission_overrides() {
+        let resume = Submission::decode(
+            r#"{"id":"resume-thread","method":"thread/resume","params":{"threadId":"thread-1","approvalMode":"auto-edit","permissionRules":{"rules":[{"tool":"bash","pattern":"cargo test *","decision":"prompt"}]}}}"#,
+        )
+        .expect("resume submission");
+        match resume.op {
+            ClientOp::ThreadResume {
+                thread_id,
+                permissions,
+            } => {
+                assert_eq!(thread_id, "thread-1");
+                assert_eq!(
+                    permissions.approval_mode,
+                    Some(deepanvil_core::approval_types::ApprovalMode::AutoEdit)
+                );
+                let rules = permissions.permission_rules.expect("permission rules");
+                assert_eq!(rules.rules.len(), 1);
+                assert_eq!(rules.rules[0].pattern.as_deref(), Some("cargo test *"));
+                assert_eq!(
+                    rules.rules[0].decision,
+                    deepanvil_core::approval_types::Decision::Prompt
+                );
+            }
+            other => panic!("expected thread resume, got {other:?}"),
+        }
+
+        let fork = Submission::decode(
+            r#"{"id":"fork-thread","method":"thread/fork","params":{"threadId":"thread-1","approvalMode":"full-auto","permissionRules":{"rules":[]}}}"#,
+        )
+        .expect("fork submission");
+        match fork.op {
+            ClientOp::ThreadFork {
+                thread_id,
+                permissions,
+            } => {
+                assert_eq!(thread_id, "thread-1");
+                assert_eq!(
+                    permissions.approval_mode,
+                    Some(deepanvil_core::approval_types::ApprovalMode::FullAuto)
+                );
+                assert_eq!(
+                    permissions
+                        .permission_rules
+                        .expect("permission rules")
+                        .rules
+                        .len(),
+                    0
+                );
+            }
+            other => panic!("expected thread fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_thread_resume_and_fork_approval_policy_alias() {
+        let resume = Submission::decode(
+            r#"{"id":"resume-thread","method":"thread/resume","params":{"threadId":"thread-1","approvalPolicy":"never"}}"#,
+        )
+        .expect("resume submission");
+        match resume.op {
+            ClientOp::ThreadResume { permissions, .. } => {
+                assert_eq!(
+                    permissions.approval_mode,
+                    Some(deepanvil_core::approval_types::ApprovalMode::FullAuto)
+                );
+            }
+            other => panic!("expected thread resume, got {other:?}"),
+        }
+
+        let fork = Submission::decode(
+            r#"{"id":"fork-thread","method":"thread/fork","params":{"threadId":"thread-1","approvalPolicy":"on-request"}}"#,
+        )
+        .expect("fork submission");
+        match fork.op {
+            ClientOp::ThreadFork { permissions, .. } => {
+                assert_eq!(
+                    permissions.approval_mode,
+                    Some(deepanvil_core::approval_types::ApprovalMode::Suggest)
+                );
+            }
+            other => panic!("expected thread fork, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_thread_read_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"read-thread","method":"thread/read","params":{"threadId":"thread-1","includeMessages":true,"includeTurns":true}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("read-thread"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadRead {
+                thread_id: "thread-1".to_string(),
+                include_messages: true,
+                include_turns: true
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_metadata_update_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"rename-thread","method":"thread/metadata/update","params":{"threadId":"thread-1","title":"renamed thread"}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("rename-thread"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadMetadataUpdate {
+                thread_id: "thread-1".to_string(),
+                title: Some("renamed thread".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_prompt_queue_wire_contract_bits_spec_ut() {
+        let queue_id = uuid::Uuid::now_v7().to_string();
+        let add = Submission::decode(
+            r#"{"id":"queue-add","method":"thread/queue/add","params":{"threadId":"thread-1","input":"follow up"}}"#,
+        )
+        .expect("queue add submission");
+        assert!(matches!(
+            add.op,
+            ClientOp::ThreadQueue {
+                thread_id,
+                action: crate::prompt_queue::PromptQueueAction::Add { input },
+            } if thread_id == "thread-1" && input.text == "follow up"
+        ));
+
+        let update = Submission::decode(&format!(
+            r#"{{"id":"queue-update","method":"thread/queue/update","params":{{"threadId":"thread-1","expectedRevision":7,"queueId":"{queue_id}","input":"edited"}}}}"#
+        ))
+        .expect("queue update submission");
+        assert!(matches!(
+            update.op,
+            ClientOp::ThreadQueue {
+                action: crate::prompt_queue::PromptQueueAction::Update {
+                    expected_revision,
+                    input,
+                    ..
+                },
+                ..
+            } if expected_revision.get() == 7 && input.text == "edited"
+        ));
+
+        let missing_revision = Submission::decode(&format!(
+            r#"{{"id":"queue-update-missing-revision","method":"thread/queue/update","params":{{"threadId":"thread-1","queueId":"{queue_id}","input":"edited"}}}}"#
+        ))
+        .expect_err("queue mutation without expectedRevision must fail");
+        assert_eq!(
+            missing_revision.id,
+            Value::from("queue-update-missing-revision")
+        );
+        assert!(missing_revision.message.contains("expectedRevision"));
+    }
+
+    #[test]
+    fn submission_decodes_thread_list_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"list-threads","method":"thread/list","params":{"cursor":"1","limit":2,"sortKey":"createdAt","sortDirection":"asc","searchTerm":"needle","archived":true}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("list-threads"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadList {
+                cursor: Some("1".to_string()),
+                sort_key: ThreadSortKey::CreatedAt,
+                sort_direction: SortDirection::Asc,
+                search_term: Some("needle".to_string()),
+                limit: 2,
+                filters: ThreadListFilters {
+                    archived: true,
+                    ..ThreadListFilters::default()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_list_filter_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"list-threads","method":"thread/list","params":{"cwd":["/tmp/a","/tmp/b"],"modelProviders":["deepseek","openai"],"model":"deepseek-flash","parentThreadId":"parent-1","archived":false}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadList {
+                cursor: None,
+                sort_key: ThreadSortKey::UpdatedAt,
+                sort_direction: SortDirection::Desc,
+                search_term: None,
+                limit: 50,
+                filters: ThreadListFilters {
+                    archived: false,
+                    model_providers: Some(vec!["deepseek".to_string(), "openai".to_string()]),
+                    model_names: Some(vec!["deepseek-flash".to_string()]),
+                    cwd_filters: vec!["/tmp/a".to_string(), "/tmp/b".to_string()],
+                    relation: Some(ThreadRelationFilter::DirectChildrenOf(
+                        "parent-1".to_string()
+                    )),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_list_ancestor_filter_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"list-threads","method":"thread/list","params":{"cwd":"/tmp/root","ancestorThreadId":"ancestor-1"}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadList {
+                cursor: None,
+                sort_key: ThreadSortKey::UpdatedAt,
+                sort_direction: SortDirection::Desc,
+                search_term: None,
+                limit: 50,
+                filters: ThreadListFilters {
+                    cwd_filters: vec!["/tmp/root".to_string()],
+                    relation: Some(ThreadRelationFilter::DescendantsOf(
+                        "ancestor-1".to_string()
+                    )),
+                    ..ThreadListFilters::default()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_search_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"search-threads","method":"thread/search","params":{"searchTerm":"needle","cursor":"1","limit":3,"sortKey":"updatedAt","sortDirection":"desc","archived":false}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("search-threads"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadSearch {
+                query: "needle".to_string(),
+                cursor: Some("1".to_string()),
+                sort_key: ThreadSortKey::UpdatedAt,
+                sort_direction: SortDirection::Desc,
+                include_archived: false,
+                limit: 3
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_turns_list_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"list-turns","method":"thread/turns/list","params":{"threadId":"thread-1","cursor":"1","limit":2,"sortDirection":"desc"}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("list-turns"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadTurnsList {
+                thread_id: "thread-1".to_string(),
+                cursor: Some("1".to_string()),
+                sort_direction: SortDirection::Desc,
+                items_view: TurnItemsView::Full,
+                limit: 2
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_turns_list_items_view_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"list-turns","method":"thread/turns/list","params":{"threadId":"thread-1","itemsView":"notLoaded"}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadTurnsList {
+                thread_id: "thread-1".to_string(),
+                cursor: None,
+                sort_direction: SortDirection::Asc,
+                items_view: TurnItemsView::NotLoaded,
+                limit: 50
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_thread_items_list_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"list-items","method":"thread/items/list","params":{"threadId":"thread-1","turnId":"turn-1","cursor":"2","limit":5,"sortDirection":"asc"}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(submission.id, Value::from("list-items"));
+        assert_eq!(
+            submission.op,
+            ClientOp::ThreadItemsList {
+                thread_id: "thread-1".to_string(),
+                turn_id: Some("turn-1".to_string()),
+                cursor: Some("2".to_string()),
+                sort_direction: SortDirection::Asc,
+                limit: 5
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_turn_start_text_inputs_in_order() {
+        let submission = Submission::decode(
+            r#"{"id":"req-1","method":"turn/start","params":{"input":[{"type":"text","text":"first"},{"type":"image","url":"https://example.test/image.png"},{"type":"text","text":"second"}]}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::Submit {
+                thread_id: None,
+                prompt: "first\nsecond".to_string(),
+                permissions: PermissionProfileOverride::default()
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_turn_control_wire_shapes() {
+        let interrupt = Submission::decode(
+            r#"{"id":"interrupt","method":"turn/interrupt","params":{"turnId":"turn-1"}}"#,
+        )
+        .expect("interrupt submission");
+        assert_eq!(
+            interrupt.op,
+            ClientOp::TurnInterrupt {
+                thread_id: None,
+                turn_id: "turn-1".to_string()
+            }
+        );
+
+        let resume = Submission::decode(
+            r#"{"id":"resume","method":"turn/resume","params":{"threadId":"thread-1","turnId":"turn-1"}}"#,
+        )
+        .expect("resume submission");
+        assert_eq!(
+            resume.op,
+            ClientOp::TurnResume {
+                thread_id: Some("thread-1".to_string()),
+                turn_id: "turn-1".to_string()
+            }
+        );
+
+        let steer = Submission::decode(
+            r#"{"id":"steer","method":"turn/steer","params":{"turnId":"turn-1","input":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}}"#,
+        )
+        .expect("steer submission");
+        assert_eq!(
+            steer.op,
+            ClientOp::TurnSteer {
+                thread_id: None,
+                turn_id: "turn-1".to_string(),
+                input: "first\nsecond".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_permission_response_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"perm-response","method":"permission/respond","params":{"requestId":"perm-1","decision":"allow","scope":"turn","permissions":{"fileSystem":{"write":["/tmp/extra"],"read":null},"network":null}}}"#,
+        )
+        .expect("permission/respond submission");
+
+        assert_eq!(submission.id, Value::from("perm-response"));
+        assert_eq!(
+            submission.op,
+            ClientOp::PermissionRespond {
+                request_id: "perm-1".to_string(),
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: None,
+                        write: Some(vec![test_protocol_path("/tmp/extra")]),
+                        entries: None,
+                    }),
+                    network: None,
+                },
+                strict_auto_review: false,
+            }
+        );
+    }
+
+    #[test]
+    fn submission_rejects_permission_response_without_request_id() {
+        let error = Submission::decode(
+            r#"{"id":"perm-response","method":"permission/respond","params":{"decision":"allow","scope":"turn","permissions":{"fileSystem":{"write":["/tmp/extra"],"read":null},"network":null}}}"#,
+        )
+        .expect_err("permission/respond must include requestId");
+
+        assert_eq!(error.id, Value::from("perm-response"));
+        assert_eq!(
+            error.message,
+            "permission/respond params.requestId is required"
+        );
+    }
+
+    #[test]
+    fn submission_decodes_user_input_response_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"input-response","method":"user_input/respond","params":{"requestId":"input-turn-1-ask","answer":"ship it"}}"#,
+        )
+        .expect("user_input/respond submission");
+
+        assert_eq!(submission.id, Value::from("input-response"));
+        assert_eq!(
+            submission.op,
+            ClientOp::UserInputRespond {
+                request_id: "input-turn-1-ask".to_string(),
+                response: UserInputResponse::Answer("ship it".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_structured_user_input_response_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"input-response","method":"user_input/respond","params":{"requestId":"input-turn-1-ask","answers":[{"questionId":"question-1","answers":["Focused"]},{"questionId":"question-2","answers":["Rust","TypeScript"]}]}}"#,
+        )
+        .expect("structured user_input/respond submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::UserInputRespond {
+                request_id: "input-turn-1-ask".to_string(),
+                response: UserInputResponse::Submitted {
+                    answers: vec![
+                        UserInputQuestionAnswer {
+                            question_id: "question-1".to_string(),
+                            answers: vec!["Focused".to_string()],
+                        },
+                        UserInputQuestionAnswer {
+                            question_id: "question-2".to_string(),
+                            answers: vec!["Rust".to_string(), "TypeScript".to_string()],
+                        },
+                    ],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn submission_rejects_ambiguous_user_input_response_wire_shape() {
+        let error = Submission::decode(
+            r#"{"id":"input-response","method":"user_input/respond","params":{"requestId":"input-turn-1-ask","answer":"legacy","chat":"clarify"}}"#,
+        )
+        .expect_err("user_input/respond must select one response shape");
+
+        assert_eq!(error.id, Value::from("input-response"));
+        assert_eq!(
+            error.message,
+            "user_input/respond accepts only one of params.answer, params.answers, or params.chat"
+        );
+    }
+
+    #[test]
+    fn submission_decodes_mcp_elicitation_response_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"mcp-response","method":"mcp_elicitation/respond","params":{"requestId":"mcp_elicitation:github:device-flow","accepted":true,"contentJson":{"code":"ABCD-1234"}}}"#,
+        )
+        .expect("mcp_elicitation/respond submission");
+
+        assert_eq!(submission.id, Value::from("mcp-response"));
+        assert_eq!(
+            submission.op,
+            ClientOp::McpElicitationRespond {
+                request_id: "mcp_elicitation:github:device-flow".to_string(),
+                accepted: true,
+                content_json: Some(json!({"code": "ABCD-1234"})),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_rejects_mcp_elicitation_response_without_request_id() {
+        let error = Submission::decode(
+            r#"{"id":"mcp-response","method":"mcp_elicitation/respond","params":{"accepted":false}}"#,
+        )
+        .expect_err("mcp_elicitation/respond must include requestId");
+
+        assert_eq!(error.id, Value::from("mcp-response"));
+        assert_eq!(
+            error.message,
+            "mcp_elicitation/respond params.requestId is required"
+        );
+    }
+
+    #[test]
+    fn submission_rejects_user_input_response_without_request_id() {
+        let error = Submission::decode(
+            r#"{"id":"input-response","method":"user_input/respond","params":{"answer":"ship it"}}"#,
+        )
+        .expect_err("user_input/respond must include requestId");
