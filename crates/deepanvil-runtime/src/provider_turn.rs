@@ -1740,3 +1740,874 @@ mod tests {
                 let mut batcher = ProviderStepBatcher::new(Some(&ingress), &identity, &cancel);
                 batcher.delivered.content = "earlier text".to_string();
                 let result = batcher
+                    .push(ProviderStep::MessageDelta("pending text".to_string()))
+                    .and_then(|()| batcher.flush());
+
+                assert_eq!(result.is_ok(), cancelled, "{kind:?}, cancelled={cancelled}");
+                if let Err(error) = result {
+                    assert_eq!(error.kind(), kind);
+                }
+                assert_eq!(batcher.delivered.content, "earlier text");
+                assert_eq!(batcher.pending.is_empty(), cancelled);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_reply_recording_preserves_cancellation_when_publication_closes() {
+        for kind in [io::ErrorKind::NotConnected, io::ErrorKind::BrokenPipe] {
+            for (reason, succeeds) in [
+                (CutShort::Interrupted, true),
+                (CutShort::OutputLimit, false),
+            ] {
+                let ingress = ClosedProviderIngress(kind);
+                let context =
+                    RuntimeTurnContext::new(Path::new("."), "", 0, false, &SubagentType::General)
+                        .with_provider_response_ingress(Some(&ingress));
+                let mut conversation = Conversation::new();
+                let mut events = EventFactory::new("cancelled-publication".to_string());
+                let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+                let result = record_cut_short_reply(
+                    PartialReply {
+                        content: "published text".to_string(),
+                        reasoning: None,
+                    },
+                    &response_identity(),
+                    reason,
+                    &context,
+                    &mut conversation,
+                    &mut events,
+                    &mut sink,
+                );
+
+                assert_eq!(result.is_ok(), succeeds, "{kind:?}, {reason:?}");
+                assert!(conversation.messages.is_empty());
+            }
+        }
+    }
+
+    fn config() -> RunConfig {
+        RunConfig {
+            app_version: "0.0.0-test".to_string(),
+            prompt: String::new(),
+            cwd: None,
+            output_format: OutputFormat::Text,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).unwrap(),
+            model_runtime: Default::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            permission_rules: PermissionRules::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            mcp_servers: Vec::<McpServerConfig>::new(),
+            mcp_credentials_path: None,
+            external_tools: Vec::<ExternalToolConfig>::new(),
+            hooks: Vec::<HookConfig>::new(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::Dark,
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+
+    fn unused_child_executor<W: io::Write>(
+        _config: &RunConfig,
+        _request: &ChildAgentRequest,
+        _runtime: &mut ChildAgentRuntime<'_, W>,
+        _child_cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        panic!("final provider response must not execute child agents")
+    }
+
+    #[test]
+    fn provider_retry_marks_root_task_and_emits_visible_summary() {
+        let registry = TaskRegistry::new("provider-retry-root".to_string());
+        let task = registry.create_main_session("retry prompt".to_string());
+        registry.mark_running(&task.id).expect("root task running");
+        let mut events = EventFactory::new("provider-retry-root".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+
+        record_provider_retry(&registry, Some(&task.id), &mut events, &mut sink)
+            .expect("record provider retry");
+
+        let summary = registry.summary(&task.id).expect("root task summary");
+        assert_eq!(summary.retry_count, 1);
+        assert!(summary.error.is_some());
+        drop(sink);
+        assert!(
+            String::from_utf8(output)
+                .expect("event output")
+                .contains("retryCount")
+        );
+    }
+
+    #[test]
+    fn provider_delta_requires_typed_commit_before_legacy_visibility() {
+        let mut events = EventFactory::new("provider-semantic-before-legacy".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+
+        let error = emit_provider_delta(
+            &ProviderStep::MessageDelta("must stay hidden".to_string()),
+            &response_identity(),
+            Some(&FailingProviderStepIngress),
+            true,
+            &mut events,
+            &mut sink,
+        )
+        .expect_err("semantic failure must precede legacy delta visibility");
+
+        assert_eq!(error.to_string(), "semantic stream unavailable");
+        drop(sink);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn cancelled_provider_turn_preserves_completed_usage() {
+        let mut lifecycle =
+            crate::lifecycle::RuntimeSessionLifecycle::new("provider-cancelled-usage".to_string());
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_usage_then_cancel".to_string());
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::FLASH_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut cost_tracker = CostTracker::new(Some(deepanvil_core::model::FLASH_MODEL));
+        let mut events = EventFactory::new("provider-cancelled-usage".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+
+        let response = RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut actor,
+                operation: &mut crate::operation_context::OperationContext::for_tests(
+                    deepanvil_core::budget::BudgetSpec::default(),
+                    "provider-turn-test",
+                ),
+                provider: ProviderKind::Mock,
+                runtime_system_messages: &[],
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::None,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "mock_usage_then_cancel",
+                    0,
+                    true,
+                    &SubagentType::General,
+                ),
+                hooks: &hooks,
+                cancel: &cancel,
+                context_config: &context_config,
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    history_writer: None,
+                },
+            })
+            .expect("provider turn");
+
+        let RuntimeProviderTurnOutput::Terminal(error) = response else {
+            panic!("cancelled provider turn must return a terminal error");
+        };
+        assert_eq!(error.status, RunStatus::Cancelled);
+        assert_eq!(cost_tracker.totals().input_tokens, 120);
+        assert_eq!(cost_tracker.totals().output_tokens, 30);
+        assert_eq!(cost_tracker.totals().cache_tokens, 10);
+        drop(sink);
+        let output = String::from_utf8(output).expect("jsonl is utf8");
+        assert_eq!(output.matches("\"type\":\"usage.updated\"").count(), 1);
+        // Real-usage-driven context observability accompanies usage: the prompt
+        // tokens for this request (120) against the compaction line.
+        assert_eq!(output.matches("\"type\":\"context.updated\"").count(), 1);
+        assert!(output.contains("\"used_tokens\":120"));
+        assert!(output.contains(&format!("\"limit_tokens\":{}", context_config.soft_limit())));
+        assert!(!output.contains("\"type\":\"error\""));
+    }
+
+    #[test]
+    fn provider_turn_accounts_response_cost_on_top_of_restored_durable_usage() {
+        let mut lifecycle =
+            crate::lifecycle::RuntimeSessionLifecycle::new("provider-restored-cost".to_string());
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_usage_then_cancel".to_string());
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::FLASH_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut cost_tracker = CostTracker::new(Some(deepanvil_core::model::FLASH_MODEL));
+        let mut events = EventFactory::new("provider-restored-cost".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut operation = crate::operation_context::OperationContext::for_tests(
+            deepanvil_core::budget::BudgetSpec {
+                max_cost_usd_micros: Some(10_000),
+                ..deepanvil_core::budget::BudgetSpec::default()
+            },
+            "provider-restored-cost",
+        );
+        operation
+            .controller
+            .restore_usage(deepanvil_core::budget::BudgetUsage {
+                cost_usd_micros: 1_000,
+                ..deepanvil_core::budget::BudgetUsage::default()
+            });
+
+        let result = RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut actor,
+                operation: &mut operation,
+                provider: ProviderKind::Mock,
+                runtime_system_messages: &[],
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::None,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "mock_usage_then_cancel",
+                    0,
+                    true,
+                    &SubagentType::General,
+                ),
+                hooks: &hooks,
+                cancel: &cancel,
+                context_config: &context_config,
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    history_writer: None,
+                },
+            })
+            .expect("provider turn");
+
+        assert!(matches!(result, RuntimeProviderTurnOutput::Terminal(_)));
+        assert!(
+            operation.controller.usage().cost_usd_micros > 1_000,
+            "the new response must be charged even when durable usage exceeds the fresh tracker's total"
+        );
+    }
+
+    #[test]
+    fn provider_turn_injects_runtime_system_messages_without_mutating_conversation() {
+        let mut lifecycle = crate::lifecycle::RuntimeSessionLifecycle::new(
+            "provider-runtime-system-directive".to_string(),
+        );
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut conversation = Conversation::new();
+        conversation.add_system("base system".to_string());
+        conversation.add_user("mock_system_echo".to_string());
+        let runtime_system_messages = vec!["runtime directive context".to_string()];
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut cost_tracker = CostTracker::new(None);
+        let mut events = EventFactory::new("provider-runtime-system-directive".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+
+        let result = RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut actor,
+                operation: &mut crate::operation_context::OperationContext::for_tests(
+                    deepanvil_core::budget::BudgetSpec::default(),
+                    "provider-turn-test",
+                ),
+                provider: ProviderKind::Mock,
+                runtime_system_messages: runtime_system_messages.as_slice(),
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::None,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "mock_system_echo",
+                    0,
+                    true,
+                    &deepanvil_core::subagent_types::SubagentType::General,
+                ),
+                hooks: &hooks,
+                cancel: &cancel,
+                context_config: &context_config,
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    history_writer: None,
+                },
+            })
+            .expect("provider turn");
+
+        let RuntimeProviderTurnOutput::Response(response) = result else {
+            panic!("provider turn must return a response");
+        };
+        assert!(
+            response
+                .response
+                .assistant_content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("runtime directive context")
+        );
+        assert!(conversation.messages.iter().all(|message| {
+            !message
+                .content_str()
+                .unwrap_or_default()
+                .contains("runtime directive context")
+        }));
+    }
+
+    const RETRY_USAGE: &str =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":3}}\n\n";
+
+    fn run_retry_fixture(
+        responses: Vec<String>,
+        observer: Option<std::sync::Arc<dyn deepanvil_core::event_sink::EventObserver>>,
+    ) -> (
+        RuntimeModelResponse,
+        Vec<serde_json::Value>,
+        deepanvil_core::cost_types::UsageTotals,
+    ) {
+        run_retry_fixture_for(responses, observer, false)
+    }
+
+    /// `run_retry_fixture`, for a conversation that holds the read-only final
+    /// report's prompt when `final_report` is set: the provider step then asks
+    /// through the bounded request instead of the one a turn uses.
+    fn run_retry_fixture_for(
+        responses: Vec<String>,
+        observer: Option<std::sync::Arc<dyn deepanvil_core::event_sink::EventObserver>>,
+        final_report: bool,
+    ) -> (
+        RuntimeModelResponse,
+        Vec<serde_json::Value>,
+        deepanvil_core::cost_types::UsageTotals,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for reply in responses {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "provider never contacted fixture"
+                            );
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, length)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = length.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                if let Err(error) = socket.write_all(reply.as_bytes()) {
+                    assert!(
+                        reply.len() > 4096
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                            ),
+                        "{error}"
+                    );
+                }
+            }
+        });
+
+        let id = "retry-http-fixture";
+        let mut lifecycle = crate::lifecycle::RuntimeSessionLifecycle::new(id);
+        let provider_config = ProviderConfig {
+            api_key: Some("test-retry".into()),
+            base_url: Some(base_url),
+            model: Some(deepanvil_core::model::FLASH_MODEL.into()),
+            reasoning_effort: Default::default(),
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: None,
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_user("inspect".into());
+        if final_report {
+            assert!(crate::investigation_convergence::ensure_summary_prompt(
+                &mut conversation
+            ));
+        }
+        let mut tracker = CostTracker::new(provider_config.model.as_deref());
+        let mut output = Vec::new();
+        let turn = RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut RuntimeTaskActor::new(&mut lifecycle),
+                operation: &mut OperationContext::for_tests(Default::default(), id),
+                provider: ProviderKind::DeepSeek,
+                runtime_system_messages: &[],
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::None,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "inspect",
+                    0,
+                    true,
+                    &SubagentType::General,
+                ),
+                hooks: &HookRunner::default(),
+                cancel: &CancelToken::new(),
+                context_config: &context::ContextConfig::for_model_with_runtime(
+                    provider_config.model.as_deref(),
+                    &ModelRuntimeConfig::default(),
+                    Default::default(),
+                ),
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut tracker,
+                    events: &mut EventFactory::new(id.into()),
+                    sink: &mut EventSink::new(&mut output, OutputFormat::Jsonl)
+                        .with_optional_observer(observer),
+                    history_writer: None,
+                },
+            })
+            .unwrap();
+        server.join().unwrap();
+        let RuntimeProviderTurnOutput::Response(response) = turn else {
+            panic!("fixture expected a provider response");
+        };
+        let events = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (response, events, tracker.totals())
+    }
+
+    fn retry_sse(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const RETRY_SUCCESS: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    fn retry_http_error(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} Failure\r\nX-Request-Id: runtime-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+    }
+
+    #[test]
+    fn a_secret_in_an_error_body_never_reaches_jsonl() {
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_events = observed.clone();
+        let observer =
+            std::sync::Arc::new(move |event: &deepanvil_core::event_schema::EventEnvelope| {
+                observed_events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(event).unwrap());
+                Ok(())
+            });
+        let (response, jsonl, _) = run_retry_fixture(
+            vec![
+                retry_http_error(503, concat!("api_key: ", "fixture-private-token")),
+                retry_sse(RETRY_SUCCESS),
+            ],
+            Some(observer),
+        );
+        assert_eq!(response.response.assistant_content.as_deref(), Some("done"));
+        for events in [&jsonl, &*observed.lock().unwrap()] {
+            assert!(events.iter().any(|event| event["type"] == "provider.retry"));
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !event.to_string().contains("fixture-private-token"))
+            );
+        }
+    }
+
+    /// A reply that completes with nothing in it, and bills usage.
+    const EMPTY_REPLY: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+
+    /// The kinds of the `provider.retry` events, in order.
+    fn retry_kinds(events: &[serde_json::Value]) -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| event["type"] == "provider.retry")
+            .map(|event| event["payload"]["kind"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_final_report_is_asked_for_once_more_then_fails() {
+        // The provider asks again after an empty reply only for a turn, never
+        // for the bounded request of the final report, so the runtime must. A
+        // runtime that does not leaves the second reply unplayed, which the
+        // fixture reports as the provider never contacting it.
+        let (response, events, usage) = run_retry_fixture_for(
+            vec![retry_sse(EMPTY_REPLY), retry_sse(EMPTY_REPLY)],
+            None,
+            true,
+        );
+        let error = response
+            .response
+            .error()
+            .expect("two empty final reports end in an error");
+        assert_eq!(error.kind, ProviderErrorKind::EmptyResponse, "{error}");
+        // Two sends and no third: one retry was announced, and both replies
+        // were billed.
+        assert_eq!(retry_kinds(&events), ["empty_response"]);
+        assert_eq!(usage.input_tokens, 2000);
+    }
+
+    #[test]
+    fn an_empty_final_report_followed_by_text_uses_the_report() {
+        let (response, events, usage) = run_retry_fixture_for(
+            vec![
+                retry_sse(EMPTY_REPLY),
+                retry_sse(&format!("{RETRY_USAGE}{RETRY_SUCCESS}")),
+            ],
+            None,
+            true,
+        );
+        assert!(response.response.error().is_none());
+        assert_eq!(response.response.assistant_content.as_deref(), Some("done"));
+        assert_eq!(retry_kinds(&events), ["empty_response"]);
+        assert_eq!(usage.input_tokens, 2000);
+    }
+
+    #[test]
+    fn an_empty_reply_to_a_turn_is_asked_again_by_the_provider_alone() {
+        // For a turn the provider asks once more with its recovery instruction,
+        // and the runtime does not ask a third time: two sends, one notice.
+        let (response, events, usage) =
+            run_retry_fixture(vec![retry_sse(EMPTY_REPLY), retry_sse(EMPTY_REPLY)], None);
+        let error = response
+            .response
+            .error()
+            .expect("two empty replies end the turn in an error");
+        assert_eq!(error.kind, ProviderErrorKind::EmptyResponse, "{error}");
+        assert_eq!(retry_kinds(&events), ["empty_response"]);
+        assert_eq!(usage.input_tokens, 2000);
+    }
+
+    #[test]
+    fn retry_review_unrepresentable_finite_deadline_rejects_retry_wait() {
+        let now = Instant::now();
+        let deadline = retry_deadline_from_remaining(now, Some(Duration::MAX));
+        let budget =
+            deepanvil_provider::http_client::RetryBudget::new(5, Duration::from_secs(120), deadline);
+        assert!(
+            budget
+                .wait_blocking(Duration::ZERO, &CancelToken::new())
+                .is_err(),
+            "a finite unrepresentable deadline must reject even a zero wait instead of becoming unlimited"
+        );
+        assert!(!budget.can_retry());
+        assert_eq!(budget.attempts(), 0);
+    }
+
+    #[test]
+    fn retry_review_normal_and_exhausted_deadlines_keep_their_bounds() {
+        let now = Instant::now();
+        assert_eq!(retry_deadline_from_remaining(now, None), None);
+        assert_eq!(
+            retry_deadline_from_remaining(now, Some(Duration::from_millis(100))),
+            Some(now + Duration::from_millis(100))
+        );
+        let expired = deepanvil_provider::http_client::RetryBudget::new(
+            5,
+            Duration::from_secs(120),
+            retry_deadline_from_remaining(now, Some(Duration::ZERO)),
+        );
+        assert!(!expired.can_retry());
+        assert!(
+            expired
+                .wait_blocking(Duration::ZERO, &CancelToken::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn retry_review_cancelled_retry_wait_settles_current_usage_once() {
+        assert_interrupted_retry_usage(
+            1,
+            RetryInterruption::Cancel,
+            Usage {
+                input_tokens: 22,
+                output_tokens: 6,
+                cache_tokens: 14,
+            },
+        );
+    }
+
+    #[test]
+    fn retry_review_cancelled_retry_wait_settles_prior_and_current_usage_once() {
+        assert_interrupted_retry_usage(
+            2,
+            RetryInterruption::Cancel,
+            Usage {
+                input_tokens: 44,
+                output_tokens: 12,
+                cache_tokens: 28,
+            },
+        );
+    }
+
+    #[test]
+    fn retry_report_error_settles_prior_and_current_usage_once() {
+        assert_interrupted_retry_usage(
+            2,
+            RetryInterruption::RuntimeReportError,
+            Usage {
+                input_tokens: 44,
+                output_tokens: 12,
+                cache_tokens: 28,
+            },
+        );
+    }
+
+    #[test]
+    fn retry_stream_report_error_settles_already_billed_usage() {
+        assert_interrupted_retry_usage(
+            1,
+            RetryInterruption::StreamReportError,
+            Usage {
+                input_tokens: 11,
+                output_tokens: 3,
+                cache_tokens: 7,
+            },
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RetryInterruption {
+        Cancel,
+        RuntimeReportError,
+        StreamReportError,
+    }
+
+    fn assert_interrupted_retry_usage(
+        interrupt_after: usize,
+        interruption: RetryInterruption,
+        expected: Usage,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        #[derive(Debug)]
+        struct InterruptRetryIngress {
+            cancel: CancelToken,
+            failures: AtomicUsize,
+            starts: AtomicUsize,
+            waiting: AtomicBool,
+            interrupt_after: usize,
+            interruption: RetryInterruption,
+        }
+        impl crate::runtime_surface::RuntimeProviderResponseIngress for InterruptRetryIngress {
+            fn commit_response(&self, _: &mut RuntimeModelResponse) -> io::Result<()> {
+                Ok(())
+            }
+            fn commit_provider_step(
+                &self,
+                _: &ModelResponseIdentity,
+                step: &ProviderStep,
+            ) -> io::Result<()> {
+                if matches!(step, ProviderStep::Retry(Some(_)))
+                    && self.interruption == RetryInterruption::StreamReportError
+                {
+                    return Err(io::Error::other("retry report failed"));
+                }
+                if matches!(step, ProviderStep::Retry(None))
+                    && self.waiting.swap(false, Ordering::SeqCst)
+                {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            fn commit_tool_results(
+                &self,
+                _: &[deepanvil_core::tool_types::ToolResult],
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn commit_provider_attempt_failure(
+                &self,
+                _: &ModelResponseIdentity,
+                _: &deepanvil_core::provider_types::ProviderRetry,
+            ) -> io::Result<()> {
+                self.waiting.store(true, Ordering::SeqCst);
+                if self.failures.fetch_add(1, Ordering::SeqCst) + 1 == self.interrupt_after {
+                    if self.interruption == RetryInterruption::RuntimeReportError {
+                        return Err(io::Error::other("retry report failed"));
+                    }
+                    self.cancel.cancel();
+                }
+                Ok(())
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let server_sends = sends.clone();
+        let server = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !server_stop.load(Ordering::SeqCst) && Instant::now() < until {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(socket) => socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0; 4096];
+                while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let length = String::from_utf8_lossy(&bytes[..end])
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < end + length {
+                    let n = socket.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                }
+                server_sends.fetch_add(1, Ordering::SeqCst);
+                // DeepSeek's error chunk bills usage and ends the stream with nothing shown, so
+                // each logical attempt performs one recovery send: the provider resends once by
+                // itself, and the runtime retries the error that the second send reports. (An
+                // empty reply would not do: the runtime does not retry that error again.)
+                let body = "data: {\"error\":{\"type\":\"api_error\",\"message\":\"overloaded\"},\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":7}}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let mut lifecycle = crate::lifecycle::RuntimeSessionLifecycle::new(format!(
+            "cancel-retry-{interrupt_after}"
+        ));
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut conversation = Conversation::new();
+        conversation.add_user("inspect".into());
+        let config = ProviderConfig {
+            api_key: Some("test-cancel-quota".into()),
+            base_url: Some(base_url),
+            model: Some(deepanvil_core::model::PRO_MODEL.into()),
+            reasoning_effort: Default::default(),
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: None,
+        };
+        let context_config = context::ContextConfig::for_model_with_runtime(
