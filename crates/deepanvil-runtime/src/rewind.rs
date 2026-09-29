@@ -817,3 +817,822 @@ fn resolve_request_path(root: &Path, cwd: &Path, raw: &str) -> Result<(String, P
     for component in &components {
         let Component::Normal(part) = component else {
             return Err("outside_root".to_string());
+        };
+        let Some(part) = part.to_str() else {
+            return Err("non_utf8_path".to_string());
+        };
+        if part.is_empty() {
+            return Err("outside_root".to_string());
+        }
+        if !workspace_relative.is_empty() {
+            workspace_relative.push('/');
+        }
+        workspace_relative.push_str(part);
+    }
+    // Reject symlinked components (a symlink inside the workspace could read
+    // or later write outside it) and non-regular final targets.
+    let mut current = root.to_path_buf();
+    let last_index = components.len().saturating_sub(1);
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(part) = component else {
+            unreachable!("components were normalized above");
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("symlink".to_string());
+                }
+                if index == last_index && !metadata.file_type().is_file() {
+                    return Err("not_regular".to_string());
+                }
+                if index != last_index && !metadata.file_type().is_dir() {
+                    return Err("outside_root".to_string());
+                }
+            }
+            // A new file below an already verified directory is a tombstone in
+            // the parent's history, which is exactly what we want to record.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("io:{error}")),
+        }
+    }
+    let absolute = root.join(&workspace_relative);
+    Ok((workspace_relative, absolute))
+}
+
+fn capture_limitation(error: &io::Error) -> String {
+    match deepanvil_rewind::rewind_error(error) {
+        Some(deepanvil_rewind::RewindError::TooLarge { .. }) => "too_large".to_string(),
+        Some(deepanvil_rewind::RewindError::NotRegular { .. }) => "not_regular".to_string(),
+        Some(deepanvil_rewind::RewindError::PathEscape { .. })
+        | Some(deepanvil_rewind::RewindError::RootNotDirectory { .. }) => "outside_root".to_string(),
+        _ => format!("io:{error}"),
+    }
+}
+
+#[cfg(unix)]
+fn workspace_fingerprint(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(root)
+        .ok()
+        .map(|metadata| format!("dev:{},ino:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn workspace_fingerprint(_root: &Path) -> Option<String> {
+    None
+}
+
+/// Line statistics for the turn's captured files: pre-image -> current
+/// content. Unreadable, oversized or non-UTF-8 inputs set `omitted` without
+/// discarding the counts already accumulated.
+fn change_stats_for(
+    files: &BTreeMap<String, CapturedFile>,
+    root: &Path,
+    store_dir: &Path,
+) -> SnapshotChangeStats {
+    let store = RewindStore::open(store_dir).ok();
+    let mut insertions = 0_u64;
+    let mut deletions = 0_u64;
+    let mut omitted = store.is_none();
+    for (path, captured) in files {
+        let old = match &captured.pre {
+            PreImage::Missing => Vec::new(),
+            PreImage::Blob(blob) => match store.as_ref().map(|store| store.read_blob(blob)) {
+                Some(Ok(bytes)) => bytes,
+                _ => {
+                    omitted = true;
+                    continue;
+                }
+            },
+        };
+        let current = match read_current_source(&root.join(path)) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) | Err(_) => {
+                omitted = true;
+                continue;
+            }
+        };
+        match deepanvil_rewind::line_diff_stats(&old, &current) {
+            Some(stats) => {
+                insertions = insertions.saturating_add(stats.insertions);
+                deletions = deletions.saturating_add(stats.deletions);
+            }
+            None => omitted = true,
+        }
+    }
+    SnapshotChangeStats {
+        files: u32::try_from(files.len()).unwrap_or(u32::MAX),
+        insertions,
+        deletions,
+        omitted,
+    }
+}
+
+/// Current bytes of a captured path for statistics. A missing file is the
+/// empty side of the diff (every line of the pre-image counts as deleted); a
+/// non-regular or oversized file cannot be diffed.
+fn read_current_source(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > deepanvil_rewind::MAX_SNAPSHOT_FILE_BYTES {
+        return Ok(None);
+    }
+    std::fs::read(path).map(Some)
+}
+
+fn stored_blob_ref(pre: &PreImage) -> Option<BlobRef> {
+    match pre {
+        PreImage::Missing => None,
+        PreImage::Blob(blob) => Some(BlobRef {
+            sha256: blob.sha256.clone(),
+            size: blob.size,
+            mode: blob.mode,
+            encoding: match blob.encoding {
+                BlobEncoding::Raw => "raw".to_string(),
+                BlobEncoding::Zstd => "zstd".to_string(),
+            },
+        }),
+    }
+}
+
+fn pre_image(blob: Option<&BlobRef>) -> PreImage {
+    match blob {
+        None => PreImage::Missing,
+        Some(blob) => PreImage::Blob(RewindBlobRef {
+            sha256: blob.sha256.clone(),
+            size: blob.size,
+            mode: blob.mode,
+            encoding: match blob.encoding.as_str() {
+                "zstd" => BlobEncoding::Zstd,
+                _ => BlobEncoding::Raw,
+            },
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator
+// ---------------------------------------------------------------------------
+
+/// Lists the rewindable user messages of the effective conversation together
+/// with the file statistics of their checkpoint.
+pub(crate) fn list_checkpoints(
+    session: &InteractiveSession,
+) -> io::Result<Vec<RewindCheckpointView>> {
+    let Some(path) = session.writer_path() else {
+        return Ok(Vec::new());
+    };
+    // A disabled `[rewind]` section must look like a session with no
+    // checkpoints rather than exposing the ones already on disk.
+    if !is_rewind_enabled(&session_workspace(path)?) {
+        return Ok(Vec::new());
+    }
+    let mut views = checkpoint_views(path)?;
+    // An unfinished journal means a previous file restore did not commit; the
+    // workspace is not a trustworthy target until it is resolved.
+    if let Some(op_id) = pending_rewind_journal(session.transcript_session_id().as_deref())? {
+        for view in &mut views {
+            view.files_available = false;
+            view.unavailable_reasons
+                .push(format!("pending_rewind_recovery: {op_id}"));
+        }
+    }
+    Ok(views)
+}
+
+/// Workspace a saved session was recorded in; used to resolve its effective
+/// `[rewind]` configuration.
+fn session_workspace(path: &Path) -> io::Result<PathBuf> {
+    read_session_meta(path).map(|meta| PathBuf::from(meta.cwd))
+}
+
+/// Path-only form of [`list_checkpoints`], reused by the contract tests.
+pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointView>> {
+    let users = read_effective_user_messages(path)?;
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(path)?;
+    Ok(users
+        .into_iter()
+        .map(|user| {
+            let found = snapshots
+                .iter()
+                .find(|(snapshot, _)| snapshot.at_message_id == user.message_id);
+            let snapshot = found.map(|(snapshot, _)| snapshot);
+            let stats = snapshot.and_then(|snapshot| snapshot.change_stats.as_ref());
+            let evicted = found.is_some_and(|(_, evicted)| *evicted);
+            let mut unavailable_reasons = Vec::new();
+            if snapshot.is_none() {
+                unavailable_reasons.push("snapshot_missing".to_string());
+            } else if evicted {
+                unavailable_reasons.push("snapshot_evicted".to_string());
+            }
+            let has_snapshot = snapshot.is_some();
+            RewindCheckpointView {
+                message_id: user.message_id,
+                ordinal: user.ordinal,
+                prompt_preview: prompt_preview(&user.prompt),
+                recorded_at: snapshot.map(|snapshot| snapshot.recorded_at),
+                files_changed: stats.map_or(0, |stats| u64::from(stats.files)),
+                insertions: stats.map_or(0, |stats| stats.insertions),
+                deletions: stats.map_or(0, |stats| stats.deletions),
+                has_snapshot,
+                snapshot_evicted: evicted,
+                conversation_available: true,
+                files_available: has_snapshot && !evicted,
+                unavailable_reasons,
+                before_compaction: user.before_compaction,
+            }
+        })
+        .collect())
+}
+
+fn prompt_preview(prompt: &str) -> String {
+    let first_line = prompt.lines().next().unwrap_or_default().trim();
+    let mut preview = first_line
+        .chars()
+        .take(PROMPT_PREVIEW_CHARS)
+        .collect::<String>();
+    if first_line.chars().count() > PROMPT_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    preview
+}
+
+/// Summary text and aggregated usage produced for a rewind range.
+pub(crate) struct SummarizedRange {
+    pub(crate) summary: String,
+    pub(crate) usage: Option<UsageTotals>,
+}
+
+/// Summarizes `messages` into one historical context summary with the
+/// auxiliary model the session already uses for compaction.
+///
+/// This deliberately does not go through [`context::compact_with_summary`]:
+/// that path only requests a summary once the prompt exceeds the context
+/// window, which would make a rewind of a short range fail. `summarize_range`
+/// always asks the model.
+pub(crate) fn summarize_messages(
+    config: &RunConfig,
+    cwd: &Path,
+    messages: &[Message],
+) -> io::Result<SummarizedRange> {
+    // Reserved for the `pre_rewind`/`post_rewind` hooks of a later milestone;
+    // summarizing itself needs no working directory today.
+    let _ = cwd;
+    if messages.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nothing to summarize in the selected range",
+        ));
+    }
+    let context_config = context::ContextConfig::for_selection(
+        &config.model,
+        &config.model_runtime,
+        config.reasoning_effort,
+    );
+    let provider_config = ProviderConfig {
+        api_key: config.api_key.clone(),
+        base_url: config.base_url.clone(),
+        model: Some(deepanvil_core::model::auxiliary_model().to_string()),
+        reasoning_effort: config.reasoning_effort,
+        tools_override: Some(Vec::new()),
+        mcp_registry: None,
+        external_tools: Vec::new(),
+        max_output_tokens: None,
+    };
+    let summary = deepanvil_provider::summarize_range(
+        config.provider,
+        messages,
+        &context_config,
+        &provider_config,
+        None,
+    )
+    .ok_or_else(|| io::Error::other("the model returned no summary for the selected range"))?;
+    let usage = summary.usage.map(|usage| {
+        let mut tracker = crate::cost::CostTracker::new(Some(deepanvil_core::model::auxiliary_model()));
+        tracker.add_usage(usage)
+    });
+    Ok(SummarizedRange {
+        summary: summary.text,
+        usage,
+    })
+}
+
+/// What of `messages` a summary of the conversation is made of: all but
+/// DeepAnvil's own instructions, which are the system prompt saved at the head
+/// of a conversation and its updates, the context DeepAnvil adds, and the
+/// project instructions it reads in as it goes.
+pub(crate) fn conversation_said(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(at, message)| match message {
+            Message::System { content, .. } => {
+                !(message.system_prompt_record().is_some()
+                    || message.is_context_fragment_batch()
+                    || crate::instructions::is_project_instructions(content)
+                    || (*at == 0 && message.is_leading_system()))
+            }
+            _ => true,
+        })
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+/// Leads the summary the conversation held of what came before, when a
+/// summary up to a message summarizes it.
+const SUMMARIZED_BEFORE: &str = "What came before this in the conversation, as it was \
+    summarized when the conversation was compacted:\n\n";
+
+/// What a summary up to a message summarizes: the summary the conversation
+/// holds of what came before, as the model reads it, then what was said
+/// before the message. The summary up to the message replaces both.
+pub(crate) fn said_up_to(before: &crate::thread_store::SessionTranscript) -> Vec<Message> {
+    let mut said = Vec::new();
+    if let Some(state) = crate::history::saved_summary_state(&before.summaries) {
+        let parts = state
+            .baseline
+            .iter()
+            .chain(&state.deltas)
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            said.push(Message::system(format!(
+                "{SUMMARIZED_BEFORE}{}",
+                parts.join("\n\n")
+            )));
+        }
+    }
+    said.extend(conversation_said(&before.messages));
+    said
+}
+
+fn current_system_prompt(session: &InteractiveSession) -> String {
+    session
+        .conversation()
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::System { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn rewind_cwd(config: &RunConfig) -> PathBuf {
+    config
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) -> String {
+    let rollback = format!("`{command} rewind --rollback {op_id}`");
+    if restoring_files {
+        format!(
+            "an unfinished rewind operation ({op_id}) is pending; resolve it with {rollback} before restoring files"
+        )
+    } else {
+        format!(
+            "an unfinished rewind operation ({op_id}) must be resolved first; run {rollback} or remove its journal"
+        )
+    }
+}
+
+/// Takes back the last message the person sent, with everything after it,
+/// as Esc does, and returns what they typed of it, for the composer (the
+/// whole message, marked so, when they typed none of it). A
+/// recorded conversation saves this as a rewind of the conversation to that
+/// message, the record `/rewind` writes, so that a resume, `/rewind`'s list
+/// and history search agree with it; one that cannot be saved takes nothing
+/// back. Without a saved conversation, it is taken back in memory.
+pub(crate) fn take_back_last_message(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+) -> io::Result<Option<RestoredPrompt>> {
+    let written_by_deepanvil = crate::runtime_host::written_by_deepanvil;
+    let Some(path) = session.writer_path().map(Path::to_path_buf) else {
+        return Ok(session
+            .conversation_mut()
+            .take_back_persons_last_message(written_by_deepanvil));
+    };
+    // The conversation the model reads now: after a compaction, the
+    // compacted one. A message the compaction removed is not taken back.
+    let Some(target) = read_last_message_sent_by_person(&path, written_by_deepanvil)? else {
+        return Ok(None);
+    };
+    let at = match &target.message_id {
+        Some(message_id) => RewindAt::Message(message_id),
+        None => RewindAt::Position(target.position),
+    };
+    apply_rewind_at(session, config, at, RewindMode::Conversation, false).map(|outcome| {
+        outcome.prompt.map(|text| RestoredPrompt {
+            text,
+            untyped: outcome.prompt_untyped,
+        })
+    })
+}
+
+/// Where a rewind goes.
+#[derive(Clone, Copy, Debug)]
+enum RewindAt<'a> {
+    /// The message saved as this id.
+    Message(&'a str),
+    /// The message at this position of the saved conversation as it stands,
+    /// which has no saved id: a compaction keeps its messages without them.
+    /// Its record names no message and cuts by its counts. Only the
+    /// conversation is rewound this way.
+    Position(usize),
+}
+
+/// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
+///
+/// Order matters and mirrors the crash story in the design doc: plan, apply
+/// files, build the rewound conversation, then durably append the
+/// `session.rewind` record. The rewound conversation, cut or summarized, is
+/// put in place only once its record is saved, so a failed append leaves
+/// the conversation as the file has it. A failure to append is reported but
+/// never rolls the already-applied files back (that would need a second
+/// write).
+pub(crate) fn apply_rewind(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+    target_message_id: &str,
+    mode: RewindMode,
+    dry_run: bool,
+) -> io::Result<RewindOutcome> {
+    apply_rewind_at(
+        session,
+        config,
+        RewindAt::Message(target_message_id),
+        mode,
+        dry_run,
+    )
+}
+
+fn apply_rewind_at(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+    at: RewindAt<'_>,
+    mode: RewindMode,
+    dry_run: bool,
+) -> io::Result<RewindOutcome> {
+    let target_message_id = match at {
+        RewindAt::Message(message_id) => message_id,
+        RewindAt::Position(_) => "",
+    };
+    if matches!(at, RewindAt::Position(_)) && mode != RewindMode::Conversation {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a message saved without an id can only be taken back from the conversation",
+        ));
+    }
+    let unsaved_replies = if !dry_run && mode.includes_conversation() {
+        session.unsaved_background_reply_ranges()?
+    } else {
+        Vec::new()
+    };
+    let (transcript_path, writer_session_id) = {
+        let writer = session.writer_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "rewind requires a recorded session; history is disabled or unavailable",
+            )
+        })?;
+        (writer.path().to_path_buf(), writer.session_id())
+    };
+    let users = read_effective_user_messages(&transcript_path)?;
+    let (snapshots, evicted): (Vec<_>, Vec<_>) = read_snapshots_and_evictions(&transcript_path)?
+        .into_iter()
+        .unzip();
+    let target_user = users
+        .iter()
+        .find(|user| user.message_id == target_message_id);
+    // Snapshots come in the order they were written, which is the order of
+    // their turns; their ordinals start again after Esc or `/compact`.
+    let target_index = snapshots
+        .iter()
+        .position(|snapshot| snapshot.at_message_id == target_message_id);
+    let target_snapshot = target_index.map(|index| &snapshots[index]);
+    if mode.includes_conversation() && target_user.is_none() && matches!(at, RewindAt::Message(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no saved message matches '{target_message_id}'"),
+        ));
+    }
+    if mode.includes_files() && target_snapshot.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no file checkpoint matches '{target_message_id}'"),
+        ));
+    }
+    if mode.includes_files() && target_index.is_some_and(|index| evicted[index]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            SNAPSHOT_EVICTED,
+        ));
+    }
+    let target_ordinal = target_snapshot
+        .map(|snapshot| snapshot.ordinal)
+        .or_else(|| target_user.map(|user| user.ordinal))
+        .unwrap_or_default();
+    let mut report = RewindReport {
+        target_message_id: target_message_id.to_string(),
+        ordinal: target_ordinal,
+        mode: mode.as_str().to_string(),
+        dry_run,
+        ..RewindReport::default()
+    };
+    let mut warnings: Vec<RewindWarning> = Vec::new();
+
+    // A journal left by an interrupted apply means the workspace state is
+    // uncertain: surface it, and refuse a new file restore until it is
+    // resolved. Conversation-only rewinds stay available.
+    if let Some(op_id) = pending_rewind_journal(writer_session_id.as_deref())? {
+        let command = deepanvil_core::brand::launched_command_name();
+        warnings.push(RewindWarning {
+            kind: "pending_journal".to_string(),
+            paths: Vec::new(),
+            detail: Some(pending_rewind_guidance(command, &op_id, false)),
+        });
+        if !dry_run && mode.includes_files() {
+            return Err(io::Error::other(pending_rewind_guidance(
+                command, &op_id, true,
+            )));
+        }
+    }
+
+    let mut applied_files: Option<RewindFilesSummary> = None;
+    let mut op_id: Option<String> = None;
+    if mode.includes_files() {
+        let snapshot = target_snapshot.expect("validated above");
+        let snapshot_root = PathBuf::from(&snapshot.root);
+        let root = snapshot_root.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "snapshot root '{}' is not accessible: {error}",
+                    snapshot_root.display()
+                ),
+            )
+        })?;
+        // The workspace this session was recorded in must still be the
+        // workspace of the checkpoint: restoring pre-images into a resumed
+        // session that moved to another directory would write into the wrong
+        // tree. Comparing canonical paths also normalizes symlinked roots.
+        let session_meta = read_session_meta(&transcript_path)?;
+        let session_root = PathBuf::from(&session_meta.cwd)
+            .canonicalize()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "session workspace '{}' is not accessible: {error}",
+                        session_meta.cwd
+                    ),
+                )
+            })?;
+        if session_root != root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "session workspace '{}' does not match the checkpoint workspace \
+                     '{}'; refusing to restore files into a different workspace",
+                    session_root.display(),
+                    root.display()
+                ),
+            ));
+        }
+        // A restore never remaps paths across roots: every snapshot that
+        // participates in the plan must have been recorded in this workspace.
+        let target_snapshot = target_index.expect("validated above");
+        for candidate in &snapshots[target_snapshot..] {
+            let candidate_root = PathBuf::from(&candidate.root);
+            let canonical = candidate_root.canonicalize().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "snapshot root '{}' is not accessible: {error}",
+                        candidate_root.display()
+                    ),
+                )
+            })?;
+            if canonical != root {
+                warnings.push(RewindWarning {
+                    kind: "root_mismatch".to_string(),
+                    paths: Vec::new(),
+                    detail: Some(format!(
+                        "snapshot root '{}' does not match workspace root '{}'",
+                        candidate_root.display(),
+                        root.display()
+                    )),
+                });
+                return Err(io::Error::other(format!(
+                    "snapshot root '{}' does not match workspace root '{}'",
+                    candidate_root.display(),
+                    root.display()
+                )));
+            }
+        }
+        let store_session_id = if snapshot.session_id.is_empty() {
+            writer_session_id.clone().unwrap_or_default()
+        } else {
+            snapshot.session_id.clone()
+        };
+        let store_dir = deepanvil_core::home::deepanvil_home()
+            .ok_or_else(|| io::Error::other("the DeepAnvil home directory is unavailable"))?
+            .join("rewind")
+            .join("sessions")
+            .join(&store_session_id);
+        let store = RewindStore::open(&store_dir)?;
+        let views = snapshot_views(&snapshots);
+        let plan = build_plan(&root, &store, &views, PlanOptions { target_snapshot })?;
+        report.files = files_report_from_plan(&plan);
+        report.stats = RewindStats {
+            insertions: plan.insertions,
+            deletions: plan.deletions,
+            omitted: plan.stats_omitted,
+        };
+        for warning in &plan.warnings {
+            warnings.push(stored_warning(warning));
+        }
+        if dry_run {
+            // Previews are best effort: a preview failure must not hide the
+            // plan the user needs to confirm.
+            match deepanvil_rewind::plan_diff_previews(
+                &root,
+                &store,
+                &plan,
+                MAX_PREVIEW_FILES,
+                MAX_PREVIEW_DIFF_BYTES,
+            ) {
+                Ok(previews) => {
+                    report.previews = previews.into_iter().map(stored_preview).collect();
+                }
+                Err(error) => warnings.push(RewindWarning {
+                    kind: "preview_unavailable".to_string(),
+                    paths: Vec::new(),
+                    detail: Some(error.to_string()),
+                }),
+            }
+        } else {
+            let applier = Applier::new(root, store, store_dir.join("journals"));
+            let apply_report = applier.apply(&plan)?;
+            op_id = Some(apply_report.op_id.clone());
+            report.files = RewindFilesReport {
+                changed: apply_report.applied,
+                deleted: apply_report.deleted,
+                unchanged: plan.unchanged,
+                skipped: apply_report.skipped.iter().map(stored_skip).collect(),
+            };
+            if apply_report.partial {
+                warnings.push(RewindWarning {
+                    kind: "partial_apply".to_string(),
+                    paths: Vec::new(),
+                    detail: Some(
+                        "the file restore stopped early; a journal is retained so the \
+                         operation can be rolled back"
+                            .to_string(),
+                    ),
+                });
+            }
+            applied_files = Some(RewindFilesSummary {
+                restored: u32::try_from(apply_report.applied).unwrap_or(u32::MAX),
+                deleted: u32::try_from(apply_report.deleted).unwrap_or(u32::MAX),
+                skipped: u32::try_from(report.files.skipped.len()).unwrap_or(u32::MAX),
+            });
+        }
+    }
+
+    let mut conversation_report: Option<ConversationRewindReport> = None;
+    let mut conversation_record: Option<ConversationRewindRecord> = None;
+    // The conversation the rewind leaves, put in place once its record is
+    // saved, and whether it keeps no summary state.
+    let mut rewound: Option<(Rewound, bool)> = None;
+    let mut prompt: Option<String> = None;
+    let mut prompt_untyped = false;
+    let mut user_ordinal = target_ordinal;
+    let mut kept_messages = 0_u32;
+    let mut kept_compactions = 0_u32;
+    let mut kept_summaries = 0_u32;
+    let mut dropped_messages = 0_u32;
+
+    if mode.is_summarize() {
+        let split = crate::thread_store::read_transcript_split_at_message(
+            &transcript_path,
+            target_message_id,
+        )?;
+        user_ordinal = split.ordinal;
+        prompt = Some(split.prompt.clone());
+        prompt_untyped = split.prompt_untyped;
+        let kept_from_before = u32::try_from(split.before.messages.len()).unwrap_or(u32::MAX);
+        let kept_after = split.kept_after_messages;
+        let kind = match mode {
+            RewindMode::SummarizeFrom => "summarize_from",
+            _ => "summarize_up_to",
+        };
+        let kept = match mode {
+            RewindMode::SummarizeFrom => kept_from_before,
+            _ => kept_after,
+        };
+        conversation_report = Some(ConversationRewindReport {
+            kind: kind.to_string(),
+            kept_messages: kept,
+        });
+        if dry_run {
+            // Dry-run must not spend tokens: only describe what apply would do.
+            warnings.push(RewindWarning {
+                kind: "summarize_requires_model".to_string(),
+                paths: Vec::new(),
+                detail: Some("apply will call the summarizer".to_string()),
+            });
+        } else {
+            let system_prompt = current_system_prompt(session);
+            let range = match mode {
+                RewindMode::SummarizeFrom => summarize_messages(
+                    config,
+                    &rewind_cwd(config),
+                    &conversation_said(&split.after_messages),
+                )?,
+                _ => summarize_messages(config, &rewind_cwd(config), &said_up_to(&split.before))?,
+            };
+            match mode {
+                RewindMode::SummarizeFrom => {
+                    kept_messages = kept_from_before;
+                    kept_compactions =
+                        u32::try_from(split.before.compactions.len()).unwrap_or(u32::MAX);
+                    kept_summaries =
+                        u32::try_from(split.before.summaries.len()).unwrap_or(u32::MAX);
+                    let mut conversation = crate::history::resume_conversation_in_cwd(
+                        &split.before,
+                        system_prompt,
+                        &rewind_cwd(config),
+                    );
+                    conversation
+                        .messages
+                        .push(Message::pinned_system(range.summary.clone()));
+                    // The summary may hold what the turn read from outside.
+                    conversation.keep_external_reads_from(session.conversation());
+                    rewound = Some((Rewound::Replace(conversation), false));
+                    dropped_messages = 0;
+                }
+                _ => {
+                    kept_messages = kept_after;
+                    kept_compactions = 0;
+                    kept_summaries = 0;
+                    dropped_messages = split.dropped_messages;
+                    let mut conversation = Conversation::new();
+                    conversation.add_system(system_prompt);
+                    conversation
+                        .messages
+                        .push(Message::pinned_system(range.summary.clone()));
+                    conversation
+                        .messages
+                        .extend(split.after_messages.iter().cloned());
+                    conversation.keep_external_reads_from(session.conversation());
+                    rewound = Some((Rewound::Replace(conversation), false));
+                }
+            }
+            conversation_record = Some(ConversationRewindRecord {
+                kind: kind.to_string(),
+                summary: Some(range.summary),
+                summary_usage: range.usage,
+            });
+        }
+    } else if mode.includes_conversation() {
+        let cut = match at {
+            RewindAt::Message(message_id) => {
+                read_transcript_before_message(&transcript_path, message_id)?
+            }
+            RewindAt::Position(position) => {
+                crate::thread_store::read_transcript_before_position(&transcript_path, position)?
+            }
+        };
+        user_ordinal = cut.ordinal;
+        prompt = Some(cut.prompt.clone());
+        prompt_untyped = cut.prompt_untyped;
+        kept_messages = cut.kept_messages;
+        kept_compactions = cut.kept_compactions;
+        kept_summaries = cut.kept_summaries;
+        if !dry_run {
+            // The conversation a load of the cut file gives. When the one in
+            // memory holds the same up to the cut, it is cut there instead,
+            // and keeps what saving left out: text as typed, tool images,
+            // the plan's, the goal's and MCP's context.
+            let system_prompt = current_system_prompt(session);
+            let loaded = crate::history::resume_conversation_in_cwd(
+                &cut.transcript,
+                system_prompt,
+                &rewind_cwd(config),
+            );
+            let live = &session.conversation().messages;
+            let in_memory = cut.boundary.as_ref().and_then(|boundary| {
+                live_cut_place(live, &loaded.messages, boundary, &unsaved_replies)
+            });
+            let conversation = match in_memory {
+                Some(at) => {
+                    if let Message::User { content, typed, .. } = &live[at] {
