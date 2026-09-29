@@ -1588,3 +1588,798 @@ impl ThreadActor {
                 status,
                 output,
                 error,
+                usage,
+            } => Some((status.clone(), output.clone(), error.clone(), usage.clone())),
+            _ => None,
+        };
+
+        let (task_patch, subagent_patch) = match (existing_task, existing_subagent, terminal) {
+            (None, None, None) if event.source_sequence == 1 => {
+                let SubagentActivityPayload::Started {
+                    description,
+                    batch_id,
+                    batch_size,
+                } = &event.payload
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "first subagent activity must be started",
+                    ));
+                };
+                let parent_task_id = resolve_subagent_parent_task_id(
+                    task_registry,
+                    event.task_id.as_str(),
+                    snapshot.tasks.as_slice(),
+                )?;
+                let task = surface::SurfaceTask {
+                    task_id: event.task_id.clone(),
+                    revision: surface::TaskRevision::try_new(1)
+                        .expect("one is a valid task revision"),
+                    task_type: surface::SurfaceTaskType::Subagent,
+                    status: surface::SurfaceTaskStatus::Running,
+                    backgrounded: false,
+                    description: description.clone(),
+                    created_at: event.occurred_at,
+                    started_at: Some(event.occurred_at),
+                    completed_at: None,
+                    parent_operation: fence.map(|fence| fence.operation_id.clone()).or_else(|| {
+                        detached_binding.as_ref().and_then(|binding| {
+                            binding
+                                .parent_fence
+                                .as_ref()
+                                .map(|fence| fence.operation_id.clone())
+                        })
+                    }),
+                    parent_task_id,
+                    background_fence: None,
+                    workflow_run_id: None,
+                    subagent_id: Some(event.subagent_id.clone()),
+                    pending_interaction_id: None,
+                    usage: None,
+                    result: None,
+                    error: None,
+                    retry_count: 0,
+                    output_truncated: false,
+                };
+                let mut activity_history = Vec::new();
+                deepanvil_core::task_types::append_subagent_activity_history(
+                    &mut activity_history,
+                    description.as_str().to_string(),
+                    None,
+                    event.occurred_at.get(),
+                );
+                let subagent = surface::RunningSurfaceSubagent::try_new(surface::SurfaceSubagent {
+                    subagent_id: event.subagent_id.clone(),
+                    task_id: event.task_id.clone(),
+                    revision: surface::SubagentRevision::try_new(1)
+                        .expect("one is a valid subagent revision"),
+                    description: description.clone(),
+                    child_thread_id: None,
+                    batch_id: surface::NonEmptyText::try_new(batch_id.clone()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid subagent batch id")
+                    })?,
+                    batch_size: (*batch_size).max(1),
+                    status: surface::SurfaceSubagentStatus::Running,
+                    activity: Some(description.clone()),
+                    subagent_activity_history: activity_history,
+                    turn: None,
+                    usage: None,
+                    output: None,
+                    error: None,
+                    continuation: task_registry
+                        .continuation_projection(event.task_id.as_str())
+                        .map_err(io::Error::other)?
+                        .map(surface_subagent_continuation),
+                    owner: projection_owner.clone(),
+                    source: surface::SurfaceSubagentSource::new(
+                        surface_attempt_id.clone(),
+                        event.turn_id.clone(),
+                        event.source_sequence,
+                        event.occurred_at,
+                        event.surface_commit_id.clone(),
+                        event.digest.clone(),
+                    ),
+                })
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid subagent start")
+                })?;
+                (
+                    surface::TaskPatch::Upserted {
+                        expected_revision: None,
+                        task,
+                    },
+                    surface::SubagentPatch::Started {
+                        expected_revision: surface::ExpectedAbsentSubagentRevision,
+                        subagent,
+                    },
+                )
+            }
+            (Some(task), Some(subagent), terminal) => {
+                if subagent.task_id != event.task_id || subagent.owner != projection_owner {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "subagent activity identity is not owned by this generation",
+                    ));
+                }
+                let expected_sequence =
+                    subagent.revision.get().checked_add(1).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "subagent revision overflow")
+                    })?;
+                if event.source_sequence != expected_sequence {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "subagent activity source sequence is not contiguous",
+                    ));
+                }
+                let next_task_revision =
+                    surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(
+                        || io::Error::new(io::ErrorKind::InvalidData, "task revision overflow"),
+                    )?)
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "task revision overflow")
+                    })?;
+                let next_subagent_revision = surface::SubagentRevision::try_new(expected_sequence)
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "subagent revision overflow")
+                    })?;
+                let mut next_task = task.clone();
+                next_task.revision = next_task_revision;
+                next_task.usage = usage
+                    .clone()
+                    .map(surface_usage_totals)
+                    .or_else(|| task.usage.clone());
+                // The surface projection is the authoritative history. The
+                // registry mirror is repairable and may lag during relay
+                // replay or actor recovery, so it must not be used to build
+                // the next durable patch.
+                let mut activity_history = existing_subagent
+                    .map(|subagent| subagent.subagent_activity_history.clone())
+                    .unwrap_or_default();
+                let next_turn = turn.or(subagent.turn);
+                let next_activity = activity.clone();
+                deepanvil_core::task_types::append_subagent_activity_history(
+                    &mut activity_history,
+                    next_activity.as_str().to_string(),
+                    next_turn,
+                    event.occurred_at.get(),
+                );
+                let subagent_patch = match terminal {
+                    Some((status, output, error, terminal_usage)) => {
+                        let error = if stopped_by_person {
+                            error_after_a_persons_stop(error)
+                        } else {
+                            error
+                        };
+                        next_task.status = match status {
+                            surface::SurfaceSubagentTerminalStatus::Completed => {
+                                surface::SurfaceTaskStatus::Completed
+                            }
+                            surface::SurfaceSubagentTerminalStatus::Failed => {
+                                surface::SurfaceTaskStatus::Failed
+                            }
+                            surface::SurfaceSubagentTerminalStatus::Blocked => {
+                                surface::SurfaceTaskStatus::Blocked
+                            }
+                            surface::SurfaceSubagentTerminalStatus::Cancelled
+                                if stopped_by_person =>
+                            {
+                                surface::SurfaceTaskStatus::Stopped
+                            }
+                            surface::SurfaceSubagentTerminalStatus::Cancelled => {
+                                surface::SurfaceTaskStatus::Cancelled
+                            }
+                        };
+                        next_task.completed_at = Some(event.occurred_at);
+                        // A terminal child cannot leave an actionable
+                        // approval marker behind. The detached mailbox is
+                        // terminalized separately and the task projection
+                        // must converge to the same state.
+                        next_task.pending_interaction_id = None;
+                        next_task.result = output.clone();
+                        next_task.error = error.clone();
+                        next_task.usage = terminal_usage
+                            .clone()
+                            .map(surface_usage_totals)
+                            .or(next_task.usage.clone());
+                        surface::SubagentPatch::Completed {
+                            subagent_id: event.subagent_id.clone(),
+                            expected_revision: subagent.revision,
+                            next_revision: next_subagent_revision,
+                            owner: projection_owner.clone(),
+                            source: surface::SurfaceSubagentSource::new(
+                                surface_attempt_id.clone(),
+                                event.turn_id.clone(),
+                                event.source_sequence,
+                                event.occurred_at,
+                                event.surface_commit_id.clone(),
+                                event.digest.clone(),
+                            ),
+                            status,
+                            output,
+                            error,
+                            usage: terminal_usage
+                                .map(surface_usage_totals)
+                                .or_else(|| subagent.usage.clone()),
+                            subagent_activity_history: activity_history.clone(),
+                            continuation: task_registry
+                                .continuation_projection(event.task_id.as_str())
+                                .map_err(io::Error::other)?
+                                .map(surface_subagent_continuation),
+                        }
+                    }
+                    None => match &event.payload {
+                        SubagentActivityPayload::ChildThreadBound { thread_id } => {
+                            surface::SubagentPatch::ChildThreadBound {
+                                subagent_id: event.subagent_id.clone(),
+                                expected_revision: subagent.revision,
+                                next_revision: next_subagent_revision,
+                                owner: projection_owner.clone(),
+                                source: surface::SurfaceSubagentSource::new(
+                                    surface_attempt_id.clone(),
+                                    event.turn_id.clone(),
+                                    event.source_sequence,
+                                    event.occurred_at,
+                                    event.surface_commit_id.clone(),
+                                    event.digest.clone(),
+                                ),
+                                thread_id: thread_id.clone(),
+                            }
+                        }
+                        _ => surface::SubagentPatch::Progress {
+                            subagent_id: event.subagent_id.clone(),
+                            expected_revision: subagent.revision,
+                            next_revision: next_subagent_revision,
+                            owner: projection_owner.clone(),
+                            source: surface::SurfaceSubagentSource::new(
+                                surface_attempt_id.clone(),
+                                event.turn_id.clone(),
+                                event.source_sequence,
+                                event.occurred_at,
+                                event.surface_commit_id.clone(),
+                                event.digest.clone(),
+                            ),
+                            activity: activity.clone(),
+                            turn: turn.or(subagent.turn),
+                            usage: usage
+                                .map(surface_usage_totals)
+                                .or_else(|| subagent.usage.clone()),
+                            subagent_activity_history: activity_history,
+                            continuation: task_registry
+                                .continuation_projection(event.task_id.as_str())
+                                .map_err(io::Error::other)?
+                                .map(surface_subagent_continuation),
+                        },
+                    },
+                };
+                (
+                    surface::TaskPatch::StatusChanged {
+                        task_id: next_task.task_id.clone(),
+                        expected_revision: task.revision,
+                        next_revision: next_task.revision,
+                        status: next_task.status,
+                        completed_at: next_task.completed_at,
+                        result: next_task.result.clone(),
+                        error: next_task.error.clone(),
+                    },
+                    subagent_patch,
+                )
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "subagent activity start/progress state is inconsistent",
+                ));
+            }
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(task_patch),
+                ),
+                (
+                    match &projection_owner {
+                        surface::SurfaceSubagentOwner::Generation { fence } => {
+                            surface::SurfaceScope::Generation {
+                                fence: fence.clone(),
+                            }
+                        }
+                        surface::SurfaceSubagentOwner::DetachedTask { .. } => {
+                            surface::SurfaceScope::Thread
+                        }
+                    },
+                    surface::SurfaceEvent::Subagent(subagent_patch),
+                ),
+            ],
+            Some(event.surface_commit_id.clone()),
+        );
+        if let Some(receipt) = durable_receipt {
+            let stored_batch_digest = match receipt {
+                surface::SurfaceBatchReceipt::Recorded(receipt) => receipt.batch_digest,
+                surface::SurfaceBatchReceipt::Ephemeral(receipt) => receipt.batch_digest,
+            };
+            if stored_batch_digest != batch.batch_digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "subagent activity commit id was reused with a conflicting batch digest",
+                ));
+            }
+        }
+        self.commit_surface_actor_batch_with_retry(&batch)
+            .map_err(|error| {
+                io::Error::other(format!("failed to commit subagent activity: {error:?}"))
+            })?;
+
+        if self.subagent_activity_dedupe.len() >= super::SUBAGENT_ACTIVITY_DEDUPE_CAPACITY {
+            self.subagent_activity_dedupe.pop_front();
+        }
+        self.subagent_activity_dedupe
+            .push_back((event.surface_commit_id.clone(), event.digest.clone()));
+
+        // This is deliberately a repairable latest-state mirror. The source
+        // event reached the surface ledger before the registry is touched.
+        let _ = task_registry.update_subagent_activity_at(
+            event.task_id.as_str(),
+            activity.as_str().to_string(),
+            turn,
+            usage,
+            event.occurred_at.get(),
+        );
+        Ok(SubagentActivityReceipt::Committed)
+    }
+
+    /// Replays detached child events through the same actor-owned commit path.
+    /// Relay frames are never acknowledged by mutating the task mirror; the
+    /// surface ledger's commit id is the replay cursor and deduplication key.
+    pub(super) fn drain_subagent_relay(
+        &mut self,
+        active: &ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        task_id: &str,
+        attempt_id: &str,
+    ) -> io::Result<()> {
+        // Cancellation is authoritative over late worker activity. Detached
+        // workers may append a frame after the parent has requested stop; do
+        // not feed that frame into a terminal surface task or retry it on
+        // every actor tick.
+        let replay_allowed = active
+            .task_registry
+            .subagent_relay_replay_allowed(task_id)
+            .map_err(io::Error::other)?;
+        if !replay_allowed {
+            return Ok(());
+        }
+        let reader = active
+            .task_registry
+            .open_subagent_event_relay_reader(task_id, attempt_id)
+            .map_err(io::Error::other)?;
+        let mut after_sequence = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .subagents
+            .iter()
+            .find(|subagent| subagent.task_id.as_str() == task_id)
+            .map_or(0, |subagent| subagent.revision.get());
+        loop {
+            let page = match reader.read_page_for_drain(after_sequence) {
+                Ok(page) => page,
+                Err(error) if relay_error_is_corruption(&error) => {
+                    return self.surface_subagent_relay_corruption(
+                        task_id,
+                        attempt_id,
+                        error,
+                        Some(fence.clone()),
+                    );
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            if page.records.is_empty() {
+                return Ok(());
+            }
+            for record in &page.records {
+                let event: SubagentActivityEvent = match serde_json::from_slice(&record.payload) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        let relay_error = RelayError::Corrupt {
+                            offset: 0,
+                            reason: format!("invalid typed subagent activity payload: {error}"),
+                        };
+                        reader.quarantine_corrupt(&relay_error);
+                        return self.surface_subagent_relay_corruption(
+                            task_id,
+                            attempt_id,
+                            relay_error,
+                            Some(fence.clone()),
+                        );
+                    }
+                };
+                if let Err(error) = validate_relay_activity_envelope(
+                    &reader,
+                    record,
+                    &event,
+                    task_id,
+                    attempt_id,
+                    after_sequence,
+                ) {
+                    return self.surface_subagent_relay_corruption(
+                        task_id,
+                        attempt_id,
+                        error,
+                        Some(fence.clone()),
+                    );
+                }
+                if matches!(event.owner, SubagentActivityOwner::DetachedTask { .. }) {
+                    self.commit_detached_subagent_activity(&active.task_registry, event)?;
+                } else {
+                    self.commit_surface_subagent_activity(active, fence.clone(), event)?;
+                }
+                after_sequence = record.source_sequence;
+            }
+            if !page.has_more {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Settles the detached children the surface still shows running although
+    /// the task registry says they finished. A healthy relay delivers its
+    /// Completed frame before the worker settles the registry, so a child that
+    /// stays running past `SUBAGENT_SETTLE_GRACE` lost its relay: it was
+    /// quarantined, another agent resumed the continuation, or the worker
+    /// exited without a terminal frame. Without this the child showed as
+    /// running for the rest of the session, restarts included.
+    pub(super) fn settle_stranded_detached_subagents(
+        &mut self,
+        task_registry: &crate::tasks::TaskRegistry,
+    ) {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let grace_ms = i64::try_from(SUBAGENT_SETTLE_GRACE.as_millis()).unwrap_or(i64::MAX);
+        for subagent in snapshot.subagents.iter().filter(|subagent| {
+            subagent.status == surface::SurfaceSubagentStatus::Running
+                && matches!(
+                    subagent.owner,
+                    surface::SurfaceSubagentOwner::DetachedTask { .. }
+                )
+        }) {
+            let Some(task) = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == subagent.task_id)
+            else {
+                continue;
+            };
+            let Ok(Some(record)) = task_registry.settled_subagent_record(task.task_id.as_str())
+            else {
+                continue;
+            };
+            if !registry_outcome_settles(task.status, record.status) {
+                continue;
+            }
+            let settled_at_ms = record.completed_at_ms.or(record.last_activity_at_ms);
+            if settled_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < grace_ms) {
+                continue;
+            }
+            let settled_at = surface::UnixMillis::new(settled_at_ms.unwrap_or(now_ms));
+            let continuation = record
+                .continuation_projection()
+                .map(surface_subagent_continuation)
+                .or_else(|| subagent.continuation.clone());
+            let Ok(batch) =
+                settled_subagent_batch(task, subagent, Some(&record), continuation, settled_at)
+            else {
+                continue;
+            };
+            let batch = self.surface_event_batch_with_commit_id(batch, None);
+            // A failed commit leaves the child running; the next poll retries.
+            let _ = self.commit_surface_actor_batch_with_retry(&batch);
+        }
+    }
+
+    pub(super) fn settle_stranded_kept_subagents(&mut self, registry: &crate::tasks::TaskRegistry) {
+        let Some(resident) = self.resident_surface.0.as_ref() else {
+            return;
+        };
+        if !self.keeps_children_in_process() || registry.persistence_unavailable() {
+            return;
+        }
+        let snapshot = resident.coordinator.state().snapshot();
+        let candidates: Vec<_> = snapshot
+            .subagents
+            .iter()
+            .filter_map(|row| {
+                let surface::SurfaceSubagentOwner::Generation { fence } = &row.owner else {
+                    return None;
+                };
+                if row.status != surface::SurfaceSubagentStatus::Running
+                    || (row.child_thread_id.is_none() && row.continuation.is_some())
+                    || surface::generation_phase(snapshot, fence)
+                        != Some(surface::GenerationPhase::Stopped)
+                {
+                    return None;
+                }
+                let task = snapshot
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_id == row.task_id)?;
+                Some((
+                    task.clone(),
+                    row.clone(),
+                    fence.thread_owner_epoch < snapshot.thread.owner_epoch,
+                ))
+            })
+            .collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        for (task, row, previous_owner) in candidates {
+            if !previous_owner && registry.local_subagent_end_pending(task.task_id.as_str()) {
+                continue;
+            }
+            let Ok(record) = registry.refresh_task_from_persistence(task.task_id.as_str()) else {
+                continue;
+            };
+            if record
+                .as_ref()
+                .is_some_and(|record| !record.is_settled_subagent() || record.worker_pid.is_some())
+            {
+                continue;
+            }
+            let outcome = record
+                .as_ref()
+                .map_or(TaskStatus::Failed, |record| record.status);
+            let ended = record
+                .as_ref()
+                .and_then(|record| record.completed_at_ms.or(record.last_activity_at_ms));
+            if !registry_outcome_settles(task.status, outcome)
+                || (!previous_owner
+                    && now.saturating_sub(ended.unwrap_or(row.source.occurred_at.get()))
+                        < SUBAGENT_SETTLE_GRACE.as_millis() as i64)
+            {
+                continue;
+            }
+            let continuation = record
+                .as_ref()
+                .and_then(|record| record.continuation_projection())
+                .map(surface_subagent_continuation)
+                .or_else(|| row.continuation.clone());
+            let Ok(events) = settled_subagent_batch(
+                &task,
+                &row,
+                record.as_ref(),
+                continuation,
+                surface::UnixMillis::new(ended.unwrap_or(now)),
+            ) else {
+                continue;
+            };
+            let batch = self.surface_event_batch_with_commit_id(events, None);
+            let _ = self.commit_surface_actor_batch_with_retry(&batch);
+        }
+    }
+
+    /// Drains a relay whose parent generation is no longer resident.  The
+    /// detached binding is checked by `commit_detached_subagent_activity` for
+    /// every frame; no terminal generation fence is resurrected.
+    pub(super) fn drain_detached_subagent_relay(
+        &mut self,
+        task_registry: &crate::tasks::TaskRegistry,
+        binding: &crate::tasks::DetachedSubagentBinding,
+    ) -> io::Result<()> {
+        // See the active-generation drainer above. A stopped/cancelled child
+        // is no longer an admissible recipient for progress, and its worker
+        // can race one final relay append after cancellation.
+        let replay_allowed = task_registry
+            .subagent_relay_replay_allowed(&binding.task_id)
+            .map_err(io::Error::other)?;
+        if !replay_allowed {
+            return Ok(());
+        }
+        let reader = task_registry
+            .open_subagent_event_relay_reader(&binding.task_id, binding.attempt_id.as_str())
+            .map_err(io::Error::other)?;
+        let mut after_sequence = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .subagents
+            .iter()
+            .find(|subagent| subagent.task_id.as_str() == binding.task_id)
+            .map_or(0, |subagent| subagent.source.source_sequence);
+        loop {
+            let page = match reader.read_page_for_drain(after_sequence) {
+                Ok(page) => page,
+                Err(error) if relay_error_is_corruption(&error) => {
+                    return self.surface_subagent_relay_corruption(
+                        &binding.task_id,
+                        binding.attempt_id.as_str(),
+                        error,
+                        None,
+                    );
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            if page.records.is_empty() {
+                return Ok(());
+            }
+            for record in &page.records {
+                let event: SubagentActivityEvent = match serde_json::from_slice(&record.payload) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        let relay_error = RelayError::Corrupt {
+                            offset: 0,
+                            reason: format!("invalid typed subagent activity payload: {error}"),
+                        };
+                        reader.quarantine_corrupt(&relay_error);
+                        return self.surface_subagent_relay_corruption(
+                            &binding.task_id,
+                            binding.attempt_id.as_str(),
+                            relay_error,
+                            None,
+                        );
+                    }
+                };
+                if let Err(error) = validate_relay_activity_envelope(
+                    &reader,
+                    record,
+                    &event,
+                    &binding.task_id,
+                    binding.attempt_id.as_str(),
+                    after_sequence,
+                ) {
+                    return self.surface_subagent_relay_corruption(
+                        &binding.task_id,
+                        binding.attempt_id.as_str(),
+                        error,
+                        None,
+                    );
+                }
+                self.commit_detached_subagent_activity(task_registry, event)?;
+                after_sequence = record.source_sequence;
+            }
+            if !page.has_more {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn commit_surface_provider_failure(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        message: &str,
+    ) -> io::Result<()> {
+        self.commit_surface_provider_attempt_failure(active, fence, identity, None)?;
+        active.surface_execution_failure = Some(surface::GenerationExecutionFailureClass::Provider);
+        active.surface_execution_failure_diagnostic = Some(
+            surface::SafeDiagnosticText::try_new(message).unwrap_or_else(|_| {
+                surface::SafeDiagnosticText::try_new(
+                    "provider execution failed with an invalid diagnostic",
+                )
+                .expect("fixed diagnostic is bounded")
+            }),
+        );
+        Ok(())
+    }
+
+    pub(super) fn commit_surface_provider_attempt_failure(
+        &mut self,
+        active: &ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        retry: Option<deepanvil_core::provider_types::ProviderRetry>,
+    ) -> io::Result<()> {
+        if active.surface_operation.as_ref() != Some(&fence) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "provider attempt failure generation fence is stale",
+            ));
+        }
+        if Self::surface_interaction_admission_closed(active) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "runtime generation is terminalizing",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let events = self
+            .generation_context_controller
+            .provider_attempt_failure_events(&snapshot, &fence, identity)?;
+        if !events.is_empty() {
+            let batch = self.surface_event_batch_with_commit_id(events, None);
+            self.commit_surface_generation_batch_with_retry(fence.clone(), &batch)?;
+        }
+        if let Some(retry) = retry {
+            self.resident_surface
+                .hub
+                .publish_provider_retry(&fence.operation_id, Some(retry));
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_surface_provider_response(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        response: &crate::model_response::RuntimeModelResponse,
+    ) -> io::Result<crate::model_response::RuntimeModelResponse> {
+        if active.surface_operation.as_ref() != Some(&fence) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "provider response generation fence is stale",
+            ));
+        }
+        if !Self::surface_provider_response_admitted(active, response.cut_short) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "runtime generation is terminalizing",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let mut response =
+            if response.cut_short == Some(deepanvil_core::conversation::CutShort::Interrupted) {
+                let partial = published_reply_prefix(
+                    &snapshot,
+                    &fence,
+                    &response.identity,
+                    response
+                        .response
+                        .assistant_content
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
+                crate::provider_turn::cut_short_response(
+                    partial,
+                    &response.identity,
+                    deepanvil_core::conversation::CutShort::Interrupted,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "cancelled before publishing assistant text",
+                    )
+                })?
+            } else {
+                response.clone()
+            };
+        // A tool-call id only has to be unique inside one response, but the
+        // surface keys a tool by its id for the whole session. Rename the calls
+        // that reuse an id from an *earlier* response (a provider deriving ids
+        // deterministically, a relay, or a replayed turn) before they reach the
+        // reducer, and hand the renamed response back so the conversation and
+        // the tool results use the same names (issue #67).
+        rename_tool_calls_held_by_earlier_responses(&snapshot, &mut response)?;
+        let events = self
+            .generation_context_controller
+            .provider_response_events(
+                &snapshot,
+                &fence,
+                &response,
+                &deepanvil_tools::registry::tool_registry_for_session(
+                    Some(&self.handle.mcp_registry),
+                    &active.config.external_tools,
+                    active.config.tools.apply_patch,
+                    active.config.alarms,
+                ),
+            )?;
+        if events.is_empty() {
+            return Ok(response);
+        }
+        let batch = self.surface_event_batch_with_commit_id(events, None);
+        self.commit_surface_generation_batch_with_retry(fence, &batch)?;
+        Ok(response)
+    }
+
+    pub(super) fn commit_surface_plan_update(
+        &mut self,
+        active: &ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        update: &deepanvil_core::plan_types::UpdatePlanArgs,
+    ) -> io::Result<()> {
+        if active.surface_operation.as_ref() != Some(&fence)
+            || Self::surface_interaction_admission_closed(active)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "plan update generation fence is stale or terminalizing",
