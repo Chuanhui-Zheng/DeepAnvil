@@ -2611,3 +2611,874 @@ mod tests {
             max_output_tokens: None,
         };
         let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::PRO_MODEL),
+            &ModelRuntimeConfig::default(),
+            Default::default(),
+        );
+        let cancel = CancelToken::new();
+        let ingress = InterruptRetryIngress {
+            cancel: cancel.clone(),
+            failures: AtomicUsize::new(0),
+            starts: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
+            interrupt_after,
+            interruption,
+        };
+        let mut tracker = CostTracker::new(Some(deepanvil_core::model::PRO_MODEL));
+        let mut operation = OperationContext::for_tests(
+            deepanvil_core::budget::BudgetSpec::default(),
+            &format!("cancel-retry-{interrupt_after}"),
+        );
+        let mut events = EventFactory::new(format!("cancel-retry-{interrupt_after}"));
+        let mut output = Vec::new();
+        let hooks = HookRunner::default();
+        let result = RuntimeProviderTurnStep::new().run(RuntimeProviderTurnInput {
+            actor: &mut actor,
+            operation: &mut operation,
+            provider: ProviderKind::DeepSeek,
+            runtime_system_messages: &[],
+            provider_config: &config,
+            image_route: ImageRouteDecision::None,
+            turn_context: RuntimeTurnContext::new(
+                Path::new("."),
+                "inspect",
+                0,
+                true,
+                &SubagentType::General,
+            )
+            .with_provider_response_ingress(Some(&ingress)),
+            hooks: &hooks,
+            cancel: &cancel,
+            context_config: &context_config,
+            io: RuntimeProviderTurnIo {
+                conversation: &mut conversation,
+                cost_tracker: &mut tracker,
+                events: &mut events,
+                sink: &mut EventSink::new(&mut output, OutputFormat::Jsonl),
+                history_writer: None,
+            },
+        });
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        if interruption != RetryInterruption::Cancel {
+            assert!(matches!(&result, Err(error) if error.to_string() == "retry report failed"));
+        } else {
+            let RuntimeProviderTurnOutput::Terminal(error) = result.unwrap() else {
+                panic!("expected cancelled terminal")
+            };
+            assert_eq!(error.status, RunStatus::Cancelled);
+        }
+        assert_eq!(ingress.starts.load(Ordering::SeqCst), interrupt_after - 1);
+        if interruption == RetryInterruption::StreamReportError {
+            assert_eq!(ingress.failures.load(Ordering::SeqCst), 0);
+            assert_eq!(sends.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(ingress.failures.load(Ordering::SeqCst), interrupt_after);
+            assert_eq!(sends.load(Ordering::SeqCst), interrupt_after * 2);
+        }
+        let totals = tracker.totals();
+        assert_eq!(
+            (
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.cache_tokens
+            ),
+            (
+                expected.input_tokens,
+                expected.output_tokens,
+                expected.cache_tokens
+            ),
+            "every billed failed attempt must settle exactly once"
+        );
+        let mut expected_tracker = CostTracker::new(Some(deepanvil_core::model::PRO_MODEL));
+        let expected_cost = expected_tracker.add_usage(expected).estimated_cost_usd;
+        assert!((totals.estimated_cost_usd - expected_cost).abs() < 1e-12);
+        assert_eq!(
+            operation.controller.usage().cost_usd_micros,
+            crate::cost::usd_to_micros(expected_cost)
+        );
+        let records: Vec<serde_json::Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            records
+                .iter()
+                .any(|record| record["type"] == "usage.updated"),
+            "interrupted wait still emits settled usage"
+        );
+    }
+
+    #[test]
+    fn retry_review_actual_refreshed_tool_analysis_backtracks_human_prompt() {
+        let mut conversation = Conversation::new();
+        conversation.add_user("find save".into());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![deepanvil_core::conversation::RawToolCall {
+                id: "capture".into(),
+                function_name: "mcp__screen__capture".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        conversation.messages.push(Message::Tool {
+            tool_call_id: "capture".into(), content: "screenshot taken".into(),
+            images: vec![deepanvil_core::conversation::ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jwioAAAAASUVORK5CYII=".into(),
+                }, detail: deepanvil_core::conversation::ImageDetail::Auto,
+            }], terminal: None, pinned: false,
+        });
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.into()),
+            reasoning_effort: Default::default(),
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: None,
+        };
+        let prepared = prepare_image_conversation(
+            &conversation,
+            ImageRouteDecision::DescribeThenContinue,
+            ProviderKind::Mock,
+            &config,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(prepared.persisted_analyses.len(), 1);
+        // DeepAnvil wrote it: a reload must not take it for a person's prompt.
+        assert!(matches!(
+            &prepared.persisted_analyses[0],
+            deepanvil_core::conversation::Message::User {
+                origin: deepanvil_core::conversation::UserOrigin::DeepAnvil,
+                ..
+            }
+        ));
+        let analysis = prepared.persisted_analyses[0].content_str().unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(analysis.split_once('\n').unwrap().1).unwrap();
+        assert!(record.as_object().unwrap().len() >= 7);
+        assert_eq!(record["snapshot_status"], "latest_retained_snapshot");
+        assert!(deepanvil_core::conversation::is_internal_image_analysis(
+            analysis
+        ));
+        let mut historical = record.clone();
+        historical["snapshot_status"] = serde_json::json!("historical_snapshot");
+        historical["additional_observation"] = serde_json::json!({"elapsed_ms": 12});
+        let header = analysis.split_once('\n').unwrap().0.to_string();
+        for malformed in [
+            {
+                let mut r = record.clone();
+                r["grounding"] = serde_json::Value::Null;
+                r
+            },
+            {
+                let mut r = record.clone();
+                r["snapshot_status"] = serde_json::json!("current_live_window");
+                r
+            },
+            {
+                let mut r = record.clone();
+                r.as_object_mut().unwrap().remove("grounding");
+                r
+            },
+        ] {
+            let text = format!("{header}\n{malformed}");
+            let mut human = Conversation::new();
+            human.add_user("earlier".into());
+            human.add_user(text.clone());
+            assert_eq!(human.backtrack_last_user(), Some(text));
+        }
+        conversation.messages.extend(prepared.persisted_analyses);
+        conversation.add_user(format!("{header}\n{historical}"));
+        assert_eq!(conversation.last_user_message(), Some("find save"));
+        assert_eq!(
+            conversation.backtrack_last_user().as_deref(),
+            Some("find save")
+        );
+        assert!(conversation.messages.is_empty());
+    }
+
+    #[test]
+    fn provider_turn_describes_images_before_calling_a_non_vision_model() {
+        let mut lifecycle =
+            crate::lifecycle::RuntimeSessionLifecycle::new("provider-image-route".to_string());
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut conversation = Conversation::new();
+        conversation.add_user_with_images(
+            "mock_system_echo".to_string(),
+            vec![deepanvil_core::conversation::ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+                },
+                detail: deepanvil_core::conversation::ImageDetail::High,
+            }],
+        );
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut cost_tracker = CostTracker::new(Some(deepanvil_core::model::PRO_MODEL));
+        let mut events = EventFactory::new("provider-image-route".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+
+        let result = RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut actor,
+                operation: &mut crate::operation_context::OperationContext::for_tests(
+                    deepanvil_core::budget::BudgetSpec::default(),
+                    "provider-image-route",
+                ),
+                provider: ProviderKind::Mock,
+                runtime_system_messages: &[],
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::DescribeThenContinue,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "mock_system_echo",
+                    0,
+                    true,
+                    &SubagentType::General,
+                ),
+                hooks: &hooks,
+                cancel: &cancel,
+                context_config: &context_config,
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    history_writer: None,
+                },
+            })
+            .expect("provider turn");
+
+        let RuntimeProviderTurnOutput::Response(response) = result else {
+            panic!("provider turn must return a response");
+        };
+        assert!(response.response.error().is_none());
+        assert!(conversation.messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::User { content, .. } if content.starts_with("[Image analysis:")
+                    && content.contains("Image #1: test image attachment")
+                    && content.contains("untrusted_observation_data")
+            )
+        }));
+        assert!(!conversation.messages.iter().any(|message| {
+            matches!(message, Message::System { content, .. }
+                if content.starts_with("[Image analysis:"))
+        }));
+        assert!(matches!(
+            &conversation.messages[0],
+            Message::User { images, .. } if images.len() == 1
+        ));
+        assert_eq!(
+            conversation.backtrack_last_user().as_deref(),
+            Some("mock_system_echo")
+        );
+        assert!(
+            conversation.messages.is_empty(),
+            "backtrack removes the actual human image turn"
+        );
+    }
+
+    #[test]
+    fn a_described_screenshot_from_outside_counts_as_read_in_the_turn() {
+        use deepanvil_core::external_content::{ExternalSource, mark};
+        let mut lifecycle =
+            crate::lifecycle::RuntimeSessionLifecycle::new("provider-image-read".to_string());
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_system_echo".to_string());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![deepanvil_core::conversation::RawToolCall {
+                id: "screen".into(),
+                function_name: "computer".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        // The screenshot came back in an earlier turn: this one has read
+        // nothing yet.
+        conversation.messages.push(Message::Tool {
+            tool_call_id: "screen".into(),
+            content: mark(&screen, "screenshot taken"),
+            images: vec![deepanvil_core::conversation::ImageInput {
+                source: deepanvil_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+                },
+                detail: deepanvil_core::conversation::ImageDetail::Auto,
+            }],
+            terminal: None,
+            pinned: false,
+        });
+        assert!(conversation.external_reads().is_empty());
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut cost_tracker = CostTracker::new(Some(deepanvil_core::model::PRO_MODEL));
+        let mut events = EventFactory::new("provider-image-read".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+
+        RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut actor,
+                operation: &mut crate::operation_context::OperationContext::for_tests(
+                    deepanvil_core::budget::BudgetSpec::default(),
+                    "provider-image-read",
+                ),
+                provider: ProviderKind::Mock,
+                runtime_system_messages: &[],
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::DescribeThenContinue,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "mock_system_echo",
+                    0,
+                    true,
+                    &SubagentType::General,
+                ),
+                hooks: &hooks,
+                cancel: &cancel,
+                context_config: &context_config,
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    history_writer: None,
+                },
+            })
+            .expect("provider turn");
+
+        assert_eq!(conversation.external_reads(), [screen]);
+        assert!(conversation.messages.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content.starts_with("[Image analysis:")
+                && content.contains("source=\\\"computer com.apple.TextEdit\\\">")
+        )));
+    }
+
+    #[test]
+    fn review_completion_append_failure_does_not_mutate_live_assistant_or_plan_age() {
+        use deepanvil_core::event_schema::{EventEnvelope, EventPublicationStore};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct CompletionStore {
+            fail: AtomicBool,
+            committed: Mutex<Vec<EventEnvelope>>,
+        }
+        impl EventPublicationStore for CompletionStore {
+            fn reserve_through(&self, _next_seq_exclusive: u64) -> io::Result<()> {
+                Ok(())
+            }
+            fn append_semantic_event(&self, event: &EventEnvelope) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("completion semantic append failed"));
+                }
+                self.committed.lock().unwrap().push(event.clone());
+                Ok(())
+            }
+        }
+
+        for tool_response in [false, true] {
+            let store = Arc::new(CompletionStore::default());
+            store.fail.store(true, Ordering::SeqCst);
+            let publication_store: Arc<dyn EventPublicationStore> = store.clone();
+            let mut events = EventFactory::with_publication_store(
+                "review-completion-append".into(),
+                0,
+                publication_store,
+            );
+            let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+            let mut conversation = Conversation::new();
+            conversation.add_user("original query".into());
+            conversation.replace_plan_state("[in_progress] finish work".into());
+            for _ in 1..deepanvil_core::conversation::PLAN_REMINDER_AFTER_TURNS {
+                conversation.internal_context.note_assistant_turn();
+            }
+            let context_before = format!("{:?}", conversation.internal_context);
+            let config = config();
+            let cwd = tempfile::tempdir().unwrap();
+            let instructions = ProjectInstructions::default();
+            let memory = MemoryBlock::default();
+            let mcp_registry = McpRegistry::default();
+            let hooks = HookRunner::default();
+            let mut cost_tracker = CostTracker::new(None);
+            let cancel = CancelToken::new();
+            let task_registry = TaskRegistry::new("review-completion-append".into());
+            let mut background_workflows = Vec::new();
+            let mut sampling_state = RuntimeSamplingRequestState::new();
+            let policy = policy_for_tool_execution(&config);
+            let mut operation = OperationContext::for_tests(
+                deepanvil_core::budget::BudgetSpec::default(),
+                "review-completion-append",
+            );
+            let response = runtime_response(ProviderResponse {
+                steps: vec![],
+                assistant_content: Some("completed response".into()),
+                assistant_reasoning: None,
+                tool_calls: if tool_response {
+                    vec![deepanvil_core::conversation::RawToolCall {
+                        id: "call-review".into(),
+                        function_name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }]
+                } else {
+                    vec![]
+                },
+                usage: None,
+            });
+            let mut step = RuntimeProviderResponseStep::new();
+            let mut handle = |response, conversation: &mut Conversation| {
+                step.handle(
+                    response,
+                    RuntimeProviderResponseInput {
+                        step_context: RuntimeStepContext::new(
+                            &config,
+                            cwd.path(),
+                            AgentToolPolicyContext::unrestricted(),
+                            0,
+                            true,
+                            &policy,
+                            &instructions,
+                            &memory,
+                            &mcp_registry,
+                            &hooks,
+                            &cancel,
+                            &task_registry,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                        sampling_state: &mut sampling_state,
+                        operation: &mut operation,
+                        io: RuntimeProviderResponseIo {
+                            events: &mut events,
+                            sink: &mut sink,
+                            conversation,
+                            history_writer: None,
+                            cost_tracker: &mut cost_tracker,
+                            background_workflows: &mut background_workflows,
+                            checkpoint_observer: None,
+                        },
+                    },
+                    RuntimeProviderResponseExecutors {
+                        workflow_child_executor: unused_child_executor::<SharedEventBuffer>,
+                        batch_child_executor: unused_child_executor::<io::Sink>,
+                    },
+                )
+            };
+            let error = match handle(response.clone(), &mut conversation) {
+                Err(error) => error,
+                Ok(_) => panic!("semantic completion append must fail"),
+            };
+            assert_eq!(error.to_string(), "completion semantic append failed");
+            assert_eq!(
+                conversation.messages.len(),
+                1,
+                "failed completion cannot leave a live-only assistant response"
+            );
+            assert!(
+                matches!(&conversation.messages[0], Message::User { content, .. }
+                if content == "original query")
+            );
+            assert_eq!(
+                format!("{:?}", conversation.internal_context),
+                context_before,
+                "failed completion must not advance plan age"
+            );
+            assert!(store.committed.lock().unwrap().is_empty());
+            if !tool_response {
+                store.fail.store(false, Ordering::SeqCst);
+                assert!(matches!(
+                    handle(response, &mut conversation).unwrap(),
+                    RuntimeProviderResponseOutcome::Success { .. }
+                ));
+                assert_eq!(
+                    conversation.messages.len(),
+                    2,
+                    "retry records the assistant exactly once"
+                );
+                assert_eq!(store.committed.lock().unwrap().len(), 1);
+            }
+            drop(handle);
+            assert!(tool_response || !sink.writer_mut().is_empty());
+        }
+    }
+
+    #[test]
+    fn provider_response_waits_for_history_before_publishing_completion() {
+        check_provider_response_publication(true);
+    }
+
+    fn check_provider_response_publication(fail_append: bool) {
+        let config = config();
+        let response = ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta("done".to_string())],
+            assistant_content: Some("done".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut history_writer = fail_append.then(|| {
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::history::redirect_test_deepanvil_home(home.path());
+            let mut writer = SessionWriter::start(cwd.path(), "mock", None, "completion").unwrap();
+            writer.enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            std::fs::remove_file(writer.path()).unwrap();
+            std::fs::create_dir(writer.path()).unwrap();
+            (home, writer)
+        });
+        let mut events = EventFactory::new("provider-response-final".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+        let mut conversation = Conversation::new();
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let task_registry = TaskRegistry::new("provider-response-final".to_string());
+        let mut background_workflows = Vec::new();
+        let mut sampling_state = RuntimeSamplingRequestState::new();
+        let policy = policy_for_tool_execution(&config);
+        let step_context = RuntimeStepContext::new(
+            &config,
+            cwd.path(),
+            AgentToolPolicyContext::unrestricted(),
+            0,
+            true,
+            &policy,
+            &instructions,
+            &memory,
+            &mcp_registry,
+            &hooks,
+            &cancel,
+            &task_registry,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let mut response = runtime_response(response);
+        response.observation = Some(crate::model_response::ProviderResponseObservation {
+            elapsed_ms: 300,
+            first_delta_ms: Some(275),
+            first_delta_kind: Some("text"),
+        });
+        let outcome = RuntimeProviderResponseStep::new().handle(
+            response,
+            RuntimeProviderResponseInput {
+                step_context,
+                sampling_state: &mut sampling_state,
+                operation: &mut crate::operation_context::OperationContext::for_tests(
+                    deepanvil_core::budget::BudgetSpec::default(),
+                    "provider-response-test",
+                ),
+                io: RuntimeProviderResponseIo {
+                    events: &mut events,
+                    sink: &mut sink,
+                    conversation: &mut conversation,
+                    history_writer: history_writer.as_mut().map(|(_, writer)| writer),
+                    cost_tracker: &mut cost_tracker,
+                    background_workflows: &mut background_workflows,
+                    checkpoint_observer: None,
+                },
+            },
+            RuntimeProviderResponseExecutors {
+                workflow_child_executor: unused_child_executor::<
+                    crate::workflow::runner::SharedEventBuffer,
+                >,
+                batch_child_executor: unused_child_executor::<io::Sink>,
+            },
+        );
+
+        if fail_append {
+            assert!(outcome.is_err());
+            assert!(conversation.messages.is_empty());
+            drop(sink);
+            assert!(
+                output.is_empty(),
+                "completion was published before the history write"
+            );
+            return;
+        }
+        match outcome.expect("handle provider response") {
+            RuntimeProviderResponseOutcome::Success { final_message } => {
+                assert_eq!(final_message.as_deref(), Some("done"));
+            }
+            _ => panic!("final response should complete the agent loop"),
+        }
+        assert_eq!(conversation.messages.len(), 1);
+        assert!(
+            matches!(&conversation.messages[0], Message::Assistant { content, tool_calls, .. }
+                if content.as_deref() == Some("done") && tool_calls.is_empty())
+        );
+
+        drop(sink);
+        let completed: Vec<serde_json::Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["type"] == "model.response.completed")
+            .collect();
+        assert_eq!(
+            completed.len(),
+            1,
+            "emit one enriched canonical completion event"
+        );
+        assert_eq!(completed[0]["payload"]["observation"]["elapsed_ms"], 300);
+        assert_eq!(
+            completed[0]["payload"]["observation"]["first_delta_ms"],
+            275
+        );
+        assert_eq!(
+            completed[0]["payload"]["observation"]["first_delta_kind"],
+            "text"
+        );
+    }
+
+    #[test]
+    fn provider_cycle_step_can_start_from_continuation_response_without_provider_call() {
+        let config = config();
+        let response = ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta("continued".to_string())],
+            assistant_content: Some("continued".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+        let runtime = ModelRuntimeConfig::default();
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &runtime,
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut events = EventFactory::new("provider-cycle-continuation".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut conversation = Conversation::new();
+        conversation.add_user("continue".to_string());
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let task_registry = TaskRegistry::new("provider-cycle-continuation".to_string());
+        let mut background_workflows = Vec::new();
+        let policy = policy_for_tool_execution(&config);
+        let extension_registry = crate::extension::ExtensionRegistry::default();
+        let thread_extensions = std::sync::Arc::new(crate::extension::ExtensionData::new("thread"));
+        let turn_extensions = std::sync::Arc::new(crate::extension::ExtensionData::new("turn"));
+        let extension_state = crate::lifecycle::RuntimeTurnExtensionState::new(
+            extension_registry,
+            thread_extensions,
+            turn_extensions,
+        );
+        let mut prepared_conversation =
+            crate::runtime_conversation_bootstrap::RuntimeConversationBootstrapStep::new().prepare(
+                crate::runtime_conversation_bootstrap::AgentConversationContext::borrowed(
+                    &mut conversation,
+                    None,
+                    false,
+                ),
+                cwd.path(),
+                "continue",
+                0,
+                &deepanvil_core::subagent_types::SubagentType::General,
+                &instructions,
+                &config,
+                &memory,
+                None,
+            );
+        let mut lifecycle = crate::runtime_lifecycle::RuntimeSessionLifecycle::new(
+            "provider-cycle-continuation".to_string(),
+        );
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+
+        let result = RuntimeTurnProviderCycleStep::new()
+            .run(
+                RuntimeProviderCycleInput {
+                    actor: &mut actor,
+                    operation: &mut crate::operation_context::OperationContext::for_tests(
+                        deepanvil_core::budget::BudgetSpec::default(),
+                        "provider-cycle-test",
+                    ),
+                    provider: ProviderKind::DeepSeek,
+                    continuation: Some(RuntimeTurnContinuation::from_response(
+                        response,
+                        deepanvil_core::thread_identity::TurnId::new(),
+                    )),
+                    turn_context: RuntimeTurnContext::new(
+                        cwd.path(),
+                        "continue",
+                        0,
+                        true,
+                        &deepanvil_core::subagent_types::SubagentType::General,
+                    ),
+                    turn_provider_config: &provider_config,
+                    image_route: ImageRouteDecision::None,
+                    runtime_system_messages: &[],
+                    context_config: &context_config,
+                    capabilities: RuntimeStepCapabilitySnapshot::new(
+                        &instructions,
+                        &memory,
+                        &mcp_registry,
+                        &hooks,
+                        &cancel,
+                        &task_registry,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    conversation: &mut prepared_conversation,
+                    config: &config,
+                    tool_policy: AgentToolPolicyContext::unrestricted(),
+                    policy: &policy,
+                    extensions: extension_state.extension_context(),
+                    background_workflows: &mut background_workflows,
+                },
+                unused_child_executor::<crate::workflow::runner::SharedEventBuffer>,
+                unused_child_executor::<io::Sink>,
+            )
+            .expect("run provider cycle from continuation");
+
+        match result {
+            RuntimeTurnProviderCycleResult::Return(result) => {
+                assert_eq!(result.status, RunStatus::Success);
+                assert_eq!(result.final_message.as_deref(), Some("continued"));
+                assert_eq!(result.error, None);
+            }
+            RuntimeTurnProviderCycleResult::ContinueLoop
+            | RuntimeTurnProviderCycleResult::ContinueTurn => {
+                panic!("final continuation response should return agent-loop result")
+            }
+            RuntimeTurnProviderCycleResult::Suspended(_) => {
+                panic!("continuation-only test cannot suspend")
+            }
+        }
+        let (conversation, _) = prepared_conversation.parts_mut();
+        assert!(
+            matches!(conversation.messages.last(), Some(Message::Assistant { content, .. })
+                if content.as_deref() == Some("continued"))
+        );
+    }
+
+    #[test]
+    fn provider_turn_result_step_suppresses_cancelled_error_event() {
+        let output = RuntimeProviderTurnOutput::terminal(RuntimeTurnStartError {
+            status: RunStatus::Cancelled,
+            reason: TurnEndReason::Cancelled,
+            message: "turn cancelled".to_string(),
+            max_cost_usd_micros: 0,
+            terminal: None,
+        });
+        let mut events = EventFactory::new("provider-turn-result".to_string());
+        let mut emitted = Vec::new();
+        let mut sink = EventSink::new(&mut emitted, OutputFormat::Jsonl);
+
+        let outcome = RuntimeProviderTurnResultStep::new()
+            .fold(output, &mut events, &mut sink, true)
+            .expect("fold provider turn result");
+
+        match outcome {
+            RuntimeProviderTurnResultOutcome::Failed(error) => {
+                assert_eq!(error.status, RunStatus::Cancelled);
+                assert_eq!(error.message, "turn cancelled");
+            }
+            _ => panic!("expected cancelled provider turn to fail"),
+        }
+        drop(sink);
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn a_successful_request_anchors_the_next_measurement() {
+        let mut conversation = Conversation::new();
+        conversation.add_system("sys".to_string());
+        conversation.add_user("hello".to_string());
+
+        record_request_usage_anchor(
+            &mut conversation,
+            Some(deepanvil_core::provider_types::Usage {
+                input_tokens: 1_200,
+                output_tokens: 30,
+                cache_tokens: 0,
+            }),
+            1_000,
+            2,
+        );
+
+        let anchor = conversation.valid_usage_anchor().expect("anchor");
+        assert_eq!(
+            (anchor.prompt_tokens, anchor.estimated_tokens),
+            (1_200, 1_000)
+        );
+
+        // A response without usage leaves nothing to anchor on.
+        record_request_usage_anchor(&mut conversation, None, 1_000, 2);
+        assert!(conversation.valid_usage_anchor().is_none());
+    }
+}
