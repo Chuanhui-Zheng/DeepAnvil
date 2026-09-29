@@ -6354,3 +6354,797 @@ mod file_change_tests {
             &committed_edit(surface::SurfaceToolAction::Write),
             &result,
             &cwd,
+        )
+        .expect("an edit completes");
+
+        assert_eq!(recorded_as_read.file_change, None);
+        assert!(recorded_as_write.file_change.is_some());
+    }
+
+    #[test]
+    fn an_edit_diff_reaches_the_surface_at_the_file_it_changed() {
+        let cwd = workspace();
+        let preview = FileChangePreview::UnifiedDiff {
+            text: "--- a/billing/pages.py\n+++ b/billing/pages.py\n@@ -1 +1 @@\n-a\n+b\n"
+                .to_string(),
+            truncated: false,
+        };
+
+        let change = surface_file_change(&preview, Some("billing/pages.py"), &cwd)
+            .expect("a completed edit carries its diff");
+
+        let surface::SurfaceFileChange::UnifiedDiff { path, text, digest } = change else {
+            panic!("expected a unified diff");
+        };
+        assert_eq!(path.as_path(), cwd.as_path().join("billing/pages.py"));
+        assert!(text.as_str().contains("+b"));
+        assert_eq!(digest, surface::Sha256Digest::digest(text.as_str()));
+    }
+
+    #[test]
+    fn an_omitted_preview_still_names_the_file() {
+        let cwd = workspace();
+        let preview = FileChangePreview::Omitted {
+            path: "./data/../big.bin".to_string(),
+            max_input_bytes: 1024,
+        };
+
+        let change = surface_file_change(&preview, Some("big.bin"), &cwd)
+            .expect("an omitted preview is still a file change");
+
+        let surface::SurfaceFileChange::PreviewOmitted {
+            path,
+            maximum_bytes,
+            ..
+        } = change
+        else {
+            panic!("expected an omitted preview");
+        };
+        assert_eq!(path.as_path(), cwd.as_path().join("big.bin"));
+        assert_eq!(maximum_bytes.get(), 1024);
+    }
+}
+
+#[cfg(test)]
+mod subagent_activity_tests {
+    use super::{registry_outcome_settles, subagent_activity_projection};
+    use deepanvil_core::task_types::TaskStatus;
+
+    #[test]
+    fn a_child_stopped_while_it_waited_on_an_approval_settles() {
+        // A detached child parked on a permission and then stopped stayed
+        // "running" on the surface forever: only Running and Stopping tasks
+        // took the registry's outcome.
+        use surface::SurfaceTaskStatus as Surface;
+        for waiting in [
+            Surface::ApprovalRequired,
+            Surface::Paused,
+            Surface::Stopping,
+        ] {
+            for outcome in [
+                TaskStatus::Stopped,
+                TaskStatus::Cancelled,
+                TaskStatus::Failed,
+            ] {
+                assert!(
+                    registry_outcome_settles(waiting, outcome),
+                    "{waiting:?} {outcome:?}"
+                );
+            }
+            // The reducer never takes such a task straight to Completed.
+            assert!(!registry_outcome_settles(waiting, TaskStatus::Completed));
+        }
+        assert!(registry_outcome_settles(
+            Surface::Running,
+            TaskStatus::Completed
+        ));
+        assert!(!registry_outcome_settles(
+            Surface::Completed,
+            TaskStatus::Stopped
+        ));
+    }
+    use crate::child_agent_types::SubagentActivityPayload;
+    use crate::runtime_surface as surface;
+
+    #[test]
+    fn terminal_activity_names_the_actual_agent_outcome() {
+        use surface::SurfaceSubagentTerminalStatus as End;
+        for (status, word) in [
+            (End::Completed, "completed"),
+            (End::Failed, "failed"),
+            (End::Cancelled, "cancelled"),
+            (End::Blocked, "blocked"),
+        ] {
+            let (activity, _, _) =
+                subagent_activity_projection(&SubagentActivityPayload::Completed {
+                    status,
+                    output: None,
+                    error: None,
+                    usage: None,
+                });
+            assert_eq!(activity.as_str(), word);
+        }
+    }
+
+    #[test]
+    fn a_phase_reads_as_words() {
+        // Agents showed "phase: Thinking", the phase's debug name.
+        let (activity, turn, _) =
+            subagent_activity_projection(&SubagentActivityPayload::PhaseChanged {
+                phase: surface::SurfaceSubagentPhase::Thinking,
+                turn: Some(2),
+            });
+        assert_eq!(activity.as_str(), "thinking");
+        assert_eq!(turn, Some(2));
+        let (activity, _, _) =
+            subagent_activity_projection(&SubagentActivityPayload::PhaseChanged {
+                phase: surface::SurfaceSubagentPhase::Tool,
+                turn: None,
+            });
+        assert_eq!(activity.as_str(), "running a tool");
+    }
+}
+
+#[cfg(test)]
+mod task_transcript_query_tests {
+    use super::*;
+    use crate::subagent_event_relay::{
+        RelayLease, RelayReadTarget, RelayRecord, RelayTaskType, SubagentEventRelay,
+        SubagentEventRelayReader,
+    };
+    use deepanvil_core::budget::BudgetUsage;
+
+    fn surface_task(
+        task_id: &str,
+        parent_task_id: Option<&str>,
+        revision: u64,
+    ) -> surface::SurfaceTask {
+        surface::SurfaceTask {
+            task_id: surface::SurfaceTaskId::try_new(task_id).expect("task id"),
+            revision: surface::TaskRevision::try_new(revision).expect("task revision"),
+            task_type: surface::SurfaceTaskType::Subagent,
+            status: surface::SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: surface::DisplayText::new("child"),
+            created_at: surface::UnixMillis::new(1),
+            started_at: Some(surface::UnixMillis::new(1)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: parent_task_id
+                .map(|parent| surface::SurfaceTaskId::try_new(parent).expect("parent id")),
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        }
+    }
+
+    fn transcript_record(
+        task_id: &str,
+        parent_task_id: Option<&str>,
+        registry_publication_revision: u64,
+    ) -> crate::tasks::TaskTranscriptRecord {
+        crate::tasks::TaskTranscriptRecord {
+            task_id: task_id.to_string(),
+            parent_task_id: parent_task_id.map(str::to_string),
+            publication_revision: registry_publication_revision,
+            checkpoint_revision: 1,
+            turn: 1,
+            usage: BudgetUsage::default(),
+            complete: false,
+            items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn transcript_binding_uses_surface_fence_not_registry_publication_counter() {
+        let task_id = surface::SurfaceTaskId::try_new("child").expect("task id");
+        let task = surface_task("child", Some("parent"), 7);
+        // Lease acquisition and relay/checkpoint writes advance this counter
+        // independently of the actor-owned SurfaceTask revision.
+        let record = transcript_record("child", Some("parent"), 23);
+
+        assert!(task_transcript_record_matches_surface_task(
+            &task_id, &task, &record
+        ));
+    }
+
+    #[test]
+    fn transcript_binding_rejects_task_or_parent_mismatch() {
+        let task_id = surface::SurfaceTaskId::try_new("child").expect("task id");
+        let task = surface_task("child", Some("parent"), 1);
+
+        assert!(!task_transcript_record_matches_surface_task(
+            &task_id,
+            &task,
+            &transcript_record("other", Some("parent"), 1),
+        ));
+        assert!(!task_transcript_record_matches_surface_task(
+            &task_id,
+            &task,
+            &transcript_record("child", Some("other-parent"), 1),
+        ));
+
+        assert!(!task_transcript_record_matches_surface_task(
+            &task_id,
+            &surface_task("other-child", Some("parent"), 1),
+            &transcript_record("child", Some("parent"), 1),
+        ));
+    }
+
+    #[test]
+    fn transcript_binding_accepts_a_child_the_surface_left_un_nested() {
+        // A foreground turn's own task is not a surface task, so the surface
+        // shows the agent it launched un-nested while the registry records
+        // the parent: that finished agent's transcript must stay readable.
+        let task_id = surface::SurfaceTaskId::try_new("child").expect("task id");
+
+        assert!(task_transcript_record_matches_surface_task(
+            &task_id,
+            &surface_task("child", None, 1),
+            &transcript_record("child", Some("parent"), 1),
+        ));
+        // A parent the surface does name must be the record's.
+        assert!(!task_transcript_record_matches_surface_task(
+            &task_id,
+            &surface_task("child", Some("parent"), 1),
+            &transcript_record("child", None, 1),
+        ));
+    }
+
+    #[test]
+    fn subagent_parent_resolution_accepts_registry_parent_before_surface_materialization() {
+        let registry = crate::tasks::TaskRegistry::new("parent-resolution".to_string());
+        let child = registry.create_subagent_with_parent(
+            "child".to_string(),
+            Some("general".to_string()),
+            Some("parent".to_string()),
+        );
+        let child_id = child.id;
+        let child_surface = surface_task(&child_id, Some("parent"), 1);
+        let resolved = resolve_subagent_parent_task_id(
+            &registry,
+            &child_id,
+            std::slice::from_ref(&child_surface),
+        )
+        .expect("registry parent lookup should succeed");
+        assert!(resolved.is_none(), "unmaterialized parent stays un-nested");
+
+        let parent_surface = surface_task("parent", None, 1);
+        let parent =
+            resolve_subagent_parent_task_id(&registry, &child_id, &[parent_surface, child_surface])
+                .expect("present parent must resolve");
+        assert_eq!(parent.as_ref().map(|value| value.as_str()), Some("parent"));
+    }
+
+    #[test]
+    fn subagent_parent_resolution_rejects_a_root_task_without_parent() {
+        let registry = crate::tasks::TaskRegistry::new("root-resolution".to_string());
+        let child = registry.create_subagent("child without parent".to_string(), None);
+        let error = resolve_subagent_parent_task_id(&registry, &child.id, &[])
+            .expect_err("subagent without parent must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("missing its parent_task_id"));
+    }
+
+    #[test]
+    fn a_settled_registry_record_settles_the_task_and_its_subagent_together() {
+        let registry = crate::tasks::TaskRegistry::new("settle-batch".to_string());
+        let child = registry.create_subagent("explore the provider".to_string(), None);
+        registry
+            .complete(
+                &child.id,
+                crate::subagent_async_worker::async_subagent_result_payload(
+                    "the report".to_string(),
+                    None,
+                ),
+            )
+            .expect("complete child");
+        let record = registry.get(&child.id).expect("child record");
+        let task = surface_task(&child.id, None, 3);
+        let owner = surface::SurfaceSubagentOwner::DetachedTask {
+            owner: surface::SurfaceTaskOwnerRef::new(
+                task.task_id.clone(),
+                surface::TaskRevision::try_new(1).expect("task revision"),
+                surface::SurfaceTaskAttemptId::try_new("attempt-1").expect("attempt"),
+                surface::Sha256Digest::new([7; 32]),
+            ),
+        };
+        let subagent = surface::SurfaceSubagent {
+            subagent_id: surface::SurfaceSubagentId::try_new(child.id.clone()).expect("id"),
+            task_id: task.task_id.clone(),
+            revision: surface::SubagentRevision::try_new(17).expect("subagent revision"),
+            description: surface::DisplayText::new("explore the provider"),
+            child_thread_id: None,
+            batch_id: surface::NonEmptyText::try_new("batch").expect("batch"),
+            batch_size: 1,
+            status: surface::SurfaceSubagentStatus::Running,
+            activity: Some(surface::DisplayText::new("phase: Thinking")),
+            subagent_activity_history: Vec::new(),
+            turn: Some(3),
+            usage: None,
+            output: None,
+            error: None,
+            continuation: None,
+            owner: owner.clone(),
+            source: surface::SurfaceSubagentSource::new(
+                surface::SurfaceTaskAttemptId::try_new("attempt-1").expect("attempt"),
+                deepanvil_core::thread_identity::TurnId::new(),
+                17,
+                surface::UnixMillis::new(2),
+                surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("commit id"),
+                surface::Sha256Digest::new([8; 32]),
+            ),
+        };
+
+        // The registry's continuation, not the one the last progress frame
+        // carried: settled from the registry, agents lost resume and retry.
+        let continuation = surface::SurfaceSubagentContinuation {
+            continuation_id: surface::NonEmptyText::try_new("continuation-1").unwrap(),
+            attempt_id: surface::NonEmptyText::try_new("attempt-1").unwrap(),
+            checkpoint_id: Some(surface::NonEmptyText::try_new("checkpoint-3").unwrap()),
+            revision: 3,
+            resumable: true,
+            indeterminate: false,
+        };
+        let events = settled_subagent_batch(
+            &task,
+            &subagent,
+            Some(&record),
+            Some(continuation.clone()),
+            surface::UnixMillis::new(9),
+        )
+        .expect("a completed record settles");
+
+        let [(task_scope, task_event), (subagent_scope, subagent_event)] = events.as_slice() else {
+            panic!(
+                "one task patch and one subagent patch, got {} events",
+                events.len()
+            );
+        };
+        assert!(matches!(task_scope, surface::SurfaceScope::Thread));
+        assert!(matches!(subagent_scope, surface::SurfaceScope::Thread));
+        assert!(matches!(
+            task_event,
+            surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                expected_revision,
+                next_revision,
+                status: surface::SurfaceTaskStatus::Completed,
+                completed_at: Some(completed_at),
+                result: Some(result),
+                error: None,
+                ..
+            }) if expected_revision.get() == 3
+                && next_revision.get() == 4
+                && completed_at.get() == 9
+                && result.as_str() == "the report"
+        ));
+        assert!(matches!(
+            subagent_event,
+            surface::SurfaceEvent::Subagent(surface::SubagentPatch::Settled {
+                expected_revision,
+                next_revision,
+                owner: settled_owner,
+                status: surface::SurfaceSubagentTerminalStatus::Completed,
+                output: Some(output),
+                subagent_activity_history,
+                continuation: Some(settled_continuation),
+                ..
+            }) if expected_revision.get() == 17
+                && next_revision.get() == 18
+                && *settled_owner == owner
+                && output.as_str() == "the report"
+                && *settled_continuation == continuation
+                && subagent_activity_history
+                    .last()
+                    .is_some_and(|entry| entry.activity == "completed")
+        ));
+
+        let kept = surface::SurfaceSubagent {
+            owner: surface::SurfaceSubagentOwner::Generation {
+                fence: surface::SurfaceOperationFence {
+                    thread_id: surface::SurfaceThreadId::try_from_bytes(
+                        *uuid::Uuid::new_v4().as_bytes(),
+                    )
+                    .unwrap(),
+                    thread_owner_epoch: surface::ThreadOwnerEpoch::new(1),
+                    operation_id: surface::SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    generation_id: surface::SurfaceGenerationId::new(0),
+                },
+            },
+            ..subagent.clone()
+        };
+        use surface::{SurfaceSubagentTerminalStatus as Agent, SurfaceTaskStatus as Task};
+        let home = tempfile::tempdir().unwrap();
+        let persisted =
+            crate::tasks::TaskRegistry::new_persistent("stop-rebuild".into(), home.path().into())
+                .unwrap();
+        for (status, result, expected_task, expected_agent) in [
+            (None, None, Task::Failed, Agent::Failed),
+            (
+                Some(TaskStatus::Completed),
+                Some(crate::tasks::SUBAGENT_STOPPED_BY_PERSON),
+                Task::Completed,
+                Agent::Completed,
+            ),
+            (
+                Some(TaskStatus::Blocked),
+                None,
+                Task::Blocked,
+                Agent::Blocked,
+            ),
+            (
+                Some(TaskStatus::Cancelled),
+                None,
+                Task::Cancelled,
+                Agent::Cancelled,
+            ),
+            (
+                Some(TaskStatus::Stopped),
+                Some("parent cancelled"),
+                Task::Cancelled,
+                Agent::Cancelled,
+            ),
+            (
+                Some(TaskStatus::Stopped),
+                Some(crate::tasks::SUBAGENT_STOPPED_BY_PERSON),
+                Task::Stopped,
+                Agent::Cancelled,
+            ),
+            (
+                Some(TaskStatus::Stopped),
+                Some(
+                    "the person using DeepAnvil stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+                ),
+                Task::Stopped,
+                Agent::Cancelled,
+            ),
+        ] {
+            let ended = status.map(|status| {
+                let mut ended = record.clone();
+                ended.status = status;
+                ended.result = result.map(str::to_owned);
+                if expected_task == Task::Stopped {
+                    ended.error = Some(crate::agent_controller::AGENT_CANCELLED.into());
+                }
+                ended
+            });
+            let ended = if expected_task == Task::Stopped {
+                let saved = persisted.create_subagent("kept child".into(), None);
+                persisted.mark_running(&saved.id).unwrap();
+                persisted.stop(&saved.id, result.unwrap().into()).unwrap();
+                let reopened = crate::tasks::TaskRegistry::new_persistent(
+                    "stop-rebuild".into(),
+                    home.path().into(),
+                )
+                .unwrap();
+                let mut record = reopened.get(&saved.id).unwrap();
+                assert_eq!(record.result.as_deref(), result);
+                record.error = Some(crate::agent_controller::AGENT_CANCELLED.into());
+                Some(record)
+            } else {
+                ended
+            };
+            let events = settled_subagent_batch(
+                &task,
+                &kept,
+                ended.as_ref(),
+                None,
+                surface::UnixMillis::new(9),
+            )
+            .unwrap();
+            if expected_task == Task::Stopped {
+                assert!(matches!(
+                    &events[0].1,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                        result: None,
+                        error: None,
+                        ..
+                    })
+                ));
+                assert!(
+                    matches!(&events[1].1, surface::SurfaceEvent::Subagent(surface::SubagentPatch::Settled { output: None, error: None, subagent_activity_history, .. }) if subagent_activity_history.last().unwrap().activity == "stopped by user")
+                );
+            }
+            assert!(
+                matches!(&events[0], (surface::SurfaceScope::Thread, surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged { status, .. })) if *status == expected_task)
+            );
+            assert!(
+                matches!(&events[1], (surface::SurfaceScope::Generation { .. }, surface::SurfaceEvent::Subagent(surface::SubagentPatch::Settled { status, error, .. })) if *status == expected_agent && error.is_some() == ended.is_none())
+            );
+        }
+
+        // Load 0.5.x sentences from disk with and without the saved origin field.
+        for (origin, sentence) in [
+            (
+                "agents_panel",
+                "the person using DeepAnvil stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+            ),
+            (
+                "agent_conversation",
+                "the person using DeepAnvil stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+            ),
+        ] {
+            for has_origin in [true, false] {
+                let saved = persisted.create_subagent("legacy kept child".into(), None);
+                persisted.mark_running(&saved.id).unwrap();
+                assert!(persisted.mark_subagent_result_pending(&saved.id));
+                persisted.stop(&saved.id, sentence.into()).unwrap();
+                let path = home.path().join("stop-rebuild/tasks.json");
+                let mut tasks: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if has_origin {
+                    tasks[&saved.id]["person_stop_origin"] = origin.into();
+                }
+                std::fs::write(&path, serde_json::to_vec(&tasks).unwrap()).unwrap();
+                let reopened = crate::tasks::TaskRegistry::new_persistent(
+                    "stop-rebuild".into(),
+                    home.path().into(),
+                )
+                .unwrap();
+                let record = reopened.get(&saved.id).unwrap();
+                assert_eq!(record.control.stopped_by_person().is_some(), has_origin);
+                let notice = reopened
+                    .claim_subagent_results_for_parent(None)
+                    .into_iter()
+                    .find(|result| result.task_id == saved.id)
+                    .unwrap()
+                    .model_notification();
+                assert_eq!(
+                    notice.contains("This is a child agent's own report"),
+                    !has_origin,
+                    "{notice}"
+                );
+                let events = settled_subagent_batch(
+                    &task,
+                    &kept,
+                    Some(&record),
+                    None,
+                    surface::UnixMillis::new(9),
+                )
+                .unwrap();
+                assert!(matches!(
+                    &events[0].1,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                        status: Task::Stopped,
+                        result: None,
+                        error: None,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    &events[1].1,
+                    surface::SurfaceEvent::Subagent(surface::SubagentPatch::Settled {
+                        output: None, error: None, subagent_activity_history, ..
+                    }) if subagent_activity_history.last().unwrap().activity == "stopped by user"
+                ));
+            }
+        }
+
+        let running = registry.create_subagent("still running".to_string(), None);
+        let running = registry.get(&running.id).expect("running record");
+        assert!(
+            settled_subagent_batch(
+                &task,
+                &subagent,
+                Some(&running),
+                None,
+                surface::UnixMillis::new(9)
+            )
+            .is_err(),
+            "an active record settles nothing"
+        );
+    }
+
+    #[test]
+    fn relay_corruption_builds_typed_health_and_runtime_fault_events() {
+        let issue_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("UUIDv7 is a valid surface commit id");
+        let previous_revision =
+            surface::SessionHealthRevision::try_new(1).expect("health revision");
+
+        let events = relay_corruption_surface_events(
+            previous_revision,
+            issue_commit_id.clone(),
+            "task-1",
+            "relay checksum mismatch",
+            None,
+        )
+        .expect("health events");
+
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Session(surface::SessionPatch::HealthIssueAdded {
+                    previous_revision: previous,
+                    next_revision,
+                    id: surface::SurfaceHealthIssueId::Projection(id),
+                    issue: surface::SurfaceHealthIssue::ProjectionDegraded {
+                        commit_id,
+                        fact_family: surface::SurfaceFactFamily::Subagent,
+                    },
+                }),
+            ) if previous == &previous_revision
+                && next_revision.get() == 2
+                && id == &issue_commit_id
+                && commit_id == &issue_commit_id
+        ));
+        assert!(matches!(
+            &events[1],
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Session(surface::SessionPatch::RuntimeFault {
+                    class: surface::FailureClass::Persistence,
+                    message,
+                    causative_generation: None,
+                }),
+            ) if message.as_str().contains("task-1")
+                && message.as_str().contains("relay checksum mismatch")
+        ));
+    }
+
+    #[test]
+    fn relay_lifecycle_failure_builds_durable_health_and_runtime_fault_events() {
+        let issue_commit_id = relay_health_issue_commit_id("task-1", "attempt-1");
+        let previous_revision =
+            surface::SessionHealthRevision::try_new(1).expect("health revision");
+
+        let events = relay_lifecycle_surface_events(
+            previous_revision,
+            issue_commit_id.clone(),
+            "task-1",
+            "attempt-1",
+            "runtime state is unavailable",
+            surface::FailureClass::RuntimeInvariant,
+            None,
+        )
+        .expect("health events");
+
+        assert!(matches!(
+            &events[0],
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Session(surface::SessionPatch::HealthIssueAdded {
+                    id: surface::SurfaceHealthIssueId::Projection(id),
+                    issue: surface::SurfaceHealthIssue::ProjectionDegraded {
+                        commit_id,
+                        fact_family: surface::SurfaceFactFamily::Subagent,
+                    },
+                    ..
+                }),
+            ) if id == &issue_commit_id && commit_id == &issue_commit_id
+        ));
+        assert!(matches!(
+            &events[1],
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Session(surface::SessionPatch::RuntimeFault {
+                    class: surface::FailureClass::RuntimeInvariant,
+                    message,
+                    causative_generation: None,
+                }),
+            ) if message.as_str().contains("task-1")
+                && message.as_str().contains("attempt-1")
+                && message.as_str().contains("runtime state is unavailable")
+        ));
+    }
+
+    #[test]
+    fn invalid_typed_relay_activity_is_quarantined_after_first_read() {
+        let temp = tempfile::tempdir().expect("relay root");
+        let attempt = crate::agent_continuation::AgentAttemptId::new();
+        let lease = RelayLease::new(
+            "task-1",
+            RelayTaskType::Subagent,
+            "worker",
+            1,
+            attempt.as_str(),
+        )
+        .expect("lease");
+        let relay = SubagentEventRelay::open(temp.path(), lease.clone()).expect("relay");
+        let mut event = SubagentActivityEvent::new(
+            surface::SurfaceTaskId::try_new("task-1").expect("task id"),
+            surface::SurfaceSubagentId::try_new("task-1").expect("subagent id"),
+            attempt.clone(),
+            deepanvil_core::thread_identity::TurnId::new(),
+            1,
+            SubagentActivityOwner::DetachedTask {
+                task_id: surface::SurfaceTaskId::try_new("task-1").expect("task id"),
+                task_revision: surface::TaskRevision::try_new(1).expect("task revision"),
+                authority_digest: surface::Sha256Digest::new([7; 32]),
+            },
+            SubagentActivityPayload::Started {
+                description: surface::DisplayText::new("inspect repo"),
+                batch_id: "batch-test".to_string(),
+                batch_size: 1,
+            },
+        );
+        event.digest = surface::Sha256Digest::new([0; 32]);
+        relay
+            .append(RelayRecord::new(
+                &lease,
+                1,
+                event.surface_commit_id.clone(),
+                serde_json::to_vec(&event).expect("event payload"),
+            ))
+            .expect("transport-valid relay record");
+        drop(relay);
+        let reader = SubagentEventRelayReader::open(
+            temp.path(),
+            RelayReadTarget::new("task-1", RelayTaskType::Subagent, attempt.as_str())
+                .expect("read target"),
+        )
+        .expect("reader");
+        let page = reader.read_page(0).expect("first read");
+
+        let error = validate_relay_activity_envelope(
+            &reader,
+            &page.records[0],
+            &event,
+            "task-1",
+            "attempt-1",
+            0,
+        )
+        .expect_err("invalid typed digest must fail closed");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(
+            reader.read_page(0),
+            Err(RelayError::Quarantined(_))
+        ));
+    }
+
+    #[test]
+    fn a_child_transcript_shows_external_text_without_the_marker_the_model_reads() {
+        let source = deepanvil_core::external_content::ExternalSource::new("web_search", None);
+        let item = surface_task_transcript_item(
+            crate::agent_continuation::ChildTranscriptItem::ToolResult {
+                id: "search".to_string(),
+                content: deepanvil_core::external_content::mark(&source, "results"),
+                status: deepanvil_core::tool_types::ToolStatus::Completed,
+            },
+        )
+        .expect("transcript item");
+
+        let surface::TaskTranscriptItem::ToolResult { content, .. } = item else {
+            panic!("a tool result stays a tool result");
+        };
+        assert_eq!(content.as_str(), "results");
+    }
+
+    /// A message in a child's transcript that holds an MCP resource it was
+    /// given marked shows the resource's text without the marker lines.
+    #[test]
+    fn a_child_transcript_shows_a_message_without_its_marker_lines() {
+        let source = deepanvil_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://notes from MCP server docs"),
+        );
+        let marked = format!(
+            "check @memo\n\n{}",
+            deepanvil_core::external_content::mark(&source, "Memo.")
+        );
+        let item =
+            surface_task_transcript_item(crate::agent_continuation::ChildTranscriptItem::User {
+                content: marked,
+            })
+            .expect("transcript item");
+
+        let surface::TaskTranscriptItem::User { content } = item else {
+            panic!("a message stays a message");
+        };
+        assert_eq!(content.as_str(), "check @memo\n\nMemo.");
+    }
+}
