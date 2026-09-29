@@ -3178,3 +3178,797 @@ impl ThreadActor {
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
+                "workflow progress identity is stale",
+            ));
+        }
+        if !matches!(
+            workflow.status,
+            surface::SurfaceWorkflowStatus::Running | surface::SurfaceWorkflowStatus::AsyncLaunched
+        ) {
+            return Ok(());
+        }
+
+        let occurred_at = surface::UnixMillis::new(chrono::Utc::now().timestamp_millis());
+        let mut phases = workflow.phases.clone();
+        for phase in &progress.phases {
+            let status = match phase.status {
+                deepanvil_core::workflow_types::WorkflowRunStatus::Queued => {
+                    surface::SurfaceWorkflowStatus::Queued
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Running => {
+                    surface::SurfaceWorkflowStatus::Running
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Paused => {
+                    surface::SurfaceWorkflowStatus::Paused
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Stopping => {
+                    surface::SurfaceWorkflowStatus::Stopping
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Stopped => {
+                    surface::SurfaceWorkflowStatus::Stopped
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Completed => {
+                    surface::SurfaceWorkflowStatus::Completed
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Failed => {
+                    surface::SurfaceWorkflowStatus::Failed
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::Cancelled => {
+                    surface::SurfaceWorkflowStatus::Cancelled
+                }
+                deepanvil_core::workflow_types::WorkflowRunStatus::AsyncLaunched => {
+                    surface::SurfaceWorkflowStatus::AsyncLaunched
+                }
+            };
+            let existing = workflow
+                .phases
+                .iter()
+                .find(|candidate| candidate.name.as_str() == phase.name);
+            let started_at = existing.and_then(|phase| phase.started_at).or_else(|| {
+                (status != surface::SurfaceWorkflowStatus::Queued).then_some(occurred_at)
+            });
+            let completed_at = existing.and_then(|phase| phase.completed_at).or_else(|| {
+                matches!(
+                    status,
+                    surface::SurfaceWorkflowStatus::Stopped
+                        | surface::SurfaceWorkflowStatus::Completed
+                        | surface::SurfaceWorkflowStatus::Failed
+                        | surface::SurfaceWorkflowStatus::Cancelled
+                )
+                .then_some(occurred_at)
+            });
+            let projected = surface::SurfaceWorkflowPhase {
+                name: surface::NonEmptyText::try_new(phase.name.clone())
+                    .map_err(|_| io::Error::other("workflow phase name is empty"))?,
+                status,
+                started_at,
+                completed_at,
+                agent_count: phase.agent_count,
+                summary: phase.fallback.clone().map(surface::DisplayText::new),
+                error: phase.error.clone().map(surface::DisplayText::new),
+            };
+            if let Some(existing) = phases
+                .iter_mut()
+                .find(|candidate| candidate.name == projected.name)
+            {
+                *existing = projected;
+            } else {
+                phases.push(projected);
+            }
+        }
+        let updated_agents = progress
+            .agents
+            .iter()
+            .map(|agent| {
+                let phase = progress
+                    .phases
+                    .iter()
+                    .find(|phase| agent.phase.as_deref() == Some(phase.name.as_str()))
+                    .or_else(|| {
+                        progress.phases.iter().find(|phase| {
+                            agent.call_path == phase.name
+                                || agent.call_path.starts_with(&format!("{}.", phase.name))
+                                || agent.call_path.starts_with(&format!("{}/", phase.name))
+                        })
+                    })
+                    .or_else(|| {
+                        progress.phases.iter().find(|phase| {
+                            phase.status == deepanvil_core::workflow_types::WorkflowRunStatus::Running
+                        })
+                    })
+                    .or_else(|| progress.phases.first())
+                    .map(|phase| phase.name.clone())
+                    .unwrap_or_else(|| "workflow".to_string());
+                Ok(surface::SurfaceWorkflowAgent {
+                    agent_id: surface::SurfaceSubagentId::try_new(agent.call_id.clone())
+                        .map_err(|_| io::Error::other("workflow agent id is empty"))?,
+                    phase: surface::NonEmptyText::try_new(phase)
+                        .map_err(|_| io::Error::other("workflow agent phase is empty"))?,
+                    status: match agent.status {
+                        deepanvil_core::workflow_types::WorkflowAgentStatus::Pending => {
+                            surface::SurfaceWorkflowAgentStatus::Pending
+                        }
+                        deepanvil_core::workflow_types::WorkflowAgentStatus::Running => {
+                            surface::SurfaceWorkflowAgentStatus::Running
+                        }
+                        deepanvil_core::workflow_types::WorkflowAgentStatus::Cached => {
+                            surface::SurfaceWorkflowAgentStatus::Cached
+                        }
+                        deepanvil_core::workflow_types::WorkflowAgentStatus::Completed => {
+                            surface::SurfaceWorkflowAgentStatus::Completed
+                        }
+                        deepanvil_core::workflow_types::WorkflowAgentStatus::Failed => {
+                            surface::SurfaceWorkflowAgentStatus::Failed
+                        }
+                        deepanvil_core::workflow_types::WorkflowAgentStatus::Cancelled => {
+                            surface::SurfaceWorkflowAgentStatus::Cancelled
+                        }
+                    },
+                    attempt: agent.attempt,
+                    output: agent.output.clone().map(surface::DisplayText::new),
+                    error: agent.error.clone().map(surface::DisplayText::new),
+                    usage: agent.usage.map(surface_usage_totals),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut agents = workflow.agents.clone();
+        for agent in updated_agents {
+            if let Some(existing) = agents.iter_mut().find(|existing| {
+                existing.agent_id == agent.agent_id && existing.attempt == agent.attempt
+            }) {
+                *existing = agent;
+            } else {
+                agents.push(agent);
+            }
+        }
+        let next_revision = surface::WorkflowRevision::try_new(
+            workflow
+                .revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("workflow revision exhausted"))?,
+        )
+        .map_err(|_| io::Error::other("workflow revision is invalid"))?;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::ProgressUpdated {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow.workflow_run_id.clone(),
+                        workflow_revision: workflow.revision,
+                        parent: workflow.parent.clone(),
+                    },
+                    next_revision,
+                    phases,
+                    agents,
+                }),
+            )],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)
+            .map_err(|error| {
+                io::Error::other(format!("failed to commit workflow progress: {error:?}"))
+            })
+    }
+
+    pub(super) fn commit_surface_workflow_finished(
+        &mut self,
+        active: &ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        finished: &surface::RuntimeWorkflowFinished,
+    ) -> io::Result<()> {
+        if active.surface_operation.as_ref() != Some(&fence) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workflow finish generation fence is stale",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let operation = Self::surface_operation_record(snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == finished.receipt.tool_call_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workflow finish lacks its committed provider tool identity",
+                )
+            })?;
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == finished.receipt.task.task_id)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "surface workflow task missing")
+            })?;
+        let workflow = snapshot
+            .workflows
+            .iter()
+            .find(|workflow| workflow.workflow_run_id == finished.receipt.workflow.workflow_run_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface workflow missing"))?;
+        if tool.request.turn_id != generation.logical_turn_id
+            || !matches!(
+                tool.request.name.as_str(),
+                "Workflow" | "WorkflowDraftAction"
+            )
+            || finished.receipt.workflow.parent.as_ref() != Some(&fence)
+            || workflow.parent.as_ref() != Some(&fence)
+            || task.revision != finished.receipt.task.task_revision
+            || task.parent_operation.as_ref() != Some(&fence.operation_id)
+            || task.workflow_run_id.as_ref() != Some(&workflow.workflow_run_id)
+            || workflow.task_id != task.task_id
+            || task.status != surface::SurfaceTaskStatus::Running
+            || workflow.status != surface::SurfaceWorkflowStatus::Running
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workflow finish receipt is stale or belongs to another generation",
+            ));
+        }
+
+        let next_task_revision = surface::TaskRevision::try_new(
+            task.revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("workflow task revision exhausted"))?,
+        )
+        .map_err(|_| io::Error::other("workflow task revision is invalid"))?;
+        let terminal_workflow_revision = surface::WorkflowRevision::try_new(
+            workflow
+                .revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("workflow revision exhausted"))?,
+        )
+        .map_err(|_| io::Error::other("workflow revision is invalid"))?;
+        let result_workflow_revision = surface::WorkflowRevision::try_new(
+            terminal_workflow_revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("workflow result revision exhausted"))?,
+        )
+        .map_err(|_| io::Error::other("workflow result revision is invalid"))?;
+        let workflow_fence = surface::SurfaceWorkflowFence {
+            workflow_run_id: workflow.workflow_run_id.clone(),
+            workflow_revision: workflow.revision,
+            parent: workflow.parent.clone(),
+        };
+        let (task_status, task_result, task_error, workflow_terminal, result_status, content) =
+            match &finished.outcome {
+                surface::RuntimeWorkflowOutcome::Completed { status_line } => (
+                    surface::SurfaceTaskStatus::Completed,
+                    Some(status_line.clone()),
+                    None,
+                    surface::WorkflowPatch::Completed {
+                        fence: workflow_fence.clone(),
+                        next_revision: terminal_workflow_revision,
+                    },
+                    surface::SurfaceWorkflowResultStatus::Success,
+                    status_line.clone(),
+                ),
+                surface::RuntimeWorkflowOutcome::Failed { error } => (
+                    surface::SurfaceTaskStatus::Failed,
+                    None,
+                    Some(error.clone()),
+                    surface::WorkflowPatch::Failed {
+                        fence: workflow_fence.clone(),
+                        next_revision: terminal_workflow_revision,
+                        error: error.clone(),
+                    },
+                    surface::SurfaceWorkflowResultStatus::Failed,
+                    error.clone(),
+                ),
+                surface::RuntimeWorkflowOutcome::Cancelled { reason } => (
+                    surface::SurfaceTaskStatus::Cancelled,
+                    None,
+                    Some(reason.clone()),
+                    surface::WorkflowPatch::Cancelled {
+                        fence: workflow_fence.clone(),
+                        next_revision: terminal_workflow_revision,
+                        reason: reason.clone(),
+                    },
+                    surface::SurfaceWorkflowResultStatus::Failed,
+                    reason.clone(),
+                ),
+            };
+        let result = surface::SurfaceWorkflowResult {
+            result_id: surface::SurfaceWorkflowResultId::try_new(format!(
+                "workflow-result-{}",
+                workflow.workflow_run_id.as_str()
+            ))
+            .map_err(|_| io::Error::other("workflow result identity is invalid"))?,
+            tool_use_id: Some(finished.receipt.tool_call_id.clone()),
+            status: result_status,
+            content,
+            acknowledged_by_operation: None,
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                        task_id: task.task_id.clone(),
+                        expected_revision: task.revision,
+                        next_revision: next_task_revision,
+                        status: task_status,
+                        completed_at: Some(finished.completed_at),
+                        result: task_result,
+                        error: task_error,
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Workflow(workflow_terminal),
+                ),
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Workflow(surface::WorkflowPatch::ResultReady {
+                        fence: surface::SurfaceWorkflowFence {
+                            workflow_run_id: workflow.workflow_run_id.clone(),
+                            workflow_revision: terminal_workflow_revision,
+                            parent: Some(fence),
+                        },
+                        next_revision: result_workflow_revision,
+                        result,
+                    }),
+                ),
+            ],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)
+            .map_err(|_| io::Error::other("failed to commit workflow completion facts"))
+    }
+
+    pub(super) fn committed_surface_mutation<T>(
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        batch: &surface::SurfaceCommitBatch,
+        value: T,
+    ) -> surface::MutationReply<T> {
+        let event = &batch.events.as_slice()[0];
+        surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Operation {
+                    thread_id: batch.cursor_after.thread_id.clone(),
+                    operation_id,
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Operation,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("operation commit has one acknowledgement"),
+            },
+            value,
+        }
+    }
+
+    pub(super) fn committed_surface_resume_mutation(
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        generation: surface::SurfaceOperationFence,
+        resume_batch: &surface::SurfaceCommitBatch,
+        started_batch: &surface::SurfaceCommitBatch,
+    ) -> surface::MutationReply<surface::ResumeOperationOutput> {
+        let reserved_event = &resume_batch.events.as_slice()[0];
+        let resume_event = &resume_batch.events.as_slice()[1];
+        let started_event = &started_batch.events.as_slice()[0];
+        let receipt =
+            |role, event: &surface::SurfaceEventEnvelope, batch: &surface::SurfaceCommitBatch| {
+                surface::ResumeTransitionReceipt {
+                    role,
+                    event_id: event.event_id.clone(),
+                    cursor: batch.cursor_after.clone(),
+                    commit_class: batch.commit_class.clone(),
+                }
+            };
+        let resume_starting = receipt(
+            surface::ResumeTransitionRole::ResumeStarting,
+            resume_event,
+            resume_batch,
+        );
+        let generation_reserved = receipt(
+            surface::ResumeTransitionRole::GenerationReserved,
+            reserved_event,
+            resume_batch,
+        );
+        let generation_started = receipt(
+            surface::ResumeTransitionRole::GenerationStarted,
+            started_event,
+            started_batch,
+        );
+        let acknowledgement = |receipt: &surface::ResumeTransitionReceipt| {
+            surface::MutationCommitAck::ThreadLocalCursor {
+                cursor: receipt.cursor.clone(),
+                family: surface::SurfaceFactFamily::Operation,
+                event_id: receipt.event_id.clone(),
+                commit_class: receipt.commit_class.clone(),
+            }
+        };
+        surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Operation {
+                    thread_id: generation.thread_id.clone(),
+                    operation_id: operation_id.clone(),
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    acknowledgement(&resume_starting),
+                    acknowledgement(&generation_reserved),
+                    acknowledgement(&generation_started),
+                ])
+                .expect("resume commit has three acknowledgements"),
+            },
+            value: surface::ResumeOperationOutput {
+                operation_id,
+                generation,
+                resume_starting,
+                generation_reserved,
+                generation_started,
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        }
+    }
+
+    pub(super) fn committed_settings_mutation<T>(
+        &self,
+        request_id: surface::SurfaceRequestId,
+        batch: &surface::SurfaceCommitBatch,
+        value: T,
+    ) -> surface::MutationReply<T> {
+        let event = &batch.events.as_slice()[0];
+        surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::RuntimeSettings {
+                    host_incarnation: self
+                        .resident_surface
+                        .hub
+                        .authority()
+                        .host_incarnation()
+                        .clone(),
+                    thread_id: Some(batch.cursor_after.thread_id.clone()),
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Settings,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("settings commit has one acknowledgement"),
+            },
+            value,
+        }
+    }
+
+    pub(super) fn committed_pinned_context_mutation<T>(
+        &self,
+        request_id: surface::SurfaceRequestId,
+        batch: &surface::SurfaceCommitBatch,
+        value: T,
+    ) -> surface::MutationReply<T> {
+        let event = &batch.events.as_slice()[0];
+        surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Thread {
+                    thread_id: batch.cursor_after.thread_id.clone(),
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::PinnedContext,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("pinned context commit has one acknowledgement"),
+            },
+            value,
+        }
+    }
+
+    pub(super) fn committed_interaction_mutation<T>(
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        batch: &surface::SurfaceCommitBatch,
+        value: T,
+    ) -> surface::MutationReply<T> {
+        let event = &batch.events.as_slice()[0];
+        surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Interaction {
+                    thread_id: batch.cursor_after.thread_id.clone(),
+                    interaction_id,
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Interaction,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("interaction commit has one acknowledgement"),
+            },
+            value,
+        }
+    }
+
+    pub(super) fn surface_operation_record<'a>(
+        snapshot: &'a surface::SurfaceSnapshot,
+        operation_id: &surface::SurfaceOperationId,
+    ) -> Option<&'a surface::OperationRecord> {
+        snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| operation.operation_id == *operation_id)
+    }
+
+    pub(super) fn surface_tool_for_runtime_request(
+        &self,
+        snapshot: &surface::SurfaceSnapshot,
+        fence: &surface::SurfaceOperationFence,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        config: &deepanvil_core::config::RunConfig,
+    ) -> io::Result<surface::SurfaceToolRequest> {
+        let tool_call_id = surface::SurfaceToolCallId::try_new(request.id.clone())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "empty tool call id"))?;
+        let operation = Self::surface_operation_record(snapshot, &fence.operation_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface operation missing"))?;
+        let generation = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == *fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "surface generation missing"))?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == tool_call_id)
+            .map(|tool| tool.request.clone())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tool interaction lacks a committed provider tool identity",
+                )
+            })?;
+        let raw_arguments = request.raw_arguments.clone().unwrap_or_default();
+        let registry = deepanvil_tools::registry::tool_registry_for_session(
+            Some(&self.handle.mcp_registry),
+            &config.external_tools,
+            config.tools.apply_patch,
+            config.alarms,
+        );
+        if tool.source_response_id.is_none()
+            || tool.turn_id != generation.logical_turn_id
+            || tool.name.as_str() != request.name.as_str()
+            || !(records_request_action_and_target(&tool, request, &registry)
+                || records_mcp_request_but_for_its_action(&tool, request, &registry))
+            || tool.raw_arguments.as_str() != raw_arguments
+            || tool.arguments_digest != surface_sha256(raw_arguments.as_bytes())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tool interaction differs from the committed provider request",
+            ));
+        }
+        Ok(tool)
+    }
+
+    pub(super) fn capability_call_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+    ) -> surface::SurfaceCommitBatch {
+        crate::runtime_actor::capability::capability_call_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+        )
+    }
+
+    pub(super) fn capability_call_transition_batch(
+        &self,
+        calls: Vec<surface::SurfaceCapabilityCall>,
+    ) -> surface::SurfaceCommitBatch {
+        crate::runtime_actor::capability::capability_call_transition_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            calls,
+        )
+    }
+
+    pub(super) fn ambiguous_capability_tool_events(
+        &self,
+        call: &surface::SurfaceCapabilityCall,
+    ) -> Result<
+        Vec<(surface::SurfaceScope, surface::SurfaceEvent)>,
+        surface::SurfaceClientCommandError,
+    > {
+        crate::runtime_actor::capability::ambiguous_capability_tool_events(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+        )
+    }
+
+    pub(super) fn ambiguous_write_capability_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+    ) -> Result<surface::SurfaceCommitBatch, surface::SurfaceClientCommandError> {
+        crate::runtime_actor::capability::ambiguous_write_capability_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+        )
+    }
+
+    pub(super) fn terminal_create_completed_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+        terminal_id: surface::SurfaceRemoteTerminalId,
+    ) -> surface::SurfaceCommitBatch {
+        crate::runtime_actor::capability::terminal_create_completed_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+            terminal_id,
+        )
+    }
+
+    pub(super) fn ambiguous_terminal_create_capability_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+    ) -> Result<surface::SurfaceCommitBatch, surface::SurfaceClientCommandError> {
+        crate::runtime_actor::capability::ambiguous_terminal_create_capability_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+        )
+    }
+
+    pub(super) fn terminal_cleanup_started_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+        lease: surface::SurfaceRemoteTerminalLease,
+    ) -> surface::SurfaceCommitBatch {
+        crate::runtime_actor::capability::terminal_cleanup_started_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+            lease,
+        )
+    }
+
+    pub(super) fn terminal_release_started_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+    ) -> surface::SurfaceCommitBatch {
+        crate::runtime_actor::capability::terminal_release_started_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+        )
+    }
+
+    pub(super) fn terminal_cleanup_completed_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+        lease: surface::SurfaceRemoteTerminalLease,
+    ) -> surface::SurfaceCommitBatch {
+        crate::runtime_actor::capability::terminal_cleanup_completed_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+            lease,
+        )
+    }
+
+    pub(super) fn ambiguous_terminal_cleanup_capability_batch(
+        &self,
+        call: surface::SurfaceCapabilityCall,
+        lease_id: surface::UuidV7,
+        terminal_id: surface::SurfaceRemoteTerminalId,
+    ) -> Result<surface::SurfaceCommitBatch, surface::SurfaceClientCommandError> {
+        crate::runtime_actor::capability::ambiguous_terminal_cleanup_capability_batch(
+            &self.resident_surface.coordinator.state().snapshot(),
+            call,
+            lease_id,
+            terminal_id,
+        )
+    }
+    pub(super) fn retry_surface_capability_transition(
+        &mut self,
+        call_id: &surface::SurfaceCapabilityCallId,
+        physical_write_confirmed: bool,
+    ) -> bool {
+        let Some(RuntimeActorEffect::CommitCapability(effect)) = self
+            .resident_surface
+            .capability
+            .retry_transition_effect(call_id, physical_write_confirmed)
+        else {
+            return true;
+        };
+        self.apply_surface_capability_commit(effect)
+    }
+
+    pub(super) fn apply_surface_capability_commit(
+        &mut self,
+        effect: CapabilityCommitEffect,
+    ) -> bool {
+        let committed = self
+            .resident_surface
+            .coordinator
+            .commit_generation_batch(effect.fence().clone(), effect.batch())
+            .is_ok();
+        let step = crate::runtime_actor::capability::resolve_capability_commit(
+            &mut self.resident_surface.capability,
+            effect,
+            committed,
+        );
+        match step {
+            CapabilityCommitStep::Retained { reply } => {
+                apply_optional_runtime_actor_reply_effect(reply);
+                false
+            }
+            CapabilityCommitStep::Deferred {
+                call_id,
+                deferred_settlement,
+                reply,
+            } => {
+                apply_optional_runtime_actor_reply_effect(reply);
+                self.apply_deferred_surface_capability_settlement(&call_id, deferred_settlement);
+                !self.resident_surface.capability.has_transition(&call_id)
+            }
+            CapabilityCommitStep::Finished { reply } => {
+                apply_optional_runtime_actor_reply_effect(reply);
+                true
+            }
+        }
+    }
+
+    pub(super) fn apply_deferred_surface_capability_settlement(
+        &mut self,
+        call_id: &surface::SurfaceCapabilityCallId,
+        deferred_settlement: PendingSurfaceCapabilitySettlement,
+    ) {
+        match deferred_settlement {
+            PendingSurfaceCapabilitySettlement::ReadTextFile {
+                client,
+                capability_revision,
+                settlement,
+            } => {
+                let _ = self.settle_surface_acp_read_text_file(
+                    &client,
+                    call_id.clone(),
+                    capability_revision,
+                    settlement,
+                );
+            }
+            PendingSurfaceCapabilitySettlement::WriteTextFile {
+                client,
+                capability_revision,
+                settlement,
+            } => {
+                let _ = self.settle_surface_acp_write_text_file(
+                    &client,
+                    call_id.clone(),
+                    capability_revision,
+                    settlement,
+                );
+            }
+            PendingSurfaceCapabilitySettlement::TerminalCreate {
+                client,
+                capability_revision,
+                settlement,
