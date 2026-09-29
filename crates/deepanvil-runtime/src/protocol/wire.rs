@@ -2495,3 +2495,835 @@ mod tests {
             r#"{"id":"input-response","method":"user_input/respond","params":{"answer":"ship it"}}"#,
         )
         .expect_err("user_input/respond must include requestId");
+
+        assert_eq!(error.id, Value::from("input-response"));
+        assert_eq!(
+            error.message,
+            "user_input/respond params.requestId is required"
+        );
+    }
+
+    #[test]
+    fn submission_decodes_permission_response_file_system_entries() {
+        let submission = Submission::decode(
+            r#"{"id":"perm-response","method":"permission/respond","params":{"requestId":"perm-1","decision":"allow","scope":"session","permissions":{"fileSystem":{"read":null,"write":null,"entries":[{"path":"/tmp/readable","access":"read"},{"path":"/tmp/writable","access":"write"},{"path":"/tmp/both","access":"readWrite"}]},"network":null}}}"#,
+        )
+        .expect("permission/respond submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::PermissionRespond {
+                request_id: "perm-1".to_string(),
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Session,
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: Some(vec![
+                            test_protocol_path("/tmp/readable"),
+                            test_protocol_path("/tmp/both"),
+                        ]),
+                        write: Some(vec![
+                            test_protocol_path("/tmp/writable"),
+                            test_protocol_path("/tmp/both"),
+                        ]),
+                        entries: None,
+                    }),
+                    network: None,
+                },
+                strict_auto_review: false,
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_permission_response_strict_auto_review() {
+        let submission = Submission::decode(
+            r#"{"id":"perm-response","method":"permission/respond","params":{"requestId":"perm-1","decision":"allow","scope":"turn","strictAutoReview":true,"permissions":{"fileSystem":{"write":["/tmp/extra"],"read":null},"network":null}}}"#,
+        )
+        .expect("permission/respond submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::PermissionRespond {
+                request_id: "perm-1".to_string(),
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: None,
+                        write: Some(vec![test_protocol_path("/tmp/extra")]),
+                        entries: None,
+                    }),
+                    network: None,
+                },
+                strict_auto_review: true,
+            }
+        );
+    }
+
+    #[test]
+    fn submission_rejects_removed_unsandboxed_shell_permission() {
+        let error = Submission::decode(
+            r#"{"id":"perm-response","method":"permission/respond","params":{"requestId":"perm-1","decision":"allow","scope":"turn","permissions":{"shell":{"unsandboxed":true}}}}"#,
+        )
+        .expect_err("removed unsandboxed shell permission must be rejected");
+        let rendered = format!("{error:?}");
+        assert!(rendered.contains("unknown field") || rendered.contains("shell"));
+    }
+
+    #[test]
+    fn submission_decodes_permission_response_network_domain_grants() {
+        let submission = Submission::decode(
+            r#"{"id":"perm-response","method":"permission/respond","params":{"requestId":"perm-1","decision":"allow","scope":"session","permissions":{"fileSystem":null,"network":{"enabled":true,"domains":{"api.example.com":"allow","blocked.example.com":"deny"}}}}}"#,
+        )
+        .expect("permission/respond submission");
+
+        let ClientOp::PermissionRespond {
+            permissions, scope, ..
+        } = submission.op
+        else {
+            panic!("expected permission response op");
+        };
+        assert_eq!(scope, PermissionGrantScope::Session);
+        let network = permissions.network.expect("network permission grants");
+        assert_eq!(network.enabled, Some(true));
+        assert_eq!(
+            network.domains.get("api.example.com"),
+            Some(&deepanvil_core::config::PermissionProfileNetworkAccess::Allow)
+        );
+        assert_eq!(
+            network.domains.get("blocked.example.com"),
+            Some(&deepanvil_core::config::PermissionProfileNetworkAccess::Deny)
+        );
+    }
+
+    #[test]
+    fn submission_decodes_shell_resize_wire_shape() {
+        let resize = Submission::decode(
+            r#"{"id":"resize","method":"shell/resize","params":{"shellId":"shell-1","cols":120,"rows":33}}"#,
+        )
+        .expect("resize submission");
+
+        assert_eq!(resize.id, Value::from("resize"));
+        assert_eq!(
+            resize.op,
+            ClientOp::ShellResize {
+                shell_id: "shell-1".to_string(),
+                cols: 120,
+                rows: 33,
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_shell_list_wire_shape() {
+        let list = Submission::decode(r#"{"id":"list","method":"shell/list","params":{}}"#)
+            .expect("shell/list submission");
+
+        assert_eq!(list.id, Value::from("list"));
+        assert_eq!(list.op, ClientOp::ShellList);
+    }
+
+    #[test]
+    fn submission_decodes_shell_read_output_cap_wire_shape() {
+        let read = Submission::decode(
+            r#"{"id":"read","method":"shell/read","params":{"shellId":"shell-1","timeoutMs":5000,"outputBytesCap":256}}"#,
+        )
+        .expect("shell/read submission");
+
+        assert_eq!(read.id, Value::from("read"));
+        assert_eq!(
+            read.op,
+            ClientOp::ShellRead {
+                shell_id: "shell-1".to_string(),
+                timeout_ms: 5000,
+                output_bytes_cap: Some(256),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_shell_update_wire_shape() {
+        let update = Submission::decode(
+            r#"{"id":"update","method":"shell/update","params":{"shellId":"shell-1","description":"renamed shell"}}"#,
+        )
+        .expect("shell/update submission");
+
+        assert_eq!(update.id, Value::from("update"));
+        assert_eq!(
+            update.op,
+            ClientOp::ShellUpdate {
+                shell_id: "shell-1".to_string(),
+                description: Some("renamed shell".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_turn_start_thread_id() {
+        let submission = Submission::decode(
+            r#"{"id":"req-1","method":"turn/start","params":{"threadId":"thread-1","input":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .expect("submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::Submit {
+                thread_id: Some("thread-1".to_string()),
+                prompt: "hello".to_string(),
+                permissions: PermissionProfileOverride::default()
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_turn_start_runtime_workspace_roots() {
+        let root = test_absolute_path("new-root");
+        let wire = json!({
+            "id": "req-1",
+            "method": "turn/start",
+            "params": {
+                "threadId": "thread-1",
+                "runtimeWorkspaceRoots": [root],
+                "input": [{ "type": "text", "text": "hello" }],
+            },
+        });
+        let submission = Submission::decode(&wire.to_string()).expect("submission");
+
+        match submission.op {
+            ClientOp::Submit { permissions, .. } => {
+                assert_eq!(permissions.runtime_workspace_roots, Some(vec![root]))
+            }
+            other => panic!("expected submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_keeps_request_id_for_unsupported_ops() {
+        let error = Submission::decode(r#"{"id":"req-1","op":"interrupt"}"#).expect_err("error");
+
+        assert_eq!(error.id, Value::from("req-1"));
+        assert_eq!(error.message, "unsupported op: interrupt");
+    }
+
+    #[test]
+    fn submission_decodes_shell_start_terminal_mode_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"shell","method":"shell/start","params":{"threadId":"thread-1","command":"bash","description":"terminal","terminalMode":"pty","cols":132,"rows":41}}"#,
+        )
+        .expect("shell/start submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::ShellStart {
+                thread_id: Some("thread-1".to_string()),
+                command: "bash".to_string(),
+                description: Some("terminal".to_string()),
+                terminal: crate::shell_session::ShellTerminalMode::pty(Some(132), Some(41))
+            }
+        );
+
+        let legacy = Submission::decode(
+            r#"{"id":"shell","method":"shell/start","params":{"command":"bash","pty":true}}"#,
+        )
+        .expect("legacy shell/start submission");
+        assert_eq!(
+            legacy.op,
+            ClientOp::ShellStart {
+                thread_id: None,
+                command: "bash".to_string(),
+                description: None,
+                terminal: crate::shell_session::ShellTerminalMode::pty(None, None)
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_wire_shape() {
+        let submission = Submission::decode(
+            // windows-platform-boundary: protocol-shape-only
+            r#"{"id":"cmd","method":"command/exec","params":{"threadId":"thread-1","command":["sh","-lc","printf ok"],"processId":"process-1","cwd":"/tmp/deepanvil-command","env":{"DEEPANVIL_COMMAND_EXEC_BASE":"request","DEEPANVIL_COMMAND_EXEC_REMOVE":null},"tty":false,"streamStdin":true,"streamStdoutStderr":true,"outputBytesCap":1024,"disableTimeout":false,"timeoutMs":5000,"permissionProfile":"read-only"}}"#,
+        )
+        .expect("command/exec submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::CommandExec {
+                thread_id: Some("thread-1".to_string()),
+                // windows-platform-boundary: protocol-shape-only
+                command: vec!["sh".to_string(), "-lc".to_string(), "printf ok".to_string()],
+                command_is_argv: true,
+                process_id: Some("process-1".to_string()),
+                cwd: Some(test_protocol_path("/tmp/deepanvil-command")),
+                env: BTreeMap::from([
+                    (
+                        "DEEPANVIL_COMMAND_EXEC_BASE".to_string(),
+                        Some("request".to_string())
+                    ),
+                    ("DEEPANVIL_COMMAND_EXEC_REMOVE".to_string(), None),
+                ]),
+                options: CommandExecOptions {
+                    stream_stdin: true,
+                    stream_stdout_stderr: true,
+                    has_size: false,
+                    output_bytes_cap: Some(1024),
+                    disable_output_cap: false,
+                    disable_timeout: false,
+                    timeout_ms: Some(5000),
+                    sandbox_policy: CommandSandboxPolicy::Default,
+                    permission_profile: Some("read-only".to_string()),
+                },
+                terminal: crate::shell_session::ShellTerminalMode::pipe(),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_preserves_legacy_command_exec_script_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"cmd","method":"command/exec","params":{"command":"printf ok"}}"#,
+        )
+        .expect("legacy command/exec submission");
+
+        match submission.op {
+            ClientOp::CommandExec {
+                command,
+                command_is_argv,
+                ..
+            } => {
+                assert_eq!(command, ["printf ok"]);
+                assert!(!command_is_argv);
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_list_wire_shape() {
+        let list =
+            Submission::decode(r#"{"id":"cmd-list","method":"command/exec/list","params":{}}"#)
+                .expect("command/exec/list submission");
+
+        assert_eq!(list.id, Value::from("cmd-list"));
+        assert_eq!(list.op, ClientOp::CommandExecList);
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_tty_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"cmd","method":"command/exec","params":{"command":["sh"],"tty":true,"size":{"cols":100,"rows":40}}}"#,
+        )
+        .expect("command/exec tty submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::CommandExec {
+                thread_id: None,
+                command: vec!["sh".to_string()],
+                command_is_argv: true,
+                process_id: None,
+                cwd: None,
+                env: BTreeMap::new(),
+                options: CommandExecOptions {
+                    has_size: true,
+                    ..CommandExecOptions::default()
+                },
+                terminal: crate::shell_session::ShellTerminalMode::pty(Some(100), Some(40)),
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_workspace_write_sandbox_policy() {
+        let submission = Submission::decode(
+            // windows-platform-boundary: protocol-shape-only
+            r#"{"id":"cmd","method":"command/exec","params":{"command":["sh","-lc","true"],"sandboxPolicy":{"type":"workspaceWrite","writableRoots":["/tmp/allowed"],"networkAccess":true,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}}}"#,
+        )
+        .expect("command/exec workspaceWrite submission");
+
+        match submission.op {
+            ClientOp::CommandExec { options, .. } => {
+                assert_eq!(
+                    options.sandbox_policy,
+                    CommandSandboxPolicy::WorkspaceWrite {
+                        writable_roots: vec![test_protocol_path("/tmp/allowed")],
+                        network_access: true,
+                        exclude_tmpdir_env_var: false,
+                        exclude_slash_tmp: false,
+                    }
+                );
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_read_only_sandbox_policy() {
+        let submission = Submission::decode(
+            // windows-platform-boundary: protocol-shape-only
+            r#"{"id":"cmd","method":"command/exec","params":{"command":["sh","-lc","true"],"sandboxPolicy":{"type":"readOnly","networkAccess":true}}}"#,
+        )
+        .expect("command/exec readOnly submission");
+
+        match submission.op {
+            ClientOp::CommandExec { options, .. } => {
+                assert_eq!(
+                    options.sandbox_policy,
+                    CommandSandboxPolicy::ReadOnly {
+                        network_access: true
+                    }
+                );
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_external_sandbox_policy() {
+        let submission = Submission::decode(
+            // windows-platform-boundary: protocol-shape-only
+            r#"{"id":"cmd","method":"command/exec","params":{"command":["sh","-lc","true"],"sandboxPolicy":{"type":"externalSandbox","networkAccess":"enabled"}}}"#,
+        )
+        .expect("command/exec externalSandbox submission");
+
+        match submission.op {
+            ClientOp::CommandExec { options, .. } => {
+                assert_eq!(
+                    options.sandbox_policy,
+                    CommandSandboxPolicy::ExternalSandbox {
+                        network_access: NetworkAccess::Enabled
+                    }
+                );
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_write_and_resize_wire_shapes() {
+        let write = Submission::decode(
+            r#"{"id":"cmd-write","method":"command/exec/write","params":{"processId":"process-1","deltaBase64":"aGVsbG8K","closeStdin":true}}"#,
+        )
+        .expect("command/exec/write submission");
+        assert_eq!(
+            write.op,
+            ClientOp::CommandExecWrite {
+                process_id: "process-1".to_string(),
+                delta_base64: Some("aGVsbG8K".to_string()),
+                close_stdin: true,
+            }
+        );
+
+        let read = Submission::decode(
+            r#"{"id":"cmd-read","method":"command/exec/read","params":{"processId":"process-1","timeoutMs":5000,"outputBytesCap":1024}}"#,
+        )
+        .expect("command/exec/read submission");
+        assert_eq!(
+            read.op,
+            ClientOp::CommandExecRead {
+                process_id: "process-1".to_string(),
+                timeout_ms: 5000,
+                output_bytes_cap: Some(1024),
+            }
+        );
+
+        let resize = Submission::decode(
+            r#"{"id":"cmd-resize","method":"command/exec/resize","params":{"processId":"process-1","size":{"cols":120,"rows":33}}}"#,
+        )
+        .expect("command/exec/resize submission");
+        assert_eq!(
+            resize.op,
+            ClientOp::CommandExecResize {
+                process_id: "process-1".to_string(),
+                cols: 120,
+                rows: 33,
+            }
+        );
+    }
+
+    #[test]
+    fn submission_decodes_command_exec_terminate_wire_shape() {
+        let submission = Submission::decode(
+            r#"{"id":"cmd-kill","method":"command/exec/terminate","params":{"processId":"process-1"}}"#,
+        )
+        .expect("command/exec/terminate submission");
+
+        assert_eq!(
+            submission.op,
+            ClientOp::CommandExecTerminate {
+                process_id: "process-1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn server_event_serializes_legacy_flat_shape() {
+        let value = legacy_json_event(
+            Value::from(7),
+            ServerEvent::ToolCompleted {
+                tool_call_id: Value::Null,
+                tool: Value::from("read_file"),
+                status: Value::from("completed"),
+                output: Value::from("ok"),
+                error: Value::Null,
+                exit_code: Value::Null,
+                kind: Value::Null,
+                terminal_source: Value::Null,
+            },
+        );
+
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["event"], "tool_completed");
+        assert_eq!(value["tool"], "read_file");
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["output"], "ok");
+        assert!(value.get("error").is_none());
+        assert!(value.get("type").is_none());
+    }
+
+    #[test]
+    fn server_event_serializes_shell_streaming_notifications() {
+        let delta = legacy_json_event(
+            Value::from("shell-read"),
+            ServerEvent::ShellOutputDelta {
+                shell_id: Value::from("shell-1"),
+                stream: Value::from("stdout"),
+                delta: Value::from("ready"),
+                cap_reached: Value::from(false),
+                final_chunk: Value::from(false),
+            },
+        );
+
+        assert_eq!(delta["event"], "shell_output_delta");
+        assert_eq!(delta["shellId"], "shell-1");
+        assert_eq!(delta["stream"], "stdout");
+        assert_eq!(delta["delta"], "ready");
+        assert_eq!(delta["capReached"], false);
+        assert_eq!(delta["final"], false);
+
+        let exited = legacy_json_event(
+            Value::from("shell-read"),
+            ServerEvent::ShellExited {
+                shell_id: Value::from("shell-1"),
+                task_id: Value::from("task-1"),
+                status: Value::from("completed"),
+                exit_code: Value::from(0),
+            },
+        );
+
+        assert_eq!(exited["event"], "shell_exited");
+        assert_eq!(exited["shellId"], "shell-1");
+        assert_eq!(exited["taskId"], "task-1");
+        assert_eq!(exited["status"], "completed");
+        assert_eq!(exited["exitCode"], 0);
+    }
+
+    #[test]
+    fn server_event_serializes_command_exec_output_delta_as_jsonrpc_notification() {
+        let delta = legacy_json_event(
+            Value::Null,
+            ServerEvent::CommandExecOutputDelta {
+                process_id: Value::from("process-1"),
+                stream: Value::from("stdout"),
+                delta: Value::from("ready"),
+                delta_base64: Value::from("cmVhZHk="),
+                cap_reached: Value::from(false),
+                final_chunk: Value::from(false),
+            },
+        );
+
+        assert_eq!(delta["event"], "command_exec_output_delta");
+        assert_eq!(delta["processId"], "process-1");
+        assert_eq!(delta["method"], "command/exec/outputDelta");
+        assert_eq!(delta["params"]["processId"], "process-1");
+        assert_eq!(delta["params"]["stream"], "stdout");
+        assert_eq!(delta["params"]["deltaBase64"], "cmVhZHk=");
+        assert_eq!(delta["params"]["capReached"], false);
+        assert!(delta["params"].get("delta").is_none());
+        assert!(delta["params"].get("final").is_none());
+    }
+
+    #[test]
+    fn runtime_tool_completed_mapping_preserves_failure_error() {
+        let mapped = map_runtime_event_line(
+            r#"{"type":"tool.call.completed","payload":{"id":"tool-1","name":"mcp__slow__wait","status":"failed","error":"MCP request 'tools/call' timed out after 100ms","exit_code":124,"kind":"runtime_error"}}"#,
+        )
+        .expect("mapped event");
+        let value = legacy_json_event(Value::from("turn-1"), mapped);
+
+        assert_eq!(value["event"], "tool_completed");
+        assert_eq!(value["tool"], "mcp__slow__wait");
+        assert_eq!(value["status"], "failed");
+        assert_eq!(
+            value["error"],
+            "MCP request 'tools/call' timed out after 100ms"
+        );
+        assert_eq!(value["exitCode"], 124);
+        assert_eq!(value["kind"], "runtime_error");
+        assert!(value.get("output").is_none());
+    }
+
+    #[test]
+    fn runtime_tool_completed_mapping_preserves_terminal_identity_and_source() {
+        let mapped = map_runtime_event_line(
+            r#"{"type":"tool.call.completed","payload":{"id":"legacy-call","name":"bash","status":"indeterminate","error":"missing terminal result","kind":"indeterminate","terminal_source":"compatibility_repair"}}"#,
+        )
+        .expect("mapped event");
+        let value = legacy_json_event(Value::from("turn-1"), mapped);
+
+        assert_eq!(value["event"], "tool_completed");
+        assert_eq!(value["toolCallId"], "legacy-call");
+        assert_eq!(value["status"], "indeterminate");
+        assert_eq!(value["kind"], "indeterminate");
+        assert_eq!(value["terminalSource"], "compatibility_repair");
+    }
+
+    #[test]
+    fn server_event_serializes_item_started_user_message() {
+        let value = legacy_json_event(
+            Value::from("steer-1"),
+            ServerEvent::ItemStarted {
+                thread_id: Value::from("thread-1"),
+                turn_id: Value::from("thread-1:task-1"),
+                item: json!({
+                    "type": "user_message",
+                    "role": "user",
+                    "content": "steer",
+                }),
+            },
+        );
+
+        assert_eq!(value["id"], "steer-1");
+        assert_eq!(value["event"], "item_started");
+        assert_eq!(value["threadId"], "thread-1");
+        assert_eq!(value["turnId"], "thread-1:task-1");
+        assert_eq!(value["item"]["type"], "user_message");
+        assert_eq!(value["item"]["role"], "user");
+        assert_eq!(value["item"]["content"], "steer");
+        assert!(value.get("type").is_none());
+    }
+
+    #[test]
+    fn server_event_serializes_agent_message_item_lifecycle() {
+        let delta = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemMessageDelta {
+                item_id: Value::from("item-agent-message-1"),
+                delta: Value::from("hello"),
+            },
+        );
+        assert_eq!(delta["event"], "item_message_delta");
+        assert_eq!(delta["itemId"], "item-agent-message-1");
+        assert_eq!(delta["delta"], "hello");
+
+        let completed = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemCompleted {
+                thread_id: Value::Null,
+                turn_id: Value::Null,
+                item: json!({
+                    "id": "item-agent-message-1",
+                    "type": "agent_message",
+                    "text": "hello",
+                }),
+            },
+        );
+        assert_eq!(completed["event"], "item_completed");
+        assert_eq!(completed["item"]["id"], "item-agent-message-1");
+        assert_eq!(completed["item"]["type"], "agent_message");
+        assert_eq!(completed["item"]["text"], "hello");
+    }
+
+    #[test]
+    fn server_event_serializes_plan_item_lifecycle() {
+        let delta = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemPlanDelta {
+                item_id: Value::from("item-plan-1"),
+                delta: Value::from("# Plan\n"),
+            },
+        );
+        assert_eq!(delta["event"], "item_plan_delta");
+        assert_eq!(delta["itemId"], "item-plan-1");
+        assert_eq!(delta["delta"], "# Plan\n");
+
+        let completed = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemCompleted {
+                thread_id: Value::Null,
+                turn_id: Value::Null,
+                item: json!({
+                    "id": "item-plan-1",
+                    "type": "plan",
+                    "text": "# Plan\n",
+                }),
+            },
+        );
+        assert_eq!(completed["event"], "item_completed");
+        assert_eq!(completed["item"]["id"], "item-plan-1");
+        assert_eq!(completed["item"]["type"], "plan");
+        assert_eq!(completed["item"]["text"], "# Plan\n");
+    }
+
+    #[test]
+    fn server_event_serializes_reasoning_item_lifecycle() {
+        let delta = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemReasoningDelta {
+                item_id: Value::from("item-reasoning-1"),
+                delta: Value::from("thinking"),
+            },
+        );
+        assert_eq!(delta["event"], "item_reasoning_delta");
+        assert_eq!(delta["itemId"], "item-reasoning-1");
+        assert_eq!(delta["delta"], "thinking");
+
+        let completed = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemCompleted {
+                thread_id: Value::Null,
+                turn_id: Value::Null,
+                item: json!({
+                    "id": "item-reasoning-1",
+                    "type": "reasoning",
+                    "summary": "thinking",
+                    "content": "",
+                }),
+            },
+        );
+        assert_eq!(completed["event"], "item_completed");
+        assert_eq!(completed["item"]["id"], "item-reasoning-1");
+        assert_eq!(completed["item"]["type"], "reasoning");
+        assert_eq!(completed["item"]["summary"], "thinking");
+        assert_eq!(completed["item"]["content"], "");
+    }
+
+    #[test]
+    fn server_event_serializes_command_execution_item_completion() {
+        let completed = legacy_json_event(
+            Value::from("turn-1"),
+            ServerEvent::ItemCompleted {
+                thread_id: Value::Null,
+                turn_id: Value::Null,
+                item: json!({
+                    "id": "tool-1",
+                    "type": "commandExecution",
+                    "tool": "bash",
+                    "command": "cargo test",
+                    "status": "completed",
+                    "aggregatedOutput": "ok",
+                    "exitCode": 0,
+                }),
+            },
+        );
+
+        assert_eq!(completed["event"], "item_completed");
+        assert_eq!(completed["item"]["id"], "tool-1");
+        assert_eq!(completed["item"]["type"], "commandExecution");
+        assert_eq!(completed["item"]["tool"], "bash");
+        assert_eq!(completed["item"]["command"], "cargo test");
+        assert_eq!(completed["item"]["status"], "completed");
+        assert_eq!(completed["item"]["aggregatedOutput"], "ok");
+        assert!(completed["item"].get("output").is_none());
+        assert_eq!(completed["item"]["exitCode"], 0);
+    }
+
+    #[test]
+    fn maps_runtime_turn_started_task_lifecycle_metadata() {
+        let event = map_runtime_event_line(
+            r#"{"type":"turn.started","payload":{"turn":1,"task":{"task_id":"run-1:task-1","kind":"agent","status":"running","turn":1}}}"#,
+        )
+        .expect("event");
+        let value = legacy_json_event(Value::from(7), event);
+
+        assert_eq!(value["event"], "turn_started");
+        assert_eq!(value["turn"], 1);
+        assert_eq!(value["task"]["task_id"], "run-1:task-1");
+        assert_eq!(value["task"]["kind"], "agent");
+        assert_eq!(value["task"]["status"], "running");
+    }
+
+    #[test]
+    fn maps_runtime_workflow_task_lifecycle_metadata() {
+        let event = map_runtime_event_line(
+            r#"{"type":"workflow.started","payload":{"taskId":"task-1","runId":"workflow-run-1","workflowName":"audit","task":{"task_id":"workflow-run-1:task-1","kind":"workflow","status":"running","turn":0}}}"#,
+        )
+        .expect("event");
+        let value = legacy_json_event(Value::from(7), event);
+
+        assert_eq!(value["event"], "workflow_started");
+        assert_eq!(value["task"]["task_id"], "workflow-run-1:task-1");
+        assert_eq!(value["task"]["kind"], "workflow");
+        assert_eq!(value["task"]["status"], "running");
+    }
+
+    #[test]
+    fn maps_runtime_task_status_update_to_protocol_shape() {
+        let event = map_runtime_event_line(
+            r#"{"type":"task.status.updated","payload":{"task":{"id":"main-session-1","type":"main_session","status":"approval_required","isBackgrounded":true,"description":"background turn","createdAtMs":10,"startedAtMs":20,"tool":"shell"}}}"#,
+        )
+        .expect("task status event");
+        let value = legacy_json_event(Value::from("task-update-1"), event);
+
+        assert_eq!(value["id"], "task-update-1");
+        assert_eq!(value["event"], "task_status_updated");
+        assert_eq!(value["task"]["id"], "main-session-1");
+        assert_eq!(value["task"]["type"], "main_session");
+        assert_eq!(value["task"]["status"], "approval_required");
+        assert_eq!(value["task"]["isBackgrounded"], true);
+        assert_eq!(value["task"]["tool"], "shell");
+    }
+
+    #[test]
+    fn maps_runtime_workflow_lifecycle_events_to_protocol_shape() {
+        let cases = [
+            (
+                r#"{"type":"workflow.phase.started","payload":{"taskId":"task-1","runId":"workflow-run-1","phase":"scan"}}"#,
+                "workflow_phase_started",
+                "scan",
+            ),
+            (
+                r#"{"type":"workflow.agent.started","payload":{"taskId":"task-1","runId":"workflow-run-1","phase":"scan","agentId":"agent-1"}}"#,
+                "workflow_agent_started",
+                "agent-1",
+            ),
+            (
+                r#"{"type":"workflow.agent.failed","payload":{"taskId":"task-1","runId":"workflow-run-1","phase":"scan","agentId":"agent-1","error":"boom"}}"#,
+                "workflow_agent_failed",
+                "boom",
+            ),
+            (
+                r#"{"type":"workflow.paused","payload":{"taskId":"task-1","runId":"workflow-run-1","workflowName":"audit","reason":"manual"}}"#,
+                "workflow_paused",
+                "manual",
+            ),
+        ];
+
+        for (raw, event_name, detail) in cases {
+            let event = map_runtime_event_line(raw).expect("mapped event");
+            let value = legacy_json_event(Value::from(7), event);
+            assert_eq!(value["event"], event_name);
+            assert_eq!(value["taskId"], "task-1");
+            assert_eq!(value["runId"], "workflow-run-1");
+            assert!(
+                value.to_string().contains(detail),
+                "mapped event should preserve detail {detail}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn maps_runtime_session_completed_event() {
+        let event = map_runtime_event_line(
+            r#"{"type":"session.completed","payload":{"status":"success"}}"#,
+        )
+        .expect("event");
+
+        assert_eq!(
+            event,
+            ServerEvent::TurnCompleted {
+                status: Value::from("success")
+            }
+        );
+    }
+}
