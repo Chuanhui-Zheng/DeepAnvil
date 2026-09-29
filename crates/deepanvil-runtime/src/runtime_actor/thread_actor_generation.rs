@@ -5560,3 +5560,797 @@ impl ThreadActor {
                 ResidentSurfaceCapabilityCall::new(
                     route.attachment_id.clone(),
                     route.capability_revision,
+                    true,
+                    Some(ResidentTerminalCleanupLease {
+                        lease_id: cleanup_lease_id,
+                        terminal_id: terminal_id.clone(),
+                    }),
+                    Some(ResidentSurfaceCapabilityWaiter::TerminalCleanup(
+                        reply.clone(),
+                    )),
+                ),
+            );
+            let dispatch = surface::AcpTerminalCleanupDispatch {
+                call_id: call_id.clone(),
+                acp_session_id: session_id.clone(),
+                capability_revision: route.capability_revision,
+                terminal_id,
+                kind: surface::SurfaceCapabilityCallKind::TerminalKill,
+            };
+            if self
+                .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+                .is_err()
+            {
+                self.resident_surface.capability.retain_transition(
+                    call_id.clone(),
+                    fence,
+                    batch,
+                    None,
+                );
+                assert!(
+                    self.resident_surface
+                        .capability
+                        .set_deferred_settlement(
+                            &call_id,
+                            PendingSurfaceCapabilitySettlement::DispatchTerminalCleanup {
+                                route,
+                                dispatch,
+                            },
+                        )
+                        .is_ok(),
+                    "retained terminal cleanup admission"
+                );
+                return Ok(());
+            }
+            #[cfg(test)]
+            crate::acp_stall_trace::record("actor_dispatch", &format!("{:?}", call_id));
+            if let Err(error) = self
+                .resident_surface
+                .hub
+                .dispatch_acp_terminal_cleanup(&route, dispatch)
+            {
+                self.settle_surface_terminal_cleanup_ambiguous(
+                    &call_id,
+                    format!("ACP terminal kill dispatch failed after durable admission: {error:?}"),
+                )
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "failed to persist terminal cleanup ambiguity: {error:?}"
+                    ))
+                })?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = reply.send(Err(error));
+        }
+    }
+
+    pub(super) fn mark_surface_acp_terminal_cleanup_written(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if !matches!(
+            call.kind,
+            surface::SurfaceCapabilityCallKind::TerminalKill
+                | surface::SurfaceCapabilityCallKind::TerminalRelease
+        ) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.resident_surface.capability.has_transition(&call_id) {
+            return self
+                .retry_surface_capability_transition(&call_id, true)
+                .then_some(())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if call.state != surface::SurfaceCapabilityCallState::DeliveryPossible
+            || !self
+                .resident_surface
+                .capability
+                .call_write_claimed(&call_id)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        call.state = surface::SurfaceCapabilityCallState::WrittenAwaitingResponse;
+        let fence = call.fence.clone();
+        let batch = self.capability_call_batch(call);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface
+                .capability
+                .retain_transition(call_id, fence, batch, None);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        self.resident_surface.capability.release_write(&call_id);
+        Ok(())
+    }
+
+    pub(super) fn settle_surface_acp_terminal_cleanup(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalCleanupSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        #[cfg(test)]
+        crate::acp_stall_trace::record("actor_settle_start", &format!("{:?}", call_id));
+        let call =
+            self.authorize_surface_capability_settlement(client, &call_id, capability_revision)?;
+        if !matches!(
+            call.kind,
+            surface::SurfaceCapabilityCallKind::TerminalKill
+                | surface::SurfaceCapabilityCallKind::TerminalRelease
+        ) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.resident_surface.capability.has_transition(&call_id) {
+            if self
+                .resident_surface
+                .capability
+                .set_deferred_settlement(
+                    &call_id,
+                    PendingSurfaceCapabilitySettlement::TerminalCleanup {
+                        client: client.clone(),
+                        capability_revision,
+                        settlement,
+                    },
+                )
+                .is_err()
+            {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            return self
+                .retry_surface_capability_transition(&call_id, false)
+                .then_some(())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        #[cfg(test)]
+        let settle_detail = format!("{:?}", call_id);
+        let result = match settlement {
+            surface::AcpTerminalCleanupSettlement::Completed
+                if call.state == surface::SurfaceCapabilityCallState::WrittenAwaitingResponse =>
+            {
+                self.complete_surface_terminal_cleanup(call_id, call)
+            }
+            surface::AcpTerminalCleanupSettlement::RemoteError { code, message }
+                if call.state == surface::SurfaceCapabilityCallState::WrittenAwaitingResponse =>
+            {
+                self.settle_surface_terminal_cleanup_ambiguous(
+                    &call_id,
+                    format!("ACP terminal cleanup failed remotely ({code}): {message}"),
+                )
+            }
+            surface::AcpTerminalCleanupSettlement::ExternalEffectAmbiguous { message }
+                if matches!(
+                    call.state,
+                    surface::SurfaceCapabilityCallState::DeliveryPossible
+                        | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse
+                ) =>
+            {
+                self.settle_surface_terminal_cleanup_ambiguous(&call_id, message)
+            }
+            _ => Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        #[cfg(test)]
+        crate::acp_stall_trace::record("actor_settle_finish", &settle_detail);
+        result
+    }
+
+    pub(super) fn complete_surface_terminal_cleanup(
+        &mut self,
+        call_id: surface::SurfaceCapabilityCallId,
+        mut call: surface::SurfaceCapabilityCall,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let cleanup_lease = self
+            .resident_surface
+            .capability
+            .terminal_cleanup_lease(&call_id)
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let lease = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == call.owning_tool_call_id)
+            .and_then(|tool| {
+                tool.terminal_leases.iter().find(|lease| {
+                    lease.lease_id == cleanup_lease.lease_id
+                        && matches!(
+                                (&call.kind, &lease.state),
+                            (
+                                surface::SurfaceCapabilityCallKind::TerminalKill,
+                                surface::SurfaceRemoteTerminalLeaseState::KillPending {
+                                    terminal_id,
+                                    owner_fence,
+                                }
+                            ) | (
+                                surface::SurfaceCapabilityCallKind::TerminalRelease,
+                                surface::SurfaceRemoteTerminalLeaseState::ReleasePending {
+                                    terminal_id,
+                                    owner_fence,
+                                }
+                            ) if owner_fence == &call.fence
+                                && terminal_id == &cleanup_lease.terminal_id
+                        )
+                })
+            })
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let terminal_id = match &lease.state {
+            surface::SurfaceRemoteTerminalLeaseState::KillPending { terminal_id, .. }
+            | surface::SurfaceRemoteTerminalLeaseState::ReleasePending { terminal_id, .. } => {
+                terminal_id.clone()
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let result = match call.kind {
+            surface::SurfaceCapabilityCallKind::TerminalKill => {
+                surface::CapabilityCallResult::TerminalKillAcknowledged
+            }
+            surface::SurfaceCapabilityCallKind::TerminalRelease => {
+                surface::CapabilityCallResult::TerminalReleaseAcknowledged
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let canonical =
+            serde_json::to_vec(&result).expect("terminal cleanup result is serializable");
+        call.state = surface::SurfaceCapabilityCallState::Completed {
+            response_digest: surface_sha256(&canonical),
+            result,
+        };
+        let mut next_lease = lease.clone();
+        next_lease.state = match call.kind {
+            surface::SurfaceCapabilityCallKind::TerminalKill => {
+                surface::SurfaceRemoteTerminalLeaseState::ReleasePending {
+                    terminal_id: terminal_id.clone(),
+                    owner_fence: call.fence.clone(),
+                }
+            }
+            surface::SurfaceCapabilityCallKind::TerminalRelease => {
+                surface::SurfaceRemoteTerminalLeaseState::Released
+            }
+            _ => unreachable!("guarded terminal cleanup kind"),
+        };
+        let fence = call.fence.clone();
+        let kind = call.kind;
+        let batch = self.terminal_cleanup_completed_batch(call.clone(), next_lease);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            let waiter_outcome = (kind == surface::SurfaceCapabilityCallKind::TerminalRelease)
+                .then_some(PendingSurfaceCapabilityWaiterOutcome::TerminalCleanupCompleted);
+            self.resident_surface.capability.retain_transition(
+                call_id.clone(),
+                fence,
+                batch,
+                waiter_outcome,
+            );
+            if kind == surface::SurfaceCapabilityCallKind::TerminalKill {
+                assert!(
+                    self.resident_surface
+                        .capability
+                        .set_deferred_settlement(
+                            &call_id,
+                            PendingSurfaceCapabilitySettlement::BeginTerminalRelease {
+                                kill_call: call,
+                                lease_id: lease.lease_id,
+                                terminal_id,
+                            },
+                        )
+                        .is_ok(),
+                    "retained terminal kill settlement"
+                );
+            }
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if kind == surface::SurfaceCapabilityCallKind::TerminalRelease {
+            apply_optional_runtime_actor_reply_effect(
+                self.resident_surface.capability.apply_committed_transition(
+                    &call_id,
+                    Some(PendingSurfaceCapabilityWaiterOutcome::TerminalCleanupCompleted),
+                    false,
+                ),
+            );
+            return Ok(());
+        }
+        let (resident, waiter) = self
+            .resident_surface
+            .capability
+            .take_call_with_waiter(&call_id)
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        self.begin_surface_terminal_release(call, lease.lease_id, terminal_id, resident, waiter)
+    }
+
+    pub(super) fn begin_surface_terminal_release(
+        &mut self,
+        kill_call: surface::SurfaceCapabilityCall,
+        lease_id: surface::UuidV7,
+        terminal_id: surface::SurfaceRemoteTerminalId,
+        resident: ResidentSurfaceCapabilityCall,
+        waiter: ResidentSurfaceCapabilityWaiter,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let call_id =
+            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let capability_revision = resident.capability_revision();
+        let release_call = surface::SurfaceCapabilityCall {
+            call_id: call_id.clone(),
+            acp_session_id: kill_call.acp_session_id.clone(),
+            fence: kill_call.fence.clone(),
+            capability_revision,
+            policy_epoch: kill_call.policy_epoch,
+            kind: surface::SurfaceCapabilityCallKind::TerminalRelease,
+            arguments_digest: surface_sha256(terminal_id.as_str().as_bytes()),
+            owning_tool_call_id: kill_call.owning_tool_call_id,
+            state: surface::SurfaceCapabilityCallState::Prepared,
+        };
+        let batch = self.terminal_release_started_batch(release_call.clone());
+        let attachment_id = resident.attachment_id().clone();
+        let route = surface::AcpCapabilityAttachmentRoute {
+            attachment_id: attachment_id.clone(),
+            capability_revision,
+        };
+        self.resident_surface.capability.register_call(
+            call_id.clone(),
+            ResidentSurfaceCapabilityCall::new(
+                attachment_id,
+                capability_revision,
+                true,
+                Some(ResidentTerminalCleanupLease {
+                    lease_id,
+                    terminal_id: terminal_id.clone(),
+                }),
+                Some(waiter),
+            ),
+        );
+        let dispatch = surface::AcpTerminalCleanupDispatch {
+            call_id: call_id.clone(),
+            acp_session_id: release_call.acp_session_id,
+            capability_revision,
+            terminal_id,
+            kind: surface::SurfaceCapabilityCallKind::TerminalRelease,
+        };
+        if self
+            .commit_surface_generation_batch_with_retry(release_call.fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface.capability.retain_transition(
+                call_id.clone(),
+                release_call.fence,
+                batch,
+                None,
+            );
+            assert!(
+                self.resident_surface
+                    .capability
+                    .set_deferred_settlement(
+                        &call_id,
+                        PendingSurfaceCapabilitySettlement::DispatchTerminalCleanup {
+                            route,
+                            dispatch
+                        },
+                    )
+                    .is_ok(),
+                "retained terminal release admission"
+            );
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::acp_stall_trace::record("actor_dispatch", &format!("{:?}", call_id));
+        if let Err(error) = self
+            .resident_surface
+            .hub
+            .dispatch_acp_terminal_cleanup(&route, dispatch)
+        {
+            self.settle_surface_terminal_cleanup_ambiguous(
+                &call_id,
+                format!("ACP terminal release dispatch failed after durable admission: {error:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle_surface_terminal_cleanup_ambiguous(
+        &mut self,
+        call_id: &surface::SurfaceCapabilityCallId,
+        message: String,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let mut call = ResidentCapabilityController::surface_call(
+            self.resident_surface.coordinator.state().snapshot(),
+            call_id,
+        )
+        .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        if !matches!(
+            call.state,
+            surface::SurfaceCapabilityCallState::DeliveryPossible
+                | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse
+        ) || !matches!(
+            call.kind,
+            surface::SurfaceCapabilityCallKind::TerminalKill
+                | surface::SurfaceCapabilityCallKind::TerminalRelease
+        ) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let cleanup_lease = self
+            .resident_surface
+            .capability
+            .terminal_cleanup_lease(call_id)
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let lease = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == call.owning_tool_call_id)
+            .and_then(|tool| {
+                tool.terminal_leases.iter().find(|lease| {
+                    lease.lease_id == cleanup_lease.lease_id
+                        && matches!(
+                            &lease.state,
+                            surface::SurfaceRemoteTerminalLeaseState::KillPending {
+                                terminal_id,
+                                owner_fence,
+                            } | surface::SurfaceRemoteTerminalLeaseState::ReleasePending {
+                                terminal_id,
+                                owner_fence,
+                            } if owner_fence == &call.fence
+                                && terminal_id == &cleanup_lease.terminal_id
+                        )
+                })
+            })
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let terminal_id = match lease.state {
+            surface::SurfaceRemoteTerminalLeaseState::KillPending { terminal_id, .. }
+            | surface::SurfaceRemoteTerminalLeaseState::ReleasePending { terminal_id, .. } => {
+                terminal_id
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let effect_kind = match call.kind {
+            surface::SurfaceCapabilityCallKind::TerminalKill => {
+                surface::ExternalEffectKind::TerminalKill
+            }
+            surface::SurfaceCapabilityCallKind::TerminalRelease => {
+                surface::ExternalEffectKind::TerminalRelease
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let diagnostic = surface::SafeDiagnosticText::try_new(message).unwrap_or_else(|_| {
+            surface::SafeDiagnosticText::try_new("ACP terminal cleanup effect is ambiguous")
+                .expect("fixed terminal cleanup diagnostic is bounded")
+        });
+        let waiter_error = diagnostic.as_str().to_string();
+        call.state = surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+            effect_kind,
+            error: diagnostic,
+        };
+        let fence = call.fence.clone();
+        let batch =
+            self.ambiguous_terminal_cleanup_capability_batch(call, lease.lease_id, terminal_id)?;
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &batch)
+            .is_err()
+        {
+            self.resident_surface.capability.retain_transition(
+                call_id.clone(),
+                fence,
+                batch,
+                Some(PendingSurfaceCapabilityWaiterOutcome::Failed {
+                    kind: io::ErrorKind::Other,
+                    message: waiter_error,
+                }),
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        apply_optional_runtime_actor_reply_effect(
+            self.resident_surface.capability.apply_committed_transition(
+                call_id,
+                Some(PendingSurfaceCapabilityWaiterOutcome::Failed {
+                    kind: io::ErrorKind::Other,
+                    message: waiter_error,
+                }),
+                false,
+            ),
+        );
+        Ok(())
+    }
+}
+
+/// The surface form of the diff an edit or write produced, placed at the file
+/// it changed: the tool's target (the path argument), resolved against the
+/// thread's working directory.
+fn surface_file_change(
+    preview: &deepanvil_core::tool_types::FileChangePreview,
+    target: Option<&str>,
+    cwd: &surface::CanonicalPath,
+) -> Option<surface::SurfaceFileChange> {
+    use deepanvil_core::tool_types::FileChangePreview;
+    let named = match preview {
+        FileChangePreview::Patch { text } => {
+            return Some(surface::SurfaceFileChange::Patch {
+                digest: surface::Sha256Digest::digest(text),
+                text: surface::DisplayText::new(text.clone()),
+            });
+        }
+        FileChangePreview::UnifiedDiff { .. } => target?,
+        FileChangePreview::Omitted { path, .. } => target.unwrap_or(path),
+    };
+    let mut resolved = std::path::PathBuf::new();
+    for component in cwd.as_path().join(named).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    let path = surface::CanonicalPath::try_new(resolved).ok()?;
+    Some(match preview {
+        FileChangePreview::Patch { .. } => unreachable!("patch preview is handled above"),
+        FileChangePreview::UnifiedDiff { text, .. } => surface::SurfaceFileChange::UnifiedDiff {
+            path,
+            digest: surface::Sha256Digest::digest(text),
+            text: surface::DisplayText::new(text.clone()),
+        },
+        FileChangePreview::Omitted {
+            max_input_bytes, ..
+        } => surface::SurfaceFileChange::PreviewOmitted {
+            path,
+            input_bytes: surface::ByteCount::new(0),
+            maximum_bytes: surface::ByteCount::new(
+                u64::try_from(*max_input_bytes).unwrap_or(u64::MAX),
+            ),
+        },
+    })
+}
+
+/// The part of `streamed`, all a tool wrote while it ran, that `recorded`
+/// does not hold yet, as it is to be recorded. `None` when there is none, or
+/// when `recorded` is not the start of it.
+pub(super) fn unrecorded_tool_output(
+    recorded: &str,
+    streamed: &str,
+) -> Option<surface::DisplayText> {
+    let streamed = surface_persisted_display_text(streamed);
+    let rest = streamed.as_str().strip_prefix(recorded)?;
+    (!rest.is_empty()).then(|| surface::DisplayText::new(rest.to_string()))
+}
+
+/// The error a kept child's row keeps when a person stopped it. Its record
+/// has no error for the stop, so neither has the row for the cancel the
+/// child's end reports; anything else it reports, a registry settlement
+/// that failed say, is still an error and stays.
+fn error_after_a_persons_stop(error: Option<surface::DisplayText>) -> Option<surface::DisplayText> {
+    error.filter(|error| error.as_str() != crate::agent_controller::AGENT_CANCELLED)
+}
+
+/// Whether the running turn's own generation takes `event` while its surface
+/// shows that generation in `phase`. Once the generation is shown stopped, a
+/// child's end is taken there only from a host that keeps its children in
+/// its process; anything else is left to the surface permit, as before.
+fn own_generation_takes(
+    phase: Option<surface::GenerationPhase>,
+    event: &SubagentActivityEvent,
+    keeps_children: bool,
+) -> bool {
+    phase != Some(surface::GenerationPhase::Stopped)
+        || !matches!(&event.payload, SubagentActivityPayload::Completed { .. })
+        || !matches!(&event.owner, SubagentActivityOwner::Generation { .. })
+        || keeps_children
+}
+
+#[cfg(test)]
+mod own_generation_tests {
+    use super::own_generation_takes;
+    use crate::agent_continuation::AgentAttemptId;
+    use crate::child_agent_types::{
+        SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload,
+    };
+    use crate::runtime_surface as surface;
+
+    fn report(
+        owner: SubagentActivityOwner,
+        payload: SubagentActivityPayload,
+    ) -> SubagentActivityEvent {
+        SubagentActivityEvent::new(
+            surface::SurfaceTaskId::try_new("own-task").unwrap(),
+            surface::SurfaceSubagentId::try_new("own-agent").unwrap(),
+            AgentAttemptId::new(),
+            deepanvil_core::thread_identity::TurnId::new(),
+            2,
+            owner,
+            payload,
+        )
+    }
+
+    fn generation() -> SubagentActivityOwner {
+        SubagentActivityOwner::Generation {
+            operation_id: surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn detached() -> SubagentActivityOwner {
+        SubagentActivityOwner::DetachedTask {
+            task_id: surface::SurfaceTaskId::try_new("own-task").unwrap(),
+            task_revision: surface::TaskRevision::try_new(1).unwrap(),
+            authority_digest: surface::Sha256Digest::digest("own-authority"),
+        }
+    }
+
+    fn end() -> SubagentActivityPayload {
+        SubagentActivityPayload::Completed {
+            status: surface::SurfaceSubagentTerminalStatus::Cancelled,
+            output: None,
+            error: None,
+            usage: None,
+        }
+    }
+
+    fn progress() -> SubagentActivityPayload {
+        SubagentActivityPayload::PhaseChanged {
+            phase: surface::SurfaceSubagentPhase::Thinking,
+            turn: None,
+        }
+    }
+
+    #[test]
+    fn a_stopped_own_generation_takes_an_end_only_from_a_keeping_host() {
+        let stopped = Some(surface::GenerationPhase::Stopped);
+        let an_end = report(generation(), end());
+        assert!(own_generation_takes(stopped, &an_end, true));
+        assert!(!own_generation_takes(stopped, &an_end, false));
+
+        // A live generation takes it from any host, as before.
+        for phase in [
+            surface::GenerationPhase::Started,
+            surface::GenerationPhase::Transferred,
+        ] {
+            assert!(own_generation_takes(Some(phase), &an_end, false));
+        }
+        // Anything but a generation-owned end is left to the permit.
+        let a_progress = report(generation(), progress());
+        let a_detached_end = report(detached(), end());
+        assert!(own_generation_takes(stopped, &a_progress, false));
+        assert!(own_generation_takes(stopped, &a_detached_end, false));
+    }
+}
+
+#[cfg(test)]
+mod persons_stop_tests {
+    use super::error_after_a_persons_stop;
+    use crate::runtime_surface as surface;
+
+    fn kept(error: Option<&str>) -> Option<String> {
+        error_after_a_persons_stop(error.map(|error| surface::DisplayText::new(error.to_string())))
+            .map(|error| error.as_str().to_string())
+    }
+
+    #[test]
+    fn a_persons_stop_drops_only_the_cancel_its_end_reports() {
+        assert_eq!(kept(Some("agent cancelled")), None);
+        assert_eq!(kept(None), None);
+        assert_eq!(
+            kept(Some(
+                "agent cancelled; task registry settlement failed: record is gone"
+            ))
+            .as_deref(),
+            Some("agent cancelled; task registry settlement failed: record is gone")
+        );
+        assert_eq!(
+            kept(Some("task registry settlement failed: record is gone")).as_deref(),
+            Some("task registry settlement failed: record is gone")
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_output_tests {
+    use super::unrecorded_tool_output;
+
+    fn rest(recorded: &str, streamed: &str) -> Option<String> {
+        unrecorded_tool_output(recorded, streamed).map(|text| text.as_str().to_string())
+    }
+
+    #[test]
+    fn a_result_records_what_was_not_recorded_while_the_tool_ran() {
+        // Nothing recorded yet: all of it.
+        assert_eq!(
+            rest("", "  1   grep\n1 tool call · 3ms\n").as_deref(),
+            Some("  1   grep\n1 tool call · 3ms\n")
+        );
+        // The calls were recorded as they ended: the last line is left.
+        assert_eq!(
+            rest("  1   grep\n", "  1   grep\n1 tool call · 3ms\n").as_deref(),
+            Some("1 tool call · 3ms\n")
+        );
+        // All of it is there, or the tool wrote nothing.
+        assert_eq!(rest("  1   grep\n", "  1   grep\n"), None);
+        assert_eq!(rest("", ""), None);
+        // What the view holds is not the start of it: nothing can follow it.
+        assert_eq!(
+            rest("something else\n", "  1   grep\n1 tool call · 3ms\n"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod file_change_tests {
+    use super::{ThreadActor, surface_file_change};
+    use crate::runtime_surface as surface;
+    use deepanvil_core::tool_types::FileChangePreview;
+
+    fn workspace() -> surface::CanonicalPath {
+        surface::CanonicalPath::try_new(std::env::temp_dir().join("deepanvil-file-change-ws"))
+            .expect("canonical workspace")
+    }
+
+    const EDIT_ARGUMENTS: &str = r#"{"path":"notes.txt","old_text":"old","new_text":"new"}"#;
+
+    fn committed_edit(action: surface::SurfaceToolAction) -> surface::SurfaceToolView {
+        surface::SurfaceToolView {
+            request: surface::SurfaceToolRequest {
+                tool_call_id: surface::SurfaceToolCallId::try_new("edit-1").unwrap(),
+                source_response_id: None,
+                turn_id: surface::SurfaceTurnId::new(),
+                name: surface::NonEmptyText::try_new("edit").unwrap(),
+                action,
+                target: Some(surface::DisplayText::new("notes.txt")),
+                raw_arguments: surface::DisplayText::new(EDIT_ARGUMENTS),
+                arguments_digest: surface::Sha256Digest::digest(EDIT_ARGUMENTS),
+            },
+            state: surface::SurfaceToolViewState::Running,
+            invocation_started: None,
+            arguments_bytes: surface::ByteCount::new(EDIT_ARGUMENTS.len() as u64),
+            output_bytes: surface::ByteCount::new(0),
+            streamed_output: surface::DisplayText::new(""),
+            streamed_output_truncated: false,
+            result: None,
+            capability_calls: Vec::new(),
+            terminal_leases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_diff_rides_only_on_a_tool_recorded_as_a_write() {
+        // The reducer refuses a file change on any other action, and a
+        // refused batch failed the turn after the edit had landed. Sessions
+        // from older builds recorded every DeepSeek call as a read.
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "edit-1".to_string(),
+            name: deepanvil_core::tool_types::ToolName::Edit,
+            action: deepanvil_core::approval_types::ActionKind::Write,
+            target: Some("notes.txt".to_string()),
+            raw_arguments: Some(EDIT_ARGUMENTS.to_string()),
+        };
+        let result = deepanvil_core::tool_types::ToolResult::completed(
+            &request,
+            "edited notes.txt".to_string(),
+            false,
+        )
+        .with_file_change_preview(FileChangePreview::UnifiedDiff {
+            text: "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+            truncated: false,
+        });
+        let cwd = workspace();
+
+        let (recorded_as_read, _) = ThreadActor::surface_completed_tool_result(
+            &committed_edit(surface::SurfaceToolAction::Read),
+            &result,
+            &cwd,
+        )
+        .expect("a legacy edit still completes");
+        let (recorded_as_write, _) = ThreadActor::surface_completed_tool_result(
+            &committed_edit(surface::SurfaceToolAction::Write),
+            &result,
+            &cwd,
