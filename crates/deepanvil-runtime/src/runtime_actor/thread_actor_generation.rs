@@ -793,3 +793,798 @@ impl ThreadActor {
             .into_iter()
             .map(surface_task_transcript_item)
             .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(items) => items,
+            Err(()) => return Ok(task_transcript_unavailable(request_id)),
+        };
+
+        Ok(surface::SurfaceReadResult::Found {
+            request_id,
+            revision: current_revision,
+            value: surface::TaskTranscriptSnapshot {
+                task_id,
+                task_revision: expected_revision,
+                checkpoint_revision: record.checkpoint_revision,
+                turn: record.turn,
+                usage: record.usage,
+                complete: record.complete,
+                items,
+            },
+        })
+    }
+
+    pub(super) fn surface_operation_batch(
+        &self,
+        operation_id: &surface::SurfaceOperationId,
+        patches: Vec<surface::OperationPatch>,
+    ) -> surface::SurfaceCommitBatch {
+        self.surface_operation_batch_with_commit_id(operation_id, patches, None)
+    }
+
+    pub(super) fn surface_operation_batch_with_commit_id(
+        &self,
+        operation_id: &surface::SurfaceOperationId,
+        patches: Vec<surface::OperationPatch>,
+        commit_id: Option<surface::SurfaceCommitId>,
+    ) -> surface::SurfaceCommitBatch {
+        let generation_scope = patches.iter().find_map(|patch| match patch {
+            surface::OperationPatch::GenerationReserved { generation } => {
+                Some(generation.fence.clone())
+            }
+            surface::OperationPatch::GenerationStarted { fence, .. }
+            | surface::OperationPatch::InputBindingsResolved { fence, .. }
+            | surface::OperationPatch::InputBindingsFailed { fence, .. }
+            | surface::OperationPatch::AgentLoopTurnStarted {
+                turn: surface::SurfaceAgentLoopTurn { fence, .. },
+            }
+            | surface::OperationPatch::ModelRouteSelected { fence, .. }
+            | surface::OperationPatch::GenerationStopped { fence, .. }
+            | surface::OperationPatch::GenerationTransferred { fence, .. } => Some(fence.clone()),
+            _ => None,
+        });
+        let events = patches
+            .into_iter()
+            .map(|patch| {
+                let scope = match &patch {
+                    surface::OperationPatch::GenerationReserved { generation } => {
+                        surface::SurfaceScope::Generation {
+                            fence: generation.fence.clone(),
+                        }
+                    }
+                    surface::OperationPatch::GenerationStarted { fence, .. }
+                    | surface::OperationPatch::InputBindingsResolved { fence, .. }
+                    | surface::OperationPatch::InputBindingsFailed { fence, .. }
+                    | surface::OperationPatch::ModelRouteSelected { fence, .. }
+                    | surface::OperationPatch::GenerationStopped { fence, .. }
+                    | surface::OperationPatch::GenerationTransferred { fence, .. } => {
+                        surface::SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        }
+                    }
+                    surface::OperationPatch::AgentLoopTurnStarted { turn } => {
+                        surface::SurfaceScope::Generation {
+                            fence: turn.fence.clone(),
+                        }
+                    }
+                    surface::OperationPatch::FinalizationStarted { .. }
+                        if generation_scope.is_some() =>
+                    {
+                        surface::SurfaceScope::Generation {
+                            fence: generation_scope.clone().unwrap(),
+                        }
+                    }
+                    _ => surface::SurfaceScope::Operation {
+                        operation_id: operation_id.clone(),
+                    },
+                };
+                (scope, surface::SurfaceEvent::Operation(patch))
+            })
+            .collect();
+        self.surface_event_batch_with_commit_id(events, commit_id)
+    }
+
+    pub(super) fn surface_event_batch_with_commit_id(
+        &self,
+        events: Vec<(surface::SurfaceScope, surface::SurfaceEvent)>,
+        commit_id: Option<surface::SurfaceCommitId>,
+    ) -> surface::SurfaceCommitBatch {
+        runtime_surface_event_batch(
+            self.resident_surface.coordinator.state().snapshot(),
+            events,
+            commit_id,
+        )
+    }
+
+    pub(super) fn commit_surface_generation_batch_with_retry(
+        &mut self,
+        fence: surface::SurfaceOperationFence,
+        batch: &surface::SurfaceCommitBatch,
+    ) -> io::Result<()> {
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            match self
+                .resident_surface
+                .coordinator
+                .commit_generation_batch(fence.clone(), batch)
+            {
+                Ok(_) => return Ok(()),
+                Err(surface::SurfaceCommitError::Ledger(error))
+                    if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS
+                        && matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) => {}
+                Err(error) => {
+                    return Err(io::Error::other(format!(
+                        "failed to commit provider semantic batch: {error:?}"
+                    )));
+                }
+            }
+        }
+        Err(io::Error::other(
+            "provider semantic batch did not commit after bounded retries",
+        ))
+    }
+
+    pub(super) fn prepare_queued_jsonl_resume(
+        &mut self,
+        active: &ActiveOperation,
+        usage_delta: UsageTotals,
+    ) -> Result<QueuedJsonlResumePreparation, RuntimeHostError> {
+        let interrupted = active.surface_operation.clone().ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "queued JSONL resume lost its interrupted generation fence".to_string(),
+            }
+        })?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.operation_id == interrupted.operation_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "queued JSONL resume lost its foreground operation".to_string(),
+            })?;
+        if !matches!(
+            &operation.pending_control,
+            Some(surface::PendingControlIntent::ResumeAfterInterruptedStop {
+                generation_fence,
+            }) if generation_fence == &interrupted
+        ) {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "queued JSONL resume lacks its durable control intent".to_string(),
+            });
+        }
+        let generation_id = surface::SurfaceGenerationId::new(
+            interrupted
+                .generation_id
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "queued JSONL resume generation id exhausted".to_string(),
+                })?,
+        );
+        let successor_fence = surface::SurfaceOperationFence {
+            thread_id: interrupted.thread_id.clone(),
+            thread_owner_epoch: interrupted.thread_owner_epoch,
+            operation_id: interrupted.operation_id.clone(),
+            generation_id,
+        };
+        let previous = operation
+            .generations
+            .last()
+            .filter(|generation| generation.fence == interrupted)
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "queued JSONL resume predecessor disappeared".to_string(),
+            })?;
+        let successor = surface::GenerationRecord {
+            fence: successor_fence.clone(),
+            logical_turn_id: previous.logical_turn_id.clone(),
+            input: previous.input.clone(),
+            predecessor: Some(interrupted.clone()),
+            attempt: surface::GenerationAttempt::RecoveryReplacement,
+            goal_identity: None,
+            replayability: previous.replayability.clone(),
+            required_capabilities: previous.required_capabilities.clone(),
+            capability_fingerprint: previous.capability_fingerprint.clone(),
+            phase: surface::GenerationPhase::Reserved,
+            started_witness: None,
+            stop_reason: None,
+        };
+        let generation_scope = surface::SurfaceScope::Generation {
+            fence: interrupted.clone(),
+        };
+        let mut suspend_events = snapshot
+            .assistant_streams
+            .iter()
+            .filter(|stream| {
+                stream.fence == interrupted
+                    && stream.state == surface::SurfaceAssistantStreamState::Open
+            })
+            .map(|stream| {
+                (
+                    generation_scope.clone(),
+                    surface::SurfaceEvent::Assistant(surface::AssistantPatch::StreamDiscarded {
+                        stream_id: stream.stream_id.clone(),
+                        reason: surface::AssistantDiscardReason::GenerationInterrupted,
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        suspend_events.extend([
+            (
+                generation_scope,
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+                    fence: interrupted.clone(),
+                    reason: surface::GenerationStopReason::InterruptedResumable,
+                    usage_delta: surface_usage_totals(usage_delta),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Operation {
+                    operation_id: interrupted.operation_id.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Suspended {
+                    operation_id: interrupted.operation_id.clone(),
+                    cause: surface::SuspensionCause::Interrupted {
+                        generation_id: interrupted.generation_id,
+                    },
+                }),
+            ),
+            (
+                surface::SurfaceScope::Generation {
+                    fence: successor_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationReserved {
+                    generation: successor.clone(),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Operation {
+                    operation_id: interrupted.operation_id.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::ControlIntentCommitted {
+                    operation_id: interrupted.operation_id.clone(),
+                    request_id: operation.request_id.clone(),
+                    intent: surface::PendingControlIntent::ResumeStarting {
+                        generation_fence: successor_fence.clone(),
+                    },
+                }),
+            ),
+        ]);
+        let suspend_batch = self.surface_event_batch_with_commit_id(suspend_events, None);
+        self.resident_surface
+            .coordinator
+            .commit_live_generation_suspend_batch(interrupted.clone(), &suspend_batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("queued JSONL resume suspension commit failed: {error:?}"),
+            })?;
+
+        let started_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let started_batch = self.surface_operation_batch_with_commit_id(
+            &interrupted.operation_id,
+            vec![surface::OperationPatch::GenerationStarted {
+                fence: successor_fence.clone(),
+                witness: surface::GenerationStartedWitness {
+                    started_commit_id: started_commit_id.clone(),
+                    settings_revision: operation.intent.settings_revision,
+                    policy_epoch: operation.intent.policy_epoch,
+                    durable_replayability_digest: surface::canonical_replayability_digest(
+                        &successor.replayability,
+                    ),
+                    capability_fingerprint: successor.capability_fingerprint.clone(),
+                },
+            }],
+            Some(started_commit_id),
+        );
+        if let Err(error) =
+            self.commit_surface_generation_batch_with_retry(successor_fence.clone(), &started_batch)
+        {
+            let message =
+                format!("queued JSONL resume failed after durable successor reservation: {error}");
+            let _ = self.repair_surface_resume_failure(
+                &successor_fence,
+                "queued JSONL resume start repair",
+            );
+            self.operation_recovery.terminal_blocked = Some(message.clone());
+            return Ok(QueuedJsonlResumePreparation::RecoveryRequired { message });
+        }
+
+        let task_id = format!("typed-jsonl-resume-{}", uuid::Uuid::now_v7());
+        let loop_batch = self.surface_operation_batch(
+            &interrupted.operation_id,
+            vec![surface::OperationPatch::AgentLoopTurnStarted {
+                turn: surface::SurfaceAgentLoopTurn {
+                    turn_id: successor.logical_turn_id,
+                    fence: successor_fence.clone(),
+                    ordinal: 0,
+                    task_id: surface::SurfaceTaskId::try_new(task_id.clone())
+                        .expect("generated task id is non-empty"),
+                    admitted_main_task_id: None,
+                    task_status: surface::SurfaceTaskRunningStatus::Running,
+                },
+            }],
+        );
+        if let Err(error) =
+            self.commit_surface_generation_batch_with_retry(successor_fence.clone(), &loop_batch)
+        {
+            let message =
+                format!("queued JSONL resume failed after durable successor start: {error}");
+            let _ = self
+                .repair_surface_resume_failure(&successor_fence, "queued JSONL resume loop repair");
+            self.operation_recovery.terminal_blocked = Some(message.clone());
+            return Ok(QueuedJsonlResumePreparation::RecoveryRequired { message });
+        }
+        Ok(QueuedJsonlResumePreparation::Started {
+            successor_fence,
+            task_id,
+        })
+    }
+
+    pub(super) fn commit_surface_background_batch_with_retry(
+        &mut self,
+        fence: surface::SurfaceBackgroundFence,
+        batch: &surface::SurfaceCommitBatch,
+    ) -> io::Result<()> {
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            match self
+                .resident_surface
+                .coordinator
+                .commit_background_batch(fence.clone(), batch)
+            {
+                Ok(_) => return Ok(()),
+                Err(surface::SurfaceCommitError::Ledger(error))
+                    if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS
+                        && matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) => {}
+                Err(error) => {
+                    return Err(io::Error::other(format!(
+                        "failed to commit background provider semantic batch: {error:?}"
+                    )));
+                }
+            }
+        }
+        Err(io::Error::other(
+            "background provider semantic batch did not commit after bounded retries",
+        ))
+    }
+
+    pub(super) fn commit_surface_actor_batch_with_retry(
+        &mut self,
+        batch: &surface::SurfaceCommitBatch,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.commit_surface_actor_batch_naming_failure(batch)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)
+    }
+
+    /// Like [`Self::commit_surface_actor_batch_with_retry`], keeping why the
+    /// batch did not commit.
+    pub(super) fn commit_surface_actor_batch_naming_failure(
+        &mut self,
+        batch: &surface::SurfaceCommitBatch,
+    ) -> Result<(), ActorCommitFailure> {
+        if self.operation_recovery.pending_manual_compaction.is_some() {
+            return Err(ActorCommitFailure::ManualCompactionPending);
+        }
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self.resident_surface.coordinator.commit_actor_batch(batch) {
+                Ok(_) => return Ok(()),
+                Err(surface::SurfaceCommitError::Ledger(
+                    surface::SurfaceLedgerError::AppendFailed
+                    | surface::SurfaceLedgerError::PartialAppend
+                    | surface::SurfaceLedgerError::CheckpointFailed,
+                )) if attempts < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS => {}
+                Err(error) => return Err(ActorCommitFailure::Commit(error)),
+            }
+        }
+    }
+
+    pub(super) fn commit_surface_provider_steps(
+        &mut self,
+        active: Option<&ActiveOperation>,
+        fence: surface::SurfaceOperationFence,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        steps: &[ProviderStep],
+    ) -> io::Result<()> {
+        let active_generation = active.is_some_and(|active| {
+            active.surface_operation.as_ref() == Some(&fence)
+                && !Self::surface_interaction_admission_closed(active)
+        });
+        if active_generation
+            && self.resident_surface.coordinator.has_incomplete_batch()
+            && self.has_pending_surface_transition_retry()
+        {
+            // Defer before projection consumes redaction or plan-parser state.
+            // The pending transition owns the next surface cursor range.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "provider stream is waiting for an earlier surface commit",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let Some(projection) = self.generation_context_controller.provider_steps_events(
+            &snapshot,
+            active_generation,
+            fence.clone(),
+            identity,
+            steps,
+        )?
+        else {
+            return Ok(());
+        };
+        if !projection.events.is_empty() {
+            let batch = self.surface_event_batch_with_commit_id(projection.events, None);
+            match projection.background_fence {
+                Some(background_fence) => {
+                    self.commit_surface_background_batch_with_retry(background_fence, &batch)?;
+                }
+                None => self.commit_surface_generation_batch_with_retry(fence.clone(), &batch)?,
+            }
+        }
+        for retry in projection.retries {
+            self.resident_surface
+                .hub
+                .publish_provider_retry(&fence.operation_id, retry);
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_surface_subagent_activity(
+        &mut self,
+        active: &ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        event: SubagentActivityEvent,
+    ) -> io::Result<SubagentActivityReceipt> {
+        let phase = self.surface_generation_phase(&fence);
+        if (active.surface_operation.as_ref() != Some(&fence)
+            || phase == Some(surface::GenerationPhase::Stopped))
+            && self.keeps_children_in_process()
+            && matches!(event.owner, SubagentActivityOwner::Generation { .. })
+        {
+            return self.receive_late_kept_subagent_activity(&fence, &active.task_registry, event);
+        }
+        // The running turn's own generation, should its surface already show
+        // it stopped, takes a child's end only from a host that keeps the
+        // child, as the idle and later-turn routes do. The actor does not
+        // hold a generation its surface shows stopped today; this keeps the
+        // gate from relying on that.
+        if !own_generation_takes(phase, &event, self.keeps_children_in_process()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "subagent activity generation fence is stale or terminalizing",
+            ));
+        }
+        self.commit_subagent_activity_checked(
+            Some(active),
+            Some(&fence),
+            &active.task_registry,
+            event,
+        )
+    }
+
+    pub(super) fn keeps_children_in_process(&self) -> bool {
+        self.agent_controller
+            .as_ref()
+            .is_some_and(|controller| controller.keeps_subagents_in_process())
+    }
+
+    /// The phase this thread's surface shows for the generation `fence`.
+    fn surface_generation_phase(
+        &self,
+        fence: &surface::SurfaceOperationFence,
+    ) -> Option<surface::GenerationPhase> {
+        surface::generation_phase(self.resident_surface.coordinator.state().snapshot(), fence)
+    }
+
+    /// A kept child's end is committed under the generation that started it.
+    /// Progress from that child is dropped once the generation has stopped.
+    pub(super) fn receive_late_kept_subagent_activity(
+        &mut self,
+        fence: &surface::SurfaceOperationFence,
+        task_registry: &crate::tasks::TaskRegistry,
+        event: SubagentActivityEvent,
+    ) -> io::Result<SubagentActivityReceipt> {
+        self.commit_subagent_activity_checked(None, Some(fence), task_registry, event)
+    }
+
+    /// Commits a detached child event after the parent generation has ended.
+    /// The durable task binding, rather than a stale generation fence, is the
+    /// authority for this path.
+    pub(super) fn commit_detached_subagent_activity(
+        &mut self,
+        task_registry: &crate::tasks::TaskRegistry,
+        event: SubagentActivityEvent,
+    ) -> io::Result<SubagentActivityReceipt> {
+        self.commit_subagent_activity_checked(None, None, task_registry, event)
+    }
+
+    fn commit_subagent_activity_checked(
+        &mut self,
+        active: Option<&ActiveOperation>,
+        fence: Option<&surface::SurfaceOperationFence>,
+        task_registry: &crate::tasks::TaskRegistry,
+        event: SubagentActivityEvent,
+    ) -> io::Result<SubagentActivityReceipt> {
+        // A generation that is ending admits no new child, but a child it
+        // already started still reports, up to how it ended: refused, it
+        // would stay running after the operation, and a cancelled turn would
+        // fail on its refused end.
+        if let (Some(active), Some(fence)) = (active, fence)
+            && (active.surface_operation.as_ref() != Some(fence)
+                || (Self::surface_interaction_admission_closed(active)
+                    && matches!(event.payload, SubagentActivityPayload::Started { .. })))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "subagent activity generation fence is stale or terminalizing",
+            ));
+        }
+        if event.schema_version != SubagentActivityEvent::SCHEMA_VERSION || !event.verify_digest() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subagent activity envelope failed schema or digest validation",
+            ));
+        }
+        let detached_binding = match &event.owner {
+            SubagentActivityOwner::Generation { operation_id } => {
+                let Some(fence) = fence else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "generation-owned subagent activity requires an active generation",
+                    ));
+                };
+                if operation_id != &fence.operation_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "subagent activity owner does not match the active generation",
+                    ));
+                }
+                None
+            }
+            SubagentActivityOwner::DetachedTask {
+                task_id,
+                task_revision,
+                authority_digest,
+            } => {
+                if task_id != &event.task_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "detached subagent activity task identity is invalid",
+                    ));
+                }
+                let binding = task_registry
+                    .detached_subagent_binding(event.task_id.as_str())
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "detached subagent owner binding is missing or stale",
+                        )
+                    })?;
+                if binding.subagent_id != event.subagent_id.as_str()
+                    || binding.task_revision != *task_revision
+                    || binding.attempt_id != event.attempt_id
+                    || binding.authority_digest != *authority_digest
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "detached subagent activity owner binding is invalid",
+                    ));
+                }
+                Some(binding)
+            }
+        };
+        let surface_attempt_id = surface::SurfaceTaskAttemptId::try_new(event.attempt_id.as_str())
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid subagent attempt identity",
+                )
+            })?;
+        let projection_owner = match (&event.owner, fence, detached_binding.as_ref()) {
+            (SubagentActivityOwner::Generation { .. }, Some(fence), _) => {
+                surface::SurfaceSubagentOwner::Generation {
+                    fence: fence.clone(),
+                }
+            }
+            (SubagentActivityOwner::DetachedTask { .. }, _, Some(binding)) => {
+                surface::SurfaceSubagentOwner::DetachedTask {
+                    owner: surface::SurfaceTaskOwnerRef::new(
+                        event.task_id.clone(),
+                        binding.task_revision,
+                        surface_attempt_id.clone(),
+                        binding.authority_digest,
+                    ),
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "subagent activity owner context is unavailable",
+                ));
+            }
+        };
+
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let late_fence = fence.filter(|_| active.is_none());
+        if let Some(fence) = late_fence
+            && (fence.thread_id != snapshot.thread.thread_id
+                || fence.thread_owner_epoch != snapshot.thread.owner_epoch
+                || surface::generation_phase(&snapshot, fence)
+                    != Some(surface::GenerationPhase::Stopped))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "subagent activity generation fence is stale or terminalizing",
+            ));
+        }
+        if let Some(binding) = detached_binding.as_ref() {
+            let Some(parent_fence) = binding.parent_fence.as_ref() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "detached subagent activity is missing its parent operation fence",
+                ));
+            };
+            if parent_fence.thread_id != snapshot.thread.thread_id
+                || !snapshot
+                    .foreground_operation
+                    .iter()
+                    .chain(snapshot.queued_operations.iter())
+                    .map(|operation| &operation.operation_id)
+                    .chain(
+                        snapshot
+                            .background_operations
+                            .iter()
+                            .map(|operation| &operation.operation_id),
+                    )
+                    .chain(
+                        snapshot
+                            .operation_history
+                            .iter()
+                            .map(|operation| &operation.operation_id),
+                    )
+                    .any(|operation_id| *operation_id == parent_fence.operation_id)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "detached subagent parent operation fence is not owned by this thread",
+                ));
+            }
+        }
+        let durable_receipt = self
+            .resident_surface
+            .coordinator
+            .lookup_commit(&event.surface_commit_id);
+        if let Some(stored_source_digest) = self
+            .resident_surface
+            .coordinator
+            .lookup_subagent_source_digest(&event.surface_commit_id)
+        {
+            if stored_source_digest != event.digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "subagent activity commit id was reused with a conflicting source digest",
+                ));
+            }
+            // The surface ledger is durable and therefore takes precedence
+            // over the bounded in-memory cache. A committed event can be
+            // retried after a lost reply; its sequence is already reflected
+            // in the projection, so acknowledge it without applying a second
+            // patch. A future sequence under the same id is a conflict.
+            let current_sequence = snapshot
+                .subagents
+                .iter()
+                .find(|subagent| subagent.subagent_id == event.subagent_id)
+                .map_or(0, |subagent| subagent.revision.get());
+            if event.source_sequence <= current_sequence {
+                return Ok(SubagentActivityReceipt::Committed);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subagent activity commit id was reused for a future sequence",
+            ));
+        }
+        if durable_receipt.is_some()
+            && self
+                .resident_surface
+                .coordinator
+                .lookup_subagent_source_digest(&event.surface_commit_id)
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subagent activity commit id belongs to a different surface event",
+            ));
+        }
+
+        // A command sender can lose the reply after the surface batch has
+        // committed. Treat an exact retry as a no-op before validating the
+        // next projection revision; otherwise the already-applied sequence
+        // would be rejected as non-contiguous. Keep this cache bounded: the
+        // durable surface ledger remains the recovery authority and detached
+        // relay replay resumes from the projected revision after restart.
+        if let Some((_, digest)) = self
+            .subagent_activity_dedupe
+            .iter()
+            .find(|(commit_id, _)| *commit_id == event.surface_commit_id)
+        {
+            if *digest == event.digest {
+                return Ok(SubagentActivityReceipt::Committed);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "subagent activity commit id was reused with a conflicting digest",
+            ));
+        }
+
+        let existing_subagent = snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == event.subagent_id);
+        if late_fence.is_some()
+            && !matches!(event.payload, SubagentActivityPayload::Completed { .. })
+        {
+            let record = task_registry.get(event.task_id.as_str());
+            if !matches!(event.payload, SubagentActivityPayload::Started { .. })
+                && existing_subagent.is_some_and(|subagent| {
+                    subagent.task_id == event.task_id
+                        && subagent.owner == projection_owner
+                        && subagent.source.attempt_id == surface_attempt_id
+                        && subagent.source.turn_id == event.turn_id
+                        && subagent.source.source_sequence.checked_add(1)
+                            == Some(event.source_sequence)
+                        && super::thread_actor_operation::is_local_kept_subagent(
+                            subagent,
+                            self.keeps_children_in_process(),
+                            record.as_ref(),
+                        )
+                })
+            {
+                return Ok(SubagentActivityReceipt::Dropped);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "subagent activity generation fence is stale or terminalizing",
+            ));
+        }
+        let existing_task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == event.task_id);
+        let (activity, turn, usage) = subagent_activity_projection(&event.payload);
+        // A kept child a person stopped ends as cancelled, from inside its
+        // own turn; that end is the stop, and is shown as one.
+        let stopped_by_person = matches!(
+            &event.payload,
+            SubagentActivityPayload::Completed {
+                status: surface::SurfaceSubagentTerminalStatus::Cancelled,
+                ..
+            }
+        ) && task_registry.get(event.task_id.as_str()).is_some_and(
+            |record| {
+                record.status == TaskStatus::Stopped
+                    && crate::tasks::is_a_persons_stop(
+                        record.control.stopped_by_person(),
+                        record.result.as_deref(),
+                    )
+            },
+        );
+        let activity = if stopped_by_person {
+            surface::DisplayText::new("stopped by user")
+        } else {
+            activity
+        };
+        let terminal = match &event.payload {
+            SubagentActivityPayload::Completed {
+                status,
+                output,
+                error,
