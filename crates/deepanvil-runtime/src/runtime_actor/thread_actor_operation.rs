@@ -3130,3 +3130,786 @@ impl ThreadActor {
             surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
                 .expect("generated UUID is v7");
         let events = vec![
+            (
+                surface::SurfaceScope::Operation {
+                    operation_id: operation_id.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Requested { operation }),
+            ),
+            (
+                surface::SurfaceScope::Operation {
+                    operation_id: operation_id.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Admitted {
+                    operation_id: operation_id.clone(),
+                    logical_turn_id,
+                    input: surface::AdmittedInput::NotApplicable,
+                    first_generation: generation,
+                }),
+            ),
+            (
+                surface::SurfaceScope::Generation {
+                    fence: generation_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStarted {
+                    fence: generation_fence.clone(),
+                    witness: surface::GenerationStartedWitness {
+                        started_commit_id: started_commit_id.clone(),
+                        settings_revision: snapshot.settings.thread_revision,
+                        policy_epoch: snapshot.settings.effective.policy_epoch,
+                        durable_replayability_digest: surface::canonical_replayability_digest(
+                            &replayability,
+                        ),
+                        capability_fingerprint,
+                    },
+                }),
+            ),
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                    expected_revision: None,
+                    task,
+                }),
+            ),
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::Started {
+                    workflow: initial_workflow,
+                }),
+            ),
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::AsyncLaunched {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow_run_id.clone(),
+                        workflow_revision: surface::WorkflowRevision::try_new(1)
+                            .expect("one is valid"),
+                        parent: Some(generation_fence.clone()),
+                    },
+                    next_revision: surface::WorkflowRevision::try_new(2).expect("two is valid"),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Generation {
+                    fence: generation_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationTransferred {
+                    fence: generation_fence.clone(),
+                    background_fence: background_fence.clone(),
+                    task_id: Some(task_id.clone()),
+                }),
+            ),
+        ];
+        let batch = self.surface_event_batch_with_commit_id(events, Some(started_commit_id));
+        let mut launch_committed = false;
+        for _ in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            if self
+                .resident_surface
+                .coordinator
+                .commit_actor_batch(&batch)
+                .is_ok()
+            {
+                launch_committed = true;
+                break;
+            }
+        }
+        if !launch_committed {
+            runner.abort_prepared_background(
+                prepared,
+                "typed workflow launch was not durably committed".to_string(),
+            );
+            if self.resident_surface.coordinator.has_incomplete_batch() {
+                self.operation_recovery.terminal_blocked =
+                    Some("typed workflow launch commit is retained for cold recovery".to_string());
+            }
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        self.resident_surface
+            .interactions
+            .operation_origin_attachments
+            .insert(operation_id.clone(), client.attachment_id().clone());
+        let typed_workflow = TypedWorkflowBackground {
+            fence: background_fence,
+            task_id,
+            task_registry: task_registry.clone(),
+            workflow_run_id: workflow_run_id.clone(),
+            tool_use_id: surface_tool_use_id,
+        };
+        let returned_workflow = final_workflow;
+        let runner = runner
+            .with_provider_retries(self.resident_surface.hub.clone(), operation_id.clone())
+            .with_progress_ingress(Some(Arc::new(RuntimeSurfaceWorkflowLifecycleIngress {
+                command_tx: self.handle.command_tx.clone(),
+                fence: generation_fence,
+            })));
+        match runner.activate_background(prepared.clone()) {
+            Ok(launch) => {
+                let events = self
+                    .state
+                    .as_ref()
+                    .map(|state| state.events.fork())
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                let launched_task_id = launch.task_id.clone();
+                self.spawn_workflow_background_tasks(
+                    task_registry,
+                    &events,
+                    None,
+                    RuntimeBackgroundWorkflows::from_vec(vec![BackgroundWorkflowRun::new(
+                        launch,
+                        Some(tool_use_id),
+                    )]),
+                );
+                assert!(
+                    self.background_controller
+                        .attach_workflow(&launched_task_id, typed_workflow),
+                    "activated workflow background task was registered"
+                );
+            }
+            Err(error) => {
+                runner.abort_prepared_background(prepared, error.to_string());
+                self.commit_typed_workflow_completion(typed_workflow, None)
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            }
+        }
+        let event = |index: usize, family| surface::MutationCommitAck::ThreadLocalCursor {
+            cursor: batch.cursor_after.clone(),
+            family,
+            event_id: batch.events.as_slice()[index].event_id.clone(),
+            commit_class: batch.commit_class.clone(),
+        };
+        Ok(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Workflow {
+                    thread_id: snapshot.thread.thread_id,
+                    workflow_run_id,
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    event(4, surface::SurfaceFactFamily::Workflow),
+                    event(3, surface::SurfaceFactFamily::Task),
+                    event(6, surface::SurfaceFactFamily::Operation),
+                ])
+                .expect("workflow launch commits workflow, task, and operation"),
+            },
+            value: surface::WorkflowControlOutput {
+                workflow: returned_workflow,
+                operation_id: Some(operation_id),
+                cursor: batch.cursor_after,
+                waiter: Some(surface::OperationWaiterHandle::new()),
+            },
+        })
+    }
+
+    pub(super) fn stop_surface_workflow(
+        &mut self,
+        request_id: surface::SurfaceRequestId,
+        fence: surface::SurfaceWorkflowFence,
+    ) -> Result<
+        surface::MutationReply<surface::WorkflowControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let workflow = snapshot
+            .workflows
+            .iter()
+            .find(|workflow| {
+                workflow.workflow_run_id == fence.workflow_run_id
+                    && workflow.revision == fence.workflow_revision
+                    && workflow.parent == fence.parent
+            })
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let operation_id = snapshot
+            .tasks
+            .iter()
+            .find(|task| {
+                task.task_id == workflow.task_id
+                    && task.workflow_run_id.as_ref() == Some(&workflow.workflow_run_id)
+            })
+            .and_then(|task| task.background_fence.as_ref())
+            .map(|background| background.operation_fence.operation_id.clone())
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let reply =
+            self.cancel_surface_background_workflow(request_id, operation_id.clone(), &snapshot)?;
+        match reply {
+            surface::MutationReply::Committed {
+                mut mutation,
+                value,
+            } => {
+                let (cursor, waiter) = match value {
+                    surface::CancelOperationOutput::CancelledBeforeAdmission { terminal }
+                    | surface::CancelOperationOutput::AlreadyTerminal { terminal } => {
+                        (terminal.cursor, None)
+                    }
+                    surface::CancelOperationOutput::Accepted {
+                        accepted_cursor,
+                        waiter,
+                        ..
+                    } => (accepted_cursor, Some(waiter)),
+                    surface::CancelOperationOutput::FinalizationPending {
+                        finalization_cursor,
+                        waiter,
+                        ..
+                    } => (finalization_cursor.cursor, Some(waiter)),
+                };
+                let workflow = self
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .workflows
+                    .iter()
+                    .find(|workflow| workflow.workflow_run_id == fence.workflow_run_id)
+                    .cloned()
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                mutation.target = surface::MutationTarget::Workflow {
+                    thread_id: snapshot.thread.thread_id,
+                    workflow_run_id: workflow.workflow_run_id.clone(),
+                };
+                Ok(surface::MutationReply::Committed {
+                    mutation,
+                    value: surface::WorkflowControlOutput {
+                        workflow,
+                        operation_id: Some(operation_id),
+                        cursor,
+                        waiter,
+                    },
+                })
+            }
+            surface::MutationReply::Deferred { mutation, .. } => {
+                Ok(surface::MutationReply::Deferred {
+                    mutation,
+                    partial: surface::DeferredCommandValue::NoValue,
+                })
+            }
+            surface::MutationReply::Uncommitted { mutation } => {
+                Ok(surface::MutationReply::Uncommitted { mutation })
+            }
+        }
+    }
+
+    pub(super) fn replay_surface_workflow_launch(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        catalog_entry_id: &surface::SurfaceCatalogEntryId,
+        workflow_args: &serde_json::Value,
+    ) -> Result<
+        Option<surface::MutationReply<surface::WorkflowControlOutput>>,
+        surface::SurfaceClientCommandError,
+    > {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let Some(operation) = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| operation.request_id == request_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            &operation.intent.kind,
+            surface::OperationKind::StandaloneWorkflow { workflow }
+                if workflow.as_str() == catalog_entry_id.as_str()
+        ) {
+            return Ok(Some(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: Some(surface::MutationTarget::Operation {
+                        thread_id: snapshot.thread.thread_id,
+                        operation_id: operation.operation_id,
+                    }),
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::InvalidRequest,
+                        message: surface::DisplayText::new(
+                            "request id is already bound to another operation",
+                        ),
+                        winning_request_id: Some(operation.request_id),
+                        current_revision: Some(surface::SurfaceMutationRevision::Thread {
+                            cursor: snapshot.cursor,
+                        }),
+                    }),
+                },
+            }));
+        }
+        if let Some(bound) = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&operation.operation_id)
+            && bound != client.attachment_id()
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let current_workflow = snapshot
+            .workflows
+            .iter()
+            .find(|workflow| {
+                snapshot.tasks.iter().any(|task| {
+                    task.task_id == workflow.task_id
+                        && task.parent_operation.as_ref() == Some(&operation.operation_id)
+                })
+            })
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let expected_launch_fingerprint =
+            surface_workflow_launch_fingerprint(catalog_entry_id, workflow_args);
+        if operation.intent.capability_fingerprint != expected_launch_fingerprint {
+            return Ok(Some(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: Some(surface::MutationTarget::Workflow {
+                        thread_id: snapshot.thread.thread_id,
+                        workflow_run_id: current_workflow.workflow_run_id,
+                    }),
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::InvalidRequest,
+                        message: surface::DisplayText::new(
+                            "request id is already bound to different workflow arguments",
+                        ),
+                        winning_request_id: Some(operation.request_id),
+                        current_revision: Some(surface::SurfaceMutationRevision::Thread {
+                            cursor: snapshot.cursor,
+                        }),
+                    }),
+                },
+            }));
+        }
+        let launch_batch = self
+            .resident_surface
+            .coordinator
+            .ledger()
+            .find_committed_batch(|batch| {
+                batch.events.as_slice().iter().any(|envelope| {
+                    matches!(
+                        &envelope.event,
+                        surface::SurfaceEvent::Operation(surface::OperationPatch::Requested {
+                            operation: requested,
+                        }) if requested.operation_id == operation.operation_id
+                    )
+                })
+            })
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if launch_batch.events.as_slice().len() != 7 {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let launch_workflow = match &launch_batch.events.as_slice()[4].event {
+            surface::SurfaceEvent::Workflow(surface::WorkflowPatch::Started { workflow }) => {
+                surface::SurfaceWorkflow {
+                    revision: surface::WorkflowRevision::try_new(2).expect("two is valid"),
+                    status: surface::SurfaceWorkflowStatus::AsyncLaunched,
+                    ..workflow.clone()
+                }
+            }
+            _ => return Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+        };
+        self.resident_surface
+            .interactions
+            .operation_origin_attachments
+            .entry(operation.operation_id.clone())
+            .or_insert_with(|| client.attachment_id().clone());
+        let event = |index: usize, family| surface::MutationCommitAck::ThreadLocalCursor {
+            cursor: launch_batch.cursor_after.clone(),
+            family,
+            event_id: launch_batch.events.as_slice()[index].event_id.clone(),
+            commit_class: launch_batch.commit_class.clone(),
+        };
+        Ok(Some(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Workflow {
+                    thread_id: snapshot.thread.thread_id,
+                    workflow_run_id: launch_workflow.workflow_run_id.clone(),
+                },
+                disposition: surface::MutationDisposition::AlreadyApplied,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    event(4, surface::SurfaceFactFamily::Workflow),
+                    event(3, surface::SurfaceFactFamily::Task),
+                    event(6, surface::SurfaceFactFamily::Operation),
+                ])
+                .expect("workflow replay acknowledges workflow, task, and operation"),
+            },
+            value: surface::WorkflowControlOutput {
+                workflow: launch_workflow,
+                operation_id: Some(operation.operation_id),
+                cursor: launch_batch.cursor_after,
+                waiter: Some(surface::OperationWaiterHandle::new()),
+            },
+        }))
+    }
+
+    pub(super) fn replay_manual_compaction_request(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+    ) -> Result<
+        Option<surface::MutationReply<surface::MaintenanceOperationOutput>>,
+        surface::SurfaceClientCommandError,
+    > {
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let Some(operation) = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| operation.request_id == request_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            operation.intent.kind,
+            surface::OperationKind::ManualCompaction {
+                reason: surface::ManualCompactionReason::Manual
+            }
+        ) {
+            return Ok(Some(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: Some(surface::MutationTarget::Operation {
+                        thread_id: snapshot.thread.thread_id.clone(),
+                        operation_id: operation.operation_id,
+                    }),
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::InvalidRequest,
+                        message: surface::DisplayText::new(
+                            "request id is already bound to another operation",
+                        ),
+                        winning_request_id: Some(operation.request_id),
+                        current_revision: Some(surface::SurfaceMutationRevision::Thread {
+                            cursor: snapshot.cursor.clone(),
+                        }),
+                    }),
+                },
+            }));
+        }
+        if let Some(bound) = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&operation.operation_id)
+            && bound != client.attachment_id()
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let admitted_batch = self
+            .resident_surface
+            .coordinator
+            .ledger()
+            .find_committed_batch(|batch| {
+                batch.events.as_slice().iter().any(|envelope| {
+                    matches!(
+                        &envelope.event,
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::Admitted { operation_id, .. }
+                        ) if operation_id == &operation.operation_id
+                    )
+                })
+            })
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        self.resident_surface
+            .interactions
+            .operation_origin_attachments
+            .entry(operation.operation_id.clone())
+            .or_insert_with(|| client.attachment_id().clone());
+        Ok(Some(Self::committed_surface_mutation(
+            request_id,
+            operation.operation_id.clone(),
+            &admitted_batch,
+            surface::MaintenanceOperationOutput {
+                operation_id: operation.operation_id,
+                admitted_cursor: admitted_batch.cursor_after.clone(),
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        )))
+    }
+
+    pub(super) fn update_surface_session_metadata(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        precondition: surface::SessionMetadataPrecondition,
+        patch: surface::SessionMetadataPatch,
+    ) -> Result<surface::MutationReply<()>, surface::SurfaceClientCommandError> {
+        if !self.admits_surface_client(client, surface::SurfaceCapability::ManageThreadSettings) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let current = snapshot.thread.clone();
+        if let surface::SessionMetadataPrecondition::Exact { revision } = precondition
+            && revision != current.metadata_revision
+        {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(surface::MutationTarget::SessionMetadata {
+                        thread_id: current.thread_id.clone(),
+                    }),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new("session metadata revision is stale"),
+                        winning_request_id: None,
+                        current_revision: Some(surface::SurfaceMutationRevision::Thread {
+                            cursor: snapshot.cursor.clone(),
+                        }),
+                    }),
+                },
+            });
+        }
+        let surface::SessionMetadataPatch::SetTitle { title } = patch;
+        let next_revision = surface::SessionMetadataRevision::try_new(
+            current
+                .metadata_revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let updated_at = surface::UnixMillis::new(
+            chrono::Utc::now()
+                .timestamp_millis()
+                .max(current.updated_at.get()),
+        );
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Session(surface::SessionPatch::MetadataChanged {
+                    previous_revision: current.metadata_revision,
+                    next_revision,
+                    title: title.clone(),
+                    updated_at,
+                }),
+            )],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)?;
+        let event = &batch.events.as_slice()[0];
+        Ok(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::SessionMetadata {
+                    thread_id: current.thread_id,
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Session,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("session metadata commit has one acknowledgement"),
+            },
+            value: (),
+        })
+    }
+
+    pub(super) fn update_surface_settings(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_thread_revision: surface::SettingsRevision,
+        patches: surface::NonEmptyVec<surface::RuntimeSettingsPatch>,
+        active: Option<&mut ActiveOperation>,
+    ) -> Result<
+        surface::MutationReply<surface::SettingsMutationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if !self.admits_surface_client(client, surface::SurfaceCapability::ManageThreadSettings) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.operation_recovery.pending_manual_compaction.is_some() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let current = snapshot.settings;
+        if expected_thread_revision != current.thread_revision {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(surface::MutationTarget::RuntimeSettings {
+                        host_incarnation: self
+                            .resident_surface
+                            .hub
+                            .authority()
+                            .host_incarnation()
+                            .clone(),
+                        thread_id: Some(snapshot.thread.thread_id.clone()),
+                    }),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new("thread settings revision is stale"),
+                        winning_request_id: None,
+                        current_revision: Some(surface::SurfaceMutationRevision::Settings {
+                            host_incarnation: self
+                                .resident_surface
+                                .hub
+                                .authority()
+                                .host_incarnation()
+                                .clone(),
+                            thread_id: Some(snapshot.thread.thread_id.clone()),
+                            revision: current.thread_revision,
+                        }),
+                    }),
+                },
+            });
+        }
+        let mut next_settings = current.clone();
+        let mut next_config = self.config.clone();
+        let confirmed_full_access = patches
+            .as_slice()
+            .iter()
+            .any(|patch| matches!(patch, surface::RuntimeSettingsPatch::EnableFullAccess));
+        if confirmed_full_access
+            && patches.as_slice().iter().any(|patch| {
+                matches!(
+                    patch,
+                    surface::RuntimeSettingsPatch::SetApprovalMode { .. }
+                        | surface::RuntimeSettingsPatch::SetActivePermissionProfile {
+                            profile: Some(_)
+                        }
+                )
+            })
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let active_direct_update_authorized = patches.as_slice().iter().all(|patch| {
+            matches!(
+                patch,
+                surface::RuntimeSettingsPatch::SetModel { .. }
+                    | surface::RuntimeSettingsPatch::SetReasoning { .. }
+                    | surface::RuntimeSettingsPatch::EnableFullAccess
+            )
+        });
+        for patch in patches.as_slice() {
+            apply_runtime_settings_patch(&mut next_config, &mut next_settings.effective, patch)?;
+        }
+        if !confirmed_full_access
+            && next_settings.effective.approval_mode == surface::SurfaceApprovalMode::FullAuto
+            && next_settings.effective.active_permission_profile.is_none()
+            && (current.effective.approval_mode != surface::SurfaceApprovalMode::FullAuto
+                || current.effective.active_permission_profile.is_some())
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let interaction_permission_update_authorized = self
+            .resident_surface
+            .interactions
+            .values()
+            .any(|interaction| {
+                interaction.cancelled.is_none()
+                    && interaction.winning_receipt.is_none()
+                    && interaction_route_admits(&interaction.route, client.attachment_id())
+                    && matches!(
+                        &interaction.record.request,
+                        surface::SurfaceInteractionRequest::PermissionRequest {
+                            permissions,
+                            ..
+                        } if surface_session_permission_settings_delta_authorized(
+                            &current.effective,
+                            &next_settings.effective,
+                            permissions,
+                        )
+                    )
+            });
+        if active.is_some()
+            && !active_direct_update_authorized
+            && !interaction_permission_update_authorized
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let next_revision = surface::SettingsRevision::try_new(
+            current
+                .thread_revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        next_settings.thread_revision = next_revision;
+        if patches
+            .as_slice()
+            .iter()
+            .any(runtime_settings_patch_affects_policy)
+        {
+            next_settings.effective.policy_epoch = surface::PolicyEpoch::try_new(
+                current
+                    .effective
+                    .policy_epoch
+                    .get()
+                    .checked_add(1)
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        }
+        next_settings.pending = None;
+        let mut events = vec![(
+            surface::SurfaceScope::Thread,
+            surface::SurfaceEvent::Settings(surface::SettingsPatch::Committed {
+                previous_revision: current.thread_revision,
+                snapshot: next_settings.clone(),
+            }),
+        )];
+        // An effort change moves the compaction line the meter counts down to.
+        events.extend(surface_context_limit_event(
+            self.resident_surface.coordinator.state().snapshot(),
+            &next_config,
+        ));
+        let batch = self.surface_event_batch_with_commit_id(events, None);
+        self.commit_surface_actor_batch_with_retry(&batch)?;
+        if let Some(state) = self.state.as_mut() {
+            if patches
+                .as_slice()
+                .iter()
+                .any(|patch| matches!(patch, surface::RuntimeSettingsPatch::SetModel { .. }))
+            {
+                state
+                    .thread
+                    .session_mut()
+                    .set_model(next_config.model.as_history_value().as_deref());
+            }
+        }
+        if let Some(active) = active {
+            // Settings do not change who can answer a question; the turn
+            // keeps the `ask_user_question` offer it started with.
+            let headless_exec = active.config.tools.headless_exec;
+            active.config = next_config.clone();
+            active.config.tools.headless_exec = headless_exec;
+            active
+                .execution_policy
+                .publish(active.config.clone(), next_revision.get());
+        }
+        self.config = next_config;
+        self.persist_surface_settings_metadata_if_recorded(&next_settings.effective)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        Ok(self.committed_settings_mutation(
+            request_id,
+            &batch,
+            surface::SettingsMutationOutput {
+                settings: next_settings,
+                cursor: batch.cursor_after.clone(),
+            },
+        ))
+    }
+
+    /// Publishes the MCP catalog the session's registry stands for, unless
+    /// the surface already shows it.
+    pub(super) fn publish_mcp_catalog(&mut self) -> Result<(), surface::SurfaceClientCommandError> {
+        if self.resident_surface.0.is_none() {
+            return Ok(());
+        }
+        let current = &self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .mcp_catalog;
+        let Some(snapshot) =
+            crate::mcp_catalog::next_mcp_catalog(&self.handle.mcp_registry, current)
+        else {
