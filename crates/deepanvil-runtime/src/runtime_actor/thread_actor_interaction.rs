@@ -2489,3 +2489,833 @@ impl ThreadActor {
                     "interaction response route is stale",
                 ));
             }
+            if !interaction_route_admits_exact(
+                &interaction.route,
+                client.attachment_id(),
+                exact.route_epoch,
+                &exact.grant_token,
+            ) {
+                return Ok(Self::uncommitted_interaction_response(
+                    request_id,
+                    interaction,
+                    surface::SurfaceMutationErrorCode::WrongAttachment,
+                    "attachment does not hold the exact private response grant",
+                ));
+            }
+        }
+        if interaction.cancelled.is_some() {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::IllegalState,
+                "interaction is already terminal",
+            ));
+        }
+        if interaction.record.kind != expected_kind
+            || interaction_answer_kind(response.answer()) != interaction.record.kind
+        {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::WrongInteractionKind,
+                "interaction request and answer kinds do not match",
+            ));
+        }
+        if let surface::SurfaceClientInteractionAnswer::UserInput { decision } = response.answer()
+            && let Err(message) = interaction
+                .record
+                .request
+                .validate_user_input_decision(decision)
+        {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::InvalidInput,
+                message,
+            ));
+        }
+        if interaction.record.answer_policy != *response.policy() {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::InvalidInput,
+                "interaction answer policy does not match the persisted request",
+            ));
+        }
+        if !interaction_answer_authority_matches(
+            &interaction.record.request,
+            response.answer(),
+            response.authority(),
+        ) {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::WrongAuthorityFingerprint,
+                "interaction response authority does not match the persisted request",
+            ));
+        }
+        if let surface::SurfaceClientInteractionAnswer::PermissionRequest { decision } =
+            response.answer()
+            && decision.validate_scope().is_err()
+        {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::InvalidInput,
+                "denied permission responses must be turn-scoped",
+            ));
+        }
+        let session_permissions = if let (
+            surface::SurfaceInteractionRequest::PermissionRequest {
+                permissions: requested,
+                ..
+            },
+            surface::SurfaceClientInteractionAnswer::PermissionRequest {
+                decision:
+                    surface::SurfacePermissionClientDecision::Allow {
+                        scope, permissions, ..
+                    },
+            },
+        ) = (&interaction.record.request, response.answer())
+        {
+            if !surface_permission_profile_is_subset(permissions, requested) {
+                return Ok(Self::uncommitted_interaction_response(
+                    request_id,
+                    interaction,
+                    surface::SurfaceMutationErrorCode::InvalidInput,
+                    "permission response exceeds the persisted requested profile",
+                ));
+            }
+            (*scope == surface::PermissionGrantScope::Session).then(|| permissions.clone())
+        } else {
+            None
+        };
+        let session_permission_settings = match session_permissions.as_ref() {
+            Some(permissions) => match self.surface_session_permission_settings(permissions) {
+                Ok(settings) => settings,
+                Err(message) => {
+                    return Ok(Self::uncommitted_interaction_response(
+                        request_id,
+                        interaction,
+                        surface::SurfaceMutationErrorCode::InvalidInput,
+                        message,
+                    ));
+                }
+            },
+            None => None,
+        };
+        if !self
+            .resident_surface
+            .hub
+            .admits_interaction_client(client, expected_kind)
+            || !interaction_route_admits(&interaction.route, client.attachment_id())
+        {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::WrongAttachment,
+                "attachment does not hold the current interaction response grant",
+            ));
+        }
+        if !interaction_answer_within_private_limits(response.answer()) {
+            return Ok(Self::uncommitted_interaction_response(
+                request_id,
+                interaction,
+                surface::SurfaceMutationErrorCode::InvalidInput,
+                "interaction answer exceeds private retention limits",
+            ));
+        }
+        if let Some(winning_receipt) = interaction.winning_receipt.clone() {
+            let acknowledgement = interaction
+                .resolution_ack
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            return Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Interaction {
+                        thread_id: interaction.record.thread_id.clone(),
+                        interaction_id: interaction_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::AlreadyApplied,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![acknowledgement])
+                        .expect("interaction replay has one acknowledgement"),
+                },
+                value: surface::RespondInteractionOutput {
+                    interaction_id,
+                    attempted_response_id: response.response_id().clone(),
+                    disposition: surface::RespondInteractionDisposition::AlreadyResolved {
+                        winning_receipt,
+                    },
+                    projected_cursor: interaction.projected_cursor.clone(),
+                },
+            });
+        }
+        let expected_revision = interaction.revision;
+        let next_revision = surface::InteractionRevision::try_new(
+            expected_revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let fence = interaction.record.fence.clone();
+        let background_fence = (interaction.record.kind
+            == surface::SurfaceInteractionKind::BackgroundApproval)
+            .then(|| {
+                self.resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .background_operations
+                    .iter()
+                    .find(|background| {
+                        background.operation_id == fence.operation_id
+                            && background.fence.operation_fence == fence
+                    })
+                    .map(|background| background.fence.clone())
+            })
+            .flatten();
+        if interaction.record.kind == surface::SurfaceInteractionKind::BackgroundApproval
+            && background_fence.is_none()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let attempted_digest = keyed_interaction_response_digest(
+            &interaction.record.response_token,
+            response.answer(),
+        );
+        let (receipt, winner_answer, attempted_private_winner) =
+            match interaction.private_response.as_ref() {
+                Some(winner) => (
+                    winner.record.receipt.clone(),
+                    winner.answer.clone(),
+                    winner.record.receipt.response_id == *response.response_id()
+                        && winner.record.keyed_response_digest == attempted_digest,
+                ),
+                None => {
+                    let receipt = surface::SurfaceInteractionResolutionReceipt {
+                        response_id: response.response_id().clone(),
+                        receipt_id: surface::SurfaceResponseReceiptId::try_from_bytes(
+                            *uuid::Uuid::now_v7().as_bytes(),
+                        )
+                        .expect("generated UUID is v7"),
+                        kind: expected_kind,
+                        safe_projection: interaction_safe_projection(response.answer()),
+                    };
+                    let private_response = ResidentPrivateInteractionResponse {
+                        record: surface::BrokerInteractionResponseRecord {
+                            receipt: receipt.clone(),
+                            payload: surface::BrokerResponsePayload::LiveOnly {
+                                incarnation: self
+                                    .resident_surface
+                                    .coordinator
+                                    .state()
+                                    .snapshot()
+                                    .cursor
+                                    .incarnation
+                                    .clone(),
+                            },
+                            keyed_response_digest: attempted_digest,
+                        },
+                        answer: response.answer().clone(),
+                        pending_batch: None,
+                        retry_at: None,
+                    };
+                    self.resident_surface
+                        .interactions
+                        .get_mut(&interaction_id)
+                        .expect("validated interaction remains resident")
+                        .private_response = Some(private_response);
+                    (receipt, response.answer().clone(), true)
+                }
+            };
+        let winner_has_session_scope = matches!(
+            &winner_answer,
+            surface::SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: surface::SurfacePermissionClientDecision::Allow {
+                    scope: surface::PermissionGrantScope::Session,
+                    ..
+                },
+            }
+        );
+        // Child interactions always carry a task transition that clears the
+        // pending approval in the same generation batch. Route those
+        // resolutions through the owner-aware authority even for Turn-scoped
+        // decisions (which do not have a Session settings patch).
+        let child_permission_resolution = self
+            .resident_surface
+            .interactions
+            .get(&interaction_id)
+            .is_some_and(|interaction| {
+                matches!(
+                    &interaction.record.request,
+                    surface::SurfaceInteractionRequest::PermissionRequest {
+                        context: surface::SurfacePermissionContext {
+                            owner: surface::SurfacePermissionOwnerRef::Child { .. },
+                            ..
+                        },
+                        ..
+                    }
+                )
+            });
+        let detached_child_permission_resolution = child_permission_resolution
+            && self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .interactions
+                .iter()
+                .find(|candidate| candidate.interaction_id == interaction_id)
+                .and_then(|interaction| match &interaction.request {
+                    surface::SurfaceInteractionRequest::PermissionRequest { context, .. } => {
+                        match &context.owner {
+                            surface::SurfacePermissionOwnerRef::Child { agent_id, .. } => self
+                                .resident_surface
+                                .coordinator
+                                .state()
+                                .snapshot()
+                                .subagents
+                                .iter()
+                                .find(|subagent| subagent.subagent_id == *agent_id)
+                                .map(|subagent| {
+                                    matches!(
+                                        &subagent.owner,
+                                        surface::SurfaceSubagentOwner::DetachedTask { .. }
+                                    )
+                                }),
+                            surface::SurfacePermissionOwnerRef::Foreground { .. } => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+        let batch = if let Some(batch) = self
+            .resident_surface
+            .interactions
+            .get(&interaction_id)
+            .and_then(|interaction| interaction.private_response.as_ref())
+            .and_then(|private| private.pending_batch.clone())
+        {
+            batch
+        } else {
+            let scope = if detached_child_permission_resolution {
+                surface::SurfaceScope::Thread
+            } else {
+                background_fence
+                    .as_ref()
+                    .map(|fence| surface::SurfaceScope::Background {
+                        fence: fence.clone(),
+                    })
+                    .unwrap_or_else(|| surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    })
+            };
+            let continuation = self
+                .resident_surface
+                .interactions
+                .continuation_turn_owners
+                .get(&interaction_id)
+                .map(|owner| owner.durable_answer(&receipt, &winner_answer))
+                .transpose()
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+                .flatten();
+            let mut events = Vec::new();
+            if let Some((settings, _)) = session_permission_settings.as_ref() {
+                let previous_revision = self
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .settings
+                    .thread_revision;
+                events.push((
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Settings(surface::SettingsPatch::Committed {
+                        previous_revision,
+                        snapshot: settings.clone(),
+                    }),
+                ));
+            }
+            events.push((
+                scope,
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::Resolved {
+                    interaction_id: interaction_id.clone(),
+                    expected_revision,
+                    next_revision,
+                    receipt: receipt.clone(),
+                    continuation,
+                }),
+            ));
+            if let surface::SurfaceInteractionRequest::PermissionRequest { context, .. } =
+                &interaction.record.request
+                && let surface::SurfacePermissionOwnerRef::Child { task_id, .. } = &context.owner
+            {
+                let current_task = self
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_id == *task_id)
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                if current_task.pending_interaction_id.as_ref() != Some(&interaction_id)
+                    || current_task.status != surface::SurfaceTaskStatus::ApprovalRequired
+                {
+                    return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+                }
+                let next_task_revision = surface::TaskRevision::try_new(
+                    current_task
+                        .revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                )
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                events.push((
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::InteractionChanged {
+                        task_id: task_id.clone(),
+                        expected_revision: current_task.revision,
+                        next_revision: next_task_revision,
+                        status: surface::SurfaceTaskStatus::Running,
+                        pending_interaction_id: None,
+                    }),
+                ));
+            }
+            let batch = self.surface_event_batch_with_commit_id(events, None);
+            self.resident_surface
+                .interactions
+                .get_mut(&interaction_id)
+                .and_then(|interaction| interaction.private_response.as_mut())
+                .expect("private winner exists before public resolution")
+                .pending_batch = Some(batch.clone());
+            batch
+        };
+        let resolution = match background_fence {
+            Some(background_fence) => {
+                let safe_projection = interaction_safe_projection(&winner_answer);
+                self.resident_surface
+                    .coordinator
+                    .commit_provider_background_interaction_resolution_batch(
+                        background_fence,
+                        &safe_projection,
+                        &batch,
+                    )
+                    .map(|_| ())
+                    .map_err(|_| ())
+            }
+            None if child_permission_resolution
+                || (winner_has_session_scope && session_permission_settings.is_some()) =>
+            {
+                self.resident_surface
+                    .coordinator
+                    .commit_actor_generation_permission_resolution_batch(fence.clone(), &batch)
+                    .map(|_| ())
+                    .map_err(|error| {
+                        eprintln!("deepanvil: session permission atomic commit failed: {error:?}");
+                        ()
+                    })
+            }
+            None => self
+                .resident_surface
+                .coordinator
+                .commit_generation_batch(fence, &batch)
+                .map(|_| ())
+                .map_err(|_| ()),
+        };
+        if let Err(error) = resolution {
+            eprintln!("deepanvil: typed interaction resolution commit failed: {error:?}");
+            self.resident_surface
+                .interactions
+                .get_mut(&interaction_id)
+                .and_then(|interaction| interaction.private_response.as_mut())
+                .expect("failed private resolution remains resident")
+                .retry_at =
+                Some(tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if winner_has_session_scope {
+            let settings = if let Some((settings, config)) = session_permission_settings.as_ref() {
+                self.config = config.clone();
+                settings.effective.clone()
+            } else {
+                let settings = self
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .settings
+                    .effective
+                    .clone();
+                hydrate_run_config_from_surface_settings(&mut self.config, &settings)
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                settings
+            };
+            self.persist_surface_settings_metadata_if_recorded(&settings)
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        }
+        self.apply_surface_interaction_resolution(&interaction_id, &winner_answer);
+        let output = surface::RespondInteractionOutput {
+            interaction_id: interaction_id.clone(),
+            attempted_response_id: response.response_id().clone(),
+            disposition: if attempted_private_winner {
+                surface::RespondInteractionDisposition::Resolved { receipt }
+            } else {
+                surface::RespondInteractionDisposition::AlreadyResolved {
+                    winning_receipt: receipt,
+                }
+            },
+            projected_cursor: Some(batch.cursor_after.clone()),
+        };
+        Ok(Self::committed_interaction_mutation(
+            request_id,
+            interaction_id,
+            &batch,
+            output,
+        ))
+    }
+
+    pub(super) fn apply_surface_interaction_resolution(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+        winner_answer: &surface::SurfaceClientInteractionAnswer,
+    ) {
+        let (record, waiter) = {
+            let interaction = self
+                .resident_surface
+                .interactions
+                .get_mut(interaction_id)
+                .expect("committed interaction remains resident");
+            // Keep a detached waiter resident until the mailbox response has
+            // been durably written. Surface commits and task-registry commits
+            // use separate ledgers; consuming the waiter here would otherwise
+            // strand the child if the second write fails. The private response
+            // itself is still cleared immediately because the durable receipt
+            // below is sufficient for retry and avoids retaining client data.
+            let retain_detached_waiter = matches!(
+                interaction.waiter.as_ref(),
+                Some(ResidentInteractionWaiter::DetachedPermission { .. })
+            );
+            let private = interaction
+                .private_response
+                .take()
+                .expect("committed interaction retains its private winner");
+            let batch = private
+                .pending_batch
+                .expect("committed interaction retains its exact public batch");
+            let envelope = batch
+                .events
+                .as_slice()
+                .iter()
+                .find(|envelope| {
+                    matches!(
+                        &envelope.event,
+                        surface::SurfaceEvent::Interaction(
+                            surface::InteractionPatch::Resolved { interaction_id: resolved, .. }
+                        ) if *resolved == *interaction_id
+                    )
+                })
+                .expect("committed interaction batch contains its resolution event");
+            interaction.revision =
+                surface::InteractionRevision::try_new(interaction.revision.get().saturating_add(1))
+                    .expect("interaction revision did not exhaust");
+            interaction.winning_receipt = Some(private.record.receipt);
+            interaction.resolution_ack = Some(surface::MutationCommitAck::ThreadLocalCursor {
+                cursor: batch.cursor_after.clone(),
+                family: surface::SurfaceFactFamily::Interaction,
+                event_id: envelope.event_id.clone(),
+                commit_class: batch.commit_class.clone(),
+            });
+            interaction.projected_cursor = Some(batch.cursor_after);
+            let waiter = if retain_detached_waiter {
+                interaction.waiter.clone()
+            } else {
+                interaction.waiter.take()
+            };
+            (interaction.record.clone(), waiter)
+        };
+        if let (
+            surface::SurfaceInteractionRequest::BackgroundApproval { task, tool, .. },
+            surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision, .. },
+        ) = (&record.request, winner_answer)
+        {
+            confirm_parked_mcp_definition(
+                &self.handle.mcp_registry,
+                &record.request,
+                winner_answer,
+            );
+            let mut pending = PendingBackgroundApprovalResolution {
+                fence: record.fence.clone(),
+                task: task.clone(),
+                tool: tool.clone(),
+                decision: *decision,
+                pending_commit: None,
+                retry_at: tokio::time::Instant::now(),
+            };
+            let operation_id = pending.fence.operation_id.clone();
+            if let Err(error) = self.settle_background_approval_resolution(&mut pending) {
+                eprintln!("deepanvil: background approval settlement deferred: {error}");
+                self.background_controller
+                    .retain_approval_resolution(operation_id, pending);
+            }
+        }
+        let mut detached_resolution_persisted = false;
+        if let Some(waiter) = waiter {
+            match (waiter, winner_answer) {
+                (
+                    ResidentInteractionWaiter::ToolApproval {
+                        approval_id,
+                        waiter,
+                    },
+                    surface::SurfaceClientInteractionAnswer::ToolApproval { decision },
+                ) => {
+                    let (decision, reason) = match decision {
+                        surface::SurfaceAllowDeny::Allow => (
+                            deepanvil_core::approval_types::ApprovalDecision::Allow,
+                            "approved through runtime surface",
+                        ),
+                        surface::SurfaceAllowDeny::Deny => (
+                            deepanvil_core::approval_types::ApprovalDecision::Deny,
+                            "denied through runtime surface",
+                        ),
+                    };
+                    let _ = waiter.send(Ok(deepanvil_core::approval_types::ApprovalResolution {
+                        id: approval_id,
+                        decision,
+                        reason: reason.to_string(),
+                    }));
+                }
+                (
+                    ResidentInteractionWaiter::Permission(waiter),
+                    surface::SurfaceClientInteractionAnswer::PermissionRequest { decision },
+                ) => {
+                    let (decision, scope, permissions, strict_auto_review) = match decision {
+                        surface::SurfacePermissionClientDecision::Allow {
+                            scope,
+                            permissions,
+                            strict_auto_review,
+                        } => (
+                            crate::protocol::PermissionResponseDecision::Allow,
+                            scope,
+                            permissions,
+                            strict_auto_review,
+                        ),
+                        surface::SurfacePermissionClientDecision::Deny {
+                            permissions,
+                            strict_auto_review,
+                            ..
+                        } => (
+                            crate::protocol::PermissionResponseDecision::Deny,
+                            &surface::PermissionGrantScope::Turn,
+                            permissions,
+                            strict_auto_review,
+                        ),
+                    };
+                    let scope = match scope {
+                        surface::PermissionGrantScope::Turn => {
+                            crate::protocol::PermissionGrantScope::Turn
+                        }
+                        surface::PermissionGrantScope::Session => {
+                            crate::protocol::PermissionGrantScope::Session
+                        }
+                    };
+                    let _ = waiter.send(Ok(crate::runtime_permission::RuntimePermissionResponse {
+                        decision,
+                        scope,
+                        permissions: runtime_permission_profile_from_surface(permissions),
+                        strict_auto_review: *strict_auto_review,
+                    }));
+                }
+                (
+                    ResidentInteractionWaiter::DetachedPermission {
+                        registry,
+                        key,
+                        request_digest,
+                    },
+                    surface::SurfaceClientInteractionAnswer::PermissionRequest { decision },
+                ) => {
+                    let (decision, scope, permissions, strict_auto_review) = match decision {
+                        surface::SurfacePermissionClientDecision::Allow {
+                            scope,
+                            permissions,
+                            strict_auto_review,
+                        } => (
+                            crate::protocol::PermissionResponseDecision::Allow,
+                            scope,
+                            permissions,
+                            strict_auto_review,
+                        ),
+                        surface::SurfacePermissionClientDecision::Deny {
+                            permissions,
+                            strict_auto_review,
+                            ..
+                        } => (
+                            crate::protocol::PermissionResponseDecision::Deny,
+                            &surface::PermissionGrantScope::Turn,
+                            permissions,
+                            strict_auto_review,
+                        ),
+                    };
+                    let response = crate::runtime_permission::RuntimePermissionResponse {
+                        decision,
+                        scope: match scope {
+                            surface::PermissionGrantScope::Turn => {
+                                crate::protocol::PermissionGrantScope::Turn
+                            }
+                            surface::PermissionGrantScope::Session => {
+                                crate::protocol::PermissionGrantScope::Session
+                            }
+                        },
+                        permissions: runtime_permission_profile_from_surface(permissions),
+                        strict_auto_review: *strict_auto_review,
+                    };
+                    let expected_response = response.clone();
+                    if let Err(error) = registry.resolve_detached_permission_request(
+                        &key,
+                        &request_digest,
+                        response,
+                    ) {
+                        let terminal = match registry.detached_permission_request(&key) {
+                            Ok(None) => true,
+                            Ok(Some(record)) => {
+                                record.response.as_ref() == Some(&expected_response)
+                            }
+                            Err(_) => false,
+                        };
+                        if terminal {
+                            detached_resolution_persisted = true;
+                        } else {
+                            eprintln!(
+                                "deepanvil: failed to persist detached permission resolution; waiter retained for retry: {error}"
+                            );
+                        }
+                    } else {
+                        detached_resolution_persisted = true;
+                    }
+                }
+                (
+                    ResidentInteractionWaiter::UserInput(waiter),
+                    surface::SurfaceClientInteractionAnswer::UserInput { decision },
+                ) => {
+                    let answer = match decision {
+                        surface::SurfaceUserInputDecision::Answer(answer) => {
+                            Some(crate::lifecycle::RuntimeUserInputResponse::Chat {
+                                message: answer.as_str().to_string(),
+                            })
+                        }
+                        surface::SurfaceUserInputDecision::Submitted(response) => {
+                            Some(crate::lifecycle::RuntimeUserInputResponse::Submitted {
+                                answers: response
+                                    .answers
+                                    .iter()
+                                    .map(|answer| crate::lifecycle::RuntimeUserInputAnswer {
+                                        question_id: answer.question_id.as_str().to_string(),
+                                        answers: answer
+                                            .answers
+                                            .iter()
+                                            .map(|value| value.as_str().to_string())
+                                            .collect(),
+                                    })
+                                    .collect(),
+                            })
+                        }
+                        surface::SurfaceUserInputDecision::Chat(message) => {
+                            Some(crate::lifecycle::RuntimeUserInputResponse::Chat {
+                                message: message.as_str().to_string(),
+                            })
+                        }
+                        surface::SurfaceUserInputDecision::Cancel => None,
+                    };
+                    let _ = waiter.send(Ok(answer));
+                }
+                (
+                    ResidentInteractionWaiter::McpElicitation(waiter),
+                    surface::SurfaceClientInteractionAnswer::McpElicitation { decision },
+                ) => {
+                    let response = match decision {
+                        surface::SurfaceMcpElicitationDecision::Accept { content } => {
+                            deepanvil_mcp::McpElicitationResponse::Accept {
+                                content: json_from_surface_data(content),
+                            }
+                        }
+                        surface::SurfaceMcpElicitationDecision::Decline => {
+                            deepanvil_mcp::McpElicitationResponse::Decline
+                        }
+                    };
+                    let _ = waiter.send(Ok(response));
+                }
+                _ => unreachable!("waiter and answer kind were validated before commit"),
+            }
+        }
+        if detached_resolution_persisted
+            && let Some(interaction) = self.resident_surface.interactions.get_mut(interaction_id)
+        {
+            interaction.waiter = None;
+            interaction.private_response = None;
+        }
+        self.settle_cold_recovery_tool_approval(interaction_id, winner_answer);
+        self.settle_cold_recovery_permission(interaction_id, winner_answer);
+        self.settle_cold_recovery_continuation_turn(interaction_id);
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: one durably resolved interaction owned by the cold-recovery
+    ///   ToolApproval owner.
+    /// - Output: an allow dispatches the persisted BeforeInvocation intent;
+    ///   deny skips execution. Both paths release the historical operation by
+    ///   completing its durable recovery finalization.
+    /// - Errors: execution or finalization failures are retained as a blocked
+    ///   surface condition after the interaction resolution remains committed.
+    /// - State changes and external calls: allow may run hooks/router only
+    ///   after durable InvocationStarted; deny performs no tool side effect.
+    pub(super) fn settle_cold_recovery_tool_approval(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+        winner_answer: &surface::SurfaceClientInteractionAnswer,
+    ) {
+        let Some(owner) = self
+            .resident_surface
+            .interactions
+            .cold_recovery_owners
+            .get(interaction_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(receipt) = self
+            .resident_surface
+            .interactions
+            .get(interaction_id)
+            .and_then(|interaction| interaction.winning_receipt.clone())
+        else {
+            self.operation_recovery.terminal_blocked =
+                Some("cold-recovery ToolApproval lost its durable resolution receipt".to_string());
+            return;
+        };
+        let dispatch = match winner_answer {
+            surface::SurfaceClientInteractionAnswer::ToolApproval {
+                decision: surface::SurfaceAllowDeny::Allow,
+            } => self
+                .dispatch_cold_recovery_tool_approval(&owner, &receipt)
+                .map(|_| ()),
+            surface::SurfaceClientInteractionAnswer::ToolApproval {
+                decision: surface::SurfaceAllowDeny::Deny,
+            } => Ok(()),
+            _ => return,
+        };
+        self.resident_surface
+            .interactions
+            .cold_recovery_owners
+            .remove(interaction_id);
+        if let Err(error) = dispatch {
+            eprintln!("deepanvil: recovered ToolApproval dispatch failed closed: {error}");
+        }
+        if let Err(error) = self.terminalize_cold_recovery_tool_approval(&owner) {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cold-recovery ToolApproval operation terminalization failed: {error}"
+            ));
+        }
