@@ -1564,3 +1564,786 @@ impl ThreadActor {
         &mut self,
         client: &surface::RuntimeSurfaceClientHandle,
         request_id: surface::SurfaceRequestId,
+        expected_context_revision: surface::ContextRevision,
+    ) -> Result<
+        surface::MutationReply<surface::MaintenanceOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if client.grant().role != surface::SurfaceAttachmentRole::Tui {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if let Some(replay) = self.replay_manual_compaction_request(client, request_id.clone())? {
+            return Ok(replay);
+        }
+        if self.active.is_some()
+            || self.operation_recovery.pending_manual_compaction.is_some()
+            || !self.background_controller.is_empty()
+            || self
+                .resident_surface
+                .interactions
+                .has_unsettled_interactions()
+            || !self
+                .resident_surface
+                .interactions
+                .pending_detaches
+                .is_empty()
+            || !self
+                .resident_surface
+                .interactions
+                .pending_capability_losses
+                .is_empty()
+            || !self.resident_surface.commit.pending_terminals_empty()
+            || self.resident_surface.commit.has_pending_admission()
+            || self.operation_recovery.terminal_blocked.is_some()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.thread.session().has_active_workflows())
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        if snapshot.context.revision != expected_context_revision {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(surface::MutationTarget::Thread {
+                        thread_id: snapshot.thread.thread_id.clone(),
+                    }),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new("context revision is stale"),
+                        winning_request_id: None,
+                        current_revision: Some(surface::SurfaceMutationRevision::Context {
+                            thread_id: snapshot.thread.thread_id.clone(),
+                            revision: snapshot.context.revision,
+                        }),
+                    }),
+                },
+            });
+        }
+        snapshot
+            .context
+            .revision
+            .get()
+            .checked_add(3)
+            .and_then(|revision| surface::ContextRevision::try_new(revision).ok())
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let operation_id =
+            surface::SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let lease = surface::ReservationLease::new(
+            surface::SurfaceAdmissionLeaseId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            operation_id.clone(),
+            surface::SequenceNumber::new(snapshot.queued_operations.len() as u64 + 1),
+            self.resident_surface
+                .hub
+                .authority()
+                .host_incarnation()
+                .clone(),
+            surface::MonotonicInstant {
+                clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7"),
+                tick: surface::MonotonicTick::new(0),
+            },
+        );
+        let replayability = surface::Replayability::NonReplayable {
+            reason: surface::NonReplayableReason::Missing,
+            live_capsule: surface::LiveOperationCapsule::Available {
+                incarnation: snapshot.cursor.incarnation.clone(),
+            },
+        };
+        let capability_fingerprint = crate::runtime_host::surface_capability_fingerprint(
+            &snapshot.settings.effective,
+            &snapshot.tools,
+        );
+        let operation = surface::OperationRecord {
+            operation_id: operation_id.clone(),
+            request_id: request_id.clone(),
+            intent: surface::OperationIntent {
+                origin: surface::OperationOrigin::TuiUser,
+                kind: surface::OperationKind::ManualCompaction {
+                    reason: surface::ManualCompactionReason::Manual,
+                },
+                initial_replayability: replayability.clone(),
+                busy_disposition: surface::BusyDisposition::Queue,
+                interrupt_settlement: surface::InterruptSettlement::SuspendUntilExplicitControl,
+                legacy_visibility: surface::LegacyVisibility::PublishAfterAdmitted,
+                settings_revision: snapshot.settings.thread_revision,
+                policy_epoch: snapshot.settings.effective.policy_epoch,
+                required_capabilities: Default::default(),
+                capability_fingerprint: capability_fingerprint.clone(),
+                settings_receipt: surface::OperationSettingsPreparationReceipt::Current {
+                    settings_revision: snapshot.settings.thread_revision,
+                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                },
+            },
+            phase: surface::OperationPhase::Requested,
+            reservation: lease,
+            ready_for_admission: false,
+            initial_logical_turn_id: None,
+            initial_input_item_id: None,
+            generations: Vec::new(),
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        };
+        let requested_batch = self.surface_operation_batch(
+            &operation_id,
+            vec![surface::OperationPatch::Requested { operation }],
+        );
+        self.commit_surface_actor_batch_with_retry(&requested_batch)?;
+        self.resident_surface
+            .interactions
+            .operation_origin_attachments
+            .insert(operation_id.clone(), client.attachment_id().clone());
+
+        let logical_turn_id = TurnId::new();
+        let fence = surface::SurfaceOperationFence {
+            thread_id: snapshot.thread.thread_id.clone(),
+            thread_owner_epoch: snapshot.thread.owner_epoch,
+            operation_id: operation_id.clone(),
+            generation_id: surface::SurfaceGenerationId::new(0),
+        };
+        let generation = surface::GenerationRecord {
+            fence: fence.clone(),
+            logical_turn_id: logical_turn_id.clone(),
+            input: surface::GenerationInputState::NotApplicable,
+            predecessor: None,
+            attempt: surface::GenerationAttempt::Initial,
+            goal_identity: None,
+            replayability: replayability.clone(),
+            required_capabilities: Default::default(),
+            capability_fingerprint: capability_fingerprint.clone(),
+            phase: surface::GenerationPhase::Reserved,
+            started_witness: None,
+            stop_reason: None,
+        };
+        let admitted_batch = self.surface_operation_batch(
+            &operation_id,
+            vec![surface::OperationPatch::Admitted {
+                operation_id: operation_id.clone(),
+                logical_turn_id,
+                input: surface::AdmittedInput::NotApplicable,
+                first_generation: generation,
+            }],
+        );
+        if let Err(error) = self.commit_surface_actor_batch_with_retry(&admitted_batch) {
+            let _ = self.terminalize_surface_reservation(
+                operation_id,
+                surface::ReservationFinalizerReason::AdmissionRejected {
+                    reason: surface::AdmissionRejectionReason::ConfigurationConflict,
+                },
+                surface::NotAdmittedReason::ConfigurationConflict,
+            );
+            return Err(error);
+        }
+
+        let start_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let started_batch = self.surface_operation_batch_with_commit_id(
+            &operation_id,
+            vec![surface::OperationPatch::GenerationStarted {
+                fence: fence.clone(),
+                witness: surface::GenerationStartedWitness {
+                    started_commit_id: start_commit_id.clone(),
+                    settings_revision: snapshot.settings.thread_revision,
+                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                    durable_replayability_digest: surface::canonical_replayability_digest(
+                        &replayability,
+                    ),
+                    capability_fingerprint,
+                },
+            }],
+            Some(start_commit_id),
+        );
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &started_batch)
+            .is_err()
+        {
+            let _ = self.repair_surface_admission_failure(
+                &fence,
+                "typed manual compaction start commit failed",
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+
+        let before_messages = self
+            .state
+            .as_ref()
+            .map(|state| state.thread.session().conversation().messages.len() as u64)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let running_events = self
+            .generation_context_controller
+            .manual_compaction_running_events(&snapshot, &fence, before_messages)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let running_batch = self.surface_event_batch_with_commit_id(running_events, None);
+        if self
+            .commit_surface_generation_batch_with_retry(fence.clone(), &running_batch)
+            .is_err()
+        {
+            let _ = self.repair_surface_admission_failure(
+                &fence,
+                "typed manual compaction running context commit failed",
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+
+        let (start_tx, start_rx) = mpsc::sync_channel(1);
+        let precommit_command_tx = self.handle.command_tx.clone();
+        let precommit_fence = fence.clone();
+        self.handle_idle_command(ThreadCommand::StartTurn {
+            request: Box::new(
+                HostedTurnRequest::new("")
+                    .with_operation_kind(HostedOperationKind::ManualCompaction)
+                    .with_generation_handlers(move |_, _| {
+                        let command_tx = precommit_command_tx.clone();
+                        let fence = precommit_fence.clone();
+                        HostedGenerationHandlers::default().with_manual_compaction_precommit(
+                            Arc::new(move |outcome| {
+                                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                                command_tx
+                                    .try_send(ThreadCommand::SurfacePrepareManualCompaction {
+                                        fence: fence.clone(),
+                                        outcome: outcome.clone(),
+                                        reply: reply_tx,
+                                    })
+                                    .map_err(|error| match error {
+                                        TrySendError::Full(_) => io::Error::new(
+                                            io::ErrorKind::WouldBlock,
+                                            "manual compaction precommit mailbox is full",
+                                        ),
+                                        TrySendError::Closed(_) => io::Error::new(
+                                            io::ErrorKind::BrokenPipe,
+                                            "manual compaction precommit actor is unavailable",
+                                        ),
+                                    })?;
+                                reply_rx.recv().map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "manual compaction precommit actor closed",
+                                    )
+                                })?
+                            }),
+                        )
+                    }),
+            ),
+            writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
+            config: None,
+            reply: start_tx,
+        });
+        if !matches!(start_rx.recv(), Ok(Ok(_))) {
+            let _ = self.repair_surface_admission_failure(
+                &fence,
+                "typed manual compaction runtime start failed",
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let Some(active) = self.active.as_mut() else {
+            let _ = self.repair_surface_admission_failure(
+                &fence,
+                "typed manual compaction active generation was missing",
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        active.surface_operation = Some(fence);
+        active.surface_manual_compaction_before_messages = Some(before_messages);
+
+        Ok(Self::committed_surface_mutation(
+            request_id,
+            operation_id.clone(),
+            &admitted_batch,
+            surface::MaintenanceOperationOutput {
+                operation_id,
+                admitted_cursor: admitted_batch.cursor_after.clone(),
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        ))
+    }
+
+    pub(super) fn rebackground_surface_provider(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        target: &surface::BackgroundTarget,
+    ) -> Result<
+        Option<surface::MutationReply<surface::TransferBackgroundOutput>>,
+        surface::SurfaceClientCommandError,
+    > {
+        if self.background_controller.task_ownership().is_some()
+            || self.resident_surface.coordinator.has_incomplete_batch()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let surface::BackgroundTarget::ActiveGeneration {
+            fence: requested_fence,
+        } = target
+        else {
+            return Ok(None);
+        };
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let Some(background) = snapshot
+            .background_operations
+            .iter()
+            .find(|background| {
+                background.operation_id == requested_fence.operation_id
+                    && background.fence.operation_fence == *requested_fence
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if !self.bind_surface_operation_controller(client, &background.operation_id) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let Some(task_id) = background.task_id.as_ref() else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        let Some(task) = snapshot
+            .tasks
+            .iter()
+            .find(|task| &task.task_id == task_id)
+            .cloned()
+        else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        if task.task_type != surface::SurfaceTaskType::MainSession
+            || task.status != surface::SurfaceTaskStatus::Running
+            || task.backgrounded
+            || task.background_fence.is_some()
+            || task.parent_operation.as_ref() != Some(&background.operation_id)
+        {
+            return Ok(None);
+        }
+        let typed = self
+            .background_controller
+            .tasks()
+            .find_map(|background_task| {
+                background_task
+                    .typed_provider
+                    .as_ref()
+                    .filter(|typed| {
+                        typed.task_id == task.task_id
+                            && typed.fence == background.fence
+                            && typed.fence.operation_fence == *requested_fence
+                    })
+                    .cloned()
+            });
+        let Some(typed) = typed else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        let next_revision = surface::TaskRevision::try_new(
+            task.revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::OwnershipChanged {
+                    task_id: task.task_id.clone(),
+                    expected_revision: task.revision,
+                    next_revision,
+                    backgrounded: true,
+                    background_fence: Some(background.fence.clone()),
+                }),
+            )],
+            None,
+        );
+        let ownership = PendingSurfaceTaskOwnership {
+            operation_id: background.operation_id.clone(),
+            task_id: task.task_id.clone(),
+            task_registry: typed.task_registry.clone(),
+            backgrounded: true,
+            batch: batch.clone(),
+            retry_at: tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+        };
+        if self.commit_surface_actor_batch_with_retry(&batch).is_err() {
+            self.background_controller.retain_task_ownership(ownership);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        Self::mirror_surface_task_ownership(&ownership);
+        let event = &batch.events.as_slice()[0];
+        let target = surface::MutationTarget::Task {
+            thread_id: snapshot.thread.thread_id,
+            task_id: task.task_id,
+        };
+        Ok(Some(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target,
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Task,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("task re-background commit has one acknowledgement"),
+            },
+            value: surface::TransferBackgroundOutput::HandedOff {
+                background_fence: background.fence,
+                handoff_cursor: batch.cursor_after,
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        }))
+    }
+
+    fn continue_surface_subagent(
+        &mut self,
+        request_id: surface::SurfaceRequestId,
+        fence: surface::SurfaceTaskFence,
+        follow_up: Option<String>,
+        control: &str,
+    ) -> Result<
+        surface::MutationReply<surface::TaskControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == fence.task_id)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if task.revision != fence.task_revision
+            || task.background_fence != fence.background_owner
+            || task.task_type != surface::SurfaceTaskType::Subagent
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let subagent = task
+            .subagent_id
+            .as_ref()
+            .and_then(|id| {
+                snapshot
+                    .subagents
+                    .iter()
+                    .find(|child| child.subagent_id == *id)
+            })
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let continuation = subagent
+            .continuation
+            .as_ref()
+            .filter(|continuation| continuation.resumable && !continuation.indeterminate)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if subagent.status == surface::SurfaceSubagentStatus::Running {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let registry = self.handle.task_registry();
+        let binding = registry
+            .detached_subagent_binding(task.task_id.as_str())
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let prompt = follow_up.unwrap_or_else(|| match control {
+            "retry" => "Retry from the latest safe checkpoint. Re-check external state before repeating any side effect.".to_string(),
+            _ => "Continue from the latest safe checkpoint.".to_string(),
+        });
+        let tool_request = deepanvil_core::tool_types::ToolRequest {
+            id: format!("task-control-{}", uuid::Uuid::new_v4()),
+            name: deepanvil_core::tool_types::ToolName::Subagent,
+            action: deepanvil_core::approval_types::ActionKind::Agent,
+            target: Some(format!("{} ({control})", task.description.as_str())),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "description": format!("{} ({control})", task.description.as_str()),
+                    "prompt": prompt,
+                    "mode": "async",
+                    "resume_from": continuation.continuation_id.as_str(),
+                })
+                .to_string(),
+            ),
+        };
+        let cwd = self
+            .config
+            .cwd
+            .as_deref()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let activity_ingress = binding
+            .parent_fence
+            .clone()
+            .map(|parent_fence| self.handle.subagent_activity_ingress_for(parent_fence));
+        let launched = crate::subagent_async_worker::launch_async_subagent(
+            crate::subagent_async_worker::AsyncSubagentLaunchContext {
+                config: &self.config,
+                cwd,
+                tool_request: &tool_request,
+                request: crate::subagent::create_subagent_request(&tool_request),
+                subagent_depth: 0,
+                task_registry: &registry,
+                root_task_id: binding.parent_task_id.as_deref(),
+                parent_fence: binding.parent_fence,
+                activity_ingress,
+                enforce_admission: true,
+            },
+        );
+        let launched_task = launched
+            .task
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if launched.result.status != deepanvil_core::tool_types::ToolStatus::Completed {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let surfaced = loop {
+            if let Some(binding) = registry
+                .detached_subagent_binding(&launched_task.id)
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+            {
+                self.drain_detached_subagent_relay(&registry, &binding)
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            }
+            if let Some(task) = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .tasks
+                .iter()
+                .find(|task| task.task_id.as_str() == launched_task.id)
+                .cloned()
+            {
+                break task;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = registry.request_stop(&launched_task.id);
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        self.commit_running_task_refresh(
+            request_id,
+            surface::MutationTarget::Task {
+                thread_id: snapshot.thread.thread_id,
+                task_id: surfaced.task_id.clone(),
+            },
+            &surfaced,
+        )
+    }
+
+    /// Commits `task` as running at its next revision and answers
+    /// `request_id` with it. The task was running and still is, so nothing
+    /// reads this as news; it is how a task control is answered while what
+    /// it asked for is under way, and it lands in the single-event
+    /// running-to-running arm of the actor's permit.
+    fn commit_running_task_refresh(
+        &mut self,
+        request_id: surface::SurfaceRequestId,
+        target: surface::MutationTarget,
+        task: &surface::SurfaceTask,
+    ) -> Result<
+        surface::MutationReply<surface::TaskControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let next_revision = surface::TaskRevision::try_new(
+            task.revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                    task_id: task.task_id.clone(),
+                    expected_revision: task.revision,
+                    next_revision,
+                    status: surface::SurfaceTaskStatus::Running,
+                    completed_at: None,
+                    result: None,
+                    error: None,
+                }),
+            )],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)?;
+        let committed_task = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .tasks
+            .iter()
+            .find(|candidate| candidate.task_id == task.task_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        Ok(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target,
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Task,
+                        event_id: batch.events.as_slice()[0].event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("a running task refresh commits one acknowledgement"),
+            },
+            value: surface::TaskControlOutput {
+                task: committed_task,
+                cursor: batch.cursor_after,
+            },
+        })
+    }
+
+    /// Stops one child this thread keeps on a thread of this process.
+    ///
+    /// The registry marks the child stopping and cancels its turn, and
+    /// returns at once; this actor does not wait for the child, whose end
+    /// reaches the parent through this same actor. That end, the child's own
+    /// cancelled completion, is what writes the parent's surface, and is
+    /// shown as stopped because the task is remembered here as stopped by a
+    /// person. What is committed now only answers the request: the task is
+    /// still running until the child has ended.
+    ///
+    /// A child already being stopped, by the `task_stop` tool or by its
+    /// parent's interrupt, is answered the same way but not remembered: that
+    /// stop is not a person's, and its end stays cancelled. A child whose
+    /// record has ended is answered as ended. The stop is remembered before
+    /// the answer is committed and the registry asked, and forgotten if
+    /// either fails, so a failure leaves the child running and not
+    /// remembered, or stopping and remembered.
+    fn stop_kept_subagent(
+        &mut self,
+        registry: &crate::tasks::TaskRegistry,
+        request_id: surface::SurfaceRequestId,
+        target: surface::MutationTarget,
+        task: &surface::SurfaceTask,
+        current_revision: Option<surface::SurfaceMutationRevision>,
+        origin: surface::StopOrigin,
+    ) -> Result<
+        surface::MutationReply<surface::TaskControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let task_id = task.task_id.as_str();
+        let record = registry
+            .get(task_id)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if !record.status.is_active() {
+            return Ok(subagent_already_terminal(
+                request_id,
+                target,
+                current_revision,
+            ));
+        }
+        let remember = !record.stop_requested;
+        // The record's control carries the stop to the child's worker, which
+        // tells the parent that the person stopped it.
+        if remember {
+            record.control.mark_stopped_by_person(origin);
+        }
+        let reply = match self.commit_running_task_refresh(request_id.clone(), target.clone(), task)
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if remember {
+                    record.control.forget_stopped_by_person();
+                }
+                return Err(error);
+            }
+        };
+        if remember && registry.request_stop(task_id).is_err() {
+            record.control.forget_stopped_by_person();
+            let ended = registry
+                .get(task_id)
+                .is_none_or(|record| !record.status.is_active());
+            if !ended {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+            let snapshot = self.resident_surface.coordinator.state().snapshot();
+            let current_revision = snapshot
+                .tasks
+                .iter()
+                .find(|candidate| candidate.task_id == task.task_id)
+                .map(|candidate| surface::SurfaceMutationRevision::Task {
+                    thread_id: snapshot.thread.thread_id.clone(),
+                    revision: candidate.revision,
+                });
+            return Ok(subagent_already_terminal(
+                request_id,
+                target,
+                current_revision,
+            ));
+        }
+        Ok(reply)
+    }
+
+    /// Before a kept child's thread is bound, its running parent generation
+    /// still identifies it. After binding, the child can outlive that turn.
+    pub(super) fn control_surface_task(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::TaskControlAction,
+        active: Option<&ActiveOperation>,
+    ) -> Result<
+        surface::MutationReply<surface::TaskControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let has_active_task_ownership = self.background_controller.task_ownership().is_some();
+        if self.resident_surface.coordinator.has_incomplete_batch()
+            || (has_active_task_ownership
+                && !matches!(
+                    &action,
+                    surface::TaskControlAction::Stop { .. }
+                        | surface::TaskControlAction::StopWithOrigin { .. }
+                ))
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let (fence, control, origin) = match action {
+            surface::TaskControlAction::Foreground { fence } => {
+                (fence, "foreground", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::Stop { fence } => {
+                (fence, "stop", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::StopWithOrigin { fence, origin } => (fence, "stop", origin),
+            surface::TaskControlAction::Resume { fence } => {
+                (fence, "resume", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::Retry { fence } => {
+                (fence, "retry", surface::StopOrigin::AgentsPanel)
+            }
+            surface::TaskControlAction::FollowUp { fence, prompt } => {
+                return self.continue_surface_subagent(
+                    request_id,
+                    fence,
+                    Some(prompt.as_str().to_string()),
+                    "follow-up",
+                );
+            }
+        };
+        if matches!(control, "resume" | "retry") {
+            return self.continue_surface_subagent(request_id, fence, None, control);
+        }
+        let foreground = control == "foreground";
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let Some(task) = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == fence.task_id)
+            .cloned()
+        else {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: Some(surface::MutationTarget::Task {
+                        thread_id: snapshot.thread.thread_id,
+                        task_id: fence.task_id,
+                    }),
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
