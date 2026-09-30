@@ -1659,3 +1659,833 @@ impl ThreadActor {
                 .iter()
                 .map(|question| {
                     let options = question
+                        .options
+                        .iter()
+                        .map(|option| {
+                            Ok(surface::SurfaceUserInputOption {
+                                label: surface::NonEmptyText::try_new(option.label.clone())
+                                    .map_err(|_| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidInput,
+                                            "empty user-input option label",
+                                        )
+                                    })?,
+                                description: surface::DisplayText::new(option.description.clone()),
+                                preview: option
+                                    .preview
+                                    .as_ref()
+                                    .map(|preview| surface::DisplayText::new(preview.clone())),
+                            })
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
+                    Ok(surface::SurfaceUserInputQuestion {
+                        id: surface::NonEmptyText::try_new(question.id.clone()).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "empty user-input question id",
+                            )
+                        })?,
+                        header: surface::NonEmptyText::try_new(question.header.clone()).map_err(
+                            |_| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "empty user-input question header",
+                                )
+                            },
+                        )?,
+                        question: surface::NonEmptyText::try_new(question.question.clone())
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "empty user-input question",
+                                )
+                            })?,
+                        options,
+                        multi_select: question.multi_select,
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let questionnaire = surface::SurfaceUserInputQuestionnaire {
+                questions: surface::NonEmptyVec::try_new(questions).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "user-input request requires questions",
+                    )
+                })?,
+            };
+            questionnaire
+                .validate()
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            (
+                surface::SurfaceInteractionRequest::UserQuestionnaire {
+                    questionnaire: questionnaire.clone(),
+                },
+                surface::ContinuationTurnIntent::user_questionnaire(
+                    request_identity,
+                    questionnaire,
+                ),
+            )
+        };
+        let preferred = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&fence.operation_id);
+        // When no attached client can answer, refuse before anything is
+        // committed: the tool call fails and the turn goes on, instead of the
+        // interaction being cancelled as unavailable and failing the turn.
+        let Some(attachment_id) = self.resident_surface.hub.select_interaction_attachment_for(
+            surface::SurfaceInteractionKind::UserInput,
+            preferred,
+        ) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no runtime surface can answer user input",
+            ));
+        };
+        let interaction_id =
+            surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let capsule = surface::DurableInteractionContinuationCapsule::try_new_restartable(
+            interaction_id.clone(),
+            fence.clone(),
+            interaction_request.clone(),
+            cold_recovery_thread_config_fingerprint(
+                &self.config,
+                self.resident_surface.coordinator.state().snapshot(),
+            ),
+            surface::DurableInteractionContinuationIntent::ContinuationTurn(continuation_intent),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let recovery_disposition =
+            surface::InteractionUnavailableDisposition::restartable_continuation_turn(&capsule)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let PreparedInteractionRequest {
+            interaction_id,
+            record,
+            route,
+            revision,
+            events,
+            unavailable: _,
+        } = prepare_interaction_request(
+            fence.clone(),
+            interaction_id,
+            surface::SurfaceInteractionKind::UserInput,
+            interaction_request,
+            recovery_disposition,
+            Some(attachment_id),
+        );
+        let batch = self.surface_event_batch_with_commit_id(events, None);
+        self.resident_surface
+            .coordinator
+            .commit_generation_batch(fence.clone(), &batch)
+            .map_err(|error| {
+                io::Error::other(format!("failed to commit user-input request: {error:?}"))
+            })?;
+        self.resident_surface.interactions.insert(
+            interaction_id.clone(),
+            ResidentSurfaceInteraction {
+                record,
+                route,
+                revision,
+                waiter: Some(ResidentInteractionWaiter::UserInput(reply)),
+                private_response: None,
+                pending_background_route: None,
+                winning_receipt: None,
+                resolution_ack: None,
+                projected_cursor: None,
+                cancelled: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn request_surface_mcp_elicitation(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_mcp::McpElicitationRequest,
+        reply: SyncSender<Result<deepanvil_mcp::McpElicitationResponse, String>>,
+    ) {
+        let result =
+            self.request_surface_mcp_elicitation_inner(active, fence, &request, reply.clone());
+        if let Err(error) = result {
+            let _ = reply.send(Err(error));
+        }
+    }
+
+    pub(super) fn request_surface_mcp_elicitation_inner(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: surface::SurfaceOperationFence,
+        request: &deepanvil_mcp::McpElicitationRequest,
+        reply: SyncSender<Result<deepanvil_mcp::McpElicitationResponse, String>>,
+    ) -> Result<(), String> {
+        if active.surface_operation.as_ref() != Some(&fence) {
+            return Err("MCP elicitation generation fence is stale".to_string());
+        }
+        if Self::surface_interaction_admission_closed(active) {
+            return Err("runtime generation is terminalizing".to_string());
+        }
+        let opaque_request_id = surface::NonEmptyText::try_new(request.id.clone())
+            .map_err(|_| "empty MCP elicitation id".to_string())?;
+        let server_name = surface::NonEmptyText::try_new(request.server_name.clone())
+            .map_err(|_| "empty MCP server name".to_string())?;
+        let requested_schema = request
+            .requested_schema
+            .as_ref()
+            .map(surface_data_from_json)
+            .transpose()?;
+        let mcp_request = match request.mode {
+            deepanvil_mcp::McpElicitationMode::Form => surface::SurfaceMcpElicitationRequest::Form {
+                requested_schema,
+                supported_schema: None,
+            },
+            deepanvil_mcp::McpElicitationMode::Url => surface::SurfaceMcpElicitationRequest::Url {
+                raw_url: request.url.clone().map(surface::DisplayText::new),
+                requested_schema,
+            },
+        };
+        let preferred = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&fence.operation_id);
+        let attachment_id = self.resident_surface.hub.select_interaction_attachment_for(
+            surface::SurfaceInteractionKind::McpElicitation,
+            preferred,
+        );
+        let interaction_id =
+            surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let interaction_request = surface::SurfaceInteractionRequest::McpElicitation {
+            server_name: server_name.clone(),
+            server_request_id: opaque_request_id.clone(),
+            message: surface::DisplayText::new(request.message.clone()),
+            request: mcp_request.clone(),
+        };
+        let continuation_intent = surface::ContinuationTurnIntent::mcp_elicitation(
+            server_name,
+            opaque_request_id,
+            surface::DisplayText::new(request.message.clone()),
+            mcp_request,
+        );
+        let capsule = surface::DurableInteractionContinuationCapsule::try_new_restartable(
+            interaction_id.clone(),
+            fence.clone(),
+            interaction_request.clone(),
+            cold_recovery_thread_config_fingerprint(
+                &self.config,
+                self.resident_surface.coordinator.state().snapshot(),
+            ),
+            surface::DurableInteractionContinuationIntent::ContinuationTurn(continuation_intent),
+        )
+        .map_err(|error| error.to_string())?;
+        let recovery_disposition =
+            surface::InteractionUnavailableDisposition::restartable_continuation_turn(&capsule)
+                .map_err(|error| error.to_string())?;
+        let PreparedInteractionRequest {
+            interaction_id,
+            record,
+            route,
+            revision,
+            events,
+            unavailable,
+        } = prepare_interaction_request(
+            fence.clone(),
+            interaction_id,
+            surface::SurfaceInteractionKind::McpElicitation,
+            interaction_request,
+            recovery_disposition,
+            attachment_id,
+        );
+        let batch = self.surface_event_batch_with_commit_id(events, None);
+        self.resident_surface
+            .coordinator
+            .commit_generation_batch(fence.clone(), &batch)
+            .map_err(|error| format!("failed to commit MCP elicitation request: {error:?}"))?;
+        if unavailable {
+            active.surface_execution_failure =
+                Some(surface::GenerationExecutionFailureClass::ClientCapabilityUnavailable);
+            active.surface_execution_failure_diagnostic = None;
+            let _ = reply.send(Ok(deepanvil_mcp::McpElicitationResponse::Decline));
+            return Ok(());
+        }
+        self.resident_surface.interactions.insert(
+            interaction_id.clone(),
+            ResidentSurfaceInteraction {
+                record,
+                route,
+                revision,
+                waiter: Some(ResidentInteractionWaiter::McpElicitation(reply)),
+                private_response: None,
+                pending_background_route: None,
+                winning_receipt: None,
+                resolution_ack: None,
+                projected_cursor: None,
+                cancelled: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn project_headless_interaction(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        interaction_id: surface::SurfaceInteractionId,
+    ) -> Result<Option<HeadlessInteractionCheckpoint>, surface::SurfaceClientCommandError> {
+        if client.grant().role != surface::SurfaceAttachmentRole::Headless {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if !self
+            .resident_surface
+            .interactions
+            .contains_key(&interaction_id)
+        {
+            return Ok(None);
+        }
+        self.assign_unassigned_background_interaction(client, &interaction_id)?;
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get(&interaction_id)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if interaction.cancelled.is_some()
+            || interaction.winning_receipt.is_some()
+            || !self
+                .resident_surface
+                .hub
+                .admits_interaction_client(client, interaction.record.kind)
+        {
+            return Ok(None);
+        }
+        let selector = exact_interaction_selectors(interaction)
+            .into_iter()
+            .find_map(|(attachment_id, selector)| {
+                (attachment_id == *client.attachment_id()).then_some(selector)
+            })
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let route = match &interaction.route {
+            surface::BrokerInteractionResponseRoute::Unassigned { epoch } => {
+                surface::SurfaceInteractionRoute::Unassigned { epoch: *epoch }
+            }
+            surface::BrokerInteractionResponseRoute::Exclusive {
+                epoch,
+                attachment_id,
+                ..
+            } => surface::SurfaceInteractionRoute::Exclusive {
+                epoch: *epoch,
+                attachment_id: attachment_id.clone(),
+            },
+            surface::BrokerInteractionResponseRoute::SharedFirstCommitWins { epoch, grants } => {
+                surface::SurfaceInteractionRoute::SharedFirstCommitWins {
+                    epoch: *epoch,
+                    attachments: surface::NonEmptySet::try_new(
+                        grants
+                            .as_slice()
+                            .iter()
+                            .map(|(attachment_id, _)| attachment_id.clone())
+                            .collect(),
+                    )
+                    .expect("private interaction route grants are non-empty"),
+                }
+            }
+        };
+        Ok(Some(HeadlessInteractionCheckpoint {
+            interaction: surface::SurfaceInteractionView {
+                interaction_id: interaction.record.interaction_id.clone(),
+                revision: interaction.revision,
+                fence: interaction.record.fence.clone(),
+                kind: interaction.record.kind,
+                request: interaction.record.request.clone(),
+                route,
+                lifecycle: surface::SurfaceInteractionLifecycle::Requested,
+                recovery_disposition: interaction.record.recovery_disposition.clone(),
+            },
+            selector,
+        }))
+    }
+
+    pub(super) fn respond_surface_interaction_by_id(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        answer: surface::SurfaceClientInteractionAnswer,
+    ) -> Result<
+        surface::MutationReply<surface::RespondInteractionOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.respond_surface_interaction_by_id_with_policy(
+            client,
+            request_id,
+            interaction_id,
+            answer,
+            surface::BrokerInteractionAnswerPolicy::NativeStrict,
+        )
+    }
+
+    pub(super) fn respond_surface_interaction_by_id_with_policy(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        answer: surface::SurfaceClientInteractionAnswer,
+        policy: surface::BrokerInteractionAnswerPolicy,
+    ) -> Result<
+        surface::MutationReply<surface::RespondInteractionOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if let Some(interaction) = self.resident_surface.interactions.get(&interaction_id)
+            && let Some(winning_receipt) = interaction.winning_receipt.clone()
+        {
+            if !self
+                .resident_surface
+                .hub
+                .admits_interaction_client(client, interaction.record.kind)
+            {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            let acknowledgement = interaction
+                .resolution_ack
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            return Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Interaction {
+                        thread_id: interaction.record.thread_id.clone(),
+                        interaction_id: interaction_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::AlreadyApplied,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![acknowledgement])
+                        .expect("interaction replay has one acknowledgement"),
+                },
+                value: surface::RespondInteractionOutput {
+                    interaction_id,
+                    attempted_response_id: winning_receipt.response_id.clone(),
+                    disposition: surface::RespondInteractionDisposition::AlreadyResolved {
+                        winning_receipt,
+                    },
+                    projected_cursor: interaction.projected_cursor.clone(),
+                },
+            });
+        }
+        self.assign_unassigned_background_interaction(client, &interaction_id)?;
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get(&interaction_id)
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        if interaction.cancelled.is_some() || interaction.winning_receipt.is_some() {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let expected_kind = interaction.record.kind;
+        if !self
+            .resident_surface
+            .hub
+            .admits_interaction_client(client, expected_kind)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let selector = exact_interaction_selectors(interaction)
+            .into_iter()
+            .find_map(|(attachment_id, selector)| {
+                (attachment_id == *client.attachment_id()).then_some(selector)
+            })
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let response_id = interaction
+            .private_response
+            .as_ref()
+            .map(|winner| winner.record.receipt.response_id.clone())
+            .unwrap_or_else(|| {
+                surface::SurfaceResponseId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7")
+            });
+        let authority = interaction_answer_authority(&interaction.record.request, &answer);
+        let response =
+            surface::BoundInteractionResponse::new(response_id, answer, policy, authority);
+        self.respond_surface_interaction(client, request_id, selector, response)
+    }
+
+    pub(super) fn assign_unassigned_background_interaction(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        interaction_id: &surface::SurfaceInteractionId,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        if self
+            .resident_surface
+            .interactions
+            .get(interaction_id)
+            .is_some_and(|interaction| interaction.pending_background_route.is_some())
+        {
+            self.retry_background_interaction_route(interaction_id);
+            if self
+                .resident_surface
+                .interactions
+                .get(interaction_id)
+                .is_some_and(|interaction| interaction.pending_background_route.is_some())
+            {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+        }
+        let Some(interaction) = self.resident_surface.interactions.get(interaction_id) else {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        };
+        if !matches!(
+            interaction.route,
+            surface::BrokerInteractionResponseRoute::Unassigned { .. }
+        ) {
+            return Ok(());
+        }
+        // Detached child permission prompts are thread-owned. They may have
+        // been created while no attachment was connected, so assigning one
+        // later must use the actor's Thread authority rather than a retired
+        // generation publisher permit.
+        let detached_permission = {
+            let snapshot = self.resident_surface.coordinator.state().snapshot();
+            is_detached_child_permission_interaction(snapshot, interaction)
+        };
+        if detached_permission {
+            if interaction.record.kind != surface::SurfaceInteractionKind::PermissionRequest
+                || !self
+                    .resident_surface
+                    .hub
+                    .admits_interaction_client(client, interaction.record.kind)
+            {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            let expected_revision = interaction.revision;
+            let next_revision = surface::InteractionRevision::try_new(
+                expected_revision
+                    .get()
+                    .checked_add(1)
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let next_epoch = surface::ResponseRouteEpoch::try_new(
+                interaction_route_epoch(&interaction.route)
+                    .get()
+                    .checked_add(1)
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let public_route = surface::SurfaceInteractionRoute::Exclusive {
+                epoch: next_epoch,
+                attachment_id: client.attachment_id().clone(),
+            };
+            let private_route = surface::BrokerInteractionResponseRoute::Exclusive {
+                epoch: next_epoch,
+                attachment_id: client.attachment_id().clone(),
+                grant_token: surface::SurfaceResponseGrantToken::new(random_token_bytes()),
+            };
+            let batch = self.surface_event_batch_with_commit_id(
+                vec![(
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                        interaction_id: interaction_id.clone(),
+                        expected_revision,
+                        next_revision,
+                        route: public_route,
+                    }),
+                )],
+                None,
+            );
+            self.resident_surface
+                .coordinator
+                .commit_actor_batch(&batch)
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let interaction = self
+                .resident_surface
+                .interactions
+                .get_mut(interaction_id)
+                .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+            interaction.revision = next_revision;
+            interaction.route = private_route;
+            return Ok(());
+        }
+        if self
+            .resident_surface
+            .interactions
+            .cold_recovery_owners
+            .contains_key(interaction_id)
+            || self
+                .resident_surface
+                .interactions
+                .cold_recovery_permission_owners
+                .contains_key(interaction_id)
+            || self
+                .resident_surface
+                .interactions
+                .continuation_turn_owners
+                .contains_key(interaction_id)
+        {
+            if !matches!(
+                interaction.record.kind,
+                surface::SurfaceInteractionKind::ToolApproval
+                    | surface::SurfaceInteractionKind::PermissionRequest
+                    | surface::SurfaceInteractionKind::UserInput
+                    | surface::SurfaceInteractionKind::McpElicitation
+            ) || !self
+                .resident_surface
+                .hub
+                .admits_interaction_client(client, interaction.record.kind)
+            {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            let expected_revision = interaction.revision;
+            let next_revision = surface::InteractionRevision::try_new(
+                expected_revision
+                    .get()
+                    .checked_add(1)
+                    .expect("interaction revision did not exhaust"),
+            )
+            .expect("interaction revision did not exhaust");
+            let current_epoch = interaction_route_epoch(&interaction.route);
+            let next_epoch =
+                surface::ResponseRouteEpoch::try_new(current_epoch.get().saturating_add(1))
+                    .expect("interaction route epoch did not exhaust");
+            let public_route = surface::SurfaceInteractionRoute::Exclusive {
+                epoch: next_epoch,
+                attachment_id: client.attachment_id().clone(),
+            };
+            let private_route = surface::BrokerInteractionResponseRoute::Exclusive {
+                epoch: next_epoch,
+                attachment_id: client.attachment_id().clone(),
+                grant_token: surface::SurfaceResponseGrantToken::new(random_token_bytes()),
+            };
+            let fence = interaction.record.fence.clone();
+            let batch = self.surface_event_batch_with_commit_id(
+                vec![(
+                    surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                        interaction_id: interaction_id.clone(),
+                        expected_revision,
+                        next_revision,
+                        route: public_route,
+                    }),
+                )],
+                None,
+            );
+            self.resident_surface
+                .coordinator
+                .commit_generation_batch(fence, &batch)
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let interaction = self
+                .resident_surface
+                .interactions
+                .get_mut(interaction_id)
+                .expect("cold-recovery ToolApproval remains resident");
+            interaction.revision = next_revision;
+            interaction.route = private_route;
+            return Ok(());
+        }
+        if interaction.record.kind != surface::SurfaceInteractionKind::BackgroundApproval
+            || !self.resident_surface.hub.admits_interaction_client(
+                client,
+                surface::SurfaceInteractionKind::BackgroundApproval,
+            )
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let background_fence = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .background_operations
+            .iter()
+            .find(|background| {
+                background.operation_id == interaction.record.fence.operation_id
+                    && background.fence.operation_fence == interaction.record.fence
+            })
+            .map(|background| background.fence.clone())
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let expected_revision = interaction.revision;
+        let next_revision =
+            surface::InteractionRevision::try_new(expected_revision.get().saturating_add(1))
+                .expect("interaction revision did not exhaust");
+        let current_epoch = interaction_route_epoch(&interaction.route);
+        let next_epoch =
+            surface::ResponseRouteEpoch::try_new(current_epoch.get().saturating_add(1))
+                .expect("interaction route epoch did not exhaust");
+        let grant_token = surface::SurfaceResponseGrantToken::new(random_token_bytes());
+        let public_route = surface::SurfaceInteractionRoute::Exclusive {
+            epoch: next_epoch,
+            attachment_id: client.attachment_id().clone(),
+        };
+        let private_route = surface::BrokerInteractionResponseRoute::Exclusive {
+            epoch: next_epoch,
+            attachment_id: client.attachment_id().clone(),
+            grant_token,
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Background {
+                    fence: background_fence.clone(),
+                },
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                    interaction_id: interaction_id.clone(),
+                    expected_revision,
+                    next_revision,
+                    route: public_route,
+                }),
+            )],
+            None,
+        );
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get_mut(interaction_id)
+            .expect("background interaction remains resident");
+        interaction.pending_background_route = Some(PendingBackgroundInteractionRoute {
+            fence: background_fence,
+            batch,
+            next_revision,
+            private_route,
+            retry_at: tokio::time::Instant::now(),
+        });
+        self.retry_background_interaction_route(interaction_id);
+        if self
+            .resident_surface
+            .interactions
+            .get(interaction_id)
+            .is_some_and(|interaction| interaction.pending_background_route.is_some())
+        {
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn retry_background_interaction_route(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+    ) {
+        let Some(pending) = self
+            .resident_surface
+            .interactions
+            .get(interaction_id)
+            .and_then(|interaction| interaction.pending_background_route.clone())
+        else {
+            return;
+        };
+        if self
+            .resident_surface
+            .coordinator
+            .commit_provider_background_interaction_route_batch(
+                pending.fence.clone(),
+                &pending.batch,
+            )
+            .is_err()
+        {
+            if let Some(route) = self
+                .resident_surface
+                .interactions
+                .get_mut(interaction_id)
+                .and_then(|interaction| interaction.pending_background_route.as_mut())
+            {
+                route.retry_at =
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+            }
+            return;
+        }
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get_mut(interaction_id)
+            .expect("committed background interaction remains resident");
+        interaction.revision = pending.next_revision;
+        interaction.route = pending.private_route;
+        interaction.pending_background_route = None;
+    }
+
+    pub(super) fn respond_surface_interaction(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        selector: surface::InteractionSelector,
+        response: surface::BoundInteractionResponse,
+    ) -> Result<
+        surface::MutationReply<surface::RespondInteractionOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if !self
+            .resident_surface
+            .interactions
+            .pending_detaches
+            .is_empty()
+            || !self
+                .resident_surface
+                .interactions
+                .pending_capability_losses
+                .is_empty()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let (interaction_id, expected_kind, exact) = match selector {
+            surface::InteractionSelector::OpaqueRequestId { .. } => {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+            surface::InteractionSelector::Exact {
+                interaction_id,
+                expected_revision,
+                kind,
+                response_token,
+                response_route_epoch,
+                response_grant_token,
+                operation_fence,
+            } => (
+                interaction_id,
+                kind,
+                ExactInteractionSelectorBinding {
+                    expected_revision,
+                    response_token,
+                    route_epoch: response_route_epoch,
+                    grant_token: response_grant_token,
+                    operation_fence,
+                },
+            ),
+        };
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get(&interaction_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let interaction = &interaction;
+        {
+            if interaction.revision != exact.expected_revision {
+                return Ok(Self::stale_interaction_response(
+                    request_id,
+                    interaction,
+                    surface::SurfaceMutationErrorCode::StaleRevision,
+                    "interaction revision is stale",
+                ));
+            }
+            if interaction.record.fence != exact.operation_fence {
+                return Ok(Self::stale_interaction_response(
+                    request_id,
+                    interaction,
+                    surface::SurfaceMutationErrorCode::StaleFence,
+                    "interaction operation fence is stale",
+                ));
+            }
+            if interaction.record.response_token != exact.response_token {
+                return Ok(Self::uncommitted_interaction_response(
+                    request_id,
+                    interaction,
+                    surface::SurfaceMutationErrorCode::WrongResponseToken,
+                    "interaction response token does not match",
+                ));
+            }
+            if interaction_route_epoch(&interaction.route) != exact.route_epoch {
+                return Ok(Self::stale_interaction_response(
+                    request_id,
+                    interaction,
+                    surface::SurfaceMutationErrorCode::StaleResponseRoute,
+                    "interaction response route is stale",
+                ));
+            }
