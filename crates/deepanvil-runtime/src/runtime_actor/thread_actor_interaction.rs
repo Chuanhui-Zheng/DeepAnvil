@@ -5809,3 +5809,833 @@ impl ThreadActor {
                         terminal_id,
                         ..
                     } => terminal_id,
+                    _ => return Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+                };
+                events.push((
+                    surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    surface::SurfaceEvent::Tool(surface::ToolPatch::RemoteTerminalLeaseChanged {
+                        lease: surface::SurfaceRemoteTerminalLease {
+                            lease_id: lease.lease_id,
+                            owning_tool_call_id: call.owning_tool_call_id.clone(),
+                            state: surface::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                terminal_id: Some(terminal_id),
+                                owner_fence: fence.clone(),
+                            },
+                        },
+                    }),
+                ));
+            }
+            if matches!(
+                call.state,
+                surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous { .. }
+            ) && terminalized_tool_ids.insert(call.owning_tool_call_id.clone())
+            {
+                terminalized_tool_calls.push(call.clone());
+            }
+            terminalized_capability_calls.push(call);
+        }
+        let mut uncovered_live_leases = snapshot
+            .tools
+            .iter()
+            .flat_map(|tool| {
+                tool.terminal_leases.iter().filter_map(|lease| {
+                    let surface::SurfaceRemoteTerminalLeaseState::Live {
+                        terminal_id,
+                        owner_fence,
+                    } = &lease.state
+                    else {
+                        return None;
+                    };
+                    if owner_fence != fence || covered_terminal_leases.contains(&lease.lease_id) {
+                        return None;
+                    }
+                    Some((
+                        lease.lease_id.clone(),
+                        tool.request.tool_call_id.clone(),
+                        terminal_id.clone(),
+                    ))
+                })
+            })
+            .collect::<Vec<_>>();
+        uncovered_live_leases.sort_by_key(|(lease_id, _, _)| lease_id.clone());
+        for (lease_id, tool_call_id, terminal_id) in uncovered_live_leases {
+            let template = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == tool_call_id)
+                .and_then(|tool| {
+                    tool.capability_calls.iter().rev().find(|call| {
+                        call.fence == *fence
+                            && call.kind == surface::SurfaceCapabilityCallKind::TerminalCreate
+                            && matches!(
+                                &call.state,
+                                surface::SurfaceCapabilityCallState::Completed {
+                                    result:
+                                        surface::CapabilityCallResult::TerminalCreated {
+                                            terminal_id: created_terminal_id,
+                                        },
+                                    ..
+                                } if created_terminal_id == &terminal_id
+                            )
+                    })
+                })
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let call_id =
+                surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let mut call = surface::SurfaceCapabilityCall {
+                call_id: call_id.clone(),
+                acp_session_id: template.acp_session_id.clone(),
+                fence: fence.clone(),
+                capability_revision: template.capability_revision,
+                policy_epoch: template.policy_epoch,
+                kind: surface::SurfaceCapabilityCallKind::TerminalKill,
+                arguments_digest: surface_sha256(terminal_id.as_str().as_bytes()),
+                owning_tool_call_id: tool_call_id,
+                state: surface::SurfaceCapabilityCallState::Prepared,
+            };
+            events.push((
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Tool(surface::ToolPatch::CapabilityCallChanged {
+                    call: call.clone(),
+                }),
+            ));
+            call.state = surface::SurfaceCapabilityCallState::DeliveryPossible;
+            events.push((
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Tool(surface::ToolPatch::CapabilityCallChanged {
+                    call: call.clone(),
+                }),
+            ));
+            let diagnostic = surface::SafeDiagnosticText::try_new(
+                "runtime terminalized before remote terminal cleanup was admitted",
+            )
+            .expect("fixed terminal cleanup diagnostic is bounded");
+            call.state = surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                effect_kind: surface::ExternalEffectKind::TerminalKill,
+                error: diagnostic,
+            };
+            events.push((
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Tool(surface::ToolPatch::CapabilityCallChanged {
+                    call: call.clone(),
+                }),
+            ));
+            events.push((
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Tool(surface::ToolPatch::RemoteTerminalLeaseChanged {
+                    lease: surface::SurfaceRemoteTerminalLease {
+                        lease_id,
+                        owning_tool_call_id: call.owning_tool_call_id.clone(),
+                        state: surface::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                            terminal_id: Some(terminal_id),
+                            owner_fence: fence.clone(),
+                        },
+                    },
+                }),
+            ));
+            if terminalized_tool_ids.insert(call.owning_tool_call_id.clone()) {
+                terminalized_tool_calls.push(call.clone());
+            }
+            terminalized_capability_calls.push(call);
+        }
+        for call in terminalized_tool_calls {
+            events.extend(self.ambiguous_capability_tool_events(&call)?);
+        }
+        Ok(PreparedSurfaceTerminalization {
+            fence: fence.clone(),
+            cause,
+            batch: self.surface_event_batch_with_commit_id(events, None),
+            interaction_ids: interactions
+                .into_iter()
+                .map(|(interaction_id, _)| interaction_id)
+                .collect(),
+            capability_call_ids: terminalized_capability_calls
+                .into_iter()
+                .map(|call| call.call_id)
+                .collect(),
+            retry_at: tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+        })
+    }
+
+    pub(super) fn apply_surface_interaction_cancellations(
+        &mut self,
+        interaction_ids: &[surface::SurfaceInteractionId],
+    ) {
+        for interaction_id in interaction_ids {
+            let continuation_turn_owner = self
+                .resident_surface
+                .interactions
+                .continuation_turn_owners
+                .remove(interaction_id);
+            let waiter = self
+                .resident_surface
+                .interactions
+                .remove(interaction_id)
+                .expect("committed interaction remains resident")
+                .waiter;
+            if let Some(waiter) = waiter {
+                match waiter {
+                    ResidentInteractionWaiter::ToolApproval { waiter, .. } => {
+                        let _ = waiter.send(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "tool approval was cancelled before resolution",
+                        )));
+                    }
+                    ResidentInteractionWaiter::Permission(waiter) => {
+                        let _ = waiter.send(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "permission request was cancelled before resolution",
+                        )));
+                    }
+                    ResidentInteractionWaiter::UserInput(waiter) => {
+                        let _ = waiter.send(Ok(None));
+                    }
+                    ResidentInteractionWaiter::McpElicitation(waiter) => {
+                        let _ = waiter.send(Ok(deepanvil_mcp::McpElicitationResponse::Decline));
+                    }
+                    ResidentInteractionWaiter::DetachedPermission {
+                        registry,
+                        key,
+                        request_digest,
+                    } => {
+                        if let Err(error) = resolve_detached_permission_deny(
+                            &registry,
+                            &key,
+                            &request_digest,
+                            "permission request was cancelled before resolution",
+                        ) {
+                            eprintln!(
+                                "deepanvil: detached cancellation denial remains pending for {key}: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+            self.terminalize_cancelled_cold_recovery_owners(interaction_id);
+            if let Some(owner) = continuation_turn_owner
+                && let Err(error) =
+                    self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation")
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "cancelled cold-recovery continuation terminalization failed: {error}"
+                ));
+            }
+        }
+    }
+
+    fn terminalize_cancelled_cold_recovery_owners(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+    ) {
+        let interactions = &mut self.resident_surface.interactions;
+        let tool_owner = interactions.cold_recovery_owners.remove(interaction_id);
+        let permission_owner = interactions
+            .cold_recovery_permission_owners
+            .remove(interaction_id);
+        if let Some(owner) = tool_owner
+            && let Err(error) = self.terminalize_cold_recovery_tool_approval(&owner)
+        {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cancelled cold-recovery ToolApproval terminalization failed: {error}"
+            ));
+        }
+        if let Some(owner) = permission_owner
+            && let Err(error) = self.terminalize_cold_recovery_permission(&owner)
+        {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cancelled cold-recovery PermissionRequest terminalization failed: {error}"
+            ));
+        }
+    }
+
+    pub(super) fn apply_surface_capability_cancellations(
+        &mut self,
+        call_ids: &[surface::SurfaceCapabilityCallId],
+    ) {
+        for effect in self.resident_surface.capability.cancel_calls(call_ids) {
+            apply_runtime_actor_reply_effect(effect);
+        }
+    }
+
+    pub(super) fn abandon_surface_capability_waiters_for_cold_recovery(&mut self) {
+        self.resident_surface.capability.abandon_call_waiters();
+    }
+
+    pub(super) fn prepare_surface_attachment_transition(
+        &self,
+        attachment_id: &surface::SurfaceAttachmentId,
+    ) -> Result<Option<PreparedSurfaceAttachmentTransition>, ()> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let mut affected = self
+            .resident_surface
+            .interactions
+            .iter()
+            .filter(|(_, interaction)| {
+                interaction.winning_receipt.is_none()
+                    && interaction.cancelled.is_none()
+                    && interaction.private_response.is_none()
+                    && interaction_route_admits(&interaction.route, attachment_id)
+            })
+            .map(|(interaction_id, interaction)| {
+                (
+                    interaction_id.clone(),
+                    interaction.record.kind,
+                    interaction.record.fence.clone(),
+                    interaction.revision,
+                    interaction_route_epoch(&interaction.route),
+                    is_detached_child_permission_interaction(snapshot, interaction),
+                )
+            })
+            .collect::<Vec<_>>();
+        affected.sort_by_key(|(interaction_id, ..)| interaction_id.clone());
+        let Some((_, _, fence, _, _, detached_permission)) = affected.first() else {
+            return Ok(None);
+        };
+        let fence = fence.clone();
+        // A detached permission route is Thread-scoped and uses actor
+        // authority. Keep it out of a mixed Generation batch with foreground
+        // interactions; the next reconciliation pass handles the other scope.
+        let detached_permission = *detached_permission;
+        affected.retain(|(_, _, _, _, _, detached)| *detached == detached_permission);
+        if affected
+            .iter()
+            .any(|(_, _, candidate, _, _, _)| candidate != &fence)
+        {
+            return Err(());
+        }
+        let mut events = Vec::new();
+        let mut interactions = Vec::new();
+        let mut affected_route_epochs = Vec::new();
+        for (interaction_id, kind, _, expected_revision, current_epoch, detached) in affected {
+            let route_revision = surface::InteractionRevision::try_new(expected_revision.get() + 1)
+                .expect("interaction revision did not exhaust");
+            let next_epoch = surface::ResponseRouteEpoch::try_new(current_epoch.get() + 1)
+                .expect("route epoch did not exhaust");
+            let fallback = self
+                .resident_surface
+                .hub
+                .select_interaction_attachment_excluding(kind, None, Some(attachment_id));
+            let (private_route, public_route, cancelled) = match fallback {
+                Some(fallback) => (
+                    surface::BrokerInteractionResponseRoute::Exclusive {
+                        epoch: next_epoch,
+                        attachment_id: fallback.clone(),
+                        grant_token: surface::SurfaceResponseGrantToken::new(random_token_bytes()),
+                    },
+                    surface::SurfaceInteractionRoute::Exclusive {
+                        epoch: next_epoch,
+                        attachment_id: fallback,
+                    },
+                    false,
+                ),
+                None => (
+                    surface::BrokerInteractionResponseRoute::Unassigned { epoch: next_epoch },
+                    surface::SurfaceInteractionRoute::Unassigned { epoch: next_epoch },
+                    !detached,
+                ),
+            };
+            let event_scope = if detached {
+                surface::SurfaceScope::Thread
+            } else {
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                }
+            };
+            events.push((
+                event_scope.clone(),
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                    interaction_id: interaction_id.clone(),
+                    expected_revision,
+                    next_revision: route_revision,
+                    route: public_route,
+                }),
+            ));
+            let revision = if cancelled {
+                let cancelled_revision =
+                    surface::InteractionRevision::try_new(route_revision.get() + 1)
+                        .expect("interaction revision did not exhaust");
+                events.push((
+                    event_scope,
+                    surface::SurfaceEvent::Interaction(surface::InteractionPatch::Cancelled {
+                        interaction_id: interaction_id.clone(),
+                        expected_revision: route_revision,
+                        next_revision: cancelled_revision,
+                        reason: surface::InteractionCancelReason::CapabilityUnavailable,
+                    }),
+                ));
+                cancelled_revision
+            } else {
+                route_revision
+            };
+            affected_route_epochs.push((interaction_id.clone(), next_epoch));
+            interactions.push(PreparedSurfaceDetachInteraction {
+                interaction_id,
+                revision,
+                route: private_route,
+                cancelled,
+            });
+        }
+        let commit_id = surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .expect("generated UUID is v7");
+        let batch = self.surface_event_batch_with_commit_id(events, Some(commit_id.clone()));
+        Ok(Some(PreparedSurfaceAttachmentTransition {
+            fence,
+            batch,
+            commit_id,
+            affected_route_epochs,
+            interactions,
+        }))
+    }
+
+    pub(super) fn apply_surface_attachment_transition(
+        &mut self,
+        active: Option<&mut ActiveOperation>,
+        transition: &PreparedSurfaceAttachmentTransition,
+    ) {
+        let mut cancelled_waiters = Vec::new();
+        let mut cancelled_continuation_owners = Vec::new();
+        for prepared in &transition.interactions {
+            if prepared.cancelled {
+                if let Some(owner) = self
+                    .resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .remove(&prepared.interaction_id)
+                {
+                    cancelled_continuation_owners.push(owner);
+                }
+                if let Some(waiter) = self
+                    .resident_surface
+                    .interactions
+                    .remove(&prepared.interaction_id)
+                    .expect("committed interaction remains resident")
+                    .waiter
+                {
+                    cancelled_waiters.push(waiter);
+                }
+            } else {
+                let interaction = self
+                    .resident_surface
+                    .interactions
+                    .get_mut(&prepared.interaction_id)
+                    .expect("committed interaction remains resident");
+                interaction.revision = prepared.revision;
+                interaction.route = prepared.route.clone();
+            }
+        }
+        if !cancelled_waiters.is_empty()
+            && let Some(active) = active
+        {
+            active.surface_execution_failure =
+                Some(surface::GenerationExecutionFailureClass::ClientCapabilityUnavailable);
+            active.surface_execution_failure_diagnostic = None;
+        }
+        for waiter in cancelled_waiters {
+            match waiter {
+                ResidentInteractionWaiter::ToolApproval { waiter, .. } => {
+                    let _ = waiter.send(Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "tool approval capability became unavailable",
+                    )));
+                }
+                ResidentInteractionWaiter::Permission(waiter) => {
+                    let _ = waiter.send(Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "permission capability became unavailable",
+                    )));
+                }
+                ResidentInteractionWaiter::UserInput(waiter) => {
+                    let _ = waiter.send(Ok(None));
+                }
+                ResidentInteractionWaiter::McpElicitation(waiter) => {
+                    let _ = waiter.send(Ok(deepanvil_mcp::McpElicitationResponse::Decline));
+                }
+                ResidentInteractionWaiter::DetachedPermission {
+                    registry,
+                    key,
+                    request_digest,
+                } => {
+                    if let Err(error) = resolve_detached_permission_deny(
+                        &registry,
+                        &key,
+                        &request_digest,
+                        "permission capability became unavailable",
+                    ) {
+                        eprintln!(
+                            "deepanvil: detached capability-loss denial remains pending for {key}: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        for prepared in transition
+            .interactions
+            .iter()
+            .filter(|entry| entry.cancelled)
+        {
+            self.terminalize_cancelled_cold_recovery_owners(&prepared.interaction_id);
+        }
+        for owner in cancelled_continuation_owners {
+            if let Err(error) =
+                self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation")
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "capability-lost cold-recovery continuation terminalization failed: {error}"
+                ));
+            }
+        }
+    }
+
+    pub(super) fn next_invalid_surface_interaction_attachment(
+        &self,
+    ) -> Option<surface::SurfaceAttachmentId> {
+        self.resident_surface
+            .interactions
+            .iter()
+            .filter(|(_, interaction)| {
+                interaction.winning_receipt.is_none()
+                    && interaction.cancelled.is_none()
+                    && interaction.private_response.is_none()
+            })
+            .flat_map(|(interaction_id, interaction)| {
+                interaction_route_attachments(&interaction.route)
+                    .into_iter()
+                    .filter(|attachment_id| {
+                        !self
+                            .resident_surface
+                            .hub
+                            .admits_interaction_attachment(attachment_id, interaction.record.kind)
+                    })
+                    .map(|attachment_id| (interaction_id.clone(), attachment_id))
+            })
+            .min()
+            .map(|(_, attachment_id)| attachment_id)
+    }
+
+    pub(super) fn reconcile_surface_interaction_capabilities(
+        &mut self,
+        mut active: Option<&mut ActiveOperation>,
+    ) {
+        if !self
+            .resident_surface
+            .interactions
+            .pending_detaches
+            .is_empty()
+            || !self
+                .resident_surface
+                .interactions
+                .pending_capability_losses
+                .is_empty()
+        {
+            return;
+        }
+        while let Some(attachment_id) = self.next_invalid_surface_interaction_attachment() {
+            if let Some(active) = active.as_deref_mut()
+                && let Some(fence) = active.surface_operation.as_ref()
+                && self
+                    .resident_surface
+                    .interactions
+                    .operation_origin_attachments
+                    .get(&fence.operation_id)
+                    == Some(&attachment_id)
+                && self.interrupt_if_follow_gapped(active)
+            {
+                return;
+            }
+            let transition = match self.prepare_surface_attachment_transition(&attachment_id) {
+                Ok(Some(transition)) => transition,
+                Ok(None) | Err(()) => return,
+            };
+            let thread_scoped = transition
+                .batch
+                .events
+                .as_slice()
+                .iter()
+                .all(|event| matches!(event.scope, surface::SurfaceScope::Thread));
+            let committed = if thread_scoped {
+                self.resident_surface
+                    .coordinator
+                    .commit_actor_batch(&transition.batch)
+            } else {
+                self.resident_surface
+                    .coordinator
+                    .commit_generation_batch(transition.fence.clone(), &transition.batch)
+            };
+            if committed.is_err() {
+                eprintln!("deepanvil: typed interaction capability-loss commit failed");
+                self.resident_surface
+                    .interactions
+                    .pending_capability_losses
+                    .insert(
+                        attachment_id,
+                        PendingSurfaceCapabilityLoss {
+                            transition,
+                            retry_at: tokio::time::Instant::now()
+                                + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                        },
+                    );
+                return;
+            }
+            self.apply_surface_attachment_transition(active.as_deref_mut(), &transition);
+        }
+    }
+}
+
+/// The turn a recovered answer starts. DeepAnvil wrote its text around the
+/// person's answers to the questions the model asked.
+/// Nothing of it counts as typed: a `$skill:arg` in a question the model
+/// wrote is not invoked.
+fn cold_recovery_continuation_request(notification: String, headless: bool) -> HostedTurnRequest {
+    if headless {
+        HostedTurnRequest::headless_session(notification)
+    } else {
+        HostedTurnRequest::new(notification)
+    }
+    .with_typed_parts(Some(deepanvil_core::conversation::TypedParts::none()))
+}
+
+fn resolve_detached_permission_deny(
+    registry: &TaskRegistry,
+    key: &str,
+    request_digest: &surface::Sha256Digest,
+    reason: &str,
+) -> Result<(), String> {
+    let response = crate::runtime_permission::RuntimePermissionResponse {
+        decision: crate::protocol::PermissionResponseDecision::Deny,
+        scope: crate::protocol::PermissionGrantScope::Turn,
+        permissions: crate::protocol::RequestPermissionProfile::default(),
+        strict_auto_review: false,
+    };
+    registry
+        .resolve_detached_permission_request(key, request_digest, response)
+        .map_err(|error| {
+            format!("failed to persist detached permission denial ({reason}): {error}")
+        })
+}
+
+fn detached_permission_response_from_receipt(
+    receipt: &surface::SurfaceInteractionResolutionReceipt,
+) -> Option<crate::runtime_permission::RuntimePermissionResponse> {
+    let surface::SurfaceInteractionSafeProjection::PermissionRequest {
+        decision,
+        scope,
+        permissions,
+        strict_auto_review,
+    } = &receipt.safe_projection
+    else {
+        return None;
+    };
+    Some(crate::runtime_permission::RuntimePermissionResponse {
+        decision: match decision {
+            surface::SurfaceAllowDeny::Allow => crate::protocol::PermissionResponseDecision::Allow,
+            surface::SurfaceAllowDeny::Deny => crate::protocol::PermissionResponseDecision::Deny,
+        },
+        scope: match scope {
+            surface::PermissionGrantScope::Turn => crate::protocol::PermissionGrantScope::Turn,
+            surface::PermissionGrantScope::Session => {
+                crate::protocol::PermissionGrantScope::Session
+            }
+        },
+        permissions: runtime_permission_profile_from_surface(permissions),
+        strict_auto_review: *strict_auto_review,
+    })
+}
+
+fn detached_surface_request_matches_mailbox(
+    surface_request: &surface::SurfaceInteractionRequest,
+    mailbox_request: &crate::runtime_permission::RuntimePermissionRequest,
+    binding: &crate::tasks::DetachedSubagentBinding,
+    permissions: &surface::SurfacePermissionProfile,
+    authority: &surface::AuthorityFingerprint,
+    expected_task_revision: surface::TaskRevision,
+) -> bool {
+    let surface::SurfaceInteractionRequest::PermissionRequest {
+        tool_call_id,
+        context,
+        reason,
+        permissions: observed_permissions,
+        authority: observed_authority,
+    } = surface_request
+    else {
+        return false;
+    };
+    if !detached_context_matches_mailbox(context, mailbox_request, binding, expected_task_revision)
+    {
+        return false;
+    }
+    reason.as_ref().map(|value| value.as_str()) == mailbox_request.reason.as_deref()
+        && observed_permissions == permissions
+        && observed_authority == authority
+        && detached_mailbox_tool_call_matches(mailbox_request, tool_call_id)
+}
+
+fn detached_context_matches_mailbox(
+    context: &surface::SurfacePermissionContext,
+    mailbox_request: &crate::runtime_permission::RuntimePermissionRequest,
+    binding: &crate::tasks::DetachedSubagentBinding,
+    expected_task_revision: surface::TaskRevision,
+) -> bool {
+    let surface::SurfacePermissionOwnerRef::Child {
+        task_id,
+        task_revision,
+        agent_id,
+        agent_revision,
+        activity_id,
+        turn_id,
+        tool_call_id,
+    } = &context.owner
+    else {
+        return false;
+    };
+    let crate::runtime_permission::RuntimePermissionContext::Child {
+        task_id: mailbox_task_id,
+        task_revision: mailbox_task_revision,
+        agent_id: mailbox_agent_id,
+        agent_revision: mailbox_agent_revision,
+        activity_id: mailbox_activity_id,
+        turn_id: mailbox_turn_id,
+        tool_call_id: mailbox_tool_call_id,
+        origin,
+    } = &mailbox_request.context
+    else {
+        return false;
+    };
+    context.origin == surface::SurfacePermissionOrigin::ChildAgent
+        && *origin == surface::SurfacePermissionOrigin::ChildAgent
+        && task_id == mailbox_task_id
+        && *task_revision >= *mailbox_task_revision
+        && *task_revision <= expected_task_revision
+        && *mailbox_task_revision <= expected_task_revision
+        && agent_id == mailbox_agent_id
+        && agent_revision == mailbox_agent_revision
+        && activity_id == mailbox_activity_id
+        && turn_id == mailbox_turn_id
+        && tool_call_id == mailbox_tool_call_id
+        && mailbox_request.id == tool_call_id.as_str()
+        && *mailbox_task_revision == binding.task_revision
+        && binding.task_id == task_id.as_str()
+        && binding.subagent_id == agent_id.as_str()
+}
+
+fn detached_mailbox_tool_call_matches(
+    mailbox_request: &crate::runtime_permission::RuntimePermissionRequest,
+    surface_tool_call_id: &surface::SurfaceToolCallId,
+) -> bool {
+    match &mailbox_request.context {
+        crate::runtime_permission::RuntimePermissionContext::Child { tool_call_id, .. } => {
+            tool_call_id == surface_tool_call_id && mailbox_request.id == tool_call_id.as_str()
+        }
+        crate::runtime_permission::RuntimePermissionContext::Foreground { .. } => false,
+    }
+}
+
+fn is_detached_child_permission_interaction(
+    snapshot: &surface::SurfaceSnapshot,
+    interaction: &ResidentSurfaceInteraction,
+) -> bool {
+    let surface::SurfaceInteractionRequest::PermissionRequest { context, .. } =
+        &interaction.record.request
+    else {
+        return false;
+    };
+    let surface::SurfacePermissionOwnerRef::Child { agent_id, .. } = &context.owner else {
+        return false;
+    };
+    snapshot
+        .subagents
+        .iter()
+        .find(|subagent| subagent.subagent_id == *agent_id)
+        .is_some_and(|subagent| {
+            matches!(
+                &subagent.owner,
+                surface::SurfaceSubagentOwner::DetachedTask { .. }
+            )
+        })
+}
+
+#[cfg(test)]
+mod detached_permission_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_receipt_rehydrates_exact_permission_profile() {
+        let profile = surface::SurfacePermissionProfile {
+            file_system: Some(surface::SurfaceFileSystemPermissionProfile {
+                read: Some(vec![surface::SurfacePermissionPathLabel(
+                    surface::DisplayText::new("/workspace/src"),
+                )]),
+                write: None,
+            }),
+            network: Some(surface::SurfacePermissionNetworkProfile {
+                enabled: Some(false),
+                domains: vec![(
+                    surface::SurfacePermissionDomainPattern(surface::DisplayText::new(
+                        "api.example.com",
+                    )),
+                    surface::SurfaceAllowDeny::Deny,
+                )],
+            }),
+        };
+        let receipt = surface::SurfaceInteractionResolutionReceipt {
+            response_id: surface::SurfaceResponseId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            receipt_id: surface::SurfaceResponseReceiptId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            kind: surface::SurfaceInteractionKind::PermissionRequest,
+            safe_projection: surface::SurfaceInteractionSafeProjection::PermissionRequest {
+                decision: surface::SurfaceAllowDeny::Allow,
+                scope: surface::PermissionGrantScope::Turn,
+                permissions: profile.clone(),
+                strict_auto_review: true,
+            },
+        };
+        let response = detached_permission_response_from_receipt(&receipt).unwrap();
+        assert_eq!(
+            response.decision,
+            crate::protocol::PermissionResponseDecision::Allow
+        );
+        assert_eq!(response.scope, crate::protocol::PermissionGrantScope::Turn);
+        assert!(response.strict_auto_review);
+        assert_eq!(
+            response.permissions,
+            runtime_permission_profile_from_surface(&profile)
+        );
+    }
+}
+
+#[cfg(test)]
+mod cold_recovery_continuation_tests {
+    use super::*;
+    use deepanvil_core::conversation::TypedParts;
+
+    #[test]
+    fn a_recovered_answer_counts_nothing_of_its_prompt_as_typed() {
+        // The prompt quotes the questions the model wrote: a `$skill:arg` in
+        // one of them must not be invoked.
+        let notification = "[answer]\nanswer:\n{\"question\":\"Run $deploy:prod?\"}".to_string();
+        for headless in [false, true] {
+            let request = cold_recovery_continuation_request(notification.clone(), headless);
+            assert_eq!(request.prompt(), notification);
+            assert_eq!(
+                request.typed_parts(),
+                Some(&TypedParts::none()),
+                "the turn a recovered answer starts records that nothing of it was typed (headless {headless})"
+            );
+        }
+    }
+}
