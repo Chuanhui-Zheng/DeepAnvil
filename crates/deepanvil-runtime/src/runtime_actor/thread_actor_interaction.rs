@@ -4149,3 +4149,833 @@ impl ThreadActor {
                             .get()
                             .checked_add(1)
                             .ok_or_else(|| {
+                                io::Error::other("continuation generation identity exhausted")
+                            })?,
+                    );
+                    let fence = surface::SurfaceOperationFence {
+                        thread_id: snapshot.thread.thread_id.clone(),
+                        thread_owner_epoch: snapshot.thread.owner_epoch,
+                        operation_id: operation_id.clone(),
+                        generation_id,
+                    };
+                    let generation = surface::GenerationRecord {
+                        fence: fence.clone(),
+                        logical_turn_id: turn_id.clone(),
+                        input: surface::GenerationInputState::NotApplicable,
+                        predecessor: Some(previous.fence),
+                        attempt: surface::GenerationAttempt::RecoveryReplacement,
+                        goal_identity: None,
+                        replayability: previous.replayability,
+                        required_capabilities: previous.required_capabilities,
+                        capability_fingerprint: previous.capability_fingerprint,
+                        phase: surface::GenerationPhase::Reserved,
+                        started_witness: None,
+                        stop_reason: None,
+                    };
+                    let batch = self.surface_operation_batch(
+                        operation_id,
+                        vec![
+                            surface::OperationPatch::GenerationReserved {
+                                generation: generation.clone(),
+                            },
+                            surface::OperationPatch::ControlIntentCommitted {
+                                operation_id: operation_id.clone(),
+                                request_id: operation.request_id,
+                                intent: surface::PendingControlIntent::ResumeStarting {
+                                    generation_fence: fence,
+                                },
+                            },
+                        ],
+                    );
+                    self.resident_surface
+                        .coordinator
+                        .commit_actor_batch(&batch)
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "continuation recovery reservation failed: {error:?}"
+                            ))
+                        })?;
+                }
+                surface::OperationPhase::Terminal => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "continuation operation is terminal",
+                    ));
+                }
+                surface::OperationPhase::Suspended { .. }
+                | surface::OperationPhase::Finalizing { .. }
+                | surface::OperationPhase::FinalizingDegraded { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "continuation operation is not recoverably executable",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Start only the durable operation/turn identity created by the
+    /// interaction settlement. The pinned-user prompt is persisted under
+    /// that stable turn before model execution; recovery uses that transcript
+    /// fact as the at-most-once execution boundary.
+    pub(super) fn start_cold_recovery_continuation_operation(
+        &mut self,
+        owner: &ContinuationTurnCheckpointOwner,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+        notification: String,
+        operation_id: surface::SurfaceOperationId,
+        turn_id: TurnId,
+    ) -> io::Result<()> {
+        if self.active.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cold-recovery continuation cannot start beside a live operation",
+            ));
+        }
+        if self.state.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cold-recovery continuation thread state is unavailable",
+            ));
+        }
+        let fence = self.prepare_cold_recovery_continuation_generation(&operation_id, &turn_id)?;
+        let interaction_command_tx = self.handle.command_tx.clone();
+        let interaction_fence = fence.clone();
+        let headless = Self::surface_operation_record(
+            self.resident_surface.coordinator.state().snapshot(),
+            &operation_id,
+        )
+        .is_some_and(|operation| {
+            matches!(&operation.intent.origin, surface::OperationOrigin::Headless)
+        });
+        // The answer resumes the turn the restart cut off: it keeps what
+        // that turn read.
+        let request = cold_recovery_continuation_request(notification, headless)
+            .with_started_by_person(false)
+            .with_turn_id(turn_id)
+            .with_generation_handlers(move |_, cancel| {
+                HostedGenerationHandlers::default()
+                    .with_provider_response_ingress(Arc::new(
+                        RuntimeSurfaceProviderResponseIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_workflow_lifecycle_ingress(Arc::new(
+                        RuntimeSurfaceWorkflowLifecycleIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                    }))
+                    .with_acp_write_text_file_handler(Arc::new(
+                        RuntimeSurfaceWriteTextFileHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_terminal_create_handler(Arc::new(
+                        RuntimeSurfaceTerminalCreateHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel,
+                    }))
+            });
+        let (start_tx, start_rx) = mpsc::sync_channel(1);
+        self.handle_idle_command(ThreadCommand::StartTurn {
+            request: Box::new(request),
+            writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
+            config: None,
+            reply: start_tx,
+        });
+        start_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "continuation start closed"))?
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let active = self.active.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cold-recovery continuation did not become active",
+            )
+        })?;
+        active.surface_operation = Some(fence);
+        debug_assert_eq!(
+            owner
+                .continuation_operation_identity(receipt)
+                .expect("validated continuation identity")
+                .operation_id(),
+            &operation_id
+        );
+        Ok(())
+    }
+
+    /// Resume durable resolved continuation work whenever the actor is idle.
+    /// Requested interactions remain parked for a client answer; resolved
+    /// Pending answers create their stable operation once; Started answers
+    /// remain retryable until the stable turn record or operation terminal is
+    /// durable. Consumed and negative receipts never launch another turn.
+    pub(super) fn resume_recovered_continuation_turns(&mut self) {
+        if self.resident_surface.0.is_none() {
+            return;
+        }
+        loop {
+            if self.active.is_some() || self.operation_recovery.terminal_blocked.is_some() {
+                return;
+            }
+            let next = self
+                .resident_surface
+                .interactions
+                .continuation_turn_owners
+                .keys()
+                .find(|interaction_id| {
+                    self.resident_surface
+                        .coordinator
+                        .state()
+                        .snapshot()
+                        .interactions
+                        .iter()
+                        .any(|interaction| {
+                            interaction.interaction_id == **interaction_id
+                                && matches!(
+                                    interaction.lifecycle,
+                                    surface::SurfaceInteractionLifecycle::Resolved { .. }
+                                )
+                        })
+                })
+                .cloned();
+            let Some(interaction_id) = next else {
+                return;
+            };
+            let before = self
+                .resident_surface
+                .interactions
+                .continuation_turn_owners
+                .len();
+            self.settle_cold_recovery_continuation_turn(&interaction_id);
+            if self.active.is_some()
+                || self
+                    .resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .len()
+                    >= before
+            {
+                return;
+            }
+        }
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a validated cold owner and its durable allow receipt.
+    /// - Output: rebuilds thread-owned execution dependencies and invokes the
+    ///   recovered dispatcher without recreating the operation or waiter.
+    /// - Errors: rejects concurrent live execution or missing thread state;
+    ///   downstream fingerprint/start/result errors remain fail closed.
+    /// - State changes and external calls: hooks/router may run only through
+    ///   `dispatch_after_approval`, after durable InvocationStarted authority.
+    pub(super) fn dispatch_cold_recovery_tool_approval(
+        &mut self,
+        owner: &ColdRecoveryToolApprovalOwner,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+    ) -> io::Result<ToolExecutionCompletion> {
+        if self.active.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cold-recovery ToolApproval cannot dispatch beside a live operation",
+            ));
+        }
+        let config = self.config.clone();
+        let cwd = config.cwd.clone().unwrap_or(std::env::current_dir()?);
+        let policy = crate::tool_execution::policy_for_tool_execution(&config);
+        let cancel = CancelToken::new();
+        let mut permission_overlay = crate::runtime_permission::TurnPermissionOverlay::default();
+        let mut background_workflows = Vec::new();
+        let mut state = self.state.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cold-recovery ToolApproval thread state is unavailable",
+            )
+        })?;
+        let result = (|| {
+            let thread_extensions = state.thread.thread_extensions_handle();
+            let turn_extensions = crate::extension::ExtensionData::new(format!(
+                "{}:recovered-tool-approval",
+                state.thread.thread_id()
+            ));
+            let extension_registry = crate::extension::empty_extension_registry();
+            let goal_runtime_binding = state
+                .thread
+                .thread_extensions()
+                .get::<crate::goal_actor::GoalRuntimeBinding>()
+                .map(|binding| (*binding).clone());
+            let goal_mode = Self::surface_operation_record(
+                self.resident_surface.coordinator.state().snapshot(),
+                owner.operation_id(),
+            )
+            .is_some_and(|operation| {
+                matches!(
+                    operation.intent.kind,
+                    surface::OperationKind::GoalRun { .. }
+                )
+            });
+            let mut sink = EventSink::new(io::sink(), config.output_format);
+            let parts = state.thread.session_mut().runtime_parts();
+            owner.dispatch_after_approval(
+                self,
+                &config,
+                &mut state.events,
+                &mut sink,
+                receipt,
+                RecoveredToolExecutionDependencies {
+                    cwd: &cwd,
+                    subagent_depth: 0,
+                    goal_mode,
+                    policy: &policy,
+                    instructions: parts.instructions,
+                    memory: parts.memory,
+                    mcp_registry: parts.mcp_registry,
+                    hooks: parts.hooks,
+                    cost_tracker: parts.cost_tracker,
+                    cancel: &cancel,
+                    task_registry: parts.task_registry,
+                    background_workflows: &mut background_workflows,
+                    workflow_ipc: None,
+                    permission_overlay: &mut permission_overlay,
+                    permission_handler: None,
+                    user_input_handler: None,
+                    mcp_elicitation_handler: None,
+                    workflow_lifecycle_ingress: None,
+                    wait_for_background_workflows: false,
+                    extension_registry: Some(extension_registry.as_ref()),
+                    extension_stores: Some(crate::extension::RuntimeExtensionStores::new(
+                        thread_extensions.as_ref(),
+                        &turn_extensions,
+                    )),
+                    goal_runtime_binding,
+                    root_task_id: None,
+                    child_budget: None,
+                },
+                crate::agent_loop::execute_child_agent_loop::<io::Sink>,
+                crate::agent_loop::execute_child_agent_loop::<
+                    crate::workflow::runner::SharedEventBuffer,
+                >,
+            )
+        })();
+        self.state = Some(state);
+        result
+    }
+
+    /// Rebuild the original permission-retry execution context from its
+    /// durable capsule. Only the existing bash sandbox/network retry path can
+    /// create this owner; ordinary tool-internal permission requests cannot.
+    pub(super) fn dispatch_cold_recovery_permission(
+        &mut self,
+        owner: &ColdRecoveryPermissionOwner,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+        response: &crate::runtime_permission::RuntimePermissionResponse,
+    ) -> io::Result<ToolExecutionCompletion> {
+        if self.active.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cold-recovery PermissionRequest cannot dispatch beside a live operation",
+            ));
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        if snapshot.thread.owner_epoch != owner.cold_owner_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cold-recovery PermissionRequest owner epoch is stale",
+            ));
+        }
+        let intent = match owner
+            .capsule
+            .restart_intent(&owner.thread_config_fingerprint)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?
+        {
+            surface::DurableInteractionContinuationIntent::PermissionRetry(intent) => {
+                intent.clone()
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cold-recovery permission owner contains a non-permission intent",
+                ));
+            }
+        };
+        let config = self.config.clone();
+        let cwd = config.cwd.clone().unwrap_or(std::env::current_dir()?);
+        let policy = crate::tool_execution::policy_for_tool_execution(&config);
+        let cancel = CancelToken::new();
+        let mut permission_overlay =
+            runtime_permission_overlay_from_surface(intent.permission_overlay());
+        let mut background_workflows = Vec::new();
+        let mut state = self.state.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cold-recovery PermissionRequest thread state is unavailable",
+            )
+        })?;
+        let result = (|| {
+            let thread_extensions = state.thread.thread_extensions_handle();
+            let turn_extensions = crate::extension::ExtensionData::new(format!(
+                "{}:recovered-permission-retry",
+                state.thread.thread_id()
+            ));
+            let extension_registry = crate::extension::empty_extension_registry();
+            let goal_runtime_binding = state
+                .thread
+                .thread_extensions()
+                .get::<crate::goal_actor::GoalRuntimeBinding>()
+                .map(|binding| (*binding).clone());
+            let goal_mode = Self::surface_operation_record(
+                self.resident_surface.coordinator.state().snapshot(),
+                owner.operation_id(),
+            )
+            .is_some_and(|operation| {
+                matches!(
+                    operation.intent.kind,
+                    surface::OperationKind::GoalRun { .. }
+                )
+            });
+            let mut sink = EventSink::new(io::sink(), config.output_format);
+            let parts = state.thread.session_mut().runtime_parts();
+            self.dispatch_recovered_permission_retry(
+                &config,
+                &mut state.events,
+                &mut sink,
+                &intent,
+                &owner.historical_fence,
+                owner
+                    .capsule
+                    .execution_context_fingerprint()
+                    .expect("restartable permission capsule has a fingerprint"),
+                &owner.thread_config_fingerprint,
+                receipt,
+                response,
+                RecoveredToolExecutionDependencies {
+                    cwd: &cwd,
+                    subagent_depth: 0,
+                    goal_mode,
+                    policy: &policy,
+                    instructions: parts.instructions,
+                    memory: parts.memory,
+                    mcp_registry: parts.mcp_registry,
+                    hooks: parts.hooks,
+                    cost_tracker: parts.cost_tracker,
+                    cancel: &cancel,
+                    task_registry: parts.task_registry,
+                    background_workflows: &mut background_workflows,
+                    workflow_ipc: None,
+                    permission_overlay: &mut permission_overlay,
+                    permission_handler: None,
+                    user_input_handler: None,
+                    mcp_elicitation_handler: None,
+                    workflow_lifecycle_ingress: None,
+                    wait_for_background_workflows: false,
+                    extension_registry: Some(extension_registry.as_ref()),
+                    extension_stores: Some(crate::extension::RuntimeExtensionStores::new(
+                        thread_extensions.as_ref(),
+                        &turn_extensions,
+                    )),
+                    goal_runtime_binding,
+                    root_task_id: None,
+                    child_budget: None,
+                },
+                crate::agent_loop::execute_child_agent_loop::<io::Sink>,
+                crate::agent_loop::execute_child_agent_loop::<
+                    crate::workflow::runner::SharedEventBuffer,
+                >,
+            )
+        })();
+        self.state = Some(state);
+        result
+    }
+
+    /// Finish the interrupted historical operation after the recovered
+    /// interaction has reached a durable terminal answer.
+    pub(super) fn terminalize_cold_recovery_tool_approval(
+        &mut self,
+        owner: &ColdRecoveryToolApprovalOwner,
+    ) -> io::Result<()> {
+        self.terminalize_cold_recovery_operation(owner.operation_id(), "ToolApproval")
+    }
+
+    pub(super) fn terminalize_cold_recovery_operation(
+        &mut self,
+        operation_id: &surface::SurfaceOperationId,
+        interaction_label: &str,
+    ) -> io::Result<()> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let materialization = surface::MaterializationCause::ColdOwnerTakeover {
+            new_incarnation: snapshot.cursor.incarnation.clone(),
+            new_owner_epoch: snapshot.thread.owner_epoch,
+        };
+        loop {
+            let before = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .cursor
+                .clone();
+            let action = self
+                .resident_surface
+                .coordinator
+                .recover_operation(operation_id, &materialization)
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "failed to terminalize recovered {interaction_label} operation: {error:?}"
+                    ))
+                })?;
+            if matches!(
+                action,
+                surface::RecoveryAction::ExposeRecoveryRequired
+                    | surface::RecoveryAction::ExposeRetryFinalization
+                    | surface::RecoveryAction::ExposeRetryProjection
+                    | surface::RecoveryAction::NoOp
+            ) {
+                return Ok(());
+            }
+            if self.resident_surface.coordinator.state().snapshot().cursor == before {
+                return Err(io::Error::other(format!(
+                    "recovered {interaction_label} terminalization made no durable progress"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn terminalize_cold_recovery_permission(
+        &mut self,
+        owner: &ColdRecoveryPermissionOwner,
+    ) -> io::Result<()> {
+        self.terminalize_cold_recovery_operation(owner.operation_id(), "PermissionRequest")
+    }
+
+    pub(super) fn settle_background_approval_resolution(
+        &mut self,
+        pending: &mut PendingBackgroundApprovalResolution,
+    ) -> Result<(), RuntimeHostError> {
+        let task_id = pending.task.task_id.as_str();
+        let registry = self.handle.task_registry.clone();
+        if Self::surface_operation_record(
+            self.resident_surface.coordinator.state().snapshot(),
+            &pending.fence.operation_id,
+        )
+        .is_some_and(|operation| operation.terminal.is_some())
+        {
+            return Ok(());
+        }
+        if pending.decision == surface::SurfaceAllowDeny::Deny && pending.pending_commit.is_some() {
+            return self.settle_denied_background_approval(pending, &registry);
+        }
+        if pending.decision == surface::SurfaceAllowDeny::Deny {
+            let snapshot = self.resident_surface.coordinator.state().snapshot();
+            let denial_is_durably_underway =
+                Self::surface_operation_record(snapshot, &pending.fence.operation_id)
+                    .is_some_and(|operation| operation.finalization.is_some())
+                    || snapshot.tasks.iter().any(|task| {
+                        task.task_id == pending.task.task_id
+                            && matches!(
+                                task.status,
+                                surface::SurfaceTaskStatus::Stopping
+                                    | surface::SurfaceTaskStatus::Stopped
+                                    | surface::SurfaceTaskStatus::Cancelled
+                            )
+                    });
+            if denial_is_durably_underway {
+                return self.settle_denied_background_approval(pending, &registry);
+            }
+        }
+        let record = registry
+            .get(task_id)
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "background approval task disappeared".to_string(),
+            })?;
+        if record
+            .pending_tool_call
+            .as_ref()
+            .is_none_or(|tool| tool.id != pending.tool.tool_call_id.as_str())
+            || record.pending_provider_response.is_none()
+        {
+            if self.active.as_ref().is_some_and(|active| {
+                active.surface_operation.as_ref().is_some_and(|fence| {
+                    fence.operation_id == pending.fence.operation_id
+                        && fence.generation_id > pending.fence.generation_id
+                })
+            }) {
+                return Ok(());
+            }
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "background approval lost its exact pending provider response".to_string(),
+            });
+        }
+        let approved = pending.decision == surface::SurfaceAllowDeny::Allow;
+        match record.pending_tool_approval_response {
+            Some(existing) if existing != approved => {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: "background approval decision conflicts with durable task state"
+                        .to_string(),
+                });
+            }
+            Some(_) => {}
+            None => registry
+                .submit_pending_tool_approval_response(task_id, approved)
+                .map_err(|message| RuntimeHostError::ThreadStartFailed { message })?,
+        }
+        if !approved {
+            return self.settle_denied_background_approval(pending, &registry);
+        }
+        self.resume_approved_background_operation(pending, &registry)
+    }
+
+    pub(super) fn commit_background_approval_stage(
+        &mut self,
+        pending: &mut PendingBackgroundApprovalResolution,
+        prepared: PendingBackgroundApprovalCommit,
+        context: &'static str,
+    ) -> Result<(), RuntimeHostError> {
+        if pending.pending_commit.is_none() {
+            pending.pending_commit = Some(prepared);
+        }
+        let result = match pending
+            .pending_commit
+            .as_ref()
+            .expect("background approval stage is retained before commit")
+        {
+            PendingBackgroundApprovalCommit::ProviderResume { fence, batch } => self
+                .resident_surface
+                .coordinator
+                .commit_provider_background_resume_batch(fence.clone(), batch),
+            PendingBackgroundApprovalCommit::Generation { fence, batch } => self
+                .resident_surface
+                .coordinator
+                .commit_generation_batch(fence.clone(), batch),
+            PendingBackgroundApprovalCommit::ActorControl { fence, batch } => self
+                .resident_surface
+                .coordinator
+                .commit_actor_background_control_batch(fence.clone(), batch),
+            PendingBackgroundApprovalCommit::Actor { batch } => {
+                self.resident_surface.coordinator.commit_actor_batch(batch)
+            }
+            PendingBackgroundApprovalCommit::Finalizer {
+                operation_id,
+                finalize_intent_id,
+                terminal_commit_id: _,
+                batch,
+            } => self.resident_surface.coordinator.commit_finalizer_batch(
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+                batch,
+            ),
+            PendingBackgroundApprovalCommit::ActorFinalizerTaskTerminal {
+                operation_id,
+                finalize_intent_id,
+                batch,
+            } => self
+                .resident_surface
+                .coordinator
+                .commit_actor_finalizer_task_terminal_batch(
+                    operation_id.clone(),
+                    finalize_intent_id.clone(),
+                    batch,
+                ),
+        };
+        result.map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("{context}: {error:?}"),
+        })?;
+        pending.pending_commit = None;
+        Ok(())
+    }
+
+    pub(super) fn resume_approved_background_operation(
+        &mut self,
+        pending: &mut PendingBackgroundApprovalResolution,
+        registry: &TaskRegistry,
+    ) -> Result<(), RuntimeHostError> {
+        if self.active.as_ref().is_some_and(|active| {
+            active.surface_operation.as_ref().is_some_and(|fence| {
+                fence.operation_id == pending.fence.operation_id
+                    && fence.generation_id > pending.fence.generation_id
+            })
+        }) {
+            return Ok(());
+        }
+        let mut snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = Self::surface_operation_record(&snapshot, &pending.fence.operation_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "background approval operation disappeared".to_string(),
+            })?;
+        let previous = operation
+            .generations
+            .iter()
+            .find(|generation| generation.fence == pending.fence)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "background approval predecessor generation disappeared".to_string(),
+            })?;
+        if snapshot
+            .background_operations
+            .iter()
+            .any(|background| background.fence.operation_fence == pending.fence)
+        {
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == pending.task.task_id)
+                .cloned()
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "background approval projected task disappeared".to_string(),
+                })?;
+            // The task left the background after the call parked, or before
+            // it: a task in the foreground when it parked needs no other
+            // commit to be the person's.
+            let foreground_since =
+                task.revision.get() == pending.task.task_revision.get().saturating_add(1);
+            let foreground_when_parked = pending.task.background_owner.is_none()
+                && task.revision == pending.task.task_revision;
+            if !(foreground_since || foreground_when_parked)
+                || task.backgrounded
+                || task.background_fence.is_some()
+                || task.status != surface::SurfaceTaskStatus::ApprovalRequired
+            {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message:
+                        "background approval requires an explicit foreground task ownership commit"
+                            .to_string(),
+                });
+            }
+            let response_turn_id = registry
+                .get(pending.task.task_id.as_str())
+                .and_then(|task| task.pending_provider_response)
+                .map(|response| response.completed().identity.turn_id.clone())
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "background approval response turn identity disappeared".to_string(),
+                })?;
+            let generation_id = surface::SurfaceGenerationId::new(
+                previous
+                    .fence
+                    .generation_id
+                    .get()
+                    .checked_add(1)
+                    .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                        message: "background approval generation id exhausted".to_string(),
+                    })?,
+            );
+            let successor_fence = surface::SurfaceOperationFence {
+                thread_id: snapshot.thread.thread_id.clone(),
+                thread_owner_epoch: snapshot.thread.owner_epoch,
+                operation_id: pending.fence.operation_id.clone(),
+                generation_id,
+            };
+            let successor = surface::GenerationRecord {
+                fence: successor_fence.clone(),
+                logical_turn_id: response_turn_id,
+                input: previous.input.clone(),
+                predecessor: Some(previous.fence.clone()),
+                attempt: surface::GenerationAttempt::RecoveryReplacement,
+                goal_identity: None,
+                replayability: previous.replayability.clone(),
+                required_capabilities: previous.required_capabilities.clone(),
+                capability_fingerprint: previous.capability_fingerprint.clone(),
+                phase: surface::GenerationPhase::Reserved,
+                started_witness: None,
+                stop_reason: None,
+            };
+            let running_revision =
+                surface::TaskRevision::try_new(task.revision.get().saturating_add(1))
+                    .expect("task revision did not exhaust");
+            let background_fence = self.parked_background_fence(pending).ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "background approval task lost its background owner".to_string(),
+                }
+            })?;
+            let resume_batch = self.surface_event_batch_with_commit_id(
+                vec![
+                    (
+                        surface::SurfaceScope::Background {
+                            fence: background_fence.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::GenerationReserved {
+                                generation: successor,
+                            },
+                        ),
+                    ),
+                    (
+                        surface::SurfaceScope::Operation {
+                            operation_id: pending.fence.operation_id.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::ControlIntentCommitted {
+                                operation_id: pending.fence.operation_id.clone(),
+                                request_id: operation.request_id.clone(),
+                                intent: surface::PendingControlIntent::ResumeStarting {
+                                    generation_fence: successor_fence,
+                                },
+                            },
+                        ),
+                    ),
+                    (
+                        surface::SurfaceScope::Thread,
+                        surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                            task_id: task.task_id.clone(),
+                            expected_revision: task.revision,
+                            next_revision: running_revision,
+                            status: surface::SurfaceTaskStatus::Running,
+                            completed_at: None,
+                            result: None,
+                            error: None,
+                        }),
+                    ),
+                ],
+                None,
+            );
+            self.commit_background_approval_stage(
+                pending,
+                PendingBackgroundApprovalCommit::ProviderResume {
+                    fence: background_fence,
+                    batch: resume_batch,
+                },
+                "failed to durably reserve background approval continuation",
+            )?;
+            snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        }
+        let recovery_rebased = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| {
+                operation.operation_id == pending.fence.operation_id
+                    && matches!(
+                        operation.phase,
+                        surface::OperationPhase::Suspended {
+                            cause: surface::SuspensionCause::RecoveryRequired { .. }
+                        }
+                    )
+                    && operation.generations.last().is_some_and(|generation| {
+                        generation.phase == surface::GenerationPhase::Stopped
+                            && generation.fence.generation_id > pending.fence.generation_id
