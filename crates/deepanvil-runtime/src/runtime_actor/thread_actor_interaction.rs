@@ -3319,3 +3319,833 @@ impl ThreadActor {
                 "cold-recovery ToolApproval operation terminalization failed: {error}"
             ));
         }
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: one durably resolved PermissionRequest retained by a validated
+    ///   cold-recovery pre-side-effect owner.
+    /// - Output: allow re-dispatches the exact tool with the durable permission
+    ///   answer; deny terminalizes without dispatch.
+    /// - Errors: dispatch/finalization failures remain fail closed after the
+    ///   interaction resolution is durable.
+    /// - State changes and external calls: allow may execute the tool only
+    ///   after durable `InvocationStarted`; deny performs no tool side effect.
+    pub(super) fn settle_cold_recovery_permission(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+        winner_answer: &surface::SurfaceClientInteractionAnswer,
+    ) {
+        let Some(owner) = self
+            .resident_surface
+            .interactions
+            .cold_recovery_permission_owners
+            .get(interaction_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(receipt) = self
+            .resident_surface
+            .interactions
+            .get(interaction_id)
+            .and_then(|interaction| interaction.winning_receipt.clone())
+        else {
+            self.operation_recovery.terminal_blocked = Some(
+                "cold-recovery PermissionRequest lost its durable resolution receipt".to_string(),
+            );
+            return;
+        };
+        let dispatch = match winner_answer {
+            surface::SurfaceClientInteractionAnswer::PermissionRequest { decision } => {
+                let (decision, scope, permissions, strict_auto_review) = match decision {
+                    surface::SurfacePermissionClientDecision::Allow {
+                        scope,
+                        permissions,
+                        strict_auto_review,
+                    } => (
+                        crate::protocol::PermissionResponseDecision::Allow,
+                        *scope,
+                        permissions,
+                        *strict_auto_review,
+                    ),
+                    surface::SurfacePermissionClientDecision::Deny {
+                        permissions,
+                        strict_auto_review,
+                        ..
+                    } => (
+                        crate::protocol::PermissionResponseDecision::Deny,
+                        surface::PermissionGrantScope::Turn,
+                        permissions,
+                        *strict_auto_review,
+                    ),
+                };
+                let response = crate::runtime_permission::RuntimePermissionResponse {
+                    decision,
+                    scope: match scope {
+                        surface::PermissionGrantScope::Turn => {
+                            crate::protocol::PermissionGrantScope::Turn
+                        }
+                        surface::PermissionGrantScope::Session => {
+                            crate::protocol::PermissionGrantScope::Session
+                        }
+                    },
+                    permissions: runtime_permission_profile_from_surface(permissions),
+                    strict_auto_review,
+                };
+                if decision == crate::protocol::PermissionResponseDecision::Allow {
+                    self.dispatch_cold_recovery_permission(&owner, &receipt, &response)
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => return,
+        };
+        self.resident_surface
+            .interactions
+            .cold_recovery_permission_owners
+            .remove(interaction_id);
+        if let Err(error) = dispatch {
+            eprintln!("deepanvil: recovered PermissionRequest dispatch failed closed: {error}");
+        }
+        if let Err(error) = self.terminalize_cold_recovery_permission(&owner) {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cold-recovery PermissionRequest operation terminalization failed: {error}"
+            ));
+        }
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: one durably resolved recovered UserInput/MCP interaction.
+    /// - Output: cancel/decline only terminalizes the historical operation;
+    ///   an accepted answer atomically creates one stable durable operation
+    ///   intent and then executes that same operation/turn identity.
+    /// - Errors: invalid capsules, stale owners, terminalization failures, or
+    ///   turn-start failures remain fail closed after the resolution commit.
+    /// - State changes: `Started` means the stable durable operation exists,
+    ///   not that a process-local `StartTurn` call happened. Recovery retries
+    ///   until the stable turn is durably present; `Consumed` is written only
+    ///   after that durable turn boundary or operation terminal is observable.
+    pub(super) fn settle_cold_recovery_continuation_turn(
+        &mut self,
+        interaction_id: &surface::SurfaceInteractionId,
+    ) {
+        let Some(owner) = self
+            .resident_surface
+            .interactions
+            .continuation_turn_owners
+            .get(interaction_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(receipt) = self
+            .resident_surface
+            .interactions
+            .get(interaction_id)
+            .and_then(|interaction| interaction.winning_receipt.clone())
+        else {
+            let terminalization =
+                self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation");
+            self.operation_recovery.terminal_blocked = Some(match terminalization {
+                Ok(()) => {
+                    "cold-recovery continuation lost its durable resolution receipt".to_string()
+                }
+                Err(error) => format!(
+                    "cold-recovery continuation lost its durable resolution receipt and terminalization failed: {error}"
+                ),
+            });
+            return;
+        };
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let owner_valid = snapshot.thread.owner_epoch == owner.cold_owner_epoch
+            && snapshot.interactions.iter().any(|interaction| {
+                interaction.interaction_id == owner.interaction_id
+                    && interaction.fence == owner.historical_fence
+                    && matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Resolved {
+                            receipt: ref durable_receipt,
+                        } if durable_receipt == &receipt
+                    )
+            });
+        let recovered = self
+            .resident_surface
+            .coordinator
+            .ledger()
+            .replay_batches()
+            .and_then(recovered_continuation_resolutions_from_batches)
+            .map(|mut resolutions| resolutions.remove(interaction_id));
+        if !continuation_resolution_requires_dispatch(&receipt) {
+            self.resident_surface
+                .interactions
+                .continuation_turn_owners
+                .remove(interaction_id);
+            if let Err(error) =
+                self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation")
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "cold-recovery continuation cancellation terminalization failed: {error}"
+                ));
+            }
+            return;
+        }
+        let resolution = match recovered {
+            Ok(Some(resolution)) if owner_valid && resolution.receipt == receipt => resolution,
+            Ok(_) => {
+                self.resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .remove(interaction_id);
+                let _ =
+                    self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation");
+                self.operation_recovery.terminal_blocked = Some(
+                    "cold-recovery continuation lacks a valid durable answer fact".to_string(),
+                );
+                return;
+            }
+            Err(error) => {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "cold-recovery continuation fact recovery failed: {error:?}"
+                ));
+                return;
+            }
+        };
+        let identity = match owner.continuation_operation_identity(&receipt) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .remove(interaction_id);
+                let _ =
+                    self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation");
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "cold-recovery continuation identity is invalid: {error}"
+                ));
+                return;
+            }
+        };
+        let operation_id = identity.operation_id().clone();
+        let turn_id = identity.turn_id().clone();
+        let dispatch_id = identity.dispatch_id().clone();
+        match &resolution.dispatch_state {
+            RecoveredContinuationDispatchState::Pending => {}
+            RecoveredContinuationDispatchState::Started {
+                dispatch_id: recorded_dispatch,
+                operation_id: recorded_operation,
+                turn_id: recorded_turn,
+            }
+            | RecoveredContinuationDispatchState::Consumed {
+                dispatch_id: recorded_dispatch,
+                operation_id: recorded_operation,
+                turn_id: recorded_turn,
+            } if recorded_dispatch != &dispatch_id
+                || recorded_operation != &operation_id
+                || recorded_turn != &turn_id =>
+            {
+                self.resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .remove(interaction_id);
+                let _ =
+                    self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation");
+                self.operation_recovery.terminal_blocked = Some(
+                    "cold-recovery continuation dispatch identity is inconsistent".to_string(),
+                );
+                return;
+            }
+            RecoveredContinuationDispatchState::Consumed { .. } => {
+                self.resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .remove(interaction_id);
+                if let Err(error) =
+                    self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation")
+                {
+                    self.operation_recovery.terminal_blocked = Some(format!(
+                        "consumed continuation terminalization failed: {error}"
+                    ));
+                }
+                return;
+            }
+            RecoveredContinuationDispatchState::Started { .. } => {}
+        }
+        let Some(answer) = resolution.answer else {
+            self.resident_surface
+                .interactions
+                .continuation_turn_owners
+                .remove(interaction_id);
+            let _ = self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation");
+            self.operation_recovery.terminal_blocked =
+                Some("accepted continuation resolution has no durable answer".to_string());
+            return;
+        };
+        let notification = match owner.render_pinned_user_continuation(&receipt, &answer) {
+            Ok(notification) => notification,
+            Err(error) => {
+                self.resident_surface
+                    .interactions
+                    .continuation_turn_owners
+                    .remove(interaction_id);
+                let _ =
+                    self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation");
+                self.operation_recovery.terminal_blocked =
+                    Some(format!("recovered continuation failed closed: {error}"));
+                return;
+            }
+        };
+        if matches!(
+            resolution.dispatch_state,
+            RecoveredContinuationDispatchState::Pending
+        ) && let Err(error) =
+            self.commit_cold_recovery_continuation_operation_intent(&owner, &receipt, &identity)
+        {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cold-recovery continuation operation intent commit failed: {error}"
+            ));
+            return;
+        }
+        if let Err(error) =
+            self.terminalize_cold_recovery_operation(owner.operation_id(), "continuation")
+        {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cold-recovery continuation historical operation terminalization failed: {error}"
+            ));
+            return;
+        }
+        let durable_turn_exists = self.has_durable_continuation_turn(&turn_id);
+        let continuation_terminal = Self::surface_operation_record(
+            self.resident_surface.coordinator.state().snapshot(),
+            &operation_id,
+        )
+        .is_some_and(|operation| operation.terminal.is_some());
+        if durable_turn_exists || continuation_terminal {
+            if durable_turn_exists
+                && !continuation_terminal
+                && let Err(error) =
+                    self.terminalize_cold_recovery_operation(&operation_id, "continuation turn")
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "cold-recovery continuation durable turn terminalization failed: {error}"
+                ));
+                return;
+            }
+            if let Err(error) = self.commit_cold_recovery_continuation_dispatch_consumed(
+                &owner,
+                &receipt,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            ) {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "cold-recovery continuation consumption commit failed: {error}"
+                ));
+                return;
+            }
+            self.resident_surface
+                .interactions
+                .continuation_turn_owners
+                .remove(interaction_id);
+            return;
+        }
+        if let Err(error) = self.start_cold_recovery_continuation_operation(
+            &owner,
+            &receipt,
+            notification,
+            operation_id,
+            turn_id,
+        ) {
+            self.operation_recovery.terminal_blocked = Some(format!(
+                "cold-recovery continuation turn start failed: {error}"
+            ));
+        }
+    }
+
+    pub(super) fn has_durable_continuation_turn(&self, turn_id: &TurnId) -> bool {
+        self.state
+            .as_ref()
+            .and_then(|state| state.thread.session().conversation_records())
+            .is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record.turn_id.as_ref() == Some(turn_id))
+            })
+    }
+
+    pub(super) fn commit_cold_recovery_continuation_operation_intent(
+        &mut self,
+        owner: &ContinuationTurnCheckpointOwner,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+        identity: &surface::DurableInteractionContinuationOperationIdentity,
+    ) -> io::Result<()> {
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get(&owner.interaction_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "interaction missing"))?;
+        let expected_revision = interaction.revision;
+        let next_revision = surface::InteractionRevision::try_new(
+            expected_revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("interaction revision exhausted"))?,
+        )
+        .map_err(|_| io::Error::other("interaction revision is invalid"))?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let historical_operation = Self::surface_operation_record(&snapshot, owner.operation_id())
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "historical continuation operation is missing",
+                )
+            })?;
+        let origin = historical_operation.intent.origin;
+        let origin_attachment = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(owner.operation_id())
+            .cloned();
+        if matches!(&origin, surface::OperationOrigin::AcpPrompt { .. })
+            && !origin_attachment
+                .as_ref()
+                .is_some_and(|attachment| self.resident_surface.hub.has_live_attachment(attachment))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "ACP continuation origin attachment is unavailable",
+            ));
+        }
+        let reference = surface::SurfaceInputRequest {
+            blocks: surface::NonEmptyVec::try_new(vec![surface::SurfaceInputRequestBlock::Text {
+                text: surface::DisplayText::new(format!(
+                    "durable continuation reference: interaction={} receipt={}",
+                    uuid::Uuid::from_bytes(*owner.interaction_id.as_bytes()),
+                    uuid::Uuid::from_bytes(*receipt.receipt_id.as_bytes()),
+                )),
+            }])
+            .expect("continuation reference input is non-empty"),
+            typed: None,
+        };
+        let request_digest = surface_sha256(
+            &serde_json::to_vec(&reference).expect("continuation reference is serializable"),
+        );
+        if let Some(operation) = Self::surface_operation_record(
+            self.resident_surface.coordinator.state().snapshot(),
+            identity.operation_id(),
+        ) {
+            let exact_replayability = matches!(
+                &operation.intent.initial_replayability,
+                surface::Replayability::Replayable {
+                    request: Some(request),
+                    request_digest: Some(digest),
+                    ..
+                } if request == &reference && digest == &request_digest
+            );
+            if operation.request_id == *identity.request_id()
+                && operation.intent.kind == surface::OperationKind::UserTurn
+                && exact_replayability
+            {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "stable continuation operation identity is occupied by different work",
+            ));
+        }
+        let replayability = surface::Replayability::Replayable {
+            capsule_digest: request_digest.clone(),
+            request: Some(reference),
+            request_digest: Some(request_digest),
+            cwd: snapshot.settings.effective.cwd.clone(),
+            workspace_roots: snapshot.settings.effective.workspace_roots.clone(),
+            settings_revision: snapshot.settings.thread_revision,
+            policy_epoch: snapshot.settings.effective.policy_epoch,
+            tool_schema_digest: surface_sha256(
+                &serde_json::to_vec(&snapshot.tools).expect("surface tools are serializable"),
+            ),
+        };
+        let capability_fingerprint = crate::runtime_host::surface_capability_fingerprint(
+            &snapshot.settings.effective,
+            &snapshot.tools,
+        );
+        let operation_id = identity.operation_id().clone();
+        let lease = surface::ReservationLease::new(
+            surface::SurfaceAdmissionLeaseId::try_from_bytes(*owner.interaction_id.as_bytes())
+                .expect("interaction identity is a UUIDv7"),
+            operation_id.clone(),
+            surface::SequenceNumber::new(snapshot.queued_operations.len() as u64 + 1),
+            self.resident_surface
+                .hub
+                .authority()
+                .host_incarnation()
+                .clone(),
+            surface::MonotonicInstant {
+                clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                    *receipt.response_id.as_bytes(),
+                )
+                .expect("response identity is a UUIDv7"),
+                tick: surface::MonotonicTick::new(0),
+            },
+        );
+        let operation = surface::OperationRecord {
+            operation_id: operation_id.clone(),
+            request_id: identity.request_id().clone(),
+            intent: surface::OperationIntent {
+                origin,
+                kind: surface::OperationKind::UserTurn,
+                initial_replayability: replayability,
+                busy_disposition: surface::BusyDisposition::Queue,
+                interrupt_settlement: surface::InterruptSettlement::SuspendUntilExplicitControl,
+                legacy_visibility: surface::LegacyVisibility::PublishAfterAdmitted,
+                settings_revision: snapshot.settings.thread_revision,
+                policy_epoch: snapshot.settings.effective.policy_epoch,
+                required_capabilities: Default::default(),
+                capability_fingerprint,
+                settings_receipt: surface::OperationSettingsPreparationReceipt::Current {
+                    settings_revision: snapshot.settings.thread_revision,
+                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                },
+            },
+            phase: surface::OperationPhase::Requested,
+            reservation: lease,
+            ready_for_admission: true,
+            initial_logical_turn_id: None,
+            initial_input_item_id: None,
+            generations: Vec::new(),
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        };
+        let patch = surface::InteractionPatch::ContinuationDispatchStarted {
+            interaction_id: owner.interaction_id.clone(),
+            expected_revision,
+            next_revision,
+            receipt_id: receipt.receipt_id.clone(),
+            dispatch_id: identity.dispatch_id().clone(),
+            operation_id: operation_id.clone(),
+            turn_id: identity.turn_id().clone(),
+        };
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    surface::SurfaceScope::Operation {
+                        operation_id: operation_id.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Requested {
+                        operation,
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Interaction(patch),
+                ),
+            ],
+            None,
+        );
+        self.resident_surface
+            .coordinator
+            .commit_actor_batch(&batch)
+            .map_err(|error| {
+                io::Error::other(format!("continuation operation commit failed: {error:?}"))
+            })?;
+        self.resident_surface
+            .interactions
+            .get_mut(&owner.interaction_id)
+            .expect("committed continuation interaction remains resident")
+            .revision = next_revision;
+        if let Some(origin_attachment) = origin_attachment {
+            self.resident_surface
+                .interactions
+                .operation_origin_attachments
+                .insert(operation_id, origin_attachment);
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_cold_recovery_continuation_dispatch_consumed(
+        &mut self,
+        owner: &ContinuationTurnCheckpointOwner,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+        dispatch_id: surface::SurfaceSettlementId,
+        operation_id: surface::SurfaceOperationId,
+        turn_id: TurnId,
+    ) -> io::Result<()> {
+        let interaction = self
+            .resident_surface
+            .interactions
+            .get(&owner.interaction_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "interaction missing"))?;
+        let expected_revision = interaction.revision;
+        let next_revision = surface::InteractionRevision::try_new(
+            expected_revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("interaction revision exhausted"))?,
+        )
+        .map_err(|_| io::Error::other("interaction revision is invalid"))?;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Interaction(
+                    surface::InteractionPatch::ContinuationDispatchConsumed {
+                        interaction_id: owner.interaction_id.clone(),
+                        expected_revision,
+                        next_revision,
+                        receipt_id: receipt.receipt_id.clone(),
+                        dispatch_id,
+                        operation_id,
+                        turn_id,
+                    },
+                ),
+            )],
+            None,
+        );
+        self.resident_surface
+            .coordinator
+            .commit_actor_batch(&batch)
+            .map_err(|error| {
+                io::Error::other(format!("continuation consumption commit failed: {error:?}"))
+            })?;
+        self.resident_surface
+            .interactions
+            .get_mut(&owner.interaction_id)
+            .expect("committed continuation interaction remains resident")
+            .revision = next_revision;
+        Ok(())
+    }
+
+    pub(super) fn prepare_cold_recovery_continuation_generation(
+        &mut self,
+        operation_id: &surface::SurfaceOperationId,
+        turn_id: &TurnId,
+    ) -> io::Result<surface::SurfaceOperationFence> {
+        loop {
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let operation = Self::surface_operation_record(&snapshot, operation_id)
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "continuation operation intent is missing",
+                    )
+                })?;
+            match operation.phase {
+                surface::OperationPhase::Requested => {
+                    if snapshot.foreground_operation.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "continuation operation cannot admit beside a foreground operation",
+                        ));
+                    }
+                    let fence = surface::SurfaceOperationFence {
+                        thread_id: snapshot.thread.thread_id.clone(),
+                        thread_owner_epoch: snapshot.thread.owner_epoch,
+                        operation_id: operation_id.clone(),
+                        generation_id: surface::SurfaceGenerationId::new(0),
+                    };
+                    let generation = surface::GenerationRecord {
+                        fence: fence.clone(),
+                        logical_turn_id: turn_id.clone(),
+                        input: surface::GenerationInputState::NotApplicable,
+                        predecessor: None,
+                        attempt: surface::GenerationAttempt::Initial,
+                        goal_identity: None,
+                        replayability: operation.intent.initial_replayability.clone(),
+                        required_capabilities: operation.intent.required_capabilities.clone(),
+                        capability_fingerprint: operation.intent.capability_fingerprint.clone(),
+                        phase: surface::GenerationPhase::Reserved,
+                        started_witness: None,
+                        stop_reason: None,
+                    };
+                    let batch = self.surface_operation_batch(
+                        operation_id,
+                        vec![surface::OperationPatch::Admitted {
+                            operation_id: operation_id.clone(),
+                            logical_turn_id: turn_id.clone(),
+                            input: surface::AdmittedInput::NotApplicable,
+                            first_generation: generation,
+                        }],
+                    );
+                    self.resident_surface
+                        .coordinator
+                        .commit_actor_batch(&batch)
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "continuation operation admission failed: {error:?}"
+                            ))
+                        })?;
+                }
+                surface::OperationPhase::Admitted => {
+                    let generation = operation.generations.last().cloned().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "admitted continuation operation has no generation",
+                        )
+                    })?;
+                    if generation.logical_turn_id != *turn_id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "continuation operation turn identity changed",
+                        ));
+                    }
+                    if generation.fence.thread_owner_epoch != snapshot.thread.owner_epoch {
+                        let stop_reason = match generation.phase {
+                            surface::GenerationPhase::Reserved => {
+                                surface::GenerationStopReason::NotStarted {
+                                    reason: surface::NotStartedReason::RuntimeRestart,
+                                }
+                            }
+                            surface::GenerationPhase::Started
+                            | surface::GenerationPhase::Transferred => {
+                                surface::GenerationStopReason::RuntimeRestart
+                            }
+                            surface::GenerationPhase::Stopped => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "stopped continuation generation is not suspended",
+                                ));
+                            }
+                        };
+                        let batch = self.surface_event_batch_with_commit_id(
+                            vec![
+                                (
+                                    surface::SurfaceScope::Generation {
+                                        fence: generation.fence.clone(),
+                                    },
+                                    surface::SurfaceEvent::Operation(
+                                        surface::OperationPatch::GenerationStopped {
+                                            fence: generation.fence.clone(),
+                                            reason: stop_reason,
+                                            usage_delta: surface::UsageTotals::default(),
+                                        },
+                                    ),
+                                ),
+                                (
+                                    surface::SurfaceScope::Operation {
+                                        operation_id: operation_id.clone(),
+                                    },
+                                    surface::SurfaceEvent::Operation(
+                                        surface::OperationPatch::Suspended {
+                                            operation_id: operation_id.clone(),
+                                            cause: surface::SuspensionCause::RecoveryRequired {
+                                                generation_id: generation.fence.generation_id,
+                                            },
+                                        },
+                                    ),
+                                ),
+                            ],
+                            None,
+                        );
+                        self.resident_surface
+                            .coordinator
+                            .commit_resume_abort_batch(generation.fence.clone(), &batch)
+                            .map_err(|error| {
+                                io::Error::other(format!(
+                                    "continuation generation recovery failed: {error:?}"
+                                ))
+                            })?;
+                        continue;
+                    }
+                    if generation.phase == surface::GenerationPhase::Reserved {
+                        let started_commit_id = surface::SurfaceCommitId::try_from_bytes(
+                            *uuid::Uuid::now_v7().as_bytes(),
+                        )
+                        .expect("generated UUID is v7");
+                        let batch = self.surface_operation_batch_with_commit_id(
+                            operation_id,
+                            vec![surface::OperationPatch::GenerationStarted {
+                                fence: generation.fence.clone(),
+                                witness: surface::GenerationStartedWitness {
+                                    started_commit_id: started_commit_id.clone(),
+                                    settings_revision: operation.intent.settings_revision,
+                                    policy_epoch: operation.intent.policy_epoch,
+                                    durable_replayability_digest:
+                                        surface::canonical_replayability_digest(
+                                            &generation.replayability,
+                                        ),
+                                    capability_fingerprint: generation
+                                        .capability_fingerprint
+                                        .clone(),
+                                },
+                            }],
+                            Some(started_commit_id),
+                        );
+                        self.resident_surface
+                            .coordinator
+                            .commit_generation_batch(generation.fence.clone(), &batch)
+                            .map_err(|error| {
+                                io::Error::other(format!(
+                                    "continuation generation start failed: {error:?}"
+                                ))
+                            })?;
+                        continue;
+                    }
+                    if generation.phase != surface::GenerationPhase::Started {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "continuation generation is not executable",
+                        ));
+                    }
+                    if !operation
+                        .agent_loop_turns
+                        .iter()
+                        .any(|turn| turn.fence == generation.fence && turn.turn_id == *turn_id)
+                    {
+                        let task_id = surface::SurfaceTaskId::try_new(format!(
+                            "continuation-{}-{}",
+                            uuid::Uuid::from_bytes(*operation_id.as_bytes()),
+                            generation.fence.generation_id.get(),
+                        ))
+                        .expect("continuation task identity is non-empty");
+                        let batch = self.surface_operation_batch(
+                            operation_id,
+                            vec![surface::OperationPatch::AgentLoopTurnStarted {
+                                turn: surface::SurfaceAgentLoopTurn {
+                                    turn_id: turn_id.clone(),
+                                    fence: generation.fence.clone(),
+                                    ordinal: 0,
+                                    task_id,
+                                    admitted_main_task_id: None,
+                                    task_status: surface::SurfaceTaskRunningStatus::Running,
+                                },
+                            }],
+                        );
+                        self.resident_surface
+                            .coordinator
+                            .commit_generation_batch(generation.fence.clone(), &batch)
+                            .map_err(|error| {
+                                io::Error::other(format!(
+                                    "continuation agent-loop admission failed: {error:?}"
+                                ))
+                            })?;
+                    }
+                    return Ok(generation.fence);
+                }
+                surface::OperationPhase::Suspended {
+                    cause: surface::SuspensionCause::RecoveryRequired { .. },
+                } => {
+                    let previous = operation.generations.last().cloned().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "suspended continuation operation has no generation",
+                        )
+                    })?;
+                    if previous.phase != surface::GenerationPhase::Stopped {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "suspended continuation generation is not stopped",
+                        ));
+                    }
+                    let generation_id = surface::SurfaceGenerationId::new(
+                        previous
+                            .fence
+                            .generation_id
+                            .get()
+                            .checked_add(1)
+                            .ok_or_else(|| {
