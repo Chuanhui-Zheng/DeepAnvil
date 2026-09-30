@@ -4979,3 +4979,833 @@ impl ThreadActor {
                     && operation.generations.last().is_some_and(|generation| {
                         generation.phase == surface::GenerationPhase::Stopped
                             && generation.fence.generation_id > pending.fence.generation_id
+                    })
+            })
+            .cloned();
+        if let Some(operation) = recovery_rebased {
+            let previous = operation
+                .generations
+                .last()
+                .cloned()
+                .expect("recovery-rebased operation has a generation");
+            let response_turn_id = registry
+                .get(pending.task.task_id.as_str())
+                .and_then(|task| task.pending_provider_response)
+                .map(|response| response.completed().identity.turn_id.clone())
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "recovered background approval response identity disappeared"
+                        .to_string(),
+                })?;
+            let generation_id = surface::SurfaceGenerationId::new(
+                previous
+                    .fence
+                    .generation_id
+                    .get()
+                    .checked_add(1)
+                    .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                        message: "recovered background approval generation id exhausted"
+                            .to_string(),
+                    })?,
+            );
+            let successor_fence = surface::SurfaceOperationFence {
+                thread_id: snapshot.thread.thread_id.clone(),
+                thread_owner_epoch: snapshot.thread.owner_epoch,
+                operation_id: pending.fence.operation_id.clone(),
+                generation_id,
+            };
+            let successor = surface::GenerationRecord {
+                fence: successor_fence.clone(),
+                logical_turn_id: response_turn_id,
+                input: previous.input.clone(),
+                predecessor: Some(previous.fence.clone()),
+                attempt: surface::GenerationAttempt::RecoveryReplacement,
+                goal_identity: None,
+                replayability: previous.replayability.clone(),
+                required_capabilities: previous.required_capabilities.clone(),
+                capability_fingerprint: previous.capability_fingerprint.clone(),
+                phase: surface::GenerationPhase::Reserved,
+                started_witness: None,
+                stop_reason: None,
+            };
+            let resume_batch = self.surface_operation_batch(
+                &operation.operation_id,
+                vec![
+                    surface::OperationPatch::GenerationReserved {
+                        generation: successor,
+                    },
+                    surface::OperationPatch::ControlIntentCommitted {
+                        operation_id: operation.operation_id.clone(),
+                        request_id: operation.request_id.clone(),
+                        intent: surface::PendingControlIntent::ResumeStarting {
+                            generation_fence: successor_fence,
+                        },
+                    },
+                ],
+            );
+            self.commit_background_approval_stage(
+                pending,
+                PendingBackgroundApprovalCommit::Actor {
+                    batch: resume_batch,
+                },
+                "failed to reserve recovered background approval continuation",
+            )?;
+            snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        }
+        let operation = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.operation_id == pending.fence.operation_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "background approval continuation was not foregrounded".to_string(),
+            })?;
+        let successor = operation
+            .generations
+            .last()
+            .cloned()
+            .filter(|generation| generation.fence.generation_id > pending.fence.generation_id)
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "background approval successor generation disappeared".to_string(),
+            })?;
+        if successor.phase == surface::GenerationPhase::Reserved {
+            let started_commit_id =
+                surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let started_batch = self.surface_operation_batch_with_commit_id(
+                &operation.operation_id,
+                vec![surface::OperationPatch::GenerationStarted {
+                    fence: successor.fence.clone(),
+                    witness: surface::GenerationStartedWitness {
+                        started_commit_id: started_commit_id.clone(),
+                        settings_revision: operation.intent.settings_revision,
+                        policy_epoch: operation.intent.policy_epoch,
+                        durable_replayability_digest: surface::canonical_replayability_digest(
+                            &successor.replayability,
+                        ),
+                        capability_fingerprint: successor.capability_fingerprint.clone(),
+                    },
+                }],
+                Some(started_commit_id),
+            );
+            self.commit_background_approval_stage(
+                pending,
+                PendingBackgroundApprovalCommit::Generation {
+                    fence: successor.fence.clone(),
+                    batch: started_batch,
+                },
+                "failed to start background approval continuation",
+            )?;
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.operation_id == pending.fence.operation_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "background approval continuation operation disappeared".to_string(),
+            })?;
+        let successor = operation.generations.last().cloned().ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "background approval continuation generation disappeared".to_string(),
+            }
+        })?;
+        if !operation
+            .agent_loop_turns
+            .iter()
+            .any(|turn| turn.fence == successor.fence)
+        {
+            let loop_batch = self.surface_operation_batch(
+                &operation.operation_id,
+                vec![surface::OperationPatch::AgentLoopTurnStarted {
+                    turn: surface::SurfaceAgentLoopTurn {
+                        turn_id: successor.logical_turn_id.clone(),
+                        fence: successor.fence.clone(),
+                        ordinal: 0,
+                        task_id: pending.task.task_id.clone(),
+                        admitted_main_task_id: None,
+                        task_status: surface::SurfaceTaskRunningStatus::Running,
+                    },
+                }],
+            );
+            self.commit_background_approval_stage(
+                pending,
+                PendingBackgroundApprovalCommit::Generation {
+                    fence: successor.fence.clone(),
+                    batch: loop_batch,
+                },
+                "failed to start background approval agent loop",
+            )?;
+        }
+        if self.active.is_none() {
+            let interaction_command_tx = self.handle.command_tx.clone();
+            let interaction_fence = successor.fence.clone();
+            let request = HostedTurnRequest::new("")
+                .with_operation_kind(HostedOperationKind::BackgroundContinuation {
+                    task_id: pending.task.task_id.as_str().to_string(),
+                })
+                .with_preapproved_kind(pending.tool.action)
+                .with_goal_usage_tracking(true)
+                .with_generation_handlers(move |_, cancel| {
+                    HostedGenerationHandlers::default()
+                        .with_provider_response_ingress(Arc::new(
+                            RuntimeSurfaceProviderResponseIngress {
+                                command_tx: interaction_command_tx.clone(),
+                                fence: interaction_fence.clone(),
+                            },
+                        ))
+                        .with_workflow_lifecycle_ingress(Arc::new(
+                            RuntimeSurfaceWorkflowLifecycleIngress {
+                                command_tx: interaction_command_tx.clone(),
+                                fence: interaction_fence.clone(),
+                            },
+                        ))
+                        .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                            cancel: cancel.clone(),
+                        }))
+                        .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                            cancel: cancel.clone(),
+                        }))
+                        .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                            cancel: cancel.clone(),
+                        }))
+                        .with_mcp_elicitation_handler(Arc::new(
+                            RuntimeSurfaceMcpElicitationHandler {
+                                command_tx: interaction_command_tx.clone(),
+                                fence: interaction_fence.clone(),
+                                cancel,
+                            },
+                        ))
+                });
+            let (start_tx, start_rx) = mpsc::sync_channel(1);
+            self.handle_idle_command(ThreadCommand::StartTurn {
+                request: Box::new(request),
+                writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
+                config: None,
+                reply: start_tx,
+            });
+            start_rx
+                .recv()
+                .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                    message: "background approval continuation start channel closed".to_string(),
+                })??;
+            let active =
+                self.active
+                    .as_mut()
+                    .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                        message: "background approval continuation did not become active"
+                            .to_string(),
+                    })?;
+            active.surface_operation = Some(successor.fence);
+        }
+        Ok(())
+    }
+
+    /// The background fence of the operation a call parked in: the one the
+    /// card names, or for a turn that was in the foreground when it parked,
+    /// the one its provider ran under.
+    fn parked_background_fence(
+        &self,
+        pending: &PendingBackgroundApprovalResolution,
+    ) -> Option<surface::SurfaceBackgroundFence> {
+        pending.task.background_owner.clone().or_else(|| {
+            self.resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .background_operations
+                .iter()
+                .find(|background| background.operation_id == pending.fence.operation_id)
+                .map(|background| background.fence.clone())
+        })
+    }
+
+    pub(super) fn settle_denied_background_approval(
+        &mut self,
+        pending: &mut PendingBackgroundApprovalResolution,
+        registry: &TaskRegistry,
+    ) -> Result<(), RuntimeHostError> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        if let Some(operation) =
+            Self::surface_operation_record(&snapshot, &pending.fence.operation_id)
+            && operation.terminal.is_some()
+        {
+            let _ = registry.finish_denied_pending_tool_approval(pending.task.task_id.as_str());
+            return Ok(());
+        }
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|operation| {
+                operation.operation_id == pending.fence.operation_id && operation.terminal.is_none()
+            })
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "denied background approval operation disappeared".to_string(),
+            })?;
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == pending.task.task_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "denied background approval task disappeared".to_string(),
+            })?;
+        let background_fence = self.parked_background_fence(pending).ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "denied background approval lost its background owner".to_string(),
+            }
+        })?;
+        let foreground_revision = surface::TaskRevision::try_new(
+            pending
+                .task
+                .task_revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "denied background approval task revision exhausted".to_string(),
+                })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "denied background approval task revision exhausted".to_string(),
+        })?;
+        let owns_original_background = task.backgrounded
+            && task.background_fence.as_ref() == Some(&background_fence)
+            && task.revision == pending.task.task_revision;
+        let owns_explicit_foreground = !task.backgrounded
+            && task.background_fence.is_none()
+            && (task.revision == foreground_revision
+                || (pending.task.background_owner.is_none()
+                    && task.revision == pending.task.task_revision));
+        match task.status {
+            surface::SurfaceTaskStatus::ApprovalRequired => {
+                if !owns_original_background && !owns_explicit_foreground {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message:
+                            "denied background approval task is not owned by its exact background or foreground claim"
+                                .to_string(),
+                    });
+                }
+                let stopping_revision =
+                    surface::TaskRevision::try_new(task.revision.get().saturating_add(1))
+                        .expect("task revision did not exhaust");
+                let control_batch = self.surface_event_batch_with_commit_id(
+                    vec![
+                        (
+                            surface::SurfaceScope::Background {
+                                fence: background_fence.clone(),
+                            },
+                            surface::SurfaceEvent::Operation(
+                                surface::OperationPatch::ControlIntentCommitted {
+                                    operation_id: operation.operation_id.clone(),
+                                    request_id: operation.request_id.clone(),
+                                    intent: surface::PendingControlIntent::Terminalize {
+                                        operation_id: operation.operation_id.clone(),
+                                        cause: surface::TerminalizationCause::UserCancel,
+                                    },
+                                },
+                            ),
+                        ),
+                        (
+                            surface::SurfaceScope::Thread,
+                            surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                                task_id: task.task_id.clone(),
+                                expected_revision: task.revision,
+                                next_revision: stopping_revision,
+                                status: surface::SurfaceTaskStatus::Stopping,
+                                completed_at: None,
+                                result: None,
+                                error: None,
+                            }),
+                        ),
+                    ],
+                    None,
+                );
+                self.commit_background_approval_stage(
+                    pending,
+                    PendingBackgroundApprovalCommit::ActorControl {
+                        fence: background_fence.clone(),
+                        batch: control_batch,
+                    },
+                    "failed to commit denied background approval control",
+                )?;
+            }
+            surface::SurfaceTaskStatus::Stopping
+            | surface::SurfaceTaskStatus::Cancelled
+            | surface::SurfaceTaskStatus::Stopped => {}
+            _ => {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: "denied background approval task left its terminalization path"
+                        .to_string(),
+                });
+            }
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|operation| {
+                operation.operation_id == pending.fence.operation_id && operation.terminal.is_none()
+            })
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "denied background approval operation disappeared after control"
+                    .to_string(),
+            })?;
+        let (finalize_intent_id, terminal_commit_id) =
+            if let Some(PendingBackgroundApprovalCommit::Finalizer {
+                finalize_intent_id,
+                terminal_commit_id,
+                ..
+            }) = pending.pending_commit.as_ref()
+            {
+                (finalize_intent_id.clone(), terminal_commit_id.clone())
+            } else if let Some(finalization) = operation.finalization.as_ref() {
+                (
+                    finalization.finalize_intent_id.clone(),
+                    finalization.terminal_commit_id.clone(),
+                )
+            } else {
+                let finalize_intent_id = surface::SurfaceFinalizeIntentId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7");
+                let terminal_commit_id =
+                    surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                        .expect("generated UUID is v7");
+                let suspended_cause = surface::SuspendedFinalizationCause::Terminalization(
+                    surface::TerminalizationCause::UserCancel,
+                );
+                let finalization_batch = self.surface_event_batch_with_commit_id(
+                    vec![(
+                        surface::SurfaceScope::Background {
+                            fence: background_fence.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::FinalizationStarted {
+                                operation_id: operation.operation_id.clone(),
+                                finalize_intent_id: finalize_intent_id.clone(),
+                                terminal_commit_id: terminal_commit_id.clone(),
+                                selected_cause: surface::OperationFinalizationCause::Suspended(
+                                    suspended_cause.clone(),
+                                ),
+                                suspended_cause: Some(suspended_cause),
+                                expected_settlements: Vec::new(),
+                            },
+                        ),
+                    )],
+                    None,
+                );
+                self.commit_background_approval_stage(
+                    pending,
+                    PendingBackgroundApprovalCommit::Finalizer {
+                        operation_id: operation.operation_id.clone(),
+                        finalize_intent_id: finalize_intent_id.clone(),
+                        terminal_commit_id: terminal_commit_id.clone(),
+                        batch: finalization_batch,
+                    },
+                    "failed to begin denied background approval finalization",
+                )?;
+                (finalize_intent_id, terminal_commit_id)
+            };
+        let terminal = surface::OperationTerminal::Cancelled {
+            reason: surface::CancelReason::User,
+        };
+        let current_snapshot = self.resident_surface.coordinator.state().snapshot();
+        let completion_proof =
+            Self::surface_completion_proof(&current_snapshot, &operation, &terminal, None)?;
+        let terminal_record = surface::OperationTerminalRecord {
+            operation_id: operation.operation_id.clone(),
+            finalize_intent_id: finalize_intent_id.clone(),
+            terminal: terminal.clone(),
+            usage: surface::UsageTotals::default(),
+            source_diagnostic_digest: None,
+            settlement_receipts: Vec::new(),
+            completion_proof,
+            committed_at: surface::UnixMillis::new(0),
+        };
+        let projection = prepare_main_session_task_terminal_projection(
+            self.resident_surface.coordinator.state().snapshot(),
+            &operation.operation_id,
+            &terminal_record,
+        )?
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "denied background approval lost its main-session task projection".to_string(),
+        })?;
+        let mut terminal_events = vec![projection.event.clone()];
+        terminal_events.push((
+            surface::SurfaceScope::Background {
+                fence: background_fence,
+            },
+            surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                record: terminal_record.clone(),
+            }),
+        ));
+        let terminal_batch = self
+            .surface_event_batch_with_commit_id(terminal_events, Some(terminal_commit_id.clone()));
+        self.commit_background_approval_stage(
+            pending,
+            PendingBackgroundApprovalCommit::ActorFinalizerTaskTerminal {
+                operation_id: operation.operation_id.clone(),
+                finalize_intent_id,
+                batch: terminal_batch.clone(),
+            },
+            "failed to commit denied background approval terminal",
+        )?;
+        mirror_main_session_task_terminal_projection(registry, &terminal_record, &projection);
+        self.cache_surface_terminal(surface::OperationTerminalAtCursor {
+            operation_id: operation.operation_id,
+            terminal,
+            completion_proof: terminal_record.completion_proof.clone(),
+            cursor: terminal_batch.cursor_after.clone(),
+            commit_class: terminal_batch.commit_class.clone(),
+            batch_digest: terminal_batch.batch_digest.clone(),
+        });
+        let _ = registry.finish_denied_pending_tool_approval(pending.task.task_id.as_str());
+        Ok(())
+    }
+
+    pub(super) fn uncommitted_interaction_response(
+        request_id: surface::SurfaceRequestId,
+        interaction: &ResidentSurfaceInteraction,
+        code: surface::SurfaceMutationErrorCode,
+        message: &'static str,
+    ) -> surface::MutationReply<surface::RespondInteractionOutput> {
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid {
+                request_id,
+                target: Some(surface::MutationTarget::Interaction {
+                    thread_id: interaction.record.thread_id.clone(),
+                    interaction_id: interaction.record.interaction_id.clone(),
+                }),
+                error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                    code,
+                    message: surface::DisplayText::new(message),
+                    winning_request_id: None,
+                    current_revision: Some(surface::SurfaceMutationRevision::Interaction {
+                        thread_id: interaction.record.thread_id.clone(),
+                        interaction_id: interaction.record.interaction_id.clone(),
+                        revision: interaction.revision,
+                        route_epoch: interaction_route_epoch(&interaction.route),
+                    }),
+                }),
+            },
+        }
+    }
+
+    pub(super) fn stale_interaction_response(
+        request_id: surface::SurfaceRequestId,
+        interaction: &ResidentSurfaceInteraction,
+        code: surface::SurfaceMutationErrorCode,
+        message: &'static str,
+    ) -> surface::MutationReply<surface::RespondInteractionOutput> {
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Stale {
+                request_id,
+                target: Some(surface::MutationTarget::Interaction {
+                    thread_id: interaction.record.thread_id.clone(),
+                    interaction_id: interaction.record.interaction_id.clone(),
+                }),
+                error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                    code,
+                    message: surface::DisplayText::new(message),
+                    winning_request_id: None,
+                    current_revision: Some(surface::SurfaceMutationRevision::Interaction {
+                        thread_id: interaction.record.thread_id.clone(),
+                        interaction_id: interaction.record.interaction_id.clone(),
+                        revision: interaction.revision,
+                        route_epoch: interaction_route_epoch(&interaction.route),
+                    }),
+                }),
+            },
+        }
+    }
+
+    pub(super) fn prepare_surface_terminalization(
+        &self,
+        fence: &surface::SurfaceOperationFence,
+        request_id: surface::SurfaceRequestId,
+        cause: surface::TerminalizationCause,
+    ) -> Result<PreparedSurfaceTerminalization, surface::SurfaceClientCommandError> {
+        if self
+            .resident_surface
+            .interactions
+            .values()
+            .any(|interaction| {
+                &interaction.record.fence == fence
+                    && interaction.winning_receipt.is_none()
+                    && interaction.private_response.is_some()
+            })
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let reason = match cause {
+            surface::TerminalizationCause::HostShutdown => {
+                surface::InteractionCancelReason::HostShutdown
+            }
+            surface::TerminalizationCause::ThreadClose => {
+                surface::InteractionCancelReason::ThreadClose
+            }
+            surface::TerminalizationCause::UserCancel => {
+                surface::InteractionCancelReason::OperationCancelled {
+                    reason: surface::CancelReason::User,
+                }
+            }
+            surface::TerminalizationCause::GoalPause => {
+                surface::InteractionCancelReason::OperationCancelled {
+                    reason: surface::CancelReason::GoalPause,
+                }
+            }
+        };
+        let mut interactions = self
+            .resident_surface
+            .interactions
+            .iter()
+            .filter(|(_, interaction)| {
+                &interaction.record.fence == fence
+                    && interaction.winning_receipt.is_none()
+                    && interaction.cancelled.is_none()
+                    && interaction.private_response.is_none()
+            })
+            .map(|(interaction_id, interaction)| (interaction_id.clone(), interaction.revision))
+            .collect::<Vec<_>>();
+        interactions.sort_by_key(|(interaction_id, _)| interaction_id.clone());
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let mut capability_calls = self
+            .resident_surface
+            .capability
+            .durable_calls(snapshot)
+            .filter(|(call, _, _)| &call.fence == fence)
+            .collect::<Vec<_>>();
+        capability_calls.sort_by_key(|(call, _, _)| call.call_id.clone());
+        let mut events = vec![(
+            surface::SurfaceScope::Operation {
+                operation_id: fence.operation_id.clone(),
+            },
+            surface::SurfaceEvent::Operation(surface::OperationPatch::ControlIntentCommitted {
+                operation_id: fence.operation_id.clone(),
+                request_id,
+                intent: surface::PendingControlIntent::Terminalize {
+                    operation_id: fence.operation_id.clone(),
+                    cause,
+                },
+            }),
+        )];
+        for (interaction_id, expected_revision) in &interactions {
+            let next_revision =
+                surface::InteractionRevision::try_new(expected_revision.get().saturating_add(1))
+                    .expect("interaction revision did not exhaust");
+            // Detached child permission interactions are thread-owned after
+            // the parent generation has ended. Classify from the durable
+            // projection so malformed or stale resident entries stay on the
+            // generation path and fail closed in the normal authority check.
+            let interaction_scope = snapshot
+                .interactions
+                .iter()
+                .find(|interaction| &interaction.interaction_id == interaction_id)
+                .filter(|interaction| {
+                    surface::detached_child_permission_interaction_matches(
+                        snapshot,
+                        interaction,
+                        true,
+                        false,
+                    ) || surface::detached_child_permission_interaction_terminal_matches(
+                        snapshot,
+                        interaction,
+                    )
+                })
+                .map(|_| surface::SurfaceScope::Thread)
+                .unwrap_or_else(|| surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                });
+            events.push((
+                interaction_scope,
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::Cancelled {
+                    interaction_id: interaction_id.clone(),
+                    expected_revision: *expected_revision,
+                    next_revision,
+                    reason: reason.clone(),
+                }),
+            ));
+        }
+        let mut terminalized_capability_calls = Vec::new();
+        let mut terminalized_tool_ids = BTreeSet::new();
+        let mut terminalized_tool_calls = Vec::new();
+        let covered_terminal_leases = capability_calls
+            .iter()
+            .filter_map(|(_, lease, _)| lease.as_ref().map(|lease| lease.lease_id.clone()))
+            .collect::<BTreeSet<_>>();
+        for (mut call, terminal_cleanup_lease, write_claimed) in capability_calls {
+            let diagnostic = surface::SafeDiagnosticText::try_new(match cause {
+                surface::TerminalizationCause::HostShutdown => {
+                    "ACP capability cancelled by host shutdown"
+                }
+                surface::TerminalizationCause::ThreadClose => {
+                    "ACP capability cancelled by thread close"
+                }
+                surface::TerminalizationCause::UserCancel => "ACP capability cancelled by user",
+                surface::TerminalizationCause::GoalPause => {
+                    "ACP capability cancelled by Goal pause"
+                }
+            })
+            .expect("fixed capability cancellation diagnostic is bounded");
+            let terminal_cleanup_was_prepared = matches!(
+                (&call.kind, &call.state),
+                (
+                    surface::SurfaceCapabilityCallKind::TerminalKill
+                        | surface::SurfaceCapabilityCallKind::TerminalRelease,
+                    surface::SurfaceCapabilityCallState::Prepared,
+                )
+            );
+            call.state = match (&call.kind, &call.state) {
+                (
+                    surface::SurfaceCapabilityCallKind::ReadTextFile
+                    | surface::SurfaceCapabilityCallKind::TerminalOutput
+                    | surface::SurfaceCapabilityCallKind::TerminalWaitForExit
+                    | surface::SurfaceCapabilityCallKind::WriteTextFile
+                    | surface::SurfaceCapabilityCallKind::TerminalCreate,
+                    surface::SurfaceCapabilityCallState::Prepared,
+                ) if !write_claimed => {
+                    surface::SurfaceCapabilityCallState::FailedBeforeWrite { error: diagnostic }
+                }
+                (
+                    surface::SurfaceCapabilityCallKind::ReadTextFile
+                    | surface::SurfaceCapabilityCallKind::TerminalOutput
+                    | surface::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                    surface::SurfaceCapabilityCallState::Prepared,
+                ) => surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                    error: diagnostic,
+                },
+                (
+                    surface::SurfaceCapabilityCallKind::ReadTextFile
+                    | surface::SurfaceCapabilityCallKind::TerminalOutput
+                    | surface::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                    surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => surface::SurfaceCapabilityCallState::ObservationUnavailable {
+                    error: diagnostic,
+                },
+                (
+                    surface::SurfaceCapabilityCallKind::WriteTextFile,
+                    surface::SurfaceCapabilityCallState::DeliveryPossible
+                    | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: surface::ExternalEffectKind::FileWrite,
+                    error: diagnostic,
+                },
+                (
+                    surface::SurfaceCapabilityCallKind::TerminalCreate,
+                    surface::SurfaceCapabilityCallState::DeliveryPossible
+                    | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: surface::ExternalEffectKind::TerminalCreate,
+                    error: diagnostic,
+                },
+                (
+                    surface::SurfaceCapabilityCallKind::TerminalKill,
+                    surface::SurfaceCapabilityCallState::Prepared
+                    | surface::SurfaceCapabilityCallState::DeliveryPossible
+                    | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: surface::ExternalEffectKind::TerminalKill,
+                    error: diagnostic,
+                },
+                (
+                    surface::SurfaceCapabilityCallKind::TerminalRelease,
+                    surface::SurfaceCapabilityCallState::Prepared
+                    | surface::SurfaceCapabilityCallState::DeliveryPossible
+                    | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: surface::ExternalEffectKind::TerminalRelease,
+                    error: diagnostic,
+                },
+                _ => continue,
+            };
+            if terminal_cleanup_was_prepared {
+                let mut delivery_possible = call.clone();
+                delivery_possible.state = surface::SurfaceCapabilityCallState::DeliveryPossible;
+                events.push((
+                    surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    surface::SurfaceEvent::Tool(surface::ToolPatch::CapabilityCallChanged {
+                        call: delivery_possible,
+                    }),
+                ));
+            }
+            events.push((
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Tool(surface::ToolPatch::CapabilityCallChanged {
+                    call: call.clone(),
+                }),
+            ));
+            if matches!(
+                &call.state,
+                surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: surface::ExternalEffectKind::TerminalCreate,
+                    ..
+                }
+            ) {
+                events.push((
+                    surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    surface::SurfaceEvent::Tool(surface::ToolPatch::RemoteTerminalLeaseChanged {
+                        lease: surface::SurfaceRemoteTerminalLease {
+                            lease_id: ResidentCapabilityController::terminal_create_lease_id(
+                                &call.call_id,
+                            ),
+                            owning_tool_call_id: call.owning_tool_call_id.clone(),
+                            state: surface::SurfaceRemoteTerminalLeaseState::IdentityUnknown {
+                                create_call_id: call.call_id.clone(),
+                            },
+                        },
+                    }),
+                ));
+            } else if matches!(
+                &call.state,
+                surface::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: surface::ExternalEffectKind::TerminalKill
+                        | surface::ExternalEffectKind::TerminalRelease,
+                    ..
+                }
+            ) {
+                let terminal_cleanup_lease = terminal_cleanup_lease
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                let lease = snapshot
+                    .tools
+                    .iter()
+                    .find(|tool| tool.request.tool_call_id == call.owning_tool_call_id)
+                    .and_then(|tool| {
+                        tool.terminal_leases.iter().find(|lease| {
+                            lease.lease_id == terminal_cleanup_lease.lease_id
+                                && matches!(
+                                    &lease.state,
+                                    surface::SurfaceRemoteTerminalLeaseState::KillPending {
+                                        terminal_id,
+                                        owner_fence,
+                                    } | surface::SurfaceRemoteTerminalLeaseState::ReleasePending {
+                                        terminal_id,
+                                        owner_fence,
+                                    } if owner_fence == fence
+                                        && terminal_id == &terminal_cleanup_lease.terminal_id
+                                )
+                        })
+                    })
+                    .cloned()
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                let terminal_id = match lease.state {
+                    surface::SurfaceRemoteTerminalLeaseState::KillPending {
+                        terminal_id, ..
+                    }
+                    | surface::SurfaceRemoteTerminalLeaseState::ReleasePending {
+                        terminal_id,
+                        ..
+                    } => terminal_id,
