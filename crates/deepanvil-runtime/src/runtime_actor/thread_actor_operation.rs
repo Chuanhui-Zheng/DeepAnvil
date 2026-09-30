@@ -2347,3 +2347,786 @@ impl ThreadActor {
                         task_id: fence.task_id,
                     }),
                     error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::InvalidRequest,
+                        message: surface::DisplayText::new("task does not exist"),
+                        winning_request_id: None,
+                        current_revision: None,
+                    }),
+                },
+            });
+        };
+        let target = surface::MutationTarget::Task {
+            thread_id: snapshot.thread.thread_id.clone(),
+            task_id: task.task_id.clone(),
+        };
+        let current_revision = Some(surface::SurfaceMutationRevision::Task {
+            thread_id: snapshot.thread.thread_id.clone(),
+            revision: task.revision,
+        });
+        if task.revision != fence.task_revision || task.background_fence != fence.background_owner {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(target),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new("task ownership fence is stale"),
+                        winning_request_id: None,
+                        current_revision,
+                    }),
+                },
+            });
+        }
+        let from_conversation = origin == surface::StopOrigin::AgentConversation;
+        if (has_active_task_ownership || from_conversation)
+            && task.task_type != surface::SurfaceTaskType::Subagent
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if task.task_type == surface::SurfaceTaskType::Subagent {
+            if foreground {
+                return Ok(surface::MutationReply::Uncommitted {
+                    mutation: surface::UncommittedMutation::Invalid {
+                        request_id,
+                        target: Some(target),
+                        error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                            code: surface::SurfaceMutationErrorCode::IllegalState,
+                            message: surface::DisplayText::new(
+                                "subagents cannot be foregrounded as main sessions",
+                            ),
+                            winning_request_id: None,
+                            current_revision,
+                        }),
+                    },
+                });
+            }
+            if matches!(
+                task.status,
+                surface::SurfaceTaskStatus::Stopped
+                    | surface::SurfaceTaskStatus::Completed
+                    | surface::SurfaceTaskStatus::Failed
+                    | surface::SurfaceTaskStatus::Blocked
+                    | surface::SurfaceTaskStatus::Cancelled
+            ) {
+                return Ok(subagent_already_terminal(
+                    request_id,
+                    target,
+                    current_revision,
+                ));
+            }
+            let Some(subagent_id) = task.subagent_id.as_ref() else {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            };
+            let Some(subagent) = snapshot
+                .subagents
+                .iter()
+                .find(|candidate| candidate.subagent_id == *subagent_id)
+                .cloned()
+            else {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            };
+            let task_registry = self.handle.task_registry();
+            let registry = active.map_or(&task_registry, |active| &active.task_registry);
+            let record = registry.get(task.task_id.as_str());
+            let running = active.and_then(|active| active.surface_operation.as_ref());
+            let kept = self
+                .agent_controller
+                .as_ref()
+                .is_some_and(|controller| controller.keeps_subagents_in_process());
+            if has_kept_subagent_binding(&snapshot, &subagent, kept, record.as_ref())
+                || (!from_conversation
+                    && is_running_kept_subagent(running, &subagent, kept, record.as_ref()))
+            {
+                return self.stop_kept_subagent(
+                    registry,
+                    request_id,
+                    target,
+                    &task,
+                    current_revision,
+                    origin,
+                );
+            }
+            if from_conversation
+                || !matches!(
+                    subagent.owner,
+                    surface::SurfaceSubagentOwner::DetachedTask { .. }
+                )
+                || subagent.status != surface::SurfaceSubagentStatus::Running
+            {
+                // The conversation client rereads the task on IllegalState
+                // because its registry record can end ahead of the row.
+                let code = if from_conversation {
+                    surface::SurfaceMutationErrorCode::UnsupportedOperation
+                } else {
+                    surface::SurfaceMutationErrorCode::IllegalState
+                };
+                return Ok(surface::MutationReply::Uncommitted {
+                    mutation: surface::UncommittedMutation::Invalid {
+                        request_id,
+                        target: Some(target),
+                        error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                            code,
+                            message: surface::DisplayText::new(
+                                "this subagent cannot be stopped independently",
+                            ),
+                            winning_request_id: None,
+                            current_revision,
+                        }),
+                    },
+                });
+            }
+
+            task_registry
+                .request_stop_detached(task.task_id.as_str())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let stopped_record = task_registry
+                .get(task.task_id.as_str())
+                .filter(|record| record.status == TaskStatus::Stopped)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let completed_at = surface::UnixMillis::new(
+                stopped_record
+                    .completed_at_ms
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+            );
+            let next_task_revision = surface::TaskRevision::try_new(
+                task.revision
+                    .get()
+                    .checked_add(1)
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let next_subagent_revision = surface::SubagentRevision::try_new(
+                subagent
+                    .revision
+                    .get()
+                    .checked_add(1)
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let mut activity_history = subagent.subagent_activity_history.clone();
+            deepanvil_core::task_types::append_subagent_activity_history(
+                &mut activity_history,
+                "stopped by user".to_string(),
+                subagent.turn,
+                completed_at.get(),
+            );
+            let batch = self.surface_event_batch_with_commit_id(
+                vec![
+                    (
+                        surface::SurfaceScope::Thread,
+                        surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                            task_id: task.task_id.clone(),
+                            expected_revision: task.revision,
+                            next_revision: next_task_revision,
+                            status: surface::SurfaceTaskStatus::Stopped,
+                            completed_at: Some(completed_at),
+                            result: Some(surface::DisplayText::new(
+                                stopped_record.result.as_deref().unwrap_or("Task stopped"),
+                            )),
+                            error: None,
+                        }),
+                    ),
+                    (
+                        surface::SurfaceScope::Thread,
+                        surface::SurfaceEvent::Subagent(surface::SubagentPatch::Stopped {
+                            subagent_id: subagent.subagent_id.clone(),
+                            expected_revision: subagent.revision,
+                            next_revision: next_subagent_revision,
+                            owner: subagent.owner.clone(),
+                            subagent_activity_history: activity_history,
+                            // Preserve the last actor-accepted continuation. The registry is
+                            // an execution mirror and may be updated by the kill path before
+                            // this terminal surface event is committed.
+                            continuation: subagent.continuation.clone(),
+                        }),
+                    ),
+                ],
+                None,
+            );
+            self.commit_surface_actor_batch_with_retry(&batch)?;
+            let committed_task = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .tasks
+                .iter()
+                .find(|candidate| candidate.task_id == task.task_id)
+                .cloned()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            return Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target,
+                    disposition: surface::MutationDisposition::Accepted,
+                    acknowledgements: surface::NonEmptyVec::try_new(
+                        batch
+                            .events
+                            .as_slice()
+                            .iter()
+                            .map(|event| surface::MutationCommitAck::ThreadLocalCursor {
+                                cursor: batch.cursor_after.clone(),
+                                family: match event.event {
+                                    surface::SurfaceEvent::Task(_) => {
+                                        surface::SurfaceFactFamily::Task
+                                    }
+                                    surface::SurfaceEvent::Subagent(_) => {
+                                        surface::SurfaceFactFamily::Subagent
+                                    }
+                                    _ => unreachable!("subagent stop batch has two fact families"),
+                                },
+                                event_id: event.event_id.clone(),
+                                commit_class: batch.commit_class.clone(),
+                            })
+                            .collect(),
+                    )
+                    .expect("subagent stop commit has task and subagent acknowledgements"),
+                },
+                value: surface::TaskControlOutput {
+                    task: committed_task,
+                    cursor: batch.cursor_after,
+                },
+            });
+        }
+        if task.task_type != surface::SurfaceTaskType::MainSession
+            || matches!(
+                task.status,
+                surface::SurfaceTaskStatus::Stopped
+                    | surface::SurfaceTaskStatus::Completed
+                    | surface::SurfaceTaskStatus::Failed
+                    | surface::SurfaceTaskStatus::Blocked
+                    | surface::SurfaceTaskStatus::Cancelled
+            )
+        {
+            let message = if foreground {
+                "foreground task requires a backgrounded task".to_string()
+            } else {
+                let status = match task.status {
+                    surface::SurfaceTaskStatus::Stopped => "stopped",
+                    surface::SurfaceTaskStatus::Completed => "completed",
+                    surface::SurfaceTaskStatus::Blocked => "blocked",
+                    surface::SurfaceTaskStatus::Failed => "failed",
+                    surface::SurfaceTaskStatus::Cancelled => "cancelled",
+                    _ => "not controllable",
+                };
+                format!("task is already {status}")
+            };
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: Some(target),
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::IllegalState,
+                        message: surface::DisplayText::new(message),
+                        winning_request_id: None,
+                        current_revision,
+                    }),
+                },
+            });
+        }
+        if foreground && (!task.backgrounded || task.background_fence.is_none()) {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: Some(target),
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::IllegalState,
+                        message: surface::DisplayText::new(
+                            "foreground task requires a backgrounded task",
+                        ),
+                        winning_request_id: None,
+                        current_revision,
+                    }),
+                },
+            });
+        }
+        let Some(parent_operation) = task.parent_operation.as_ref() else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        if !self.bind_surface_operation_controller(client, parent_operation) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let owns_background_provider = self.background_controller.has_provider_matching(|typed| {
+            typed.task_id == task.task_id
+                && typed.fence.operation_fence.operation_id == *parent_operation
+                && (task.background_fence.is_none()
+                    || Some(&typed.fence) == task.background_fence.as_ref())
+        });
+        let owns_suspended_background_approval = foreground
+            && task.status == surface::SurfaceTaskStatus::ApprovalRequired
+            && task.background_fence.as_ref().is_some_and(|fence| {
+                snapshot.background_operations.iter().any(|background| {
+                    &background.fence == fence
+                        && background.operation_id == *parent_operation
+                        && snapshot.operation_history.iter().any(|operation| {
+                            operation.operation_id == *parent_operation
+                                && matches!(
+                                    operation.phase,
+                                    surface::OperationPhase::Suspended {
+                                        cause: surface::SuspensionCause::ProviderSuspended { .. }
+                                    }
+                                )
+                        })
+                })
+            });
+        if !owns_background_provider && !owns_suspended_background_approval {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if !foreground {
+            let operation_id = parent_operation.clone();
+            let (_, batch) = self.cancel_surface_background_provider_with_batch(
+                request_id.clone(),
+                operation_id,
+                &snapshot,
+            )?;
+            let committed_task = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .tasks
+                .iter()
+                .find(|candidate| candidate.task_id == task.task_id)
+                .cloned()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let task_event = &batch.events.as_slice()[1];
+            return Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target,
+                    disposition: surface::MutationDisposition::Accepted,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![
+                        surface::MutationCommitAck::ThreadLocalCursor {
+                            cursor: batch.cursor_after.clone(),
+                            family: surface::SurfaceFactFamily::Task,
+                            event_id: task_event.event_id.clone(),
+                            commit_class: batch.commit_class.clone(),
+                        },
+                    ])
+                    .expect("task stop commit has one task acknowledgement"),
+                },
+                value: surface::TaskControlOutput {
+                    task: committed_task,
+                    cursor: batch.cursor_after,
+                },
+            });
+        }
+        let next_revision = surface::TaskRevision::try_new(
+            task.revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::OwnershipChanged {
+                    task_id: task.task_id.clone(),
+                    expected_revision: task.revision,
+                    next_revision,
+                    backgrounded: false,
+                    background_fence: None,
+                }),
+            )],
+            None,
+        );
+        let task_registry = self
+            .state
+            .as_ref()
+            .map(|state| state.thread.session().task_registry().clone())
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if task_registry.get(task.task_id.as_str()).is_none() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let ownership = PendingSurfaceTaskOwnership {
+            operation_id: parent_operation.clone(),
+            task_id: task.task_id.clone(),
+            task_registry,
+            backgrounded: false,
+            batch: batch.clone(),
+            retry_at: tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+        };
+        if self.commit_surface_actor_batch_with_retry(&batch).is_err() {
+            self.background_controller.retain_task_ownership(ownership);
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        Self::mirror_surface_task_ownership(&ownership);
+        let committed_task = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .tasks
+            .iter()
+            .find(|candidate| candidate.task_id == task.task_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let event = &batch.events.as_slice()[0];
+        Ok(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target,
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Task,
+                        event_id: event.event_id.clone(),
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("task ownership commit has one acknowledgement"),
+            },
+            value: surface::TaskControlOutput {
+                task: committed_task,
+                cursor: batch.cursor_after,
+            },
+        })
+    }
+
+    fn surface_workflow_launch_target(&self) -> surface::MutationTarget {
+        surface::MutationTarget::Thread {
+            thread_id: self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .thread
+                .thread_id
+                .clone(),
+        }
+    }
+
+    fn invalid_surface_workflow_launch(
+        &self,
+        request_id: surface::SurfaceRequestId,
+        code: surface::SurfaceMutationErrorCode,
+        message: impl Into<String>,
+    ) -> surface::MutationReply<surface::WorkflowControlOutput> {
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid {
+                request_id,
+                target: Some(self.surface_workflow_launch_target()),
+                error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                    code,
+                    message: surface::DisplayText::new(message),
+                    winning_request_id: None,
+                    current_revision: None,
+                }),
+            },
+        }
+    }
+
+    pub(super) fn control_surface_workflow(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::WorkflowControlAction,
+        operation_running: bool,
+    ) -> Result<
+        surface::MutationReply<surface::WorkflowControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let (catalog_entry_id, observed_catalog_revision, args, parent) = match action {
+            surface::WorkflowControlAction::Launch {
+                catalog_entry_id,
+                observed_catalog_revision,
+                args,
+                parent,
+            } => (catalog_entry_id, observed_catalog_revision, args, parent),
+            surface::WorkflowControlAction::Stop { fence } => {
+                return self.stop_surface_workflow(request_id, fence);
+            }
+            surface::WorkflowControlAction::Pause { .. }
+            | surface::WorkflowControlAction::Resume { .. } => {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+        };
+        let catalog_revision = surface::WorkflowCatalogRevision::try_new(1).expect("one is valid");
+        if observed_catalog_revision != catalog_revision {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(self.surface_workflow_launch_target()),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new(format!(
+                            "workflow catalog revision {} is stale; the current revision is 1",
+                            observed_catalog_revision.get(),
+                        )),
+                        winning_request_id: None,
+                        current_revision: Some(surface::SurfaceMutationRevision::WorkflowCatalog {
+                            revision: catalog_revision,
+                        }),
+                    }),
+                },
+            });
+        }
+        if parent.is_some() {
+            return Ok(self.invalid_surface_workflow_launch(
+                request_id,
+                surface::SurfaceMutationErrorCode::InvalidInput,
+                "launching a workflow under a parent operation is not supported",
+            ));
+        }
+        let mut raw_args = serde_json::Map::new();
+        for (name, value) in args {
+            let value = match serde_json::from_str(value.as_str()) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Ok(self.invalid_surface_workflow_launch(
+                        request_id,
+                        surface::SurfaceMutationErrorCode::InvalidInput,
+                        format!(
+                            "workflow argument `{}` is not valid JSON: {error}",
+                            name.as_str()
+                        ),
+                    ));
+                }
+            };
+            if raw_args.insert(name.as_str().to_string(), value).is_some() {
+                return Ok(self.invalid_surface_workflow_launch(
+                    request_id,
+                    surface::SurfaceMutationErrorCode::InvalidInput,
+                    format!(
+                        "workflow argument `{}` was provided more than once",
+                        name.as_str()
+                    ),
+                ));
+            }
+        }
+        let workflow_args = serde_json::Value::Object(raw_args);
+        if let Some(replay) = self.replay_surface_workflow_launch(
+            client,
+            request_id.clone(),
+            &catalog_entry_id,
+            &workflow_args,
+        )? {
+            return Ok(replay);
+        }
+        if operation_running
+            || self.active.is_some()
+            || self.operation_recovery.pending_manual_compaction.is_some()
+        {
+            return Ok(self.invalid_surface_workflow_launch(
+                request_id,
+                surface::SurfaceMutationErrorCode::IllegalState,
+                "another operation is running; run the workflow after it finishes",
+            ));
+        }
+        if let Err(error) = self.ensure_background_capacity(1) {
+            return Ok(self.invalid_surface_workflow_launch(
+                request_id,
+                surface::SurfaceMutationErrorCode::IllegalState,
+                error.to_string(),
+            ));
+        }
+        let config = self.config.clone();
+        if !config.workflows.enabled {
+            return Ok(self.invalid_surface_workflow_launch(
+                request_id,
+                surface::SurfaceMutationErrorCode::IllegalState,
+                "workflows are disabled",
+            ));
+        }
+        let cwd = config
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let task_registry = self
+            .state
+            .as_ref()
+            .map(|state| state.thread.session().task_registry().clone())
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let runner = WorkflowRunner::for_session(config, task_registry.clone(), &cwd)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let prepared = match runner.prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+            name: Some(catalog_entry_id.as_str().to_string()),
+            args: Some(workflow_args.clone()),
+            ..Default::default()
+        })) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let code = match error.kind() {
+                    io::ErrorKind::NotFound => surface::SurfaceMutationErrorCode::UnknownWorkflow,
+                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+                        surface::SurfaceMutationErrorCode::InvalidInput
+                    }
+                    _ => return Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+                };
+                return Ok(self.invalid_surface_workflow_launch(
+                    request_id,
+                    code,
+                    error.to_string(),
+                ));
+            }
+        };
+        let tool_use_id = format!("workflow-{}", uuid::Uuid::new_v4());
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let task_id = surface::SurfaceTaskId::try_new(prepared.task_id.clone())
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let workflow_run_id = surface::SurfaceWorkflowRunId::try_new(prepared.run_id.clone())
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let workflow_name = match surface::NonEmptyText::try_new(prepared.workflow_name.clone()) {
+            Ok(name) => name,
+            Err(_) => {
+                return Ok(self.invalid_surface_workflow_launch(
+                    request_id,
+                    surface::SurfaceMutationErrorCode::InvalidInput,
+                    format!(
+                        "workflow script `{}` has an empty `name` in `export const meta`",
+                        catalog_entry_id.as_str()
+                    ),
+                ));
+            }
+        };
+        let surface_tool_use_id = surface::SurfaceToolCallId::try_new(tool_use_id.clone())
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+
+        let operation_id =
+            surface::SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let lease = surface::ReservationLease::new(
+            surface::SurfaceAdmissionLeaseId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            operation_id.clone(),
+            surface::SequenceNumber::new(snapshot.queued_operations.len() as u64 + 1),
+            self.resident_surface
+                .hub
+                .authority()
+                .host_incarnation()
+                .clone(),
+            surface::MonotonicInstant {
+                clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7"),
+                tick: surface::MonotonicTick::new(0),
+            },
+        );
+        let replayability = surface::Replayability::NonReplayable {
+            reason: surface::NonReplayableReason::Missing,
+            live_capsule: surface::LiveOperationCapsule::Available {
+                incarnation: snapshot.cursor.incarnation.clone(),
+            },
+        };
+        let capability_fingerprint =
+            surface_workflow_launch_fingerprint(&catalog_entry_id, &workflow_args);
+        let operation = surface::OperationRecord {
+            operation_id: operation_id.clone(),
+            request_id: request_id.clone(),
+            intent: surface::OperationIntent {
+                origin: surface::OperationOrigin::TuiUser,
+                kind: surface::OperationKind::StandaloneWorkflow {
+                    workflow: catalog_entry_id,
+                },
+                initial_replayability: replayability.clone(),
+                busy_disposition: surface::BusyDisposition::Queue,
+                interrupt_settlement: surface::InterruptSettlement::SuspendUntilExplicitControl,
+                legacy_visibility: surface::LegacyVisibility::PublishAfterAdmitted,
+                settings_revision: snapshot.settings.thread_revision,
+                policy_epoch: snapshot.settings.effective.policy_epoch,
+                required_capabilities: Default::default(),
+                capability_fingerprint: capability_fingerprint.clone(),
+                settings_receipt: surface::OperationSettingsPreparationReceipt::Current {
+                    settings_revision: snapshot.settings.thread_revision,
+                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                },
+            },
+            phase: surface::OperationPhase::Requested,
+            reservation: lease,
+            ready_for_admission: false,
+            initial_logical_turn_id: None,
+            initial_input_item_id: None,
+            generations: Vec::new(),
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        };
+        let generation_fence = surface::SurfaceOperationFence {
+            thread_id: snapshot.thread.thread_id.clone(),
+            thread_owner_epoch: snapshot.thread.owner_epoch,
+            operation_id: operation_id.clone(),
+            generation_id: surface::SurfaceGenerationId::new(0),
+        };
+        let logical_turn_id = TurnId::new();
+        let generation = surface::GenerationRecord {
+            fence: generation_fence.clone(),
+            logical_turn_id: logical_turn_id.clone(),
+            input: surface::GenerationInputState::NotApplicable,
+            predecessor: None,
+            attempt: surface::GenerationAttempt::Initial,
+            goal_identity: None,
+            replayability: replayability.clone(),
+            required_capabilities: Default::default(),
+            capability_fingerprint: capability_fingerprint.clone(),
+            phase: surface::GenerationPhase::Reserved,
+            started_witness: None,
+            stop_reason: None,
+        };
+        let background_fence = surface::SurfaceBackgroundFence {
+            operation_fence: generation_fence.clone(),
+            background_owner_token: surface::SurfaceBackgroundOwnerToken::new(random_token_bytes()),
+        };
+        let task = surface::SurfaceTask {
+            task_id: task_id.clone(),
+            revision: surface::TaskRevision::try_new(1).expect("one is valid"),
+            task_type: surface::SurfaceTaskType::Workflow,
+            status: surface::SurfaceTaskStatus::Running,
+            backgrounded: true,
+            description: surface::DisplayText::new(prepared.workflow_description.clone()),
+            created_at: surface::UnixMillis::new(prepared.created_at_ms),
+            started_at: Some(surface::UnixMillis::new(prepared.created_at_ms)),
+            completed_at: None,
+            parent_operation: Some(operation_id.clone()),
+            parent_task_id: None,
+            background_fence: Some(background_fence.clone()),
+            workflow_run_id: Some(workflow_run_id.clone()),
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        let initial_workflow = surface::SurfaceWorkflow {
+            workflow_run_id: workflow_run_id.clone(),
+            task_id: task_id.clone(),
+            revision: surface::WorkflowRevision::try_new(1).expect("one is valid"),
+            name: workflow_name,
+            status: surface::SurfaceWorkflowStatus::Running,
+            phases: prepared
+                .phases
+                .iter()
+                .cloned()
+                .map(|name| {
+                    Ok(surface::SurfaceWorkflowPhase {
+                        name: surface::NonEmptyText::try_new(name)
+                            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                        status: surface::SurfaceWorkflowStatus::Queued,
+                        started_at: None,
+                        completed_at: None,
+                        agent_count: 0,
+                        summary: None,
+                        error: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, surface::SurfaceClientCommandError>>()?,
+            agents: Vec::new(),
+            result: None,
+            error: None,
+            parent: Some(generation_fence.clone()),
+        };
+        let final_workflow = surface::SurfaceWorkflow {
+            revision: surface::WorkflowRevision::try_new(2).expect("two is valid"),
+            status: surface::SurfaceWorkflowStatus::AsyncLaunched,
+            ..initial_workflow.clone()
+        };
+        let started_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let events = vec![
