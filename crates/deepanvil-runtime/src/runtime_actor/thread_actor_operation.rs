@@ -3913,3 +3913,786 @@ impl ThreadActor {
         let Some(snapshot) =
             crate::mcp_catalog::next_mcp_catalog(&self.handle.mcp_registry, current)
         else {
+            return Ok(());
+        };
+        let previous_revision = current.revision;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::McpCatalog(surface::McpCatalogPatch::Reconciled {
+                    previous_revision,
+                    snapshot,
+                }),
+            )],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)
+    }
+
+    /// Acts on one of the session's MCP servers for a client that may change
+    /// the thread's settings. A reconnect runs on a worker thread: it can
+    /// take the server's whole startup timeout, and a remote server is
+    /// reached with a blocking client that must stay off the actor's
+    /// runtime. The worker hands the result back to the actor, which then
+    /// answers `reply`.
+    pub(super) fn control_surface_mcp_server(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        server: surface::NonEmptyText,
+        action: surface::SurfaceMcpServerAction,
+        reply: McpServerControlReply,
+    ) {
+        if !self.admits_surface_client(client, surface::SurfaceCapability::ManageThreadSettings) {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::Unauthorized));
+            return;
+        }
+        match action {
+            surface::SurfaceMcpServerAction::Reconnect => {
+                let registry = self.handle.mcp_registry.clone();
+                // A weak sender: a pending reconnect must not keep a closed
+                // thread's mailbox open.
+                let command_tx = self.handle.command_tx.downgrade();
+                // When the worker cannot start, or the actor is gone by the
+                // time it is done, `reply` is dropped, which its caller reads
+                // as the runtime being unavailable.
+                let _ = thread::Builder::new()
+                    .name("deepanvil-mcp-reconnect".to_string())
+                    .spawn(move || {
+                        let result = registry.reconnect_server(server.as_str());
+                        if let Some(command_tx) = command_tx.upgrade() {
+                            let _ = send_thread_command_retrying_full(
+                                &command_tx,
+                                ThreadCommand::SurfaceMcpServerReconnected {
+                                    server,
+                                    result,
+                                    reply,
+                                },
+                            );
+                        }
+                    });
+            }
+        }
+    }
+
+    /// Has an MCP server expand one of its prompts for a client that may
+    /// read the thread. The server is asked on a worker thread, which
+    /// answers `reply` itself: the request can take the server's whole
+    /// timeout, and a remote server is reached with a blocking client that
+    /// must stay off the actor's runtime. Nothing is committed. What the
+    /// server cannot expand is answered with why.
+    pub(super) fn expand_surface_mcp_prompt(
+        &self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        server: surface::NonEmptyText,
+        prompt: surface::NonEmptyText,
+        arguments: Vec<(String, String)>,
+        reply: McpPromptExpansionReply,
+    ) {
+        if !self.admits_surface_client(client, surface::SurfaceCapability::ReadSnapshot) {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::Unauthorized));
+            return;
+        }
+        let registry = self.handle.mcp_registry.clone();
+        // When the worker cannot start, `reply` is dropped, which its caller
+        // reads as the runtime being unavailable.
+        let _ = thread::Builder::new()
+            .name("deepanvil-mcp-prompt".to_string())
+            .spawn(move || {
+                let arguments = arguments.into_iter().collect();
+                let expansion = registry
+                    .get_prompt(server.as_str(), prompt.as_str(), &arguments)
+                    .map(|expansion| surface::SurfaceMcpPromptExpansion {
+                        text: expansion.text,
+                        images: expansion.images,
+                    })
+                    .map_err(surface::DisplayText::new);
+                let _ = reply.send(Ok(expansion));
+            });
+    }
+
+    /// Publishes the catalog after `server` was reconnected, and answers
+    /// with the status the catalog gives it. A name no server has is
+    /// answered with the reconnect's error.
+    pub(super) fn finish_surface_mcp_server_reconnect(
+        &mut self,
+        server: &surface::NonEmptyText,
+        result: Result<(), String>,
+    ) -> Result<surface::SurfaceMcpServerStatus, surface::SurfaceClientCommandError> {
+        self.publish_mcp_catalog()?;
+        let canonical = deepanvil_mcp::canonical_server_name(server.as_str());
+        let status = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .mcp_catalog
+            .servers
+            .iter()
+            .find(|listed| listed.name.as_str() == canonical)
+            .map(|listed| listed.status.clone());
+        match (status, result) {
+            (Some(status), _) => Ok(status),
+            (None, Err(error)) => Ok(surface::SurfaceMcpServerStatus::Failed {
+                message: surface::DisplayText::new(error),
+            }),
+            (None, Ok(())) => Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+        }
+    }
+
+    pub(super) fn pinned_context_mutation(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::PinnedContextAction,
+    ) -> Result<
+        surface::MutationReply<surface::PinnedContextMutationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if !self.admits_surface_client(client, surface::SurfaceCapability::ManagePinnedContext) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.active.is_some() || self.operation_recovery.pending_manual_compaction.is_some() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let surface::PinnedContextAction::Add {
+            expected_revision,
+            entry,
+            memory_receipt: _memory_receipt,
+        } = action
+        else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let current = &snapshot.pinned_context;
+        if expected_revision != current.revision {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(surface::MutationTarget::Thread {
+                        thread_id: snapshot.thread.thread_id.clone(),
+                    }),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new("pinned context revision is stale"),
+                        winning_request_id: None,
+                        current_revision: Some(surface::SurfaceMutationRevision::PinnedContext {
+                            thread_id: snapshot.thread.thread_id.clone(),
+                            revision: current.revision,
+                        }),
+                    }),
+                },
+            });
+        }
+        if current.entries.iter().any(|current| current.id == entry.id) {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let next_revision = surface::PinnedContextRevision::try_new(
+            current
+                .revision
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        )
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::PinnedContext(surface::PinnedContextPatch::Added {
+                    previous_revision: current.revision,
+                    next_revision,
+                    entry: entry.clone(),
+                }),
+            )],
+            None,
+        );
+        self.commit_surface_actor_batch_with_retry(&batch)?;
+        if let Some(state) = self.state.as_mut() {
+            state
+                .thread
+                .session_mut()
+                .add_pinned_context(entry.content.as_str().to_string());
+        }
+        let next_snapshot = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .pinned_context
+            .clone();
+        Ok(self.committed_pinned_context_mutation(
+            request_id,
+            &batch,
+            surface::PinnedContextMutationOutput {
+                snapshot: next_snapshot,
+                cursor: batch.cursor_after.clone(),
+            },
+        ))
+    }
+
+    /// Starts a turn the thread starts on its own (the next queued message,
+    /// a wake for finished agents) as an operation of the surface, so the
+    /// conversation holds the turn when a surface reads it back: after a
+    /// switch to another view and back, and after a resume. It is admitted
+    /// the way a turn typed into the terminal is, with the follow attachment
+    /// as its interaction responder when the TUI observes it.
+    ///
+    /// On refusal a surface-observed queue rolls back and pauses rather
+    /// than running the input a second time outside the surface.
+    /// `typed` is what of `prompt` a person typed, when not all of it.
+    pub(super) fn start_runtime_turn_on_surface(
+        &mut self,
+        prompt: &str,
+        typed: Option<&deepanvil_core::conversation::TypedParts>,
+        images: &[deepanvil_core::conversation::ImageInput],
+        runtime_started: RuntimeStartedTurn,
+    ) -> Result<OperationId, surface::SurfaceClientCommandError> {
+        self.start_runtime_turn_on_surface_with_output(prompt, typed, images, runtime_started, None)
+    }
+
+    /// A delegated child turn, started as an operation of the child's
+    /// surface so a view of the child can follow it. Gives back the handle
+    /// the delegating controller settles on.
+    pub(super) fn start_delegated_turn_on_surface(
+        &mut self,
+        prompt: &str,
+        typed: Option<&deepanvil_core::conversation::TypedParts>,
+        runtime_started: RuntimeStartedTurn,
+        writer: Box<dyn HostedOperationWriter>,
+    ) -> Result<OperationHandle, RuntimeHostError> {
+        // Seam for a_delegated_turn_that_the_surface_refuses_still_runs; cf. RuntimeSurfaceBackgroundControl::for_canonical_input.
+        #[cfg(test)]
+        if prompt == REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST
+            || prompt.starts_with("mock_stage3 raw ")
+        {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "the child's surface was told to refuse the turn".to_string(),
+            });
+        }
+        let operation_id = self
+            .start_runtime_turn_on_surface_with_output(
+                prompt,
+                typed,
+                &[],
+                runtime_started,
+                Some(writer),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("the child's surface did not admit the turn: {error:?}"),
+            })?;
+        let active = self
+            .active
+            .as_ref()
+            .filter(|active| active.operation_id == operation_id)
+            .ok_or(RuntimeHostError::ThreadUnavailable)?;
+        Ok(OperationHandle {
+            operation_id: active.operation_id,
+            initial_generation: GenerationFence::initial(active.operation_id),
+            thread: self.handle.clone(),
+            completion: active.completion.clone(),
+        })
+    }
+
+    fn start_runtime_turn_on_surface_with_output(
+        &mut self,
+        prompt: &str,
+        typed: Option<&deepanvil_core::conversation::TypedParts>,
+        images: &[deepanvil_core::conversation::ImageInput],
+        runtime_started: RuntimeStartedTurn,
+        output_writer: Option<Box<dyn HostedOperationWriter>>,
+    ) -> Result<OperationId, surface::SurfaceClientCommandError> {
+        const UNAVAILABLE: surface::SurfaceClientCommandError =
+            surface::SurfaceClientCommandError::RuntimeUnavailable;
+        if self.resident_surface.0.is_none() || self.active.is_some() {
+            return Err(UNAVAILABLE);
+        }
+        let images = images
+            .iter()
+            .map(|image| surface_image_request_block(image).ok_or(UNAVAILABLE))
+            .collect::<Result<Vec<_>, _>>()?;
+        let settings = &self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .settings;
+        let intent = surface::OperationRequestIntent {
+            correlation: surface::OperationIngressCorrelation::TuiUser,
+            kind: surface::OperationKind::UserTurn,
+            input: Some(surface::SurfaceInputRequest::prompt(prompt, typed, images)),
+            replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
+            settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
+                expected_settings_revision: settings.thread_revision,
+                expected_policy_epoch: settings.effective.policy_epoch,
+            },
+        };
+        let followed = if let Some(sender) = &runtime_started.surface_observers {
+            let surface = self.handle.surface();
+            let surface::AttachResult::FreshAttached { attachment } =
+                surface.attach_fresh(surface::FreshAttachRequest {
+                    request_id: surface::SurfaceRequestId::new(),
+                    role: surface::SurfaceAttachmentRole::Tui,
+                    requested_capabilities: BTreeSet::from([
+                        surface::SurfaceCapability::ReadSnapshot,
+                        surface::SurfaceCapability::RespondGrantedInteraction,
+                    ]),
+                    interaction_capabilities: BTreeSet::from([
+                        surface::SurfaceInteractionKind::ToolApproval,
+                        surface::SurfaceInteractionKind::PermissionRequest,
+                        surface::SurfaceInteractionKind::UserInput,
+                        surface::SurfaceInteractionKind::McpElicitation,
+                    ]),
+                })
+            else {
+                return Err(UNAVAILABLE);
+            };
+            let subscription = self
+                .resident_surface
+                .hub
+                .claim_origin_subscription(&attachment.subscription)
+                .ok_or(UNAVAILABLE)?;
+            Some((sender, attachment, subscription))
+        } else {
+            None
+        };
+        let origin = followed
+            .as_ref()
+            .map(|(_, attachment, _)| attachment.attachment_id.clone())
+            .unwrap_or_else(|| {
+                surface::SurfaceAttachmentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7")
+            });
+        let reserved = match self.reserve_surface_operation(
+            surface::SurfaceRequestId::new(),
+            intent,
+            origin.clone(),
+            None,
+        )? {
+            surface::MutationReply::Committed { value, .. } => value,
+            surface::MutationReply::Deferred { .. }
+            | surface::MutationReply::Uncommitted { .. } => {
+                return Err(UNAVAILABLE);
+            }
+        };
+        let operation_id = reserved.operation_id;
+        if let Some((follows, attachment, subscription)) = followed {
+            let (failure, terminal_failure) = mpsc::channel();
+            let gapped = subscription.gap_signal();
+            let follow = QueueSurfaceFollow {
+                wake: runtime_wake_for_prompt(prompt),
+                operation: operation_id.clone(),
+                client: attachment.client,
+                baseline: attachment.baseline,
+                subscription,
+                terminal_failure,
+            };
+            if follows.send(follow).is_err() {
+                let _ = self.terminalize_surface_reservation(
+                    operation_id,
+                    surface::ReservationFinalizerReason::AdmissionRejected {
+                        reason: surface::AdmissionRejectionReason::ConfigurationConflict,
+                    },
+                    surface::NotAdmittedReason::ConfigurationConflict,
+                );
+                return Err(UNAVAILABLE);
+            }
+            self.operation_recovery.followed = Some(
+                crate::runtime_actor::operation_recovery::ActiveSurfaceFollow {
+                    operation: operation_id.clone(),
+                    failure,
+                    gapped,
+                },
+            );
+        }
+        let prepared = self
+            .prepare_surface_admission_from(
+                &origin,
+                surface::SurfaceRequestId::new(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+                output_writer,
+                Some(runtime_started),
+            )
+            .and_then(|(prepared, goal_work)| match goal_work {
+                None => Ok(prepared),
+                Some(_) => Err(UNAVAILABLE),
+            });
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Nothing was admitted: the reservation must not stay queued.
+                let _ = self.terminalize_surface_reservation(
+                    operation_id,
+                    surface::ReservationFinalizerReason::AdmissionRejected {
+                        reason: surface::AdmissionRejectionReason::ConfigurationConflict,
+                    },
+                    surface::NotAdmittedReason::ConfigurationConflict,
+                );
+                return Err(error);
+            }
+        };
+        // A failed admission is repaired, or left to be retried, by the same
+        // code that does so for a turn a client admits.
+        match self.finish_prepared_surface_admission(prepared, None)? {
+            surface::MutationReply::Committed { .. } => self
+                .active
+                .as_ref()
+                .map(|active| active.operation_id)
+                .ok_or(UNAVAILABLE),
+            surface::MutationReply::Deferred { .. }
+            | surface::MutationReply::Uncommitted { .. } => Err(UNAVAILABLE),
+        }
+    }
+
+    pub(super) fn prepare_surface_admission(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+        output_writer: Option<Box<dyn HostedOperationWriter>>,
+    ) -> Result<
+        (PreparedSurfaceAdmission, Option<PreparedGoalAdmissionWork>),
+        surface::SurfaceClientCommandError,
+    > {
+        self.prepare_surface_admission_from(
+            client.attachment_id(),
+            request_id,
+            operation_id,
+            admission_lease_id,
+            output_writer,
+            None,
+        )
+    }
+
+    /// Prepares the admission of the operation `origin_attachment` reserved.
+    /// `runtime_started` is given for a turn the thread starts on its own.
+    pub(super) fn prepare_surface_admission_from(
+        &mut self,
+        origin_attachment: &surface::SurfaceAttachmentId,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+        output_writer: Option<Box<dyn HostedOperationWriter>>,
+        runtime_started: Option<RuntimeStartedTurn>,
+    ) -> Result<
+        (PreparedSurfaceAdmission, Option<PreparedGoalAdmissionWork>),
+        surface::SurfaceClientCommandError,
+    > {
+        if self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&operation_id)
+            != Some(origin_attachment)
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if self.operation_recovery.pending_manual_compaction.is_some()
+            || !self.resident_surface.commit.pending_terminals_empty()
+            || self.resident_surface.commit.has_pending_admission()
+            || self.operation_recovery.terminal_blocked.is_some()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let operation = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .queued_operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if operation.reservation.lease_id != admission_lease_id {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if !matches!(
+            operation.intent.origin,
+            surface::OperationOrigin::TuiUser
+                | surface::OperationOrigin::Headless
+                | surface::OperationOrigin::AcpPrompt { .. }
+                | surface::OperationOrigin::JsonlThreadTurn { .. }
+                | surface::OperationOrigin::JsonlStatelessSubmit { .. }
+        ) || !matches!(
+            operation.intent.kind,
+            surface::OperationKind::UserTurn | surface::OperationKind::GoalRun { .. }
+        ) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let (input_request, request_digest, live_capsule_incarnation) =
+            match &operation.intent.initial_replayability {
+                surface::Replayability::Replayable {
+                    request: Some(request),
+                    request_digest: Some(request_digest),
+                    ..
+                } => (request.clone(), Some(*request_digest), None),
+                surface::Replayability::NonReplayable {
+                    reason: surface::NonReplayableReason::HistoryDisabled,
+                    live_capsule: surface::LiveOperationCapsule::Available { incarnation },
+                } if incarnation == &snapshot.cursor.incarnation => (
+                    self.operation_recovery
+                        .live_input_capsules
+                        .get(&operation_id)
+                        .cloned()
+                        .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                    None,
+                    Some(incarnation.clone()),
+                ),
+                _ => return Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+            };
+        let resolved_input = resolve_surface_input(&input_request)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        // A turn the thread starts on its own keeps its prompt the way it
+        // always has: pinned, and not something to rewind to.
+        let backtrack_target =
+            matches!(&operation.intent.origin, surface::OperationOrigin::TuiUser)
+                && runtime_started.is_none();
+        let input_pinned = !backtrack_target;
+        let logical_turn_id = match &operation.intent.origin {
+            surface::OperationOrigin::JsonlThreadTurn { legacy_turn_id, .. } => {
+                TurnId::parse(legacy_turn_id.0.as_str())
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+            }
+            // A queued message's turn was named when the message was queued.
+            _ => runtime_started
+                .as_ref()
+                .and_then(|started| started.turn_id.clone())
+                .unwrap_or_else(TurnId::new),
+        };
+        let fence = surface::SurfaceOperationFence {
+            thread_id: snapshot.thread.thread_id.clone(),
+            thread_owner_epoch: snapshot.thread.owner_epoch,
+            operation_id: operation_id.clone(),
+            generation_id: surface::SurfaceGenerationId::new(0),
+        };
+        let input_item_id = surface::SurfaceItemId::new();
+        let presentation = if live_capsule_incarnation.is_some() {
+            surface::SurfaceInputPresentation::Redacted
+        } else {
+            surface::SurfaceInputPresentation::Visible {
+                text: surface_input_presentation_text(&resolved_input),
+            }
+        };
+        let correlation_id =
+            surface::SurfaceInputCorrelationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let admitted_input = surface::AdmittedInput::PendingUser {
+            item_id: input_item_id.clone(),
+            presentation: presentation.clone(),
+            correlation_id: correlation_id.clone(),
+        };
+        let generation_input = surface::GenerationInputState::Pending {
+            input_item_id: input_item_id.clone(),
+            presentation: presentation.clone(),
+            correlation_id: correlation_id.clone(),
+        };
+        let goal_identity = match &operation.intent.kind {
+            surface::OperationKind::UserTurn => None,
+            surface::OperationKind::GoalRun {
+                goal_id,
+                goal_run_id,
+                initial_objective_revision,
+            } => {
+                let goal = snapshot
+                    .goal
+                    .as_ref()
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                let run = goal
+                    .current_run
+                    .as_ref()
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                if &goal.goal_id != goal_id
+                    || &goal.objective_revision != initial_objective_revision
+                    || &run.goal_run_id != goal_run_id
+                    || run.operation_id != operation_id
+                    || !matches!(run.phase, surface::SurfaceGoalRunPhase::Preparing)
+                {
+                    return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+                }
+                let outer_turn_origin = match run.run_origin {
+                    surface::SurfaceGoalRunOrigin::User => surface::GoalOuterTurnOrigin::User,
+                    surface::SurfaceGoalRunOrigin::Resume => surface::GoalOuterTurnOrigin::Resume,
+                    surface::SurfaceGoalRunOrigin::WorkflowNotification => {
+                        surface::GoalOuterTurnOrigin::WorkflowNotification
+                    }
+                };
+                let outer_turn_id = deepanvil_core::goal_runtime::GoalOuterTurnId::new();
+                Some(surface::SurfaceGoalGenerationIdentity {
+                    goal_id: goal_id.clone(),
+                    goal_run_id: goal_run_id.clone(),
+                    operation_fence: fence.clone(),
+                    goal_outer_turn_id: surface::SurfaceGoalOuterTurnId::try_new(
+                        outer_turn_id.to_string(),
+                    )
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                    logical_turn_id: logical_turn_id.clone(),
+                    canonical_input_item_id: input_item_id.clone(),
+                    outer_turn_origin,
+                    attempt: surface::GenerationAttempt::Initial,
+                    predecessor_fence: None,
+                    objective_revision: *initial_objective_revision,
+                    outer_turn_count: 1,
+                })
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let generation = surface::GenerationRecord {
+            fence: fence.clone(),
+            logical_turn_id: logical_turn_id.clone(),
+            input: generation_input,
+            predecessor: None,
+            attempt: surface::GenerationAttempt::Initial,
+            goal_identity: goal_identity.clone(),
+            replayability: operation.intent.initial_replayability.clone(),
+            required_capabilities: operation.intent.required_capabilities.clone(),
+            capability_fingerprint: operation.intent.capability_fingerprint,
+            phase: surface::GenerationPhase::Reserved,
+            started_witness: None,
+            stop_reason: None,
+        };
+        let goal_work = if let Some(identity) = goal_identity.as_ref() {
+            let session_id = self
+                .handle
+                .session_id
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let runtime = self
+                .state
+                .as_ref()
+                .and_then(|state| state.thread.initialized_goal_runtime_handle())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let request_digest = request_digest
+                .as_ref()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&(
+                    "goal_outer_turn_started",
+                    operation_id.as_bytes(),
+                    identity,
+                    request_digest,
+                ))
+                .expect("Goal outer-turn digest input is serializable"),
+            )
+            .as_bytes();
+            Some(PreparedGoalAdmissionWork {
+                runtime,
+                input: BeginGoalOuterTurnForSurfaceInput {
+                    session_id,
+                    expected_goal_id: deepanvil_core::goal_runtime::GoalId::parse(
+                        identity.goal_id.as_str(),
+                    )
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                    expected_goal_revision: u32::try_from(
+                        snapshot
+                            .goal
+                            .as_ref()
+                            .expect("Goal identity requires a Goal")
+                            .goal_revision
+                            .get(),
+                    )
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                    identity: Box::new(identity.clone()),
+                    provider_turn_id: logical_turn_id.to_string(),
+                    started_at: chrono::Utc::now().timestamp(),
+                },
+                context: GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest,
+                    goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                },
+            })
+        } else {
+            None
+        };
+        Ok((
+            PreparedSurfaceAdmission {
+                request_id,
+                operation_id,
+                output_writer,
+                operation,
+                snapshot,
+                request_digest,
+                live_capsule_incarnation,
+                resolved_input,
+                backtrack_target,
+                input_pinned,
+                logical_turn_id,
+                fence,
+                input_item_id,
+                presentation,
+                correlation_id,
+                admitted_input,
+                generation,
+                goal_identity,
+                runtime_started,
+            },
+            goal_work,
+        ))
+    }
+
+    pub(super) fn dispatch_prepared_surface_admission<Settle>(
+        &mut self,
+        prepared: PreparedSurfaceAdmission,
+        goal_work: Option<PreparedGoalAdmissionWork>,
+        settle: Settle,
+    ) -> Result<(), RuntimeHostError>
+    where
+        Settle: FnOnce(
+                &mut ThreadActor,
+                Result<
+                    surface::MutationReply<surface::AdmissionOutput>,
+                    surface::SurfaceClientCommandError,
+                >,
+            ) + Send
+            + 'static,
+    {
+        let Some(goal_work) = goal_work else {
+            let result = self.finish_prepared_surface_admission(prepared, None);
+            settle(self, result);
+            return Ok(());
+        };
+        self.spawn_goal_blocking(
+            "typed Goal outer-turn admission",
+            GoalBlockingCompletionKind::PreviewCommit,
+            move || prepare_goal_admission_worker(goal_work),
+            move |actor, result| {
+                let result = result
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    .and_then(|goal_mutation| {
+                        actor.finish_prepared_surface_admission(prepared, Some(goal_mutation))
+                    });
+                settle(actor, result);
+            },
+        )
+    }
+
+    pub(super) fn dispatch_surface_admission_command(
+        &mut self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+        output_writer: Option<Box<dyn HostedOperationWriter>>,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::AdmissionOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        let (prepared, goal_work) = match self.prepare_surface_admission(
+            &client,
+            request_id,
+            operation_id,
+            admission_lease_id,
+            output_writer,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let failure_reply = reply.clone();
