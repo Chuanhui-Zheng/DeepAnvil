@@ -781,3 +781,786 @@ impl ThreadActor {
             }) = self.background_controller.begin_retry(&key)
             else {
                 return;
+            };
+            let resolution = if self
+                .settle_background_approval_resolution(&mut pending)
+                .is_err()
+            {
+                BackgroundRetryResolution::RetryAt(
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                )
+            } else {
+                BackgroundRetryResolution::Settled
+            };
+            self.background_controller.resolve_retry(
+                BackgroundRetryEffect::ApprovalResolution {
+                    operation_id,
+                    pending,
+                },
+                resolution,
+            );
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::BackgroundInteractionRoute(interaction_id) = retry {
+            self.retry_background_interaction_route(&interaction_id);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::TaskOwnership(operation_id) = retry {
+            self.retry_surface_task_ownership(&operation_id);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::BackgroundControl(operation_id) = retry {
+            self.retry_surface_background_control(&operation_id);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::AdmissionCommit(operation_id) = retry {
+            self.retry_surface_admission_commit(&operation_id);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::AdmissionRepair(operation_id) = retry {
+            self.retry_surface_admission_repair(&operation_id);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::AdmissionTerminal(operation_id) = retry {
+            self.retry_surface_admission_terminal(&operation_id);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::PreparedTerminalization(operation_id) = retry {
+            let key = SurfaceCommitRetryKey::Terminalization(operation_id.clone());
+            let Some(SurfaceCommitEffect::Terminalization(pending)) =
+                self.resident_surface.commit.begin_attempt(&key)
+            else {
+                return;
+            };
+            debug_assert_eq!(pending.fence.operation_id, operation_id);
+            if self
+                .resident_surface
+                .coordinator
+                .commit_actor_generation_terminalization_batch(
+                    pending.fence.clone(),
+                    &pending.batch,
+                )
+                .is_err()
+            {
+                self.resident_surface.commit.resolve_attempt(
+                    SurfaceCommitEffect::Terminalization(pending),
+                    SurfaceCommitResolution::RetryAt(
+                        tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                    ),
+                );
+                return;
+            }
+            let Some(SurfaceCommitEffect::Terminalization(pending)) =
+                self.resident_surface.commit.resolve_attempt(
+                    SurfaceCommitEffect::Terminalization(pending),
+                    SurfaceCommitResolution::Committed,
+                )
+            else {
+                unreachable!("committed terminalization effect must be returned")
+            };
+            if let Some(active) = active.as_deref_mut()
+                && active.surface_operation.as_ref() == Some(&pending.fence)
+            {
+                active.surface_terminalization = Some(pending.cause);
+                Self::cancel_active_task_tree(active);
+            }
+            self.apply_surface_interaction_cancellations(&pending.interaction_ids);
+            self.apply_surface_capability_cancellations(&pending.capability_call_ids);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::PrivateResponse(interaction_id) = retry {
+            if self
+                .retry_private_surface_interaction(&interaction_id)
+                .is_err()
+            {
+                return;
+            }
+            self.reconcile_surface_interaction_capabilities(active);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::CapabilityTransition(call_id) = retry {
+            self.retry_surface_capability_transition(&call_id, false);
+            return;
+        }
+        if let PendingSurfaceTransitionRetry::Detach(attachment_id) = retry {
+            let pending = self
+                .resident_surface
+                .interactions
+                .pending_detaches
+                .get(&attachment_id)
+                .expect("selected detach remains pending")
+                .clone();
+            // Detached permission route transitions are Thread-scoped; all
+            // other attachment transitions retain their generation permit.
+            let thread_scoped = pending
+                .transition
+                .batch
+                .events
+                .as_slice()
+                .iter()
+                .all(|event| matches!(event.scope, surface::SurfaceScope::Thread));
+            let committed = if thread_scoped {
+                self.resident_surface
+                    .coordinator
+                    .commit_actor_batch(&pending.transition.batch)
+            } else {
+                self.resident_surface.coordinator.commit_generation_batch(
+                    pending.transition.fence.clone(),
+                    &pending.transition.batch,
+                )
+            };
+            if committed.is_err() {
+                if let Some(retained) = self
+                    .resident_surface
+                    .interactions
+                    .pending_detaches
+                    .get_mut(&attachment_id)
+                {
+                    retained.retry_at =
+                        tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+                }
+                return;
+            }
+            self.resident_surface
+                .interactions
+                .pending_detaches
+                .remove(&attachment_id);
+            self.resident_surface
+                .interactions
+                .pending_capability_losses
+                .remove(&attachment_id);
+            self.apply_surface_attachment_transition(active.as_deref_mut(), &pending.transition);
+            let _ = self
+                .resident_surface
+                .hub
+                .finalize_detach_local(&pending.client, pending.receipt);
+            self.reconcile_surface_interaction_capabilities(active);
+            return;
+        }
+        let PendingSurfaceTransitionRetry::CapabilityLoss(attachment_id) = retry else {
+            unreachable!("private response and detach retries returned above")
+        };
+        let transition = self
+            .resident_surface
+            .interactions
+            .pending_capability_losses
+            .get(&attachment_id)
+            .expect("selected capability loss remains pending")
+            .transition
+            .clone();
+        // Retry with the same authority class selected when the transition
+        // was prepared; a detached Thread batch cannot be replayed as a
+        // retired generation batch.
+        let thread_scoped = transition
+            .batch
+            .events
+            .as_slice()
+            .iter()
+            .all(|event| matches!(event.scope, surface::SurfaceScope::Thread));
+        let committed = if thread_scoped {
+            self.resident_surface
+                .coordinator
+                .commit_actor_batch(&transition.batch)
+        } else {
+            self.resident_surface
+                .coordinator
+                .commit_generation_batch(transition.fence.clone(), &transition.batch)
+        };
+        if committed.is_err() {
+            if let Some(pending) = self
+                .resident_surface
+                .interactions
+                .pending_capability_losses
+                .get_mut(&attachment_id)
+            {
+                pending.retry_at =
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+            }
+            return;
+        }
+        self.resident_surface
+            .interactions
+            .pending_capability_losses
+            .remove(&attachment_id);
+        self.apply_surface_attachment_transition(active.as_deref_mut(), &transition);
+        self.reconcile_surface_interaction_capabilities(active);
+    }
+
+    pub(super) fn detach_surface_attachment(
+        &mut self,
+        mut active: Option<&mut ActiveOperation>,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request: surface::DetachRequest,
+    ) -> surface::DetachResult {
+        let attachment_id = client.attachment_id().clone();
+        if self.operation_recovery.pending_manual_compaction.is_some() {
+            return surface::DetachResult::StaleAttachment {
+                request_id: request.request_id,
+                attachment_id,
+            };
+        }
+        if !self
+            .resident_surface
+            .interactions
+            .pending_capability_losses
+            .is_empty()
+            && !self
+                .resident_surface
+                .interactions
+                .pending_capability_losses
+                .contains_key(&attachment_id)
+        {
+            return surface::DetachResult::StaleAttachment {
+                request_id: request.request_id,
+                attachment_id,
+            };
+        }
+        if !self
+            .resident_surface
+            .interactions
+            .pending_detaches
+            .is_empty()
+            && !self
+                .resident_surface
+                .interactions
+                .pending_detaches
+                .get(&attachment_id)
+                .is_some_and(|pending| pending.receipt.request_id == request.request_id)
+        {
+            return surface::DetachResult::StaleAttachment {
+                request_id: request.request_id,
+                attachment_id,
+            };
+        }
+        let detached = self
+            .resident_surface
+            .hub
+            .prepare_detach_local(client, request.clone());
+        let mut receipt = match detached {
+            surface::DetachResult::Detached { receipt } => receipt,
+            other => return other,
+        };
+        let pending = match self
+            .resident_surface
+            .interactions
+            .pending_detaches
+            .get(&attachment_id)
+            .cloned()
+        {
+            Some(pending) if pending.receipt.request_id == request.request_id => pending,
+            Some(_) => {
+                return surface::DetachResult::StaleAttachment {
+                    request_id: request.request_id,
+                    attachment_id,
+                };
+            }
+            None => {
+                let retained_capability_loss = self
+                    .resident_surface
+                    .interactions
+                    .pending_capability_losses
+                    .get(&attachment_id)
+                    .map(|pending| pending.transition.clone());
+                let transition = match retained_capability_loss.map_or_else(
+                    || self.prepare_surface_attachment_transition(&attachment_id),
+                    |transition| Ok(Some(transition)),
+                ) {
+                    Ok(Some(transition)) => transition,
+                    Ok(None) => {
+                        return self
+                            .resident_surface
+                            .hub
+                            .finalize_detach_local(client, receipt);
+                    }
+                    Err(()) => {
+                        return surface::DetachResult::StaleAttachment {
+                            request_id: request.request_id,
+                            attachment_id,
+                        };
+                    }
+                };
+                receipt.affected_route_epochs = transition.affected_route_epochs.clone();
+                receipt.route_commit_id = Some(transition.commit_id.clone());
+                receipt.route_cursor = Some(transition.batch.cursor_after.clone());
+                PendingSurfaceDetach {
+                    client: client.clone(),
+                    transition,
+                    receipt,
+                    retry_at: tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                }
+            }
+        };
+        let thread_scoped = pending
+            .transition
+            .batch
+            .events
+            .as_slice()
+            .iter()
+            .all(|event| matches!(event.scope, surface::SurfaceScope::Thread));
+        let committed = if thread_scoped {
+            self.resident_surface
+                .coordinator
+                .commit_actor_batch(&pending.transition.batch)
+        } else {
+            self.resident_surface.coordinator.commit_generation_batch(
+                pending.transition.fence.clone(),
+                &pending.transition.batch,
+            )
+        };
+        if committed.is_err() {
+            let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+            self.resident_surface
+                .interactions
+                .pending_capability_losses
+                .remove(&attachment_id);
+            let mut pending = pending;
+            pending.retry_at = retry_at;
+            self.resident_surface
+                .interactions
+                .pending_detaches
+                .insert(attachment_id.clone(), pending);
+            return surface::DetachResult::StaleAttachment {
+                request_id: request.request_id,
+                attachment_id,
+            };
+        }
+        self.resident_surface
+            .interactions
+            .pending_detaches
+            .remove(&attachment_id);
+        self.resident_surface
+            .interactions
+            .pending_capability_losses
+            .remove(&attachment_id);
+        self.apply_surface_attachment_transition(active.as_deref_mut(), &pending.transition);
+        let result = self
+            .resident_surface
+            .hub
+            .finalize_detach_local(client, pending.receipt);
+        self.reconcile_surface_interaction_capabilities(active);
+        result
+    }
+
+    pub(super) fn persist_surface_settings_metadata_if_recorded(
+        &self,
+        settings: &surface::SurfaceRuntimeSettings,
+    ) -> io::Result<()> {
+        if matches!(
+            self.resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .thread
+                .persistence,
+            surface::ThreadPersistence::RecordedCatalogued
+        ) {
+            persist_surface_settings_metadata(self.handle.thread_id(), settings)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn reserve_surface_operation(
+        &mut self,
+        request_id: surface::SurfaceRequestId,
+        intent: surface::OperationRequestIntent,
+        origin_attachment: surface::SurfaceAttachmentId,
+        origin_connection: Option<surface::SurfaceConnectionId>,
+    ) -> Result<
+        surface::MutationReply<surface::ReservedOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if self.operation_recovery.pending_manual_compaction.is_some()
+            || !self.resident_surface.commit.pending_terminals_empty()
+            || self.resident_surface.commit.has_pending_admission()
+            || self.operation_recovery.terminal_blocked.is_some()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if !matches!(
+            intent.correlation,
+            surface::OperationIngressCorrelation::TuiUser
+                | surface::OperationIngressCorrelation::Headless
+                | surface::OperationIngressCorrelation::AcpPrompt { .. }
+                | surface::OperationIngressCorrelation::JsonlThreadTurn { .. }
+                | surface::OperationIngressCorrelation::JsonlStatelessSubmit { .. }
+        ) || intent.kind != surface::OperationKind::UserTurn
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        if let surface::OperationIngressCorrelation::JsonlThreadTurn { legacy_turn_id, .. } =
+            &intent.correlation
+        {
+            if TurnId::parse(legacy_turn_id.0.as_str()).is_err() {
+                return Err(surface::SurfaceClientCommandError::Unauthorized);
+            }
+        }
+        let mut snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        if !snapshot.session_health.accepting_admission {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if matches!(
+            &snapshot.thread.persistence,
+            surface::ThreadPersistence::EphemeralNonCataloguedOneShot { .. }
+        ) && (snapshot.foreground_operation.is_some()
+            || !snapshot.queued_operations.is_empty()
+            || !snapshot.operation_history.is_empty())
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let (input_request, non_replayable_reason) =
+            match (&intent.replayability, intent.input.as_ref()) {
+                (surface::ReplayabilityRequest::CaptureReplayableCapsule, Some(input))
+                    if resolve_surface_input(input).is_some() =>
+                {
+                    (input.clone(), None)
+                }
+                (surface::ReplayabilityRequest::NonReplayable { reason }, Some(input))
+                    if matches!(
+                        &snapshot.thread.persistence,
+                        surface::ThreadPersistence::EphemeralNonCataloguedOneShot { .. }
+                            | surface::ThreadPersistence::EphemeralAttached
+                    ) && *reason == surface::NonReplayableReason::HistoryDisabled
+                        && resolve_surface_input(input).is_some() =>
+                {
+                    (input.clone(), Some(*reason))
+                }
+                _ => return Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+            };
+        if matches!(
+            intent.correlation,
+            surface::OperationIngressCorrelation::AcpPrompt { .. }
+        ) && input_request.blocks.as_slice().iter().any(|block| {
+            matches!(
+                block,
+                surface::SurfaceInputRequestBlock::ResourceLink { .. }
+            )
+        }) {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid {
+                    request_id,
+                    target: None,
+                    error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::UnsupportedContent,
+                        message: surface::DisplayText::new(
+                            "ACP resource links require a runtime-owned read capability route",
+                        ),
+                        winning_request_id: None,
+                        current_revision: None,
+                    }),
+                },
+            });
+        }
+        let settings = &snapshot.settings;
+        let (expected_settings_revision, expected_policy_epoch) = match &intent.settings_preparation
+        {
+            surface::OperationSettingsPreparation::UseCurrent {
+                expected_settings_revision,
+                expected_policy_epoch,
+            }
+            | surface::OperationSettingsPreparation::ApplyThreadOverridesBeforeRequested {
+                expected_settings_revision,
+                expected_policy_epoch,
+                ..
+            } => (*expected_settings_revision, *expected_policy_epoch),
+        };
+        let stale_settings_message = if expected_settings_revision != settings.thread_revision {
+            Some("thread settings revision is stale")
+        } else if expected_policy_epoch != settings.effective.policy_epoch {
+            Some("thread settings policy epoch is stale")
+        } else {
+            None
+        };
+        if let Some(message) = stale_settings_message {
+            return Ok(surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Stale {
+                    request_id,
+                    target: Some(surface::MutationTarget::RuntimeSettings {
+                        host_incarnation: self
+                            .resident_surface
+                            .hub
+                            .authority()
+                            .host_incarnation()
+                            .clone(),
+                        thread_id: Some(snapshot.thread.thread_id.clone()),
+                    }),
+                    error: surface::StaleMutationError::new(surface::SurfaceMutationError {
+                        code: surface::SurfaceMutationErrorCode::StaleRevision,
+                        message: surface::DisplayText::new(message),
+                        winning_request_id: None,
+                        current_revision: Some(surface::SurfaceMutationRevision::Settings {
+                            host_incarnation: self
+                                .resident_surface
+                                .hub
+                                .authority()
+                                .host_incarnation()
+                                .clone(),
+                            thread_id: Some(snapshot.thread.thread_id.clone()),
+                            revision: settings.thread_revision,
+                        }),
+                    }),
+                },
+            });
+        }
+        let settings_receipt =
+            match &intent.settings_preparation {
+                surface::OperationSettingsPreparation::UseCurrent { .. } => {
+                    surface::OperationSettingsPreparationReceipt::Current {
+                        settings_revision: settings.thread_revision,
+                        policy_epoch: settings.effective.policy_epoch,
+                    }
+                }
+                surface::OperationSettingsPreparation::ApplyThreadOverridesBeforeRequested {
+                    patches,
+                    ..
+                } => {
+                    let previous_settings_revision = settings.thread_revision;
+                    let mut next_settings = settings.clone();
+                    let mut next_config = self.config.clone();
+                    for patch in patches.as_slice() {
+                        apply_runtime_settings_patch(
+                            &mut next_config,
+                            &mut next_settings.effective,
+                            patch,
+                        )?;
+                    }
+                    next_settings.thread_revision = surface::SettingsRevision::try_new(
+                        previous_settings_revision
+                            .get()
+                            .checked_add(1)
+                            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+                    )
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                    if patches
+                        .as_slice()
+                        .iter()
+                        .any(runtime_settings_patch_affects_policy)
+                    {
+                        next_settings.effective.policy_epoch =
+                            surface::PolicyEpoch::try_new(
+                                settings.effective.policy_epoch.get().checked_add(1).ok_or(
+                                    surface::SurfaceClientCommandError::RuntimeUnavailable,
+                                )?,
+                            )
+                            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                    }
+                    next_settings.pending = None;
+                    let host_commit_id =
+                        surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                            .expect("generated UUID is v7");
+                    let mut settings_events = vec![(
+                        surface::SurfaceScope::Thread,
+                        surface::SurfaceEvent::Settings(surface::SettingsPatch::Committed {
+                            previous_revision: previous_settings_revision,
+                            snapshot: next_settings.clone(),
+                        }),
+                    )];
+                    // An effort change moves the compaction line the meter counts down to.
+                    settings_events.extend(surface_context_limit_event(
+                        self.resident_surface.coordinator.state().snapshot(),
+                        &next_config,
+                    ));
+                    let settings_batch = self.surface_event_batch_with_commit_id(
+                        settings_events,
+                        Some(host_commit_id.clone()),
+                    );
+                    self.commit_surface_actor_batch_with_retry(&settings_batch)
+                        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                    self.config = next_config;
+                    self.persist_surface_settings_metadata_if_recorded(&next_settings.effective)
+                        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                    let receipt =
+                        surface::OperationSettingsPreparationReceipt::ThreadOverridesCommitted {
+                            previous_settings_revision,
+                            settings_revision: next_settings.thread_revision,
+                            policy_epoch: next_settings.effective.policy_epoch,
+                            patches_digest: surface_sha256(
+                                &serde_json::to_vec(patches.as_slice())
+                                    .expect("runtime settings patches are serializable"),
+                            ),
+                            host_commit_id,
+                            thread_settings_cursor: settings_batch.cursor_after.clone(),
+                        };
+                    snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+                    receipt
+                }
+            };
+        self.persist_surface_settings_metadata_if_recorded(&snapshot.settings.effective)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let settings = &snapshot.settings;
+        let operation_id =
+            surface::SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let reservation_sequence =
+            surface::SequenceNumber::new(snapshot.queued_operations.len() as u64 + 1);
+        let lease = surface::ReservationLease::new(
+            surface::SurfaceAdmissionLeaseId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            operation_id.clone(),
+            reservation_sequence,
+            self.resident_surface
+                .hub
+                .authority()
+                .host_incarnation()
+                .clone(),
+            surface::MonotonicInstant {
+                clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7"),
+                tick: surface::MonotonicTick::new(0),
+            },
+        );
+        if matches!(
+            intent.correlation,
+            surface::OperationIngressCorrelation::AcpPrompt { .. }
+        ) && origin_connection.is_none()
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let jsonl_connection_id = origin_connection.clone().or_else(|| {
+            surface::SurfaceConnectionId::try_from_bytes(*origin_attachment.as_bytes()).ok()
+        });
+        let origin = match &intent.correlation {
+            surface::OperationIngressCorrelation::TuiUser => surface::OperationOrigin::TuiUser,
+            surface::OperationIngressCorrelation::Headless => surface::OperationOrigin::Headless,
+            surface::OperationIngressCorrelation::AcpPrompt {
+                session_id,
+                inbound_seq,
+                rpc_request_id,
+            } => surface::OperationOrigin::AcpPrompt {
+                connection_id: origin_connection.expect("ACP connection identity is bound"),
+                session_id: session_id.clone(),
+                inbound_seq: *inbound_seq,
+                rpc_request_id: rpc_request_id.clone(),
+            },
+            surface::OperationIngressCorrelation::JsonlThreadTurn {
+                rpc_id_digest,
+                legacy_turn_id,
+            } => surface::OperationOrigin::JsonlThreadTurn {
+                connection_id: jsonl_connection_id
+                    .clone()
+                    .expect("JSONL connection identity is bound"),
+                rpc_id_digest: rpc_id_digest.clone(),
+                legacy_turn_id: legacy_turn_id.clone(),
+            },
+            surface::OperationIngressCorrelation::JsonlStatelessSubmit { rpc_id_digest } => {
+                surface::OperationOrigin::JsonlStatelessSubmit {
+                    connection_id: jsonl_connection_id.expect("JSONL connection identity is bound"),
+                    rpc_id_digest: rpc_id_digest.clone(),
+                }
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let replayability = if let Some(reason) = non_replayable_reason {
+            surface::Replayability::NonReplayable {
+                reason,
+                live_capsule: surface::LiveOperationCapsule::Available {
+                    incarnation: snapshot.cursor.incarnation.clone(),
+                },
+            }
+        } else {
+            surface::Replayability::Replayable {
+                capsule_digest: surface_sha256(
+                    &serde_json::to_vec(&input_request).expect("surface input is serializable"),
+                ),
+                request: Some(input_request.clone()),
+                request_digest: Some(surface_sha256(
+                    &serde_json::to_vec(&input_request).expect("surface input is serializable"),
+                )),
+                cwd: settings.effective.cwd.clone(),
+                workspace_roots: settings.effective.workspace_roots.clone(),
+                settings_revision: settings.thread_revision,
+                policy_epoch: settings.effective.policy_epoch,
+                tool_schema_digest: surface_sha256(
+                    &serde_json::to_vec(&snapshot.tools).expect("surface tools are serializable"),
+                ),
+            }
+        };
+        let (busy_disposition, interrupt_settlement, legacy_visibility) = match &origin {
+            surface::OperationOrigin::JsonlThreadTurn { .. }
+            | surface::OperationOrigin::JsonlStatelessSubmit { .. } => (
+                surface::BusyDisposition::NotAdmittedImmediately,
+                surface::InterruptSettlement::TerminalizeCancelledAtInterruptedStopUnlessResumeQueued,
+                surface::LegacyVisibility::JsonlBindingsResolvedBeforeTurnStarted,
+            ),
+            _ => (
+                surface::BusyDisposition::Queue,
+                surface::InterruptSettlement::SuspendUntilExplicitControl,
+                surface::LegacyVisibility::PublishAfterAdmitted,
+            ),
+        };
+        let operation = surface::OperationRecord {
+            operation_id: operation_id.clone(),
+            request_id: request_id.clone(),
+            intent: surface::OperationIntent {
+                origin,
+                kind: intent.kind,
+                initial_replayability: replayability,
+                busy_disposition,
+                interrupt_settlement,
+                legacy_visibility,
+                settings_revision: settings.thread_revision,
+                policy_epoch: settings.effective.policy_epoch,
+                required_capabilities: Default::default(),
+                capability_fingerprint: crate::runtime_host::surface_capability_fingerprint(
+                    &settings.effective,
+                    &snapshot.tools,
+                ),
+                settings_receipt,
+            },
+            phase: surface::OperationPhase::Requested,
+            reservation: lease.clone(),
+            ready_for_admission: false,
+            initial_logical_turn_id: None,
+            initial_input_item_id: None,
+            generations: Vec::new(),
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        };
+        let batch = self.surface_operation_batch(
+            &operation_id,
+            vec![surface::OperationPatch::Requested { operation }],
+        );
+        self.resident_surface
+            .coordinator
+            .commit_actor_batch(&batch)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        self.resident_surface
+            .interactions
+            .operation_origin_attachments
+            .insert(operation_id.clone(), origin_attachment);
+        if non_replayable_reason.is_some() {
+            self.operation_recovery
+                .live_input_capsules
+                .insert(operation_id.clone(), input_request);
+        }
+        if matches!(
+            snapshot.thread.persistence,
+            surface::ThreadPersistence::EphemeralNonCataloguedOneShot { .. }
+        ) {
+            self.operation_recovery.ephemeral_reservation_expiry =
+                Some(EphemeralReservationExpiry {
+                    operation_id: operation_id.clone(),
+                    expires_at: tokio::time::Instant::now() + self.ephemeral_reservation_timeout,
+                });
+        }
+        Ok(Self::committed_surface_mutation(
+            request_id,
+            operation_id.clone(),
+            &batch,
+            surface::ReservedOperationOutput {
+                operation_id,
+                lease,
+                requested_cursor: batch.cursor_after.clone(),
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        ))
+    }
+
+    pub(super) fn manual_compact_surface(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
