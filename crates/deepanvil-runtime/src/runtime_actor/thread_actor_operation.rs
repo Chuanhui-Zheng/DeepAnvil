@@ -7045,3 +7045,786 @@ impl ThreadActor {
     ) {
         if proof.limitations.len() < surface::SURFACE_COMPLETION_PROOF_LIMITATION_LIMIT
             && !proof
+                .limitations
+                .iter()
+                .any(|existing| existing.as_str() == limitation)
+        {
+            proof
+                .limitations
+                .push(surface::DisplayText::new(limitation));
+        }
+    }
+
+    pub(super) fn prepare_goal_surface_continuation_work(
+        &self,
+        active: &ActiveOperation,
+        state: &ThreadActorState,
+        runtime_usage: UsageTotals,
+        completed_turn: CompletedTurnOutcome,
+    ) -> Result<Option<GoalSurfaceContinuationWork>, RuntimeHostError> {
+        if !active.request.surface_goal_owned
+            || active.surface_terminalization.is_some()
+            || active.surface_execution_failure.is_some()
+        {
+            return Ok(None);
+        }
+        let control = self
+            .goal_controller
+            .active_control(active.operation_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                message: "typed Goal continuation lacks its runtime owner".to_string(),
+            })?;
+        let operation_id = active
+            .surface_operation
+            .as_ref()
+            .map(|fence| fence.operation_id.clone())
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "typed Goal continuation lost its foreground operation".to_string(),
+            })?;
+        let conversation = state.thread.session().conversation();
+        Ok(Some(GoalSurfaceContinuationWork {
+            control,
+            snapshot: self.resident_surface.coordinator.state().snapshot().clone(),
+            operation_id,
+            surface_usage: surface_usage_totals(runtime_usage),
+            completed_turn,
+            active_workflow: state.thread.session().has_active_workflows(),
+            last_model_response: conversation.messages.iter().rev().find_map(
+                |message| match message {
+                    Message::Assistant { content, .. } => content.clone(),
+                    _ => None,
+                },
+            ),
+            plan_snapshot: conversation
+                .internal_context
+                .get(deepanvil_core::conversation::PLAN_CONTEXT_FRAGMENT_ID)
+                .map(|fragment| fragment.content.clone()),
+            previous_checkpoint: previous_assistant_checkpoint(conversation),
+            config: active.config.clone(),
+            cancel: active.generation.cancel.clone(),
+        }))
+    }
+
+    pub(super) fn settle_prepared_goal_surface_continuation(
+        &mut self,
+        prepared: PreparedGoalSurfaceContinuation,
+    ) -> Result<
+        (
+            surface::SurfaceGoalGenerationIdentity,
+            crate::runtime_host::GoalContinuationPrompt,
+            String,
+        ),
+        RuntimeHostError,
+    > {
+        let PreparedGoalSurfaceContinuation {
+            runtime,
+            mutations,
+            continuation_events,
+            finished_fence,
+            finished_digest,
+            verification_authority,
+            decision_fence,
+            decision_digest,
+            predecessor_fence,
+            successor,
+            continuation_prompt,
+            legacy_task_id,
+            started_commit_id,
+            started_events,
+            resolved_events,
+            loop_events,
+        } = prepared;
+        let continuation_batch = self.surface_event_batch_with_commit_id(continuation_events, None);
+        self.resident_surface
+            .coordinator
+            .commit_goal_generation_continue_batch(
+                finished_fence,
+                finished_digest,
+                verification_authority,
+                decision_fence,
+                decision_digest,
+                predecessor_fence,
+                &continuation_batch,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("typed Goal continuation commit failed: {error:?}"),
+            })?;
+        for mutation in mutations {
+            Self::schedule_goal_surface_acknowledgement(runtime.clone(), mutation);
+        }
+        let successor_fence = successor.operation_fence.clone();
+        let started_batch = self.surface_operation_batch_with_commit_id(
+            &successor_fence.operation_id,
+            started_events,
+            Some(started_commit_id),
+        );
+        self.resident_surface
+            .coordinator
+            .commit_generation_batch(successor_fence.clone(), &started_batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("typed Goal continuation start failed: {error:?}"),
+            })?;
+        let resolved_batch = self.surface_event_batch_with_commit_id(resolved_events, None);
+        self.resident_surface
+            .coordinator
+            .commit_generation_batch(successor_fence.clone(), &resolved_batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("typed Goal continuation input resolution failed: {error:?}"),
+            })?;
+        let loop_batch = self.surface_operation_batch(&successor_fence.operation_id, loop_events);
+        self.resident_surface
+            .coordinator
+            .commit_generation_batch(successor_fence, &loop_batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("typed Goal continuation loop start failed: {error:?}"),
+            })?;
+        Ok((successor, continuation_prompt, legacy_task_id))
+    }
+
+    pub(super) fn fail_surface_goal_continuation(
+        &mut self,
+        active: ActiveOperation,
+        mut result: OperationTaskResult,
+        message: String,
+    ) {
+        let _ = result.writer.finish_generation(true);
+        self.state = Some(result.state);
+        self.dispatch_surface_goal_completion_recovery(active, message);
+    }
+
+    pub(super) fn start_surface_goal_continuation(
+        &mut self,
+        mut active: ActiveOperation,
+        mut result: OperationTaskResult,
+        successor: surface::SurfaceGoalGenerationIdentity,
+        continuation_prompt: crate::runtime_host::GoalContinuationPrompt,
+        legacy_task_id: String,
+    ) -> Result<(), RuntimeHostError> {
+        if let Err(error) = result.writer.finish_generation(false) {
+            self.fail_surface_goal_continuation(
+                active,
+                result,
+                format!("typed Goal continuation writer failed after durable admission: {error}"),
+            );
+            return Ok(());
+        }
+        if let Some(task_id) = active.runtime_task_id.as_deref() {
+            result
+                .state
+                .thread
+                .lifecycle_mut()
+                .start_task_with_id(RuntimeTaskKind::Agent, task_id);
+        }
+        let goal_id = deepanvil_core::goal_runtime::GoalId::parse(successor.goal_id.as_str())
+            .map_err(|message| RuntimeHostError::GoalControlFailed { message })?;
+        let goal_run_id =
+            deepanvil_core::goal_runtime::GoalRunId::parse(successor.goal_run_id.as_str().to_string())
+                .map_err(|message| RuntimeHostError::GoalControlFailed { message })?;
+        let outer_turn_id = deepanvil_core::goal_runtime::GoalOuterTurnId::parse(
+            successor.goal_outer_turn_id.as_str().to_string(),
+        )
+        .map_err(|message| RuntimeHostError::GoalControlFailed { message })?;
+        // The first prompt's record does not fit this one.
+        active.request.prompt = continuation_prompt.text;
+        active.request.typed_parts = Some(continuation_prompt.typed);
+        active.request.turn_id = successor.logical_turn_id.clone();
+        active.request.task_id = Some(legacy_task_id);
+        active.request.continuation = None;
+        active.request.goal_turn_origin = deepanvil_core::goal_runtime::GoalTurnOrigin::Continuation;
+        active.request.resumes_existing_turn = false;
+        let successor_turn = crate::goal_actor::GoalTurnContext {
+            session_id: self
+                .goal_controller
+                .active_control(active.operation_id)
+                .cloned()
+                .expect("surface Goal continuation keeps control")
+                .session_id,
+            goal_id,
+            goal_run_id,
+            outer_turn_id,
+            origin: deepanvil_core::goal_runtime::GoalTurnOrigin::Continuation,
+            run_started: false,
+        };
+        assert!(
+            self.goal_controller
+                .replace_active_turn(active.operation_id, successor_turn),
+            "surface Goal continuation keeps turn ownership",
+        );
+        let interaction_command_tx = self.handle.command_tx.clone();
+        let interaction_fence = successor.operation_fence.clone();
+        active.request.generation_handler_factory = Some(Arc::new(move |_, cancel| {
+            HostedGenerationHandlers::default()
+                .with_provider_response_ingress(Arc::new(RuntimeSurfaceProviderResponseIngress {
+                    command_tx: interaction_command_tx.clone(),
+                    fence: interaction_fence.clone(),
+                }))
+                .with_workflow_lifecycle_ingress(Arc::new(RuntimeSurfaceWorkflowLifecycleIngress {
+                    command_tx: interaction_command_tx.clone(),
+                    fence: interaction_fence.clone(),
+                }))
+                .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                    command_tx: interaction_command_tx.clone(),
+                    fence: interaction_fence.clone(),
+                    cancel: cancel.clone(),
+                }))
+                .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                    command_tx: interaction_command_tx.clone(),
+                    fence: interaction_fence.clone(),
+                    cancel: cancel.clone(),
+                }))
+                .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                    command_tx: interaction_command_tx.clone(),
+                    fence: interaction_fence.clone(),
+                    cancel: cancel.clone(),
+                }))
+                .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
+                    command_tx: interaction_command_tx.clone(),
+                    fence: interaction_fence.clone(),
+                    cancel,
+                }))
+        }));
+        // A goal's later turns reuse the operation's config, so they keep the
+        // `ask_user_question` offer its first turn had, even if the attached
+        // clients have changed since. The tool list then stays the same for
+        // the whole operation, which keeps the cached prompt prefix.
+        let context = GenerationContext::new(
+            active.generation.context.fence().next(),
+            active.steer_handle.clone(),
+            false,
+            HostedGenerationHandlers::default(),
+            active.config.clone(),
+            active.execution_policy.clone(),
+        );
+        active.surface_operation = Some(successor.operation_fence);
+        active.generation = self.spawn_generation(
+            result.state,
+            &active.request,
+            self.goal_controller
+                .active_turn(active.operation_id)
+                .cloned(),
+            result.writer,
+            context,
+        );
+        self.active = Some(active);
+        Ok(())
+    }
+
+    pub(super) fn finish_surface_goal_without_continuation(
+        &mut self,
+        active: ActiveOperation,
+        mut result: OperationTaskResult,
+        runtime_usage: UsageTotals,
+        goal_verification: Option<GoalVerifierOutput>,
+    ) -> Result<(), RuntimeHostError> {
+        let writer_error = result.writer.finish_generation(true).err();
+        let (outcome, completed_turn) = if let Some(error) = writer_error {
+            self.state = Some(result.state);
+            (
+                OperationOutcome::ExecutionFailed {
+                    kind: error.kind(),
+                    message: error.to_string(),
+                },
+                None,
+            )
+        } else {
+            match result.outcome {
+                GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                    status,
+                    end_reason,
+                    terminal,
+                    verification,
+                    ..
+                }) => {
+                    self.state = Some(result.state);
+                    let outcome = match &terminal {
+                        Some(deepanvil_core::budget::OperationTerminal::Stopped { .. }) => {
+                            OperationOutcome::Stopped(terminal.clone().expect("matched stop"))
+                        }
+                        _ => OperationOutcome::Completed(status.clone()),
+                    };
+                    (
+                        outcome,
+                        Some(CompletedTurnOutcome {
+                            status,
+                            end_reason,
+                            terminal,
+                            verification,
+                        }),
+                    )
+                }
+                GenerationTaskOutcome::Executed(ThreadOperationOutcome::ProviderSuspended {
+                    ..
+                }) => {
+                    self.state = Some(result.state);
+                    (
+                        OperationOutcome::ExecutionFailed {
+                            kind: io::ErrorKind::Other,
+                            message: "typed Goal continuation unexpectedly suspended its provider"
+                                .to_string(),
+                        },
+                        None,
+                    )
+                }
+                GenerationTaskOutcome::ExecutionFailed { kind, message } => {
+                    self.state = Some(result.state);
+                    (OperationOutcome::ExecutionFailed { kind, message }, None)
+                }
+                GenerationTaskOutcome::Panicked { message } => {
+                    self.state = Some(result.state);
+                    (OperationOutcome::Panicked { message }, None)
+                }
+            }
+        };
+        match self.finish_surface_operation(
+            &active,
+            &outcome,
+            runtime_usage,
+            completed_turn,
+            None,
+            goal_verification,
+        ) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.active = Some(active);
+                return Ok(());
+            }
+            Err(error) => {
+                let operation_id = active
+                    .surface_operation
+                    .as_ref()
+                    .map(|fence| fence.operation_id.clone())
+                    .expect("surface Goal continuation keeps its operation");
+                if self
+                    .resident_surface
+                    .commit
+                    .has_pending_terminal(&operation_id)
+                {
+                    return Ok(());
+                }
+                self.dispatch_surface_goal_completion_recovery(active, error.to_string());
+                return Ok(());
+            }
+        }
+        if let Some(fence) = active.surface_operation.as_ref() {
+            self.generation_context_controller
+                .clear_operation(&fence.operation_id);
+        }
+        self.goal_controller.clear_active(active.operation_id);
+        let completed = active.completion.complete(OperationTerminal {
+            operation_id: active.operation_id,
+            outcome,
+        });
+        debug_assert!(completed, "operation terminal must complete exactly once");
+        Ok(())
+    }
+
+    pub(super) fn dispatch_surface_goal_continuation(
+        &mut self,
+        active: ActiveOperation,
+        result: OperationTaskResult,
+        runtime_usage: UsageTotals,
+        completed_turn: CompletedTurnOutcome,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(work) = self.prepare_goal_surface_continuation_work(
+            &active,
+            &result.state,
+            runtime_usage,
+            completed_turn,
+        )?
+        else {
+            return self.finish_surface_goal_without_continuation(
+                active,
+                result,
+                runtime_usage,
+                None,
+            );
+        };
+        if self.goal_controller.is_blocking() {
+            self.fail_surface_goal_continuation(
+                active,
+                result,
+                "another Goal Store request is still in flight".to_string(),
+            );
+            return Ok(());
+        }
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal continuation preview and commit",
+            GoalBlockingCompletionKind::PreviewCommit,
+            move || prepare_goal_surface_continuation_worker(work),
+            move |actor, worker| match worker {
+                Ok(GoalSurfaceContinuationWorkerResult::Reconcile { work, worker }) => {
+                    let acknowledgements = worker.mutations.clone();
+                    let reconciliation = worker.mutations.iter().try_for_each(|mutation| {
+                        actor
+                            .commit_goal_surface_mutation_with_retry(mutation)
+                            .map(|_| ())
+                    });
+                    if let Err(error) = reconciliation {
+                        actor.fail_surface_goal_continuation(active, result, error.to_string());
+                        return;
+                    }
+                    if actor.goal_controller.is_blocking() {
+                        actor.fail_surface_goal_continuation(
+                            active,
+                            result,
+                            "another Goal Store request is still in flight".to_string(),
+                        );
+                        return;
+                    }
+                    let spawned = actor.spawn_goal_blocking(
+                        "typed Goal continuation preview and commit",
+                        GoalBlockingCompletionKind::PreviewCommit,
+                        move || {
+                            for mutation in acknowledgements {
+                                let acknowledged = work
+                                    .control
+                                    .runtime
+                                    .acknowledge_surface_mutation(
+                                        &mutation.receipt.store_commit_id,
+                                        &mutation.receipt.receipt_digest,
+                                    )
+                                    .map_err(|error| RuntimeHostError::GoalControlFailed {
+                                        message: error.to_string(),
+                                    })?;
+                                if !acknowledged {
+                                    return Err(RuntimeHostError::GoalControlFailed {
+                                        message: "typed Goal continuation reconciliation rejected its exact receipt"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                            prepare_goal_surface_continuation_worker(work)
+                        },
+                        move |actor, worker| {
+                            actor.finish_surface_goal_continuation_worker(
+                                active,
+                                result,
+                                runtime_usage,
+                                worker,
+                            );
+                        },
+                    );
+                    debug_assert!(spawned.is_ok(), "Goal continuation retry was prevalidated");
+                }
+                worker => actor.finish_surface_goal_continuation_worker(
+                    active,
+                    result,
+                    runtime_usage,
+                    worker,
+                ),
+            },
+        );
+        debug_assert!(spawned.is_ok(), "Goal continuation worker was prevalidated");
+        Ok(())
+    }
+
+    pub(super) fn finish_surface_goal_continuation_worker(
+        &mut self,
+        active: ActiveOperation,
+        mut result: OperationTaskResult,
+        runtime_usage: UsageTotals,
+        worker: Result<GoalSurfaceContinuationWorkerResult, RuntimeHostError>,
+    ) {
+        result.state = self.flush_provider_replies_before_continuation(result.state);
+        match worker {
+            Ok(GoalSurfaceContinuationWorkerResult::Prepared(prepared)) => {
+                match self.settle_prepared_goal_surface_continuation(prepared) {
+                    Ok((successor, prompt, task_id)) => {
+                        if let Err(error) = self.start_surface_goal_continuation(
+                            active, result, successor, prompt, task_id,
+                        ) {
+                            self.operation_recovery.terminal_blocked = Some(error.to_string());
+                        }
+                    }
+                    Err(error) => {
+                        self.fail_surface_goal_continuation(active, result, error.to_string());
+                    }
+                }
+            }
+            Ok(GoalSurfaceContinuationWorkerResult::NoContinuation(verification)) => {
+                if let Err(error) = self.finish_surface_goal_without_continuation(
+                    active,
+                    result,
+                    runtime_usage,
+                    verification,
+                ) {
+                    self.operation_recovery.terminal_blocked = Some(error.to_string());
+                }
+            }
+            Ok(GoalSurfaceContinuationWorkerResult::Reconcile { .. }) => {
+                self.fail_surface_goal_continuation(
+                    active,
+                    result,
+                    "typed Goal continuation reconciliation did not converge".to_string(),
+                );
+            }
+            Err(error) => {
+                self.fail_surface_goal_continuation(active, result, error.to_string());
+            }
+        }
+    }
+
+    pub(super) fn prepare_manual_compaction_completed_batch(
+        &self,
+        active: &ActiveOperation,
+        after_messages: u64,
+        compaction: Option<&crate::session::ManualCompactionOutcome>,
+    ) -> Result<surface::SurfaceCommitBatch, RuntimeHostError> {
+        let Some(before_messages) = active.surface_manual_compaction_before_messages else {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "typed manual compaction completion metadata is missing".to_string(),
+            });
+        };
+        let fence = active.surface_operation.clone().ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "typed manual compaction operation fence is missing".to_string(),
+            }
+        })?;
+        let events = self
+            .generation_context_controller
+            .manual_compaction_completed_events(
+                self.resident_surface.coordinator.state().snapshot(),
+                &fence,
+                before_messages,
+                after_messages,
+                compaction,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: error.to_string(),
+            })?;
+        Ok(self.surface_event_batch_with_commit_id(events, None))
+    }
+
+    pub(super) fn prepare_manual_compaction_idle_batch(
+        &self,
+        active: &ActiveOperation,
+    ) -> Result<surface::SurfaceCommitBatch, RuntimeHostError> {
+        let fence = active.surface_operation.clone().ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "typed manual compaction operation fence is missing".to_string(),
+            }
+        })?;
+        let events = self
+            .generation_context_controller
+            .manual_compaction_idle_events(
+                self.resident_surface.coordinator.state().snapshot(),
+                &fence,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: error.to_string(),
+            })?;
+        Ok(self.surface_event_batch_with_commit_id(events, None))
+    }
+
+    pub(super) fn bind_surface_operation_controller(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        operation_id: &surface::SurfaceOperationId,
+    ) -> bool {
+        let existing = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(operation_id)
+            .cloned();
+        if existing.as_ref() == Some(client.attachment_id()) {
+            return true;
+        }
+        if existing
+            .as_ref()
+            .is_some_and(|bound| self.resident_surface.hub.has_live_attachment(bound))
+        {
+            return false;
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let visible = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .any(|operation| &operation.operation_id == operation_id)
+            || snapshot
+                .background_operations
+                .iter()
+                .any(|operation| &operation.operation_id == operation_id);
+        if visible {
+            self.resident_surface
+                .interactions
+                .operation_origin_attachments
+                .insert(operation_id.clone(), client.attachment_id().clone());
+        }
+        visible
+    }
+
+    pub(super) fn resume_surface_operation(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        expected_last_generation: surface::SurfaceGenerationId,
+        resume_source: surface::ResumeSourceWitness,
+        restored_goal_binding: Option<RestoredGoalSurfaceBinding>,
+    ) -> Result<SurfaceResumeAttempt, surface::SurfaceClientCommandError> {
+        if self.operation_recovery.pending_manual_compaction.is_some()
+            || !self.bind_surface_operation_controller(client, &operation_id)
+            || !self.resident_surface.commit.pending_terminals_empty()
+            || self.resident_surface.commit.has_pending_admission()
+            || self.operation_recovery.terminal_blocked.is_some()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.operation_id == operation_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if !matches!(
+            operation.phase,
+            surface::OperationPhase::Suspended {
+                cause: surface::SuspensionCause::Interrupted { .. }
+                    | surface::SuspensionCause::RecoveryRequired { .. }
+                    | surface::SuspensionCause::ProviderSuspended { .. }
+            }
+        ) || operation.pending_control.is_some()
+            || operation.finalization.is_some()
+            || operation.terminal.is_some()
+            || !matches!(
+                operation.intent.kind,
+                surface::OperationKind::UserTurn | surface::OperationKind::GoalRun { .. }
+            )
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let previous = operation
+            .generations
+            .last()
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if previous.fence.generation_id != expected_last_generation
+            || previous.phase != surface::GenerationPhase::Stopped
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let (input_request, request_digest) = match (&previous.replayability, &resume_source) {
+            (
+                surface::Replayability::Replayable {
+                    request: Some(input),
+                    request_digest: Some(request_digest),
+                    ..
+                },
+                surface::ResumeSourceWitness::DurableReplay {
+                    replayability_digest,
+                },
+            ) if replayability_digest
+                == &surface::canonical_replayability_digest(&previous.replayability) =>
+            {
+                (input.clone(), request_digest.clone())
+            }
+            (
+                surface::Replayability::NonReplayable {
+                    live_capsule: surface::LiveOperationCapsule::Available { incarnation },
+                    ..
+                },
+                surface::ResumeSourceWitness::LiveCapsule {
+                    incarnation: witness,
+                },
+            ) if incarnation == witness && witness == &snapshot.cursor.incarnation => {
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+            _ => return Err(surface::SurfaceClientCommandError::Unauthorized),
+        };
+        let resolved_input = resolve_surface_input(&input_request)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let generation_id = surface::SurfaceGenerationId::new(
+            previous
+                .fence
+                .generation_id
+                .get()
+                .checked_add(1)
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?,
+        );
+        let fence = surface::SurfaceOperationFence {
+            thread_id: snapshot.thread.thread_id.clone(),
+            thread_owner_epoch: snapshot.thread.owner_epoch,
+            operation_id: operation_id.clone(),
+            generation_id,
+        };
+        let resume_turn_id = previous.logical_turn_id.clone();
+        let goal_identity = previous.goal_identity.as_ref().map(|identity| {
+            let mut replacement = identity.clone();
+            replacement.operation_fence = fence.clone();
+            replacement.logical_turn_id = resume_turn_id.clone();
+            replacement.attempt = surface::GenerationAttempt::RecoveryReplacement;
+            replacement.predecessor_fence = Some(previous.fence.clone());
+            replacement
+        });
+        let generation = surface::GenerationRecord {
+            fence: fence.clone(),
+            logical_turn_id: resume_turn_id.clone(),
+            input: previous.input.clone(),
+            predecessor: Some(previous.fence.clone()),
+            attempt: surface::GenerationAttempt::RecoveryReplacement,
+            goal_identity,
+            replayability: previous.replayability.clone(),
+            required_capabilities: previous.required_capabilities.clone(),
+            capability_fingerprint: previous.capability_fingerprint.clone(),
+            phase: surface::GenerationPhase::Reserved,
+            started_witness: None,
+            stop_reason: None,
+        };
+        let restored_goal_binding = match (generation.goal_identity.as_ref(), restored_goal_binding)
+        {
+            (Some(goal_identity), None) => {
+                let session_id = self
+                    .handle
+                    .session_id
+                    .clone()
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                let runtime = self
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.thread.initialized_goal_runtime_handle())
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                return Ok(SurfaceResumeAttempt::GoalRestoreRequired {
+                    runtime,
+                    session_id,
+                    identity: goal_identity.clone(),
+                });
+            }
+            (Some(goal_identity), Some(restored))
+                if restored.identity == *goal_identity
+                    && self.handle.session_id.as_deref() == Some(restored.session_id.as_str()) =>
+            {
+                Some(restored)
+            }
+            (None, None) => None,
+            _ => return Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+        };
+        let resume_batch = self.surface_operation_batch(
+            &operation_id,
+            vec![
+                surface::OperationPatch::GenerationReserved {
+                    generation: generation.clone(),
+                },
+                surface::OperationPatch::ControlIntentCommitted {
+                    operation_id: operation_id.clone(),
+                    request_id: operation.request_id.clone(),
+                    intent: surface::PendingControlIntent::ResumeStarting {
+                        generation_fence: fence.clone(),
+                    },
+                },
+            ],
+        );
+        if let Err(error) = self
+            .resident_surface
+            .coordinator
+            .commit_actor_batch(&resume_batch)
+        {
+            eprintln!("deepanvil: typed surface resume reservation commit failed: {error:?}");
+            let _ = self
+                .repair_surface_resume_failure(&fence, "typed surface resume reservation failed");
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
