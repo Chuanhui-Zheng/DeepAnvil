@@ -7828,3 +7828,786 @@ impl ThreadActor {
                 .repair_surface_resume_failure(&fence, "typed surface resume reservation failed");
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
         }
+
+        let started_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let started_batch = self.surface_operation_batch_with_commit_id(
+            &operation_id,
+            vec![surface::OperationPatch::GenerationStarted {
+                fence: fence.clone(),
+                witness: surface::GenerationStartedWitness {
+                    started_commit_id: started_commit_id.clone(),
+                    settings_revision: operation.intent.settings_revision,
+                    policy_epoch: operation.intent.policy_epoch,
+                    durable_replayability_digest: surface::canonical_replayability_digest(
+                        &previous.replayability,
+                    ),
+                    capability_fingerprint: previous.capability_fingerprint.clone(),
+                },
+            }],
+            Some(started_commit_id),
+        );
+        if let Err(error) = self
+            .resident_surface
+            .coordinator
+            .commit_generation_batch(fence.clone(), &started_batch)
+        {
+            eprintln!("deepanvil: typed surface resume Started commit failed: {error:?}");
+            if self
+                .repair_surface_resume_failure(&fence, "typed surface resume Started commit failed")
+                .is_err()
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "typed surface resume repair failed for {:?}",
+                    fence.operation_id
+                ));
+            }
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+
+        if let surface::GenerationInputState::Pending { input_item_id, .. } = &generation.input {
+            let resolved_fact = surface::SurfaceResolvedInputFact::Replayable {
+                input: surface_input_for_persisted_presentation(&resolved_input),
+                request_digest: request_digest.clone(),
+            };
+            let resolved_batch = self.surface_event_batch_with_commit_id(
+                vec![
+                    (
+                        surface::SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::InputBindingsResolved {
+                                fence: fence.clone(),
+                                input_item_id: input_item_id.clone(),
+                                fact: resolved_fact.clone(),
+                            },
+                        ),
+                    ),
+                    (
+                        surface::SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        },
+                        surface::SurfaceEvent::Item(surface::ItemPatch::InputResolved {
+                            item_id: input_item_id.clone(),
+                            fact: resolved_fact,
+                        }),
+                    ),
+                ],
+                None,
+            );
+            if let Err(error) = self
+                .resident_surface
+                .coordinator
+                .commit_generation_batch(fence.clone(), &resolved_batch)
+            {
+                eprintln!("deepanvil: typed surface resume input commit failed: {error:?}");
+                if self
+                    .repair_surface_resume_failure(
+                        &fence,
+                        "typed surface resume input resolution failed",
+                    )
+                    .is_err()
+                {
+                    self.operation_recovery.terminal_blocked = Some(format!(
+                        "typed surface resume repair failed for {:?}",
+                        fence.operation_id
+                    ));
+                }
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+        } else if !matches!(
+            generation.input,
+            surface::GenerationInputState::Resolved { .. }
+        ) {
+            let _ = self.repair_surface_resume_failure(
+                &fence,
+                "typed surface resume input state was invalid",
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+
+        let legacy_task_id = format!("typed-resume-{}", uuid::Uuid::now_v7());
+        let loop_started_batch = self.surface_operation_batch(
+            &operation_id,
+            vec![surface::OperationPatch::AgentLoopTurnStarted {
+                turn: surface::SurfaceAgentLoopTurn {
+                    turn_id: resume_turn_id.clone(),
+                    fence: fence.clone(),
+                    ordinal: 0,
+                    task_id: surface::SurfaceTaskId::try_new(legacy_task_id.clone())
+                        .expect("generated task id is non-empty"),
+                    admitted_main_task_id: None,
+                    task_status: surface::SurfaceTaskRunningStatus::Running,
+                },
+            }],
+        );
+        if let Err(error) = self
+            .resident_surface
+            .coordinator
+            .commit_generation_batch(fence.clone(), &loop_started_batch)
+        {
+            eprintln!("deepanvil: typed surface resume loop commit failed: {error:?}");
+            if self
+                .repair_surface_resume_failure(&fence, "typed surface resume loop failed")
+                .is_err()
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "typed surface resume repair failed for {:?}",
+                    fence.operation_id
+                ));
+            }
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+
+        debug_assert_eq!(
+            request_digest,
+            match &previous.replayability {
+                surface::Replayability::Replayable {
+                    request_digest: Some(request_digest),
+                    ..
+                } => request_digest.clone(),
+                _ => unreachable!("resume replayability was checked"),
+            }
+        );
+        let interaction_command_tx = self.handle.command_tx.clone();
+        let interaction_fence = fence.clone();
+        let mut hosted_request = HostedTurnRequest::new(resolved_input.canonical_text.as_str())
+            .with_typed_parts(surface_input_typed_parts(&resolved_input))
+            .with_backtrack_target(matches!(
+                &operation.intent.origin,
+                surface::OperationOrigin::TuiUser
+            ))
+            .with_generation_handlers(move |_, cancel| {
+                HostedGenerationHandlers::default()
+                    .with_provider_response_ingress(Arc::new(
+                        RuntimeSurfaceProviderResponseIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_workflow_lifecycle_ingress(Arc::new(
+                        RuntimeSurfaceWorkflowLifecycleIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                    }))
+                    .with_acp_write_text_file_handler(Arc::new(
+                        RuntimeSurfaceWriteTextFileHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel,
+                    }))
+            });
+        // A resumed turn starts again, so it checks the attached clients
+        // again.
+        hosted_request = self.offer_questions_if_someone_can_answer(&operation_id, hosted_request);
+        if let Some(restored) = restored_goal_binding.as_ref() {
+            hosted_request = hosted_request
+                .with_operation_kind(HostedOperationKind::GoalRun)
+                .with_goal_tools(true)
+                .with_goal_usage_tracking(true)
+                .with_goal_turn_origin(restored.origin)
+                .with_surface_goal_owned(restored.turn.clone());
+        }
+        hosted_request.turn_id = resume_turn_id;
+        hosted_request.task_id = Some(legacy_task_id);
+        let (start_tx, start_rx) = mpsc::sync_channel(1);
+        self.handle_idle_command(ThreadCommand::StartTurn {
+            request: Box::new(hosted_request),
+            writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
+            config: None,
+            reply: start_tx,
+        });
+        let start_result = match start_rx.recv() {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = self.repair_surface_resume_failure(
+                    &fence,
+                    "typed surface resume start reply channel closed",
+                );
+                return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+        };
+        if start_result.is_err() {
+            if self
+                .repair_surface_resume_failure(&fence, "typed surface resume start failed")
+                .is_err()
+            {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "typed surface resume repair failed for {:?}",
+                    fence.operation_id
+                ));
+            }
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let Some(active) = self.active.as_mut() else {
+            let _ = self.repair_surface_resume_failure(
+                &fence,
+                "typed surface resume active generation was missing",
+            );
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        active.surface_operation = Some(fence.clone());
+        Ok(SurfaceResumeAttempt::Completed(
+            Self::committed_surface_resume_mutation(
+                request_id,
+                operation_id,
+                fence,
+                &resume_batch,
+                &started_batch,
+            ),
+        ))
+    }
+
+    pub(super) fn cancel_surface_before_admission(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+    ) -> Result<
+        surface::MutationReply<surface::CancelOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&operation_id)
+            != Some(client.attachment_id())
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let operation = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .queued_operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let (value, terminal_batch) = self.terminalize_surface_reservation(
+            operation_id.clone(),
+            surface::ReservationFinalizerReason::CancelledBeforeAdmission,
+            surface::NotAdmittedReason::CancelledBeforeAdmission,
+        )?;
+        debug_assert_eq!(operation.operation_id, operation_id);
+        Ok(Self::committed_surface_mutation(
+            request_id,
+            operation_id,
+            &terminal_batch,
+            surface::CancelOperationOutput::CancelledBeforeAdmission { terminal: value },
+        ))
+    }
+
+    pub(super) fn cancel_surface_idle(
+        &mut self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+    ) -> Result<
+        surface::MutationReply<surface::CancelOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        if self.operation_recovery.pending_manual_compaction.is_some() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if !self.bind_surface_operation_controller(client, &operation_id) {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        if snapshot
+            .queued_operations
+            .iter()
+            .any(|operation| operation.operation_id == operation_id)
+        {
+            return self.cancel_surface_before_admission(client, request_id, operation_id);
+        }
+        if let Some(terminal) = self
+            .resident_surface
+            .commit
+            .terminal(&operation_id)
+            .cloned()
+        {
+            return Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Operation {
+                        thread_id: terminal.cursor.thread_id.clone(),
+                        operation_id: operation_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::AlreadyApplied,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![
+                        surface::MutationCommitAck::OperationTerminalAck {
+                            thread_id: terminal.cursor.thread_id.clone(),
+                            thread_owner_epoch: snapshot.thread.owner_epoch,
+                            operation_id: operation_id.clone(),
+                            value: terminal.clone(),
+                        },
+                    ])
+                    .expect("terminal replay has one acknowledgement"),
+                },
+                value: surface::CancelOperationOutput::AlreadyTerminal { terminal },
+            });
+        }
+        if snapshot
+            .background_operations
+            .iter()
+            .any(|operation| operation.operation_id == operation_id)
+        {
+            if self.background_controller.has_provider_matching(|typed| {
+                typed.fence.operation_fence.operation_id == operation_id
+            }) {
+                return self.cancel_surface_background_provider(
+                    request_id,
+                    operation_id,
+                    &snapshot,
+                );
+            }
+            return self.cancel_surface_background_workflow(request_id, operation_id, &snapshot);
+        }
+        let operation = snapshot
+            .foreground_operation
+            .as_ref()
+            .filter(|operation| operation.operation_id == operation_id)
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        if let Some(finalization) = operation.finalization.as_ref() {
+            return Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Operation {
+                        thread_id: snapshot.thread.thread_id.clone(),
+                        operation_id: operation_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::AlreadyApplied,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![
+                        surface::MutationCommitAck::ThreadLocalCursor {
+                            cursor: finalization.started_at.cursor.clone(),
+                            family: surface::SurfaceFactFamily::Operation,
+                            event_id: finalization.started_at.event_id.clone(),
+                            commit_class: finalization.started_at.commit_class.clone(),
+                        },
+                    ])
+                    .expect("finalization replay has one acknowledgement"),
+                },
+                value: surface::CancelOperationOutput::FinalizationPending {
+                    operation_id,
+                    finalize_intent_id: finalization.finalize_intent_id.clone(),
+                    finalization_cursor: finalization.started_at.clone(),
+                    waiter: surface::OperationWaiterHandle::new(),
+                },
+            });
+        }
+        let surface::OperationPhase::Suspended { .. } = operation.phase else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        let finalize_intent_id =
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let terminal_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let suspended_cause = surface::SuspendedFinalizationCause::Terminalization(
+            surface::TerminalizationCause::UserCancel,
+        );
+        let control_batch = self.surface_operation_batch(
+            &operation_id,
+            vec![surface::OperationPatch::ControlIntentCommitted {
+                operation_id: operation_id.clone(),
+                request_id: operation.request_id.clone(),
+                intent: surface::PendingControlIntent::Terminalize {
+                    operation_id: operation_id.clone(),
+                    cause: surface::TerminalizationCause::UserCancel,
+                },
+            }],
+        );
+        self.resident_surface
+            .coordinator
+            .commit_actor_batch(&control_batch)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let finalization_batch = self.surface_operation_batch_with_commit_id(
+            &operation_id,
+            vec![surface::OperationPatch::FinalizationStarted {
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: terminal_commit_id.clone(),
+                selected_cause: surface::OperationFinalizationCause::Suspended(
+                    suspended_cause.clone(),
+                ),
+                suspended_cause: Some(suspended_cause),
+                expected_settlements: Vec::new(),
+            }],
+            None,
+        );
+        self.resident_surface
+            .coordinator
+            .commit_finalizer_batch(
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+                &finalization_batch,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let terminal = surface::OperationTerminal::Cancelled {
+            reason: surface::CancelReason::User,
+        };
+        let terminal_batch = self.surface_operation_batch_with_commit_id(
+            &operation_id,
+            vec![surface::OperationPatch::Terminal {
+                record: surface::OperationTerminalRecord {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal: terminal.clone(),
+                    usage: surface::UsageTotals::default(),
+                    source_diagnostic_digest: None,
+                    settlement_receipts: Vec::new(),
+                    completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                        "cancelled terminal has no verifier proof",
+                    ),
+                    committed_at: surface::UnixMillis::new(0),
+                },
+            }],
+            Some(terminal_commit_id),
+        );
+        self.resident_surface
+            .coordinator
+            .commit_finalizer_batch(operation_id.clone(), finalize_intent_id, &terminal_batch)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let terminal_at_cursor = surface::OperationTerminalAtCursor {
+            operation_id: operation_id.clone(),
+            terminal,
+            completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                "cancelled terminal has no verifier proof",
+            ),
+            cursor: terminal_batch.cursor_after.clone(),
+            commit_class: terminal_batch.commit_class.clone(),
+            batch_digest: terminal_batch.batch_digest.clone(),
+        };
+        self.cache_surface_terminal(terminal_at_cursor);
+        Ok(Self::committed_surface_mutation(
+            request_id,
+            operation_id.clone(),
+            &control_batch,
+            surface::CancelOperationOutput::Accepted {
+                operation_id,
+                accepted_cursor: control_batch.cursor_after.clone(),
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        ))
+    }
+
+    pub(super) fn resolve_surface_acp_prompt_operation(
+        &self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        session_id: &surface::NonEmptyText,
+        inbound_seq: surface::SequenceNumber,
+    ) -> Result<Option<surface::SurfaceOperationId>, surface::SurfaceClientCommandError> {
+        let connection_id = client
+            .connection_id()
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let mut matches = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .filter(|operation| {
+                matches!(
+                    &operation.intent.origin,
+                    surface::OperationOrigin::AcpPrompt {
+                        connection_id: origin_connection_id,
+                        session_id: origin_session_id,
+                        inbound_seq: origin_inbound_seq,
+                        ..
+                    } if origin_connection_id == connection_id
+                        && origin_session_id == session_id
+                        && *origin_inbound_seq == inbound_seq
+                )
+            })
+            .map(|operation| operation.operation_id.clone());
+        let operation_id = matches.next();
+        if matches.next().is_some() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        Ok(operation_id)
+    }
+
+    pub(super) fn resolve_surface_jsonl_turn_operation(
+        &self,
+        client: &surface::RuntimeSurfaceClientHandle,
+        legacy_turn_id: &surface::LegacyTurnId,
+    ) -> Result<Option<surface::OperationRecord>, surface::SurfaceClientCommandError> {
+        let connection_id = client
+            .connection_id()
+            .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let mut matches = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .filter(|operation| match &operation.intent.origin {
+                surface::OperationOrigin::JsonlThreadTurn {
+                    connection_id: origin_connection_id,
+                    legacy_turn_id: origin_turn_id,
+                    ..
+                } => origin_connection_id == connection_id && origin_turn_id == legacy_turn_id,
+                surface::OperationOrigin::JsonlStatelessSubmit {
+                    connection_id: origin_connection_id,
+                    ..
+                } => {
+                    origin_connection_id == connection_id
+                        && operation.initial_logical_turn_id.as_ref().is_some_and(
+                            |logical_turn_id| {
+                                logical_turn_id.to_string() == legacy_turn_id.0.as_str()
+                            },
+                        )
+                }
+                _ => false,
+            })
+            .cloned();
+        let operation = matches.next();
+        if matches.next().is_some() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        Ok(operation)
+    }
+
+    pub(super) fn committed_jsonl_turn_control(
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: &surface::JsonlTurnControlAction,
+        status: surface::JsonlResolvedTurnControlStatus,
+        batch: &surface::SurfaceCommitBatch,
+        input_item_id: Option<surface::SurfaceItemId>,
+        family: surface::SurfaceFactFamily,
+    ) -> surface::JsonlTurnControlResult {
+        let event = &batch.events.as_slice()[0];
+        surface::JsonlTurnControlResult::Resolved {
+            mutation: surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Operation {
+                        thread_id: batch.cursor_after.thread_id.clone(),
+                        operation_id: operation_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::Accepted,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![
+                        surface::MutationCommitAck::ThreadLocalCursor {
+                            cursor: batch.cursor_after.clone(),
+                            family,
+                            event_id: event.event_id.clone(),
+                            commit_class: batch.commit_class.clone(),
+                        },
+                    ])
+                    .expect("JSONL turn control commit has one acknowledgement"),
+                },
+                value: surface::JsonlTurnControlledOutput {
+                    operation_id,
+                    echo: surface::JsonlResolvedTurnControlWireEcho {
+                        legacy_turn_id,
+                        action: jsonl_turn_control_wire_action(action),
+                        status,
+                        legacy_input: jsonl_turn_control_legacy_input(action),
+                    },
+                    committed_cursor: batch.cursor_after.clone(),
+                    input_item_id,
+                },
+            },
+        }
+    }
+
+    pub(super) fn replayed_jsonl_turn_control(
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: &surface::JsonlTurnControlAction,
+        status: surface::JsonlResolvedTurnControlStatus,
+        acknowledgement: surface::MutationCommitAck,
+    ) -> Result<surface::JsonlTurnControlResult, surface::SurfaceClientCommandError> {
+        let surface::MutationCommitAck::ThreadLocalCursor { cursor, .. } = &acknowledgement else {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        };
+        let cursor = cursor.clone();
+        Ok(surface::JsonlTurnControlResult::Resolved {
+            mutation: surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Operation {
+                        thread_id: cursor.thread_id.clone(),
+                        operation_id: operation_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::AlreadyApplied,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![acknowledgement])
+                        .expect("JSONL turn control replay has one acknowledgement"),
+                },
+                value: surface::JsonlTurnControlledOutput {
+                    operation_id,
+                    echo: surface::JsonlResolvedTurnControlWireEcho {
+                        legacy_turn_id,
+                        action: jsonl_turn_control_wire_action(action),
+                        status,
+                        legacy_input: jsonl_turn_control_legacy_input(action),
+                    },
+                    committed_cursor: cursor,
+                    input_item_id: None,
+                },
+            },
+        })
+    }
+
+    pub(super) fn dispatch_control_jsonl_turn_idle(
+        &mut self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: surface::JsonlTurnControlAction,
+        reply: SyncSender<
+            Result<surface::JsonlTurnControlResult, surface::SurfaceClientCommandError>,
+        >,
+    ) {
+        if !self.admits_surface_client(&client, surface::SurfaceCapability::ControlBoundOperation)
+            || client.grant().role != surface::SurfaceAttachmentRole::Jsonl
+        {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::Unauthorized));
+            return;
+        }
+        let operation = match self.resolve_surface_jsonl_turn_operation(&client, &legacy_turn_id) {
+            Ok(Some(operation)) => operation,
+            Ok(None) => {
+                let _ = reply.send(Ok(jsonl_idle_turn_control(
+                    request_id,
+                    legacy_turn_id,
+                    &action,
+                )));
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let surface::JsonlTurnControlAction::Resume = action else {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        };
+        let Some(previous) = operation.generations.last() else {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        };
+        let resume_source = match &previous.replayability {
+            surface::Replayability::Replayable { .. } => {
+                surface::ResumeSourceWitness::DurableReplay {
+                    replayability_digest: surface::canonical_replayability_digest(
+                        &previous.replayability,
+                    ),
+                }
+            }
+            surface::Replayability::NonReplayable { .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::Unauthorized));
+                return;
+            }
+        };
+        let operation_id = operation.operation_id.clone();
+        self.dispatch_surface_resume(
+            client,
+            request_id.clone(),
+            operation.operation_id,
+            previous.fence.generation_id,
+            resume_source,
+            move |_actor, resumed| {
+                let mapped = resumed.map(|resumed| match resumed {
+                    surface::MutationReply::Committed { mutation, value } => {
+                        surface::MutationReply::Committed {
+                            mutation,
+                            value: surface::JsonlTurnControlledOutput {
+                                operation_id,
+                                echo: surface::JsonlResolvedTurnControlWireEcho {
+                                    legacy_turn_id,
+                                    action: surface::JsonlTurnControlWireAction::Resume,
+                                    status: surface::JsonlResolvedTurnControlStatus::Resumed,
+                                    legacy_input: None,
+                                },
+                                committed_cursor: value.generation_started.cursor,
+                                input_item_id: None,
+                            },
+                        }
+                    }
+                    surface::MutationReply::Deferred { mutation, partial } => {
+                        surface::MutationReply::Deferred {
+                            mutation,
+                            partial: match partial {
+                                surface::DeferredCommandValue::NoValue => {
+                                    surface::DeferredCommandValue::NoValue
+                                }
+                                surface::DeferredCommandValue::Provisional { value } => {
+                                    surface::DeferredCommandValue::Provisional {
+                                        value: surface::JsonlTurnControlledOutput {
+                                            operation_id,
+                                            echo: surface::JsonlResolvedTurnControlWireEcho {
+                                                legacy_turn_id,
+                                                action:
+                                                    surface::JsonlTurnControlWireAction::Resume,
+                                                status: surface::JsonlResolvedTurnControlStatus::Resumed,
+                                                legacy_input: None,
+                                            },
+                                            committed_cursor: value.generation_started.cursor,
+                                            input_item_id: None,
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    surface::MutationReply::Uncommitted { mutation } => {
+                        surface::MutationReply::Uncommitted { mutation }
+                    }
+                });
+                let _ = reply.send(mapped.map(|mutation| {
+                    surface::JsonlTurnControlResult::Resolved { mutation }
+                }));
+            },
+        );
+    }
+
+    pub(super) fn control_jsonl_turn_running(
+        &mut self,
+        active: &mut ActiveOperation,
+        client: &surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: surface::JsonlTurnControlAction,
+    ) -> Result<surface::JsonlTurnControlResult, surface::SurfaceClientCommandError> {
+        if !self.admits_surface_client(client, surface::SurfaceCapability::ControlBoundOperation)
+            || client.grant().role != surface::SurfaceAttachmentRole::Jsonl
+        {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
