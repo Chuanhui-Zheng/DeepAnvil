@@ -5479,3 +5479,786 @@ impl ThreadActor {
                         operation_id: fence.operation_id.clone(),
                         finalize_intent_id,
                         commit_id: terminal_commit_id,
+                        repair,
+                    },
+                    legacy_completion: legacy.as_ref().map(|(completion, _)| completion.clone()),
+                    legacy_terminal: legacy.as_ref().map(|(_, terminal)| terminal.clone()),
+                },
+                goal_recovery_owned,
+                retry_at: tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+            });
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        self.cache_surface_terminal(value.clone());
+        if let Some((completion, terminal)) = legacy {
+            self.goal_controller.clear_active(terminal.operation_id);
+            let completed = completion.complete(terminal);
+            debug_assert!(completed, "legacy terminal must complete exactly once");
+        }
+        Ok(value)
+    }
+
+    pub(super) fn repair_surface_resume_failure(
+        &mut self,
+        fence: &surface::SurfaceOperationFence,
+        message: &'static str,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let operation = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| operation.operation_id == fence.operation_id);
+        let repair = operation
+            .and_then(|operation| {
+                operation
+                    .generations
+                    .iter()
+                    .find(|generation| generation.fence == *fence)
+                    .map(|generation| (operation, generation))
+            })
+            .map(|(operation, generation)| {
+                let mut events = snapshot
+                    .assistant_streams
+                    .iter()
+                    .filter(|stream| {
+                        stream.fence == *fence
+                            && stream.state == surface::SurfaceAssistantStreamState::Open
+                    })
+                    .map(|stream| {
+                        (
+                            surface::SurfaceScope::Generation {
+                                fence: fence.clone(),
+                            },
+                            surface::SurfaceEvent::Assistant(
+                                surface::AssistantPatch::StreamDiscarded {
+                                    stream_id: stream.stream_id.clone(),
+                                    reason: surface::AssistantDiscardReason::RuntimeRestart,
+                                },
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                match generation.phase {
+                    surface::GenerationPhase::Reserved => {
+                        let surface::OperationPhase::Suspended { cause } = &operation.phase else {
+                            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+                        };
+                        events.extend([
+                            (
+                                surface::SurfaceScope::Generation {
+                                    fence: fence.clone(),
+                                },
+                                surface::SurfaceEvent::Operation(
+                                    surface::OperationPatch::GenerationStopped {
+                                        fence: fence.clone(),
+                                        reason: surface::GenerationStopReason::NotStarted {
+                                            reason: surface::NotStartedReason::RuntimeRestart,
+                                        },
+                                        usage_delta: surface::UsageTotals::default(),
+                                    },
+                                ),
+                            ),
+                            (
+                                surface::SurfaceScope::Operation {
+                                    operation_id: fence.operation_id.clone(),
+                                },
+                                surface::SurfaceEvent::Operation(
+                                    surface::OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                                        operation_id: fence.operation_id.clone(),
+                                        previous_cause: cause.clone(),
+                                        replacement_fence: fence.clone(),
+                                        rebased_cause:
+                                            surface::SuspensionCause::RecoveryRequired {
+                                                generation_id: fence.generation_id,
+                                            },
+                                    },
+                                ),
+                            ),
+                        ]);
+                    }
+                    surface::GenerationPhase::Started | surface::GenerationPhase::Transferred => {
+                        events.extend([
+                            (
+                                surface::SurfaceScope::Generation {
+                                    fence: fence.clone(),
+                                },
+                                surface::SurfaceEvent::Operation(
+                                    surface::OperationPatch::GenerationStopped {
+                                        fence: fence.clone(),
+                                        reason: surface::GenerationStopReason::RuntimeRestart,
+                                        usage_delta: surface::UsageTotals::default(),
+                                    },
+                                ),
+                            ),
+                            (
+                                surface::SurfaceScope::Operation {
+                                    operation_id: fence.operation_id.clone(),
+                                },
+                                surface::SurfaceEvent::Operation(
+                                    surface::OperationPatch::Suspended {
+                                        operation_id: fence.operation_id.clone(),
+                                        cause: surface::SuspensionCause::RecoveryRequired {
+                                            generation_id: fence.generation_id,
+                                        },
+                                    },
+                                ),
+                            ),
+                        ]);
+                    }
+                    surface::GenerationPhase::Stopped => return Ok(()),
+                }
+                let batch = self.surface_event_batch_with_commit_id(events, None);
+                self.resident_surface
+                    .coordinator
+                    .commit_resume_abort_batch(fence.clone(), &batch)
+                    .map(|_| ())
+                    .map_err(|error| {
+                        eprintln!(
+                            "deepanvil: {message}: typed surface resume repair failed: {error:?}"
+                        );
+                        surface::SurfaceClientCommandError::RuntimeUnavailable
+                    })
+            })
+            .transpose()
+            .map(|_| ());
+
+        if let Some(active) = self.active.as_mut()
+            && operation
+                .and_then(|operation| {
+                    operation
+                        .generations
+                        .iter()
+                        .find(|generation| generation.fence == *fence)
+                })
+                .map(|generation| generation.logical_turn_id.as_ref())
+                .is_some_and(|turn_id: &str| turn_id == active.request.turn_id.as_ref())
+        {
+            active.generation.cancel.cancel();
+        }
+        repair
+    }
+
+    pub(super) fn dispatch_goal_surface_release(
+        &mut self,
+        runtime: GoalRuntimeHandle,
+        session_id: String,
+        identity: surface::SurfaceGoalGenerationIdentity,
+    ) {
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal resume rollback",
+            GoalBlockingCompletionKind::Recovery,
+            move || {
+                runtime
+                    .release_outer_turn_for_surface(&session_id, identity)
+                    .map_err(|error| RuntimeHostError::GoalControlFailed {
+                        message: error.to_string(),
+                    })
+            },
+            |actor, result| match result {
+                Ok(true) => {}
+                Ok(false) => {
+                    actor.operation_recovery.terminal_blocked = Some(
+                        "typed Goal resume rollback no longer matched its restored turn"
+                            .to_string(),
+                    );
+                }
+                Err(error) => actor.operation_recovery.terminal_blocked = Some(error.to_string()),
+            },
+        );
+        if let Err(error) = spawned {
+            self.operation_recovery.terminal_blocked = Some(error.to_string());
+        }
+    }
+
+    pub(super) fn dispatch_surface_resume<Settle>(
+        &mut self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        expected_last_generation: surface::SurfaceGenerationId,
+        resume_source: surface::ResumeSourceWitness,
+        settle: Settle,
+    ) where
+        Settle: FnOnce(
+                &mut ThreadActor,
+                Result<
+                    surface::MutationReply<surface::ResumeOperationOutput>,
+                    surface::SurfaceClientCommandError,
+                >,
+            ) + Send
+            + 'static,
+    {
+        let attempt = self.resume_surface_operation(
+            &client,
+            request_id.clone(),
+            operation_id.clone(),
+            expected_last_generation,
+            resume_source.clone(),
+            None,
+        );
+        let required = match attempt {
+            Ok(SurfaceResumeAttempt::Completed(reply)) => {
+                settle(self, Ok(reply));
+                return;
+            }
+            Ok(SurfaceResumeAttempt::GoalRestoreRequired {
+                runtime,
+                session_id,
+                identity,
+            }) => (runtime, session_id, identity),
+            Err(error) => {
+                settle(self, Err(error));
+                return;
+            }
+        };
+        let (runtime, session_id, identity) = required;
+        if self.goal_controller.is_blocking() {
+            settle(
+                self,
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+            );
+            return;
+        }
+        let spawned = self.spawn_goal_blocking(
+            "typed Goal resume restore",
+            GoalBlockingCompletionKind::PauseResume,
+            move || restore_goal_surface_binding_worker(runtime, session_id, identity),
+            move |actor, restored| {
+                let result = restored
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    .and_then(|restored| {
+                        let release = (
+                            restored.runtime.clone(),
+                            restored.session_id.clone(),
+                            restored.identity.clone(),
+                        );
+                        let attempt = actor.resume_surface_operation(
+                            &client,
+                            request_id,
+                            operation_id,
+                            expected_last_generation,
+                            resume_source,
+                            Some(restored),
+                        );
+                        match attempt {
+                            Ok(SurfaceResumeAttempt::Completed(reply)) => Ok(reply),
+                            Ok(SurfaceResumeAttempt::GoalRestoreRequired { .. }) => {
+                                actor
+                                    .dispatch_goal_surface_release(release.0, release.1, release.2);
+                                Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                            }
+                            Err(error) => {
+                                actor
+                                    .dispatch_goal_surface_release(release.0, release.1, release.2);
+                                Err(error)
+                            }
+                        }
+                    });
+                settle(actor, result);
+            },
+        );
+        debug_assert!(spawned.is_ok(), "Goal resume worker was prevalidated");
+    }
+
+    pub(super) fn wait_surface_operation(
+        &mut self,
+        _request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        caller_cancel: surface::OptionalProcessLocalCancel,
+        reply: SyncSender<
+            Result<surface::WaitOperationTerminalResult, surface::SurfaceClientCommandError>,
+        >,
+    ) {
+        if let Some(value) = self.resident_surface.commit.terminal(&operation_id) {
+            let _ = reply.send(Ok(surface::WaitOperationTerminalResult::Terminal {
+                value: value.clone(),
+            }));
+            return;
+        }
+        if let Some(pending) = self.resident_surface.commit.pending_terminal(&operation_id) {
+            let _ = reply.try_send(Ok(pending.failure.clone()));
+            return;
+        }
+        if let Some(pending) = self
+            .resident_surface
+            .commit
+            .admission_terminal(&operation_id)
+        {
+            let _ = reply.try_send(Ok(pending.pending.failure.clone()));
+            return;
+        }
+        let exists = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .foreground_operation
+            .iter()
+            .chain(
+                self.resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .queued_operations
+                    .iter(),
+            )
+            .chain(
+                self.resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .operation_history
+                    .iter(),
+            )
+            .any(|operation| operation.operation_id == operation_id);
+        if !exists {
+            let _ = reply.send(Ok(surface::WaitOperationTerminalResult::UnknownOperation {
+                operation_id,
+            }));
+            return;
+        }
+        self.resident_surface
+            .commit
+            .register_terminal_waiter(operation_id, reply, caller_cancel);
+    }
+
+    pub(super) fn cancel_surface_terminal_waiters(&mut self) {
+        for effect in self.resident_surface.commit.cancelled_terminal_waiters() {
+            apply_runtime_actor_reply_effect(effect);
+        }
+    }
+
+    pub(super) fn cache_surface_terminal(&mut self, value: surface::OperationTerminalAtCursor) {
+        let operation_id = value.operation_id.clone();
+        if self
+            .operation_recovery
+            .followed
+            .as_ref()
+            .is_some_and(|follow| follow.operation == operation_id)
+        {
+            self.operation_recovery.followed = None;
+        }
+        self.clear_ephemeral_reservation_expiry(&operation_id);
+        self.operation_recovery
+            .live_input_capsules
+            .remove(&operation_id);
+        let effects = self
+            .resident_surface
+            .commit
+            .cache_terminal(operation_id, value);
+        for effect in effects {
+            apply_runtime_actor_reply_effect(effect);
+        }
+    }
+
+    pub(super) fn clear_ephemeral_reservation_expiry(
+        &mut self,
+        operation_id: &surface::SurfaceOperationId,
+    ) {
+        if self
+            .operation_recovery
+            .ephemeral_reservation_expiry
+            .as_ref()
+            .is_some_and(|expiry| expiry.operation_id == *operation_id)
+        {
+            self.operation_recovery.ephemeral_reservation_expiry = None;
+        }
+    }
+
+    pub(super) fn next_ephemeral_reservation_expiry_at(&self) -> Option<tokio::time::Instant> {
+        self.operation_recovery
+            .ephemeral_reservation_expiry
+            .as_ref()
+            .map(|expiry| expiry.expires_at)
+    }
+
+    pub(super) fn expire_ephemeral_reservation(&mut self) {
+        let Some(expiry) = self.operation_recovery.ephemeral_reservation_expiry.take() else {
+            return;
+        };
+        if expiry.expires_at > tokio::time::Instant::now() {
+            self.operation_recovery.ephemeral_reservation_expiry = Some(expiry);
+            return;
+        }
+        let still_reserved = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .queued_operations
+            .iter()
+            .any(|operation| operation.operation_id == expiry.operation_id);
+        if !still_reserved {
+            return;
+        }
+        if self
+            .terminalize_surface_reservation(
+                expiry.operation_id.clone(),
+                surface::ReservationFinalizerReason::ReservationExpired,
+                surface::NotAdmittedReason::ReservationExpired,
+            )
+            .is_err()
+            && !self
+                .resident_surface
+                .commit
+                .has_pending_terminal(&expiry.operation_id)
+        {
+            self.operation_recovery.ephemeral_reservation_expiry =
+                Some(EphemeralReservationExpiry {
+                    operation_id: expiry.operation_id,
+                    expires_at: tokio::time::Instant::now()
+                        + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                });
+        }
+    }
+
+    pub(super) fn cache_surface_terminal_failure(&mut self, pending: PendingSurfaceTerminalCommit) {
+        let operation_id = pending.value.operation_id.clone();
+        let failure = pending.failure.clone();
+        if self
+            .operation_recovery
+            .followed
+            .as_ref()
+            .is_some_and(|follow| follow.operation == operation_id)
+            && let Some(follow) = self.operation_recovery.followed.take()
+        {
+            let _ = follow.failure.send(failure.clone());
+        }
+        self.operation_recovery.terminal_blocked =
+            Some("typed surface terminal commit failed and requires cold recovery".to_string());
+        self.resident_surface
+            .commit
+            .retain_pending_terminal(operation_id.clone(), pending);
+        let effects =
+            self.resident_surface
+                .commit
+                .settle_terminal_waiters(&operation_id, Ok(failure), true);
+        for effect in effects {
+            apply_runtime_actor_reply_effect(effect);
+        }
+    }
+
+    pub(super) fn cache_surface_admission_terminal_failure(
+        &mut self,
+        pending: PendingSurfaceAdmissionTerminal,
+    ) {
+        let operation_id = pending.pending.value.operation_id.clone();
+        let failure = pending.pending.failure.clone();
+        self.operation_recovery.terminal_blocked =
+            Some("typed surface admission terminal commit is retrying".to_string());
+        self.resident_surface
+            .commit
+            .prepare_admission_terminal(pending);
+        let effects =
+            self.resident_surface
+                .commit
+                .settle_terminal_waiters(&operation_id, Ok(failure), true);
+        for effect in effects {
+            apply_runtime_actor_reply_effect(effect);
+        }
+    }
+
+    pub(super) fn retry_surface_finalization(
+        &self,
+        token: surface::RetryFinalizationToken,
+    ) -> surface::MutationReply<surface::OperationTerminalAtCursor> {
+        let exact_pending = self
+            .resident_surface
+            .commit
+            .pending_terminal(token.operation_id())
+            .is_some_and(|pending| {
+                let exact = matches!(
+                    &pending.failure,
+                    surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                        repair,
+                        ..
+                    } if repair == &token
+                );
+                if exact {
+                    debug_assert!(pending.batch.batch_digest == pending.value.batch_digest);
+                    if let Some(completion) = pending.legacy_completion.as_ref() {
+                        debug_assert!(completion.try_terminal().is_none());
+                    }
+                    if let Some(terminal) = pending.legacy_terminal.as_ref() {
+                        let _ = terminal.outcome();
+                    }
+                }
+                exact
+            });
+        let code = if exact_pending {
+            surface::SurfaceMutationErrorCode::IllegalState
+        } else {
+            surface::SurfaceMutationErrorCode::InvalidRequest
+        };
+        let message = if exact_pending {
+            "durable operation is Finalizing; live retry is not authoritative"
+        } else {
+            "retry finalization token does not match resident pending terminal commit"
+        };
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid {
+                request_id: token.request_id().clone(),
+                target: Some(surface::MutationTarget::Operation {
+                    thread_id: token.thread_id().clone(),
+                    operation_id: token.operation_id().clone(),
+                }),
+                error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                    code,
+                    message: surface::DisplayText::new(message),
+                    winning_request_id: None,
+                    current_revision: None,
+                }),
+            },
+        }
+    }
+
+    pub(super) fn terminalize_surface_reservation(
+        &mut self,
+        operation_id: surface::SurfaceOperationId,
+        finalizer_reason: surface::ReservationFinalizerReason,
+        terminal_reason: surface::NotAdmittedReason,
+    ) -> Result<
+        (
+            surface::OperationTerminalAtCursor,
+            surface::SurfaceCommitBatch,
+        ),
+        surface::SurfaceClientCommandError,
+    > {
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        let operation = snapshot
+            .queued_operations
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let original_request_id = operation.request_id.clone();
+        let thread_id = snapshot.thread.thread_id.clone();
+        let thread_owner_epoch = snapshot.thread.owner_epoch;
+        let finalize_intent_id =
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let terminal_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let finalization_batch = self.surface_operation_batch(
+            &operation_id,
+            vec![surface::OperationPatch::FinalizationStarted {
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: terminal_commit_id.clone(),
+                selected_cause: surface::OperationFinalizationCause::Reservation(finalizer_reason),
+                suspended_cause: None,
+                expected_settlements: Vec::new(),
+            }],
+        );
+        self.resident_surface
+            .coordinator
+            .commit_finalizer_batch(
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+                &finalization_batch,
+            )
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+
+        let terminal = surface::OperationTerminal::NotAdmitted {
+            reason: terminal_reason,
+        };
+        let terminal_batch = self.surface_operation_batch_with_commit_id(
+            &operation_id,
+            vec![surface::OperationPatch::Terminal {
+                record: surface::OperationTerminalRecord {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal: terminal.clone(),
+                    usage: surface::UsageTotals::default(),
+                    source_diagnostic_digest: None,
+                    settlement_receipts: Vec::new(),
+                    completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                        "unadmitted terminal has no verifier proof",
+                    ),
+                    committed_at: surface::UnixMillis::new(0),
+                },
+            }],
+            Some(terminal_commit_id.clone()),
+        );
+        let terminal_result = self.resident_surface.coordinator.commit_finalizer_batch(
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            &terminal_batch,
+        );
+        let value = surface::OperationTerminalAtCursor {
+            operation_id: operation_id.clone(),
+            terminal,
+            completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                "unadmitted terminal has no verifier proof",
+            ),
+            cursor: terminal_batch.cursor_after.clone(),
+            commit_class: terminal_batch.commit_class.clone(),
+            batch_digest: terminal_batch.batch_digest.clone(),
+        };
+        if terminal_result.is_err() {
+            let repair = surface::RetryFinalizationToken::new(
+                original_request_id,
+                thread_id,
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+                terminal_commit_id.clone(),
+                thread_owner_epoch,
+                terminal_batch.batch_digest.clone(),
+            );
+            let failure = surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                operation_id,
+                finalize_intent_id,
+                commit_id: terminal_commit_id,
+                repair,
+            };
+            self.cache_surface_terminal_failure(PendingSurfaceTerminalCommit {
+                batch: terminal_batch,
+                value,
+                failure,
+                legacy_completion: None,
+                legacy_terminal: None,
+            });
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        self.cache_surface_terminal(value.clone());
+        Ok((value, terminal_batch))
+    }
+
+    pub(super) fn terminalize_requested_operations_for_shutdown(
+        &mut self,
+        reason: surface::SurfaceShutdownReason,
+    ) -> Result<(), RuntimeHostError> {
+        let operation_ids = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .queued_operations
+            .iter()
+            .map(|operation| operation.operation_id.clone())
+            .collect::<Vec<_>>();
+        let (finalizer_reason, terminal_reason) = match reason {
+            surface::SurfaceShutdownReason::HostShutdown => (
+                surface::ReservationFinalizerReason::HostShutdown,
+                surface::NotAdmittedReason::HostShutdown,
+            ),
+            surface::SurfaceShutdownReason::ThreadClose => (
+                surface::ReservationFinalizerReason::ThreadClose,
+                surface::NotAdmittedReason::ThreadClose,
+            ),
+        };
+        for operation_id in operation_ids {
+            let _ = self
+                .terminalize_surface_reservation(
+                    operation_id,
+                    finalizer_reason.clone(),
+                    terminal_reason,
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!(
+                        "failed to terminalize typed reservation during shutdown: {error:?}"
+                    ),
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn_goal_surface_finalization(
+        &mut self,
+        work: GoalSurfaceFinalizationWork,
+        acknowledgements: Vec<GoalSurfaceMutationRecord>,
+        outcome: OperationOutcome,
+        runtime_usage: UsageTotals,
+        completed_turn: Option<CompletedTurnOutcome>,
+    ) -> Result<(), RuntimeHostError> {
+        self.spawn_goal_blocking(
+            "typed Goal finalization",
+            GoalBlockingCompletionKind::FinishVerify,
+            move || {
+                for mutation in acknowledgements {
+                    let acknowledged = work
+                        .control
+                        .runtime
+                        .acknowledge_surface_mutation(
+                            &mutation.receipt.store_commit_id,
+                            &mutation.receipt.receipt_digest,
+                        )
+                        .map_err(|error| RuntimeHostError::GoalControlFailed {
+                            message: error.to_string(),
+                        })?;
+                    if !acknowledged {
+                        return Err(RuntimeHostError::GoalControlFailed {
+                            message:
+                                "typed Goal finalization reconciliation rejected its exact receipt"
+                                    .to_string(),
+                        });
+                    }
+                }
+                prepare_goal_surface_finalization_worker(work)
+            },
+            move |actor, result| match result {
+                Ok(GoalSurfaceFinalizationWorkerResult::Reconcile { work, worker }) => {
+                    let acknowledgements = worker.mutations.clone();
+                    let reconciliation = worker.mutations.iter().try_for_each(|mutation| {
+                        actor
+                            .commit_goal_surface_mutation_with_retry(mutation)
+                            .map(|_| ())
+                    });
+                    if let Err(error) = reconciliation {
+                        actor.fail_deferred_goal_finalization(error);
+                        return;
+                    }
+                    if let Err(error) = actor.spawn_goal_surface_finalization(
+                        work,
+                        acknowledgements,
+                        outcome,
+                        runtime_usage,
+                        completed_turn,
+                    ) {
+                        actor.fail_deferred_goal_finalization(error);
+                    }
+                }
+                Ok(GoalSurfaceFinalizationWorkerResult::Prepared(prepared)) => {
+                    actor.finish_deferred_goal_finalization(
+                        outcome,
+                        runtime_usage,
+                        completed_turn,
+                        prepared,
+                    );
+                }
+                Err(error) => actor.fail_deferred_goal_finalization(error),
+            },
+        )
+    }
+
+    pub(super) fn fail_deferred_goal_finalization(&mut self, error: RuntimeHostError) {
+        let Some(active) = self.active.take() else {
+            self.operation_recovery.terminal_blocked = Some(error.to_string());
+            return;
+        };
+        self.dispatch_surface_goal_completion_recovery(active, error.to_string());
+    }
+
+    pub(super) fn finish_deferred_goal_finalization(
+        &mut self,
+        outcome: OperationOutcome,
+        runtime_usage: UsageTotals,
+        completed_turn: Option<CompletedTurnOutcome>,
+        prepared: PreparedGoalSurfaceFinalization,
+    ) {
+        let Some(active) = self.active.take() else {
+            self.operation_recovery.terminal_blocked =
+                Some("typed Goal finalization lost its active operation".to_string());
+            return;
+        };
+        match self.finish_surface_operation(
+            &active,
+            &outcome,
+            runtime_usage,
+            completed_turn,
+            Some(prepared),
+            None,
+        ) {
+            Ok(Some(_)) => {
