@@ -9393,3 +9393,785 @@ impl ThreadActor {
                     paused_at: chrono::Utc::now().timestamp(),
                 },
                 GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest,
+                    goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                },
+                operation_fence,
+                operation_request_id,
+            ))
+        })();
+        let (runtime, input, context, operation_fence, operation_request_id) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let failure_reply = reply.clone();
+        let spawned = self.spawn_goal_blocking(
+            "running Goal pause",
+            GoalBlockingCompletionKind::PauseResume,
+            move || prepare_running_goal_pause_worker(runtime, input, context),
+            move |actor, result| {
+                let result = result
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    .and_then(|worker| {
+                        actor.settle_goal_surface_running_pause(
+                            request_id,
+                            operation_fence,
+                            operation_request_id,
+                            worker,
+                        )
+                    });
+                let _ = reply.send(result);
+            },
+        );
+        if spawned.is_err() {
+            let _ = failure_reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        }
+    }
+
+    pub(super) fn settle_goal_surface_running_pause(
+        &mut self,
+        request_id: surface::SurfaceRequestId,
+        operation_fence: surface::SurfaceOperationFence,
+        operation_request_id: surface::SurfaceRequestId,
+        worker: GoalSurfaceWorkerResult,
+    ) -> Result<surface::MutationReply<surface::PauseGoalOutput>, surface::SurfaceClientCommandError>
+    {
+        let GoalSurfaceWorkerResult {
+            runtime,
+            mut mutations,
+            ..
+        } = worker;
+        let mutation = mutations
+            .pop()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let active_matches = self.active.as_ref().is_some_and(|active| {
+            active
+                .surface_operation
+                .as_ref()
+                .is_some_and(|fence| fence == &operation_fence)
+                && active.request.surface_goal_owned
+                && active.surface_terminalization.is_none()
+        });
+        if !active_matches {
+            self.settle_goal_surface_mutation(&runtime, &mutation)
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        let mut active = self
+            .active
+            .take()
+            .expect("running Goal pause active operation was prevalidated");
+        let result = (|| {
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let (committed_goal_fence, receipt_digest, _, goal_scope, goal_event) =
+                surface_goal_mutation_event(&mutation, snapshot.thread.thread_id.clone())
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let goal_receipt = match &goal_event {
+                surface::SurfaceEvent::Goal(envelope) => envelope.receipt.clone(),
+                _ => unreachable!("Goal pause projects a Goal event"),
+            };
+            let batch = self.surface_event_batch_with_commit_id(
+                vec![
+                    (goal_scope, goal_event),
+                    (
+                        surface::SurfaceScope::Operation {
+                            operation_id: operation_fence.operation_id.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::ControlIntentCommitted {
+                                operation_id: operation_fence.operation_id.clone(),
+                                request_id: operation_request_id,
+                                intent: surface::PendingControlIntent::Terminalize {
+                                    operation_id: operation_fence.operation_id.clone(),
+                                    cause: surface::TerminalizationCause::GoalPause,
+                                },
+                            },
+                        ),
+                    ),
+                ],
+                None,
+            );
+            self.resident_surface
+                .coordinator
+                .commit_actor_goal_batch(committed_goal_fence, receipt_digest, &batch)
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let acknowledgement = mutation.clone();
+            tokio::task::spawn_blocking(move || {
+                Self::acknowledge_goal_surface_mutation_best_effort(&runtime, &acknowledgement);
+            });
+            active.surface_terminalization = Some(surface::TerminalizationCause::GoalPause);
+            active.generation.cancel.cancel();
+            let goal = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .goal
+                .clone()
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            let goal_event_id = batch.events.as_slice()[0].event_id.clone();
+            Ok(surface::MutationReply::Committed {
+                mutation: surface::CommittedMutation {
+                    request_id,
+                    target: surface::MutationTarget::Goal {
+                        goal_id: goal.goal_id.clone(),
+                    },
+                    disposition: surface::MutationDisposition::Accepted,
+                    acknowledgements: surface::NonEmptyVec::try_new(vec![
+                        surface::MutationCommitAck::ThreadLocalCursor {
+                            cursor: batch.cursor_after.clone(),
+                            family: surface::SurfaceFactFamily::Goal,
+                            event_id: goal_event_id,
+                            commit_class: batch.commit_class.clone(),
+                        },
+                    ])
+                    .expect("Goal pause has one acknowledgement"),
+                },
+                value: surface::PauseGoalOutput {
+                    goal,
+                    goal_receipt,
+                    goal_cursor: batch.cursor_after.clone(),
+                    operation: surface::PauseGoalOperationOutput::Cancelling {
+                        operation_id: operation_fence.operation_id,
+                        accepted_cursor: batch.cursor_after.clone(),
+                        waiter: surface::OperationWaiterHandle::new(),
+                    },
+                },
+            })
+        })();
+        self.active = Some(active);
+        result
+    }
+
+    pub(super) fn dispatch_pause_goal_surface_idle(
+        &mut self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        goal_fence: surface::SurfaceGoalFence,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::PauseGoalOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    ) {
+        if self.operation_recovery.pending_manual_compaction.is_some() {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        }
+        let Some(session_id) = self.handle.session_id.clone() else {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        };
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let Some(goal) = snapshot
+            .goal
+            .as_ref()
+            .filter(|goal| {
+                goal.goal_id == goal_fence.goal_id
+                    && goal.goal_revision == goal_fence.goal_revision
+                    && goal.goal_owner_epoch == goal_fence.goal_owner_epoch
+                    && goal.current_run.is_none()
+                    && !matches!(goal.state, surface::SurfaceGoalState::Complete { .. })
+            })
+            .cloned()
+        else {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        };
+        let Some(runtime) = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.initialized_goal_runtime_handle())
+        else {
+            self.goal_controller
+                .defer(ThreadCommand::SurfacePauseGoalOperation {
+                    client,
+                    request_id,
+                    goal_fence,
+                    reply,
+                });
+            let (open_reply, _receive) = mpsc::sync_channel(1);
+            self.open_goal_runtime_off_actor(open_reply);
+            return;
+        };
+        let command_digest = *surface_sha256(
+            &serde_json::to_vec(&(
+                "pause_quiescent_goal_operation",
+                request_id.as_bytes(),
+                &goal_fence,
+            ))
+            .expect("quiescent Goal pause digest input is serializable"),
+        )
+        .as_bytes();
+        let Ok(expected_goal_id) = deepanvil_core::goal_runtime::GoalId::parse(goal.goal_id.as_str())
+        else {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        };
+        let Ok(expected_goal_revision) = u32::try_from(goal.goal_revision.get()) else {
+            let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return;
+        };
+        let input = PauseQuiescentGoalForSurfaceInput {
+            session_id: session_id.clone(),
+            expected_goal_id,
+            expected_goal_revision,
+            message: "paused by user".to_string(),
+            paused_at: chrono::Utc::now().timestamp(),
+        };
+        let context = GoalSurfaceMutationContext {
+            store_commit_id: uuid::Uuid::now_v7().to_string(),
+            command_digest,
+            goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+        };
+        let failure_reply = reply.clone();
+        let spawned = self.spawn_goal_blocking(
+            "quiescent Goal pause",
+            GoalBlockingCompletionKind::PauseResume,
+            move || prepare_quiescent_goal_pause_worker(runtime, session_id, input, context),
+            move |actor, result| {
+                let result = result
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    .and_then(|worker| actor.settle_goal_surface_idle_pause(request_id, worker));
+                let _ = reply.send(result);
+            },
+        );
+        if spawned.is_err() {
+            let _ = failure_reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        }
+    }
+
+    pub(super) fn settle_goal_surface_idle_pause(
+        &mut self,
+        request_id: surface::SurfaceRequestId,
+        worker: GoalSurfaceWorkerResult,
+    ) -> Result<surface::MutationReply<surface::PauseGoalOutput>, surface::SurfaceClientCommandError>
+    {
+        let mutation = worker
+            .mutations
+            .last()
+            .cloned()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let (_, batches) = self
+            .settle_goal_surface_worker_with_batches(worker)
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let batch = batches
+            .into_iter()
+            .last()
+            .flatten()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let (_, _, _, _, event) =
+            surface_goal_mutation_event(&mutation, batch.cursor_after.thread_id.clone())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let surface::SurfaceEvent::Goal(goal_event) = event else {
+            unreachable!("quiescent Goal pause projects a Goal event")
+        };
+        let goal = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .goal
+            .clone()
+            .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        let goal_event_id = batch.events.as_slice()[0].event_id.clone();
+        Ok(surface::MutationReply::Committed {
+            mutation: surface::CommittedMutation {
+                request_id,
+                target: surface::MutationTarget::Goal {
+                    goal_id: goal.goal_id.clone(),
+                },
+                disposition: surface::MutationDisposition::Accepted,
+                acknowledgements: surface::NonEmptyVec::try_new(vec![
+                    surface::MutationCommitAck::ThreadLocalCursor {
+                        cursor: batch.cursor_after.clone(),
+                        family: surface::SurfaceFactFamily::Goal,
+                        event_id: goal_event_id,
+                        commit_class: batch.commit_class.clone(),
+                    },
+                ])
+                .expect("quiescent Goal pause has one acknowledgement"),
+            },
+            value: surface::PauseGoalOutput {
+                goal,
+                goal_receipt: goal_event.receipt,
+                goal_cursor: batch.cursor_after,
+                operation: surface::PauseGoalOperationOutput::None,
+            },
+        })
+    }
+
+    pub(super) fn commit_surface_terminalization(
+        &mut self,
+        active: &mut ActiveOperation,
+        cause: surface::TerminalizationCause,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(fence) = active.surface_operation.clone() else {
+            return Ok(());
+        };
+        self.commit_surface_terminalization_batch(active, &fence, cause)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to commit typed shutdown intent: {error:?}"),
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn commit_surface_terminalization_batch(
+        &mut self,
+        active: &mut ActiveOperation,
+        fence: &surface::SurfaceOperationFence,
+        cause: surface::TerminalizationCause,
+    ) -> Result<surface::SurfaceCommitBatch, surface::SurfaceClientCommandError> {
+        if !self.settle_surface_capability_transitions_for_shutdown() {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if self.resident_surface.capability.any_claimed_durable_call(
+            self.resident_surface.coordinator.state().snapshot(),
+            |call| Self::surface_capability_write_blocks_terminalization(call, fence),
+        ) {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        if active.surface_terminalization.is_some()
+            || !self
+                .resident_surface
+                .interactions
+                .pending_detaches
+                .is_empty()
+            || !self
+                .resident_surface
+                .interactions
+                .pending_capability_losses
+                .is_empty()
+        {
+            return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+        }
+        active.surface_terminalization = Some(cause);
+        let prepared = (|| {
+            self.drain_private_surface_interactions(fence)?;
+            let original_request_id = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .foreground_operation
+                .as_ref()
+                .map(|operation| operation.request_id.clone())
+                .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            self.prepare_surface_terminalization(fence, original_request_id, cause)
+        })();
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                active.surface_terminalization = None;
+                return Err(error);
+            }
+        };
+        match self
+            .resident_surface
+            .coordinator
+            .commit_actor_generation_terminalization_batch(fence.clone(), &prepared.batch)
+        {
+            Ok(_) => {
+                Self::cancel_active_task_tree(active);
+                self.apply_surface_interaction_cancellations(&prepared.interaction_ids);
+                self.apply_surface_capability_cancellations(&prepared.capability_call_ids);
+                Ok(prepared.batch)
+            }
+            Err(
+                surface::SurfaceCommitError::Ledger(surface::SurfaceLedgerError::CheckpointFailed)
+                | surface::SurfaceCommitError::Ledger(surface::SurfaceLedgerError::PartialAppend),
+            ) => {
+                if self
+                    .resident_surface
+                    .commit
+                    .prepare_terminalization(prepared)
+                    .is_err()
+                {
+                    active.surface_terminalization = None;
+                }
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+            }
+            Err(_) => {
+                active.surface_terminalization = None;
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+            }
+        }
+    }
+
+    pub(super) fn surface_capability_write_blocks_terminalization(
+        call: &surface::SurfaceCapabilityCall,
+        fence: &surface::SurfaceOperationFence,
+    ) -> bool {
+        call.fence == *fence
+            && !matches!(
+                (call.kind, &call.state),
+                (
+                    surface::SurfaceCapabilityCallKind::TerminalKill
+                        | surface::SurfaceCapabilityCallKind::TerminalRelease,
+                    surface::SurfaceCapabilityCallState::DeliveryPossible
+                        | surface::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                )
+            )
+    }
+
+    pub(super) fn surface_provider_response_admitted(
+        active: &ActiveOperation,
+        cut_short: Option<deepanvil_core::conversation::CutShort>,
+    ) -> bool {
+        if cut_short == Some(deepanvil_core::conversation::CutShort::Interrupted) {
+            return active.surface_terminalization
+                == Some(surface::TerminalizationCause::UserCancel)
+                || (active.surface_terminalization.is_none()
+                    && active.generation.user_interrupted);
+        }
+        !Self::surface_interaction_admission_closed(active)
+    }
+
+    pub(super) fn surface_interaction_admission_closed(active: &ActiveOperation) -> bool {
+        active.surface_terminalization.is_some()
+            || active.surface_execution_failure.is_some()
+            || active.generation.cancel.is_cancelled()
+    }
+}
+
+/// The answer to a control of a subagent task that has already ended.
+fn subagent_already_terminal(
+    request_id: surface::SurfaceRequestId,
+    target: surface::MutationTarget,
+    current_revision: Option<surface::SurfaceMutationRevision>,
+) -> surface::MutationReply<surface::TaskControlOutput> {
+    surface::MutationReply::Uncommitted {
+        mutation: surface::UncommittedMutation::Invalid {
+            request_id,
+            target: Some(target),
+            error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                code: surface::SurfaceMutationErrorCode::IllegalState,
+                message: surface::DisplayText::new("subagent task is already terminal"),
+                winning_request_id: None,
+                current_revision,
+            }),
+        },
+    }
+}
+
+/// Whether a person's stop names a child, running on this surface, that the
+/// turn whose fence is `running` keeps on a thread of this process.
+///
+/// The child must be owned by this very turn: a child of another parent
+/// reports to that parent's thread, and a child of an earlier turn to that
+/// turn, so neither carries this fence. Its task, `record`, must be a
+/// subagent's with no worker process, so neither a child in a worker
+/// process nor a workflow's agent, whose task is the workflow's, can match.
+/// And its turn must run on a thread of its own that the record's stop
+/// ends: a child that runs in this process without one (a sync child with a
+/// custom type or an isolation) also reports as the
+/// turn's, but watches only its parent's cancel, so it would run on. The
+/// record says so from before the child's row is shown; the row names the
+/// thread only once it has started, and a stop in between is taken. And the
+/// host must keep its children here (`keeps`), so a host that does not
+/// refuses as it always has. Whether its record has ended already is the
+/// stop's to answer.
+fn is_running_kept_subagent(
+    running: Option<&surface::SurfaceOperationFence>,
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    let surface::SurfaceSubagentOwner::Generation { fence } = &subagent.owner else {
+        return false;
+    };
+    running == Some(fence) && is_local_kept_subagent(subagent, keeps, record)
+}
+
+pub(super) fn is_local_kept_subagent(
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    subagent.status == surface::SurfaceSubagentStatus::Running
+        && keeps
+        && record.is_some_and(|record| {
+            record.task_type == deepanvil_core::task_types::TaskType::Subagent
+                && record.worker_pid.is_none()
+                && record.control.runs_on_its_own_thread()
+        })
+}
+
+fn has_kept_subagent_binding(
+    snapshot: &surface::SurfaceSnapshot,
+    subagent: &surface::SurfaceSubagent,
+    keeps: bool,
+    record: Option<&crate::tasks::TaskRecord>,
+) -> bool {
+    let surface::SurfaceSubagentOwner::Generation { fence } = &subagent.owner else {
+        return false;
+    };
+    fence.thread_id == snapshot.thread.thread_id
+        && fence.thread_owner_epoch == snapshot.thread.owner_epoch
+        && is_local_kept_subagent(subagent, keeps, record)
+        && subagent.child_thread_id.as_ref().is_some_and(|child| {
+            let thread_id = uuid::Uuid::from_bytes(*child.as_bytes()).to_string();
+            record.and_then(|record| record.subagent_child_thread_id.as_deref())
+                == Some(thread_id.as_str())
+        })
+}
+
+#[cfg(test)]
+mod jsonl_resume_generation_regression_tests {
+    use super::*;
+    use deepanvil_core::conversation::CutShort;
+    use deepanvil_core::provider_types::PartialReply;
+    use std::sync::mpsc::{Receiver, Sender};
+
+    const GATE_TIMEOUT: Duration = Duration::from_secs(30);
+    const REPLY_PREFIX: &str = "Keep the part already published.";
+
+    struct GatedJsonlResumeExecutor {
+        entered: Sender<(GenerationFence, bool, CancelToken)>,
+        releases: Mutex<Vec<Receiver<()>>>,
+    }
+
+    impl ThreadOperationExecutor for GatedJsonlResumeExecutor {
+        fn run_turn(
+            &self,
+            thread: &mut RuntimeThread,
+            _request: &HostedTurnRequest,
+            generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            let index = generation.fence().generation_id().as_u64() as usize;
+            let releases = self
+                .releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let release = releases.get(index).ok_or_else(|| {
+                io::Error::other("duplicate resume started an unexpected generation")
+            })?;
+            self.entered
+                .send((
+                    generation.fence(),
+                    generation.resumes_existing_turn(),
+                    cancel.clone(),
+                ))
+                .map_err(|_| io::Error::other("resume regression entry receiver closed"))?;
+            release.recv_timeout(GATE_TIMEOUT).map_err(|_| {
+                io::Error::other("resume regression generation gate was not released")
+            })?;
+            // The first generation cannot observe cancellation until resume is committed.
+            let status = if cancel.is_cancelled() {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Success
+            };
+            thread.lifecycle_mut().finish_task(status.clone());
+            Ok(status.into())
+        }
+    }
+
+    struct ReleaseGenerationGates(Vec<Sender<()>>);
+
+    impl Drop for ReleaseGenerationGates {
+        fn drop(&mut self) {
+            // Unblock both executors before RuntimeHost's Drop joins them on assertion failure.
+            for release in &self.0 {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    struct GatedShutdownExecutor {
+        entered: Sender<CancelToken>,
+        release: Mutex<Receiver<()>>,
+        exit: ShutdownGenerationExit,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ShutdownGenerationExit {
+        RefusedSend,
+        UnrelatedFailure,
+        InterruptedReply,
+        ReplyAppendFailure,
+        ReplyCheckpointFailure,
+    }
+
+    impl ThreadOperationExecutor for GatedShutdownExecutor {
+        fn run_turn(
+            &self,
+            _thread: &mut RuntimeThread,
+            request: &HostedTurnRequest,
+            generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            let ingress = generation
+                .handlers
+                .provider_response_ingress
+                .as_deref()
+                .expect("generation has semantic ingress");
+            let identity = ModelResponseIdentity::new(request.turn_id().clone());
+            if matches!(
+                self.exit,
+                ShutdownGenerationExit::InterruptedReply
+                    | ShutdownGenerationExit::ReplyAppendFailure
+                    | ShutdownGenerationExit::ReplyCheckpointFailure
+            ) {
+                ingress.publish_provider_steps(
+                    &identity,
+                    &[ProviderStep::MessageDelta(REPLY_PREFIX.to_string())],
+                )?;
+            }
+            self.entered
+                .send(cancel.clone())
+                .map_err(|_| io::Error::other("shutdown entry receiver closed"))?;
+            self.release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv_timeout(GATE_TIMEOUT)
+                .map_err(|_| io::Error::other("shutdown generation was not released"))?;
+            if matches!(self.exit, ShutdownGenerationExit::UnrelatedFailure) {
+                return Err(io::Error::other(
+                    "generation failed independently of shutdown",
+                ));
+            }
+            let refusal = refused_shutdown_tool_results(ingress);
+            if matches!(self.exit, ShutdownGenerationExit::RefusedSend) {
+                return Err(refusal);
+            }
+            let mut reply = crate::provider_turn::cut_short_response(
+                PartialReply {
+                    content: REPLY_PREFIX.to_string(),
+                    reasoning: None,
+                },
+                &identity,
+                CutShort::Interrupted,
+            )
+            .expect("published reply has visible text");
+            let acknowledgement = ingress.commit_response(&mut reply);
+            if matches!(self.exit, ShutdownGenerationExit::InterruptedReply) {
+                acknowledgement?;
+                return Err(refusal);
+            }
+            let error = acknowledgement.expect_err("reply save should exhaust its retries");
+            let expected_fault = if matches!(self.exit, ShutdownGenerationExit::ReplyAppendFailure)
+            {
+                "AppendFailed"
+            } else {
+                "CheckpointFailed"
+            };
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(
+                error.to_string(),
+                format!("failed to commit provider semantic batch: Ledger({expected_fault})")
+            );
+            let _ = refused_shutdown_tool_results(ingress);
+            Err(error)
+        }
+    }
+
+    fn refused_shutdown_tool_results(
+        ingress: &dyn surface::RuntimeProviderResponseIngress,
+    ) -> io::Error {
+        let error = ingress
+            .commit_tool_results(&[])
+            .expect_err("shutdown must refuse the generation's tool results");
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(error.to_string(), "runtime thread is shutting down");
+        error
+    }
+
+    fn request_id() -> surface::SurfaceRequestId {
+        surface::SurfaceRequestId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap()
+    }
+
+    fn attach_jsonl(handle: &surface::RuntimeSurfaceHandle) -> surface::FreshSurfaceAttachment {
+        match handle.attach_fresh(surface::FreshAttachRequest {
+            request_id: request_id(),
+            role: surface::SurfaceAttachmentRole::Jsonl,
+            requested_capabilities: BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+            ]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            surface::AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("attach JSONL generation regression client"),
+        }
+    }
+
+    fn committed<T>(reply: surface::MutationReply<T>) -> T {
+        match reply {
+            surface::MutationReply::Committed { value, .. } => value,
+            _ => panic!("JSONL generation regression mutation did not commit"),
+        }
+    }
+
+    fn resolved_control(
+        result: surface::JsonlTurnControlResult,
+    ) -> (
+        surface::CommittedMutation,
+        surface::JsonlTurnControlledOutput,
+    ) {
+        match result {
+            surface::JsonlTurnControlResult::Resolved {
+                mutation: surface::MutationReply::Committed { mutation, value },
+            } => (mutation, value),
+            _ => panic!("JSONL generation regression control did not resolve and commit"),
+        }
+    }
+
+    #[test]
+    fn jsonl_duplicate_resume_after_actual_generation_restart_replays_committed_ack() {
+        run_gated_jsonl_resume(false);
+    }
+
+    #[test]
+    fn jsonl_current_generation_interrupt_resume_is_not_replayed_from_predecessor() {
+        run_gated_jsonl_resume(true);
+    }
+
+    /// A host shutdown that finds a turn's interrupt committed and its
+    /// generation still running ends the turn as the interrupt does, even
+    /// when shutdown refuses the generation's final send.
+    #[test]
+    fn host_shutdown_after_a_committed_interrupt_ends_the_turn_cancelled() {
+        let terminals =
+            run_shutdown_after_a_committed_interrupt(ShutdownGenerationExit::RefusedSend);
+        assert_eq!(
+            terminals,
+            vec![surface::OperationTerminal::Cancelled {
+                reason: surface::CancelReason::User,
+            }],
+            "the turn must end as its interrupt did"
+        );
+    }
+
+    #[test]
+    fn committed_interrupt_shutdown_keeps_reply_after_refusing_own_send() {
+        assert_eq!(
+            run_shutdown_after_a_committed_interrupt(ShutdownGenerationExit::InterruptedReply),
+            vec![surface::OperationTerminal::Cancelled {
+                reason: surface::CancelReason::User
+            }]
+        );
+    }
+
+    #[test]
+    fn committed_interrupt_shutdown_keeps_reply_save_failure_over_own_refusals() {
+        let terminals =
+            run_shutdown_after_a_committed_interrupt(ShutdownGenerationExit::ReplyAppendFailure);
+        assert!(
+            matches!(
+                terminals.as_slice(),
+                [surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::RuntimeInvariant,
+                    message,
+                }] if message.as_str() == "failed to commit provider semantic batch: Ledger(AppendFailed)"
