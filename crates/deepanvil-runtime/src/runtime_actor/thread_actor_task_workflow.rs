@@ -708,3 +708,712 @@ impl ThreadActor {
                 surface::GenerationStopReason::Completed {
                     status: surface::GenerationCompletionStatus::Blocked {
                         blocker: blocker.clone(),
+                    },
+                },
+                surface::OperationTerminal::Blocked {
+                    blocker,
+                    usage: usage.clone(),
+                },
+            ),
+            (None, RunStatus::Failed | RunStatus::VerificationFailed, None) => {
+                let (stop_class, terminal_class) = if outcome
+                    .response
+                    .as_ref()
+                    .is_some_and(|response| response.response.error().is_some())
+                    || matches!(
+                        outcome.operation_terminal,
+                        Some(deepanvil_core::budget::OperationTerminal::Failed {
+                            class: deepanvil_core::budget::FailureClass::Provider,
+                            ..
+                        })
+                    ) {
+                    (
+                        surface::GenerationExecutionFailureClass::Provider,
+                        surface::FailureClass::Provider,
+                    )
+                } else {
+                    (
+                        surface::GenerationExecutionFailureClass::RuntimeInvariant,
+                        surface::FailureClass::RuntimeInvariant,
+                    )
+                };
+                (
+                    surface::SurfaceTaskStatus::Failed,
+                    surface::GenerationStopReason::ExecutionFailed {
+                        class: stop_class,
+                        message: failure_message.clone(),
+                    },
+                    surface::OperationTerminal::Failed {
+                        class: terminal_class,
+                        message: failure_message,
+                    },
+                )
+            }
+        };
+        let finalize_intent_id =
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let terminal_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let operation_id = typed.fence.operation_fence.operation_id.clone();
+        let reply_events = response
+            .as_ref()
+            .map(|response| {
+                self.generation_context_controller
+                    .background_provider_response_events(
+                        self.resident_surface.coordinator.state().snapshot(),
+                        &typed.fence,
+                        response,
+                        &deepanvil_tools::registry::tool_registry_for_session(
+                            Some(&self.handle.mcp_registry),
+                            &typed.external_tools,
+                            typed.apply_patch,
+                            typed.alarms,
+                        ),
+                    )
+            })
+            .transpose()
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to prepare typed background provider response: {error}"),
+            });
+        let mut completion_events = match reply_events {
+            Ok(events) => events.unwrap_or_default(),
+            Err(error) => {
+                return self.reply_that_cannot_park(
+                    typed,
+                    shutdown_reason,
+                    approval_required,
+                    error,
+                );
+            }
+        };
+        completion_events.extend([
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                    task_id: typed.task_id.clone(),
+                    expected_revision: task.revision,
+                    next_revision: next_task_revision,
+                    status: task_status,
+                    completed_at: (!approval_required)
+                        .then_some(surface::UnixMillis::new(outcome.completed_at_ms)),
+                    result: if committed_user_cancel {
+                        Some(surface::DisplayText::new("Background turn cancelled"))
+                    } else if outcome.status == RunStatus::Success {
+                        Some(surface::DisplayText::new(outcome.status.as_str()))
+                    } else {
+                        None
+                    },
+                    error: if committed_user_cancel {
+                        None
+                    } else {
+                        outcome.error.clone().map(surface::DisplayText::new)
+                    },
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: typed.fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+                    fence: typed.fence.operation_fence.clone(),
+                    reason: stop_reason.clone(),
+                    usage_delta: usage.clone(),
+                }),
+            ),
+        ]);
+        let background_approval = if approval_required {
+            let tool = completion_events.iter().find_map(|(_, event)| match event {
+                surface::SurfaceEvent::Tool(surface::ToolPatch::Requested { request }) => {
+                    Some(request.clone())
+                }
+                _ => None,
+            });
+            let Some(tool) = tool else {
+                return self.reply_that_cannot_park(
+                    typed,
+                    shutdown_reason,
+                    approval_required,
+                    RuntimeHostError::ThreadStartFailed {
+                        message: "background approval lacks its committed tool request".to_string(),
+                    },
+                );
+            };
+            let authority = match Self::surface_authority_for_tool(
+                self.resident_surface.coordinator.state().snapshot(),
+                &typed.fence.operation_fence,
+                &tool,
+            ) {
+                Ok(authority) => authority,
+                Err(error) => {
+                    return self.reply_that_cannot_park(
+                        typed,
+                        shutdown_reason,
+                        approval_required,
+                        RuntimeHostError::ThreadStartFailed {
+                            message: format!("background approval authority is invalid: {error}"),
+                        },
+                    );
+                }
+            };
+            let interaction_id =
+                surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let revision = surface::InteractionRevision::try_new(1).expect("one is valid");
+            let route_epoch = surface::ResponseRouteEpoch::try_new(1).expect("one is valid");
+            // Asked of the registry when the call parks: a parked call to a
+            // changed tool waits for a person, whatever the surface's MCP
+            // catalog knows of the change yet.
+            let change = self
+                .handle
+                .mcp_registry
+                .definition_change(tool.name.as_str());
+            let request = surface::SurfaceInteractionRequest::BackgroundApproval {
+                task: surface::SurfaceTaskFence {
+                    task_id: typed.task_id.clone(),
+                    task_revision: next_task_revision,
+                    // None for a turn brought back to the foreground before
+                    // the model answered: it parks in the conversation.
+                    background_owner: task.background_fence.clone(),
+                },
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .as_ref()
+                    .and_then(|change| surface::NonEmptyText::try_new(change.digest.clone()).ok()),
+                mcp_definition_change: change
+                    .as_ref()
+                    .map(|change| surface::DisplayText::new(change.summary())),
+                tool,
+                authority,
+            };
+            let recovery_disposition =
+                surface::InteractionUnavailableDisposition::AwaitCapableAttachment {
+                    deadline: surface::InteractionExpiryDeadline {
+                        issuing_host_incarnation: self
+                            .resident_surface
+                            .hub
+                            .authority()
+                            .host_incarnation()
+                            .clone(),
+                        expires_at: surface::MonotonicInstant {
+                            clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                                *uuid::Uuid::now_v7().as_bytes(),
+                            )
+                            .expect("generated UUID is v7"),
+                            tick: surface::MonotonicTick::new(u64::MAX),
+                        },
+                        observed_expires_at: None,
+                    },
+                };
+            let record = surface::BrokerInteractionRequestRecord {
+                thread_id: typed.fence.operation_fence.thread_id.clone(),
+                interaction_id: interaction_id.clone(),
+                fence: typed.fence.operation_fence.clone(),
+                kind: surface::SurfaceInteractionKind::BackgroundApproval,
+                request: request.clone(),
+                response_token: surface::SurfaceResponseToken::new(random_token_bytes()),
+                answer_policy: surface::BrokerInteractionAnswerPolicy::NativeStrict,
+                recovery_disposition: recovery_disposition.clone(),
+            };
+            let route = surface::BrokerInteractionResponseRoute::Unassigned { epoch: route_epoch };
+            let public_route = surface::SurfaceInteractionRoute::Unassigned { epoch: route_epoch };
+            completion_events.extend([
+                (
+                    surface::SurfaceScope::Background {
+                        fence: typed.fence.clone(),
+                    },
+                    surface::SurfaceEvent::Interaction(surface::InteractionPatch::Requested {
+                        interaction: surface::SurfaceInteractionView {
+                            interaction_id: interaction_id.clone(),
+                            revision,
+                            fence: typed.fence.operation_fence.clone(),
+                            kind: surface::SurfaceInteractionKind::BackgroundApproval,
+                            request,
+                            route: public_route,
+                            lifecycle: surface::SurfaceInteractionLifecycle::Requested,
+                            recovery_disposition,
+                        },
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Background {
+                        fence: typed.fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Suspended {
+                        operation_id: operation_id.clone(),
+                        cause: surface::SuspensionCause::ProviderSuspended {
+                            generation_id: typed.fence.operation_fence.generation_id,
+                        },
+                    }),
+                ),
+            ]);
+            Some(PreparedBackgroundApprovalInteraction {
+                interaction_id,
+                record,
+                route,
+                revision,
+            })
+        } else {
+            completion_events.push((
+                surface::SurfaceScope::Background {
+                    fence: typed.fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::FinalizationStarted {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal_commit_id: terminal_commit_id.clone(),
+                    selected_cause: surface::OperationFinalizationCause::GenerationStop(
+                        stop_reason,
+                    ),
+                    suspended_cause: None,
+                    expected_settlements: Vec::new(),
+                }),
+            ));
+            None
+        };
+        let completion_batch = self.surface_event_batch_with_commit_id(completion_events, None);
+        Ok(PendingTypedProviderCompletion {
+            typed,
+            shutdown_reason,
+            operation_id: operation_id.clone(),
+            finalize_intent_id,
+            terminal_commit_id,
+            completion_batch,
+            reply: background_provider_reply(response.as_ref()).cloned(),
+            terminal,
+            usage,
+            terminal_batch: None,
+            terminal_value: None,
+            background_approval,
+            stage: TypedProviderCompletionStage::Completion,
+            rebuild_after_foreign_incomplete: false,
+            retry_at: tokio::time::Instant::now(),
+        })
+    }
+
+    pub(super) fn settle_typed_provider_completion(
+        &mut self,
+        pending: &mut PendingTypedProviderCompletion,
+    ) -> Result<(), RuntimeHostError> {
+        if pending.stage == TypedProviderCompletionStage::Completion {
+            if self.resident_surface.coordinator.has_incomplete_batch()
+                && !self
+                    .resident_surface
+                    .coordinator
+                    .incomplete_batch_is(&pending.completion_batch)
+            {
+                pending.rebuild_after_foreign_incomplete = true;
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message:
+                        "typed provider completion is waiting for another prepared surface batch"
+                            .to_string(),
+                });
+            }
+            let current_cursor = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .cursor
+                .clone();
+            if !self.resident_surface.coordinator.has_incomplete_batch()
+                && (pending.rebuild_after_foreign_incomplete
+                    || pending.completion_batch.cursor_before != current_cursor)
+            {
+                *pending = self.prepare_typed_provider_completion(
+                    pending.typed.clone(),
+                    pending.shutdown_reason.clone(),
+                )?;
+            }
+            let completion = if pending.background_approval.is_some() {
+                if let Some(refused) = crate::background_turn::parking_refused_for_test(
+                    pending.typed.task_registry.session_id(),
+                ) {
+                    Err(refused)
+                } else {
+                    self.resident_surface
+                        .coordinator
+                        .commit_provider_background_suspend_batch(
+                            pending.typed.fence.clone(),
+                            &pending.completion_batch,
+                        )
+                }
+            } else {
+                self.resident_surface
+                    .coordinator
+                    .commit_provider_background_stop_batch(
+                        pending.typed.fence.clone(),
+                        pending.operation_id.clone(),
+                        pending.finalize_intent_id.clone(),
+                        &pending.completion_batch,
+                    )
+            };
+            if pending.background_approval.is_some()
+                && matches!(
+                    completion,
+                    Err(surface::SurfaceCommitError::StalePublisherPermit
+                        | surface::SurfaceCommitError::OversizedBatch
+                        | surface::SurfaceCommitError::InvalidBatch(_))
+                )
+            {
+                // Prepared just now, at the cursor the surface is at, and
+                // under the permit the actor holds for as long as it lives:
+                // a rule refused to park the call, or the batch is too large
+                // or invalid, and will be each time. The turn would run for
+                // good; it ends as failed instead. A batch refused because
+                // the thread's owner is lost for a moment, or another batch
+                // is on its way, is tried again.
+                return self.end_typed_provider_turn_that_cannot_park(pending);
+            }
+            completion.map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to commit typed provider completion: {error:?}"),
+            })?;
+            pending.stage = TypedProviderCompletionStage::Terminal;
+        }
+        if let Some(prepared) = pending.background_approval.take() {
+            self.resident_surface.interactions.insert(
+                prepared.interaction_id.clone(),
+                ResidentSurfaceInteraction {
+                    record: prepared.record,
+                    route: prepared.route,
+                    revision: prepared.revision,
+                    waiter: None,
+                    private_response: None,
+                    pending_background_route: None,
+                    winning_receipt: None,
+                    resolution_ack: None,
+                    projected_cursor: None,
+                    cancelled: None,
+                },
+            );
+            self.mirror_typed_provider_outcome_after_terminal(
+                &pending.typed,
+                pending.shutdown_reason.as_ref(),
+                false,
+            );
+            Self::clear_mirrored_provider_outcome(&pending.typed);
+            return Ok(());
+        }
+        if self.resident_surface.coordinator.has_incomplete_batch()
+            && !pending
+                .terminal_batch
+                .as_ref()
+                .is_some_and(|batch| self.resident_surface.coordinator.incomplete_batch_is(batch))
+        {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "typed provider terminal is waiting for another prepared surface batch"
+                    .to_string(),
+            });
+        }
+        let current_cursor = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .cursor
+            .clone();
+        let terminal_batch_is_stale = pending
+            .terminal_batch
+            .as_ref()
+            .is_some_and(|batch| batch.cursor_before != current_cursor)
+            && !self.resident_surface.coordinator.has_incomplete_batch();
+        if pending.terminal_batch.is_none() || terminal_batch_is_stale {
+            let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+            let operation = Self::surface_operation_record(&snapshot, &pending.operation_id)
+                .cloned()
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "typed provider operation disappeared before terminal".to_string(),
+                })?;
+            let completion_proof =
+                Self::surface_completion_proof(&snapshot, &operation, &pending.terminal, None)?;
+            let terminal_batch = self.surface_event_batch_with_commit_id(
+                vec![(
+                    surface::SurfaceScope::Background {
+                        fence: pending.typed.fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                        record: surface::OperationTerminalRecord {
+                            operation_id: pending.operation_id.clone(),
+                            finalize_intent_id: pending.finalize_intent_id.clone(),
+                            terminal: pending.terminal.clone(),
+                            usage: pending.usage.clone(),
+                            source_diagnostic_digest: None,
+                            settlement_receipts: Vec::new(),
+                            completion_proof: completion_proof.clone(),
+                            committed_at: surface::UnixMillis::new(
+                                chrono::Utc::now().timestamp_millis(),
+                            ),
+                        },
+                    }),
+                )],
+                Some(pending.terminal_commit_id.clone()),
+            );
+            pending.terminal_value = Some(surface::OperationTerminalAtCursor {
+                operation_id: pending.operation_id.clone(),
+                terminal: pending.terminal.clone(),
+                completion_proof,
+                cursor: terminal_batch.cursor_after.clone(),
+                commit_class: terminal_batch.commit_class.clone(),
+                batch_digest: terminal_batch.batch_digest.clone(),
+            });
+            pending.terminal_batch = Some(terminal_batch);
+        }
+        let terminal_batch = pending
+            .terminal_batch
+            .as_ref()
+            .expect("typed provider terminal owns an exact batch");
+        self.resident_surface
+            .coordinator
+            .commit_finalizer_batch(
+                pending.operation_id.clone(),
+                pending.finalize_intent_id.clone(),
+                terminal_batch,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to commit typed provider terminal: {error:?}"),
+            })?;
+        self.mirror_typed_provider_outcome_after_terminal(
+            &pending.typed,
+            pending.shutdown_reason.as_ref(),
+            matches!(
+                pending.terminal,
+                surface::OperationTerminal::Cancelled { .. }
+            ),
+        );
+        self.cache_surface_terminal(
+            pending
+                .terminal_value
+                .clone()
+                .expect("typed provider terminal owns its public value"),
+        );
+        if let Some(reply) = pending.reply.take() {
+            self.deferred_provider_replies
+                .push_back(PendingBackgroundReply {
+                    typed: pending.typed.clone(),
+                    reply,
+                    published: false,
+                    retry: false,
+                    retry_at: tokio::time::Instant::now(),
+                });
+        } else {
+            Self::clear_mirrored_provider_outcome(&pending.typed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mirror_typed_provider_outcome_after_terminal(
+        &mut self,
+        typed: &TypedProviderBackground,
+        shutdown_reason: Option<&surface::SurfaceShutdownReason>,
+        cancelled: bool,
+    ) {
+        let Some(mut outcome) = typed
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        if cancelled {
+            outcome.status = RunStatus::Cancelled;
+            outcome.error = None;
+        }
+        let already_terminal =
+            typed
+                .task_registry
+                .get(typed.task_id.as_str())
+                .is_some_and(|record| {
+                    matches!(
+                        record.status,
+                        TaskStatus::Completed
+                            | TaskStatus::Failed
+                            | TaskStatus::Blocked
+                            | TaskStatus::Stopped
+                            | TaskStatus::Cancelled
+                            | TaskStatus::ApprovalRequired
+                    )
+                });
+        if !already_terminal {
+            if let Some(usage) = outcome.usage {
+                self.usage_ledger.add(usage);
+            }
+            let budget_stopped = matches!(
+                outcome.operation_terminal,
+                Some(deepanvil_core::budget::OperationTerminal::Stopped { .. })
+            );
+            let result = if budget_stopped && !cancelled {
+                typed.task_registry.stop_with_usage(
+                    typed.task_id.as_str(),
+                    "budget_exhausted".to_string(),
+                    outcome.usage,
+                )
+            } else {
+                match (shutdown_reason, outcome.status.clone()) {
+                    (Some(_), _) | (None, RunStatus::Cancelled) => {
+                        typed.task_registry.stop_with_usage(
+                            typed.task_id.as_str(),
+                            outcome.status.as_str().to_string(),
+                            outcome.usage,
+                        )
+                    }
+                    (None, RunStatus::Success) => typed
+                        .task_registry
+                        .apply_main_session_terminal_update(
+                            typed.task_id.as_str(),
+                            MainSessionTerminalUpdate::Completed {
+                                result: outcome.status.as_str().to_string(),
+                            },
+                            outcome.usage,
+                        )
+                        .map(|_| ()),
+                    (None, RunStatus::ApprovalRequired) => match outcome.response.clone() {
+                        Some(response) => typed
+                            .task_registry
+                            .approval_required_for_pending_provider_response_with_usage(
+                                typed.task_id.as_str(),
+                                outcome.status.as_str().to_string(),
+                                response,
+                                outcome.usage,
+                            ),
+                        None => {
+                            Err("typed approval outcome lost its provider response".to_string())
+                        }
+                    },
+                    (None, RunStatus::Blocked { blocker }) => typed
+                        .task_registry
+                        .apply_main_session_terminal_update(
+                            typed.task_id.as_str(),
+                            MainSessionTerminalUpdate::Failed {
+                                error: blocker.summary.clone(),
+                            },
+                            outcome.usage,
+                        )
+                        .map(|_| ()),
+                    (None, RunStatus::Failed | RunStatus::VerificationFailed) => typed
+                        .task_registry
+                        .apply_main_session_terminal_update(
+                            typed.task_id.as_str(),
+                            MainSessionTerminalUpdate::Failed {
+                                error: outcome
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| "background provider failed".to_string()),
+                            },
+                            outcome.usage,
+                        )
+                        .map(|_| ()),
+                }
+            };
+            if let Err(error) = result {
+                eprintln!(
+                    "deepanvil: typed provider terminal outpaced legacy task mirror for {}: {error}",
+                    typed.task_id.as_str()
+                );
+            }
+            if let Some(mut writer) = typed.history_writer.clone() {
+                let _ = writer.append_background_task_provider_response(
+                    typed.task_id.as_str(),
+                    outcome.status.as_str(),
+                    outcome.error.as_deref(),
+                    outcome.usage,
+                );
+            }
+        }
+    }
+
+    fn clear_mirrored_provider_outcome(typed: &TypedProviderBackground) {
+        if let Err(error) = typed
+            .task_registry
+            .clear_typed_provider_outcome(typed.task_id.as_str())
+        {
+            eprintln!(
+                "deepanvil: typed provider durable outcome cleanup failed for {}: {error}",
+                typed.task_id.as_str()
+            );
+        }
+    }
+
+    /// Ends as failed the turn `pending` would park, whose call the runtime
+    /// refuses to park: it says why, and is saved so, so that a resume does
+    /// not try to park the call again.
+    fn end_typed_provider_turn_that_cannot_park(
+        &mut self,
+        pending: &mut PendingTypedProviderCompletion,
+    ) -> Result<(), RuntimeHostError> {
+        Self::fail_typed_provider_turn_that_cannot_park(&pending.typed)?;
+        *pending =
+            self.prepare_typed_provider_completion(pending.typed.clone(), pending.shutdown_reason)?;
+        self.settle_typed_provider_completion(pending)
+    }
+
+    /// The completion of a reply that cannot be prepared, as `error` says:
+    /// a reply that parks never can be (its calls are what it is made of),
+    /// so its turn ends as failed instead of being tried again for good.
+    /// Any other completion is tried again.
+    fn reply_that_cannot_park(
+        &mut self,
+        typed: TypedProviderBackground,
+        shutdown_reason: Option<surface::SurfaceShutdownReason>,
+        parks: bool,
+        error: RuntimeHostError,
+    ) -> Result<PendingTypedProviderCompletion, RuntimeHostError> {
+        if !parks {
+            return Err(error);
+        }
+        Self::fail_typed_provider_turn_that_cannot_park(&typed)?;
+        self.prepare_typed_provider_completion(typed, shutdown_reason)
+    }
+
+    /// Ends the turn of `typed` as failed, because its call cannot park, and
+    /// leaves its reply out: what could not be recorded with the call
+    /// waiting could not be recorded with the turn ended either.
+    fn fail_typed_provider_turn_that_cannot_park(
+        typed: &TypedProviderBackground,
+    ) -> Result<(), RuntimeHostError> {
+        let failed = {
+            let mut outcome = typed
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let outcome = outcome
+                .as_mut()
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "typed provider task outcome disappeared before completion"
+                        .to_string(),
+                })?;
+            outcome.status = RunStatus::Failed;
+            outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+            outcome.response = None;
+            outcome.clone()
+        };
+        typed
+            .task_registry
+            .record_typed_provider_outcome(
+                typed.task_id.as_str(),
+                durable_typed_provider_outcome(&failed),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to persist the failed typed provider outcome: {error}"),
+            })
+    }
+
+    pub(super) fn retry_typed_provider_completion(
+        &mut self,
+        operation_id: &surface::SurfaceOperationId,
+    ) {
+        let key = BackgroundRetryKey::ProviderCompletion(operation_id.clone());
+        let Some(BackgroundRetryEffect::ProviderCompletion {
+            operation_id,
+            mut pending,
+        }) = self.background_controller.begin_retry(&key)
+        else {
+            return;
+        };
+        let resolution = if self.settle_typed_provider_completion(&mut pending).is_err() {
+            BackgroundRetryResolution::RetryAt(
+                tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+            )
+        } else {
+            BackgroundRetryResolution::Settled
