@@ -1417,3 +1417,712 @@ impl ThreadActor {
             )
         } else {
             BackgroundRetryResolution::Settled
+        };
+        self.background_controller.resolve_retry(
+            BackgroundRetryEffect::ProviderCompletion {
+                operation_id,
+                pending,
+            },
+            resolution,
+        );
+        if !self.background_controller.has_pending_completion() {
+            self.operation_recovery.terminal_blocked = None;
+        }
+    }
+
+    pub(super) fn retry_typed_provider_preparation(
+        &mut self,
+        operation_id: &surface::SurfaceOperationId,
+    ) {
+        let key = BackgroundRetryKey::ProviderPreparation(operation_id.clone());
+        let Some(BackgroundRetryEffect::ProviderPreparation {
+            operation_id,
+            pending,
+        }) = self.background_controller.begin_retry(&key)
+        else {
+            return;
+        };
+        match self.prepare_typed_provider_completion(
+            pending.typed.clone(),
+            pending.shutdown_reason.clone(),
+        ) {
+            Ok(mut completion) => {
+                let settled = self
+                    .settle_typed_provider_completion(&mut completion)
+                    .is_ok();
+                if !settled {
+                    completion.retry_at =
+                        tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+                    self.background_controller
+                        .retain_provider_completion(operation_id.clone(), completion);
+                }
+                self.background_controller.resolve_retry(
+                    BackgroundRetryEffect::ProviderPreparation {
+                        operation_id,
+                        pending,
+                    },
+                    BackgroundRetryResolution::Settled,
+                );
+                if !self.background_controller.has_pending_completion() {
+                    self.operation_recovery.terminal_blocked = None;
+                }
+            }
+            Err(_) => self.background_controller.resolve_retry(
+                BackgroundRetryEffect::ProviderPreparation {
+                    operation_id,
+                    pending,
+                },
+                BackgroundRetryResolution::RetryAt(
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                ),
+            ),
+        }
+    }
+
+    pub(super) fn commit_typed_workflow_completion(
+        &mut self,
+        typed: TypedWorkflowBackground,
+        shutdown_reason: Option<surface::SurfaceShutdownReason>,
+    ) -> Result<(), RuntimeHostError> {
+        let operation_id = typed.fence.operation_fence.operation_id.clone();
+        let mut pending =
+            match self.prepare_typed_workflow_completion(typed.clone(), shutdown_reason.clone()) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    self.background_controller.retain_workflow_completion(
+                        operation_id,
+                        PendingTypedWorkflowCompletion::Preparation {
+                            typed,
+                            shutdown_reason,
+                            retry_at: tokio::time::Instant::now()
+                                + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                        },
+                    );
+                    return Err(error);
+                }
+            };
+        match self.settle_typed_workflow_completion(&mut pending) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                pending.retry_at =
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+                self.background_controller.retain_workflow_completion(
+                    operation_id,
+                    PendingTypedWorkflowCompletion::Completion(pending),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn prepare_typed_workflow_completion(
+        &mut self,
+        typed: TypedWorkflowBackground,
+        shutdown_reason: Option<surface::SurfaceShutdownReason>,
+    ) -> Result<PreparedTypedWorkflowCompletion, RuntimeHostError> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == typed.task_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "typed workflow task disappeared before completion".to_string(),
+            })?;
+        let workflow = snapshot
+            .workflows
+            .iter()
+            .find(|workflow| workflow.workflow_run_id == typed.workflow_run_id)
+            .cloned()
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "typed workflow disappeared before completion".to_string(),
+            })?;
+        let record = typed
+            .task_registry
+            .get(typed.task_id.as_str())
+            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                message: "workflow task registry record disappeared before completion".to_string(),
+            })?;
+        let workflow_fence = surface::SurfaceWorkflowFence {
+            workflow_run_id: workflow.workflow_run_id.clone(),
+            workflow_revision: workflow.revision,
+            parent: workflow.parent.clone(),
+        };
+        let next_task_revision =
+            surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "workflow task revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "workflow task revision is invalid".to_string(),
+            })?;
+        let next_workflow_revision =
+            surface::WorkflowRevision::try_new(workflow.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "workflow revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "workflow revision is invalid".to_string(),
+            })?;
+        let second_workflow_revision = surface::WorkflowRevision::try_new(
+            next_workflow_revision.get().checked_add(1).ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "workflow result revision exhausted".to_string(),
+                }
+            })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "workflow second revision is invalid".to_string(),
+        })?;
+        let usage = surface_usage_totals(record.usage.unwrap_or_default());
+        let diagnostic = surface::SafeDiagnosticText::try_new("background workflow failed")
+            .expect("fixed diagnostic is bounded");
+        let display_reason = surface::DisplayText::new(
+            record
+                .error
+                .clone()
+                .or_else(|| record.result.clone())
+                .unwrap_or_else(|| "Workflow stopped".to_string()),
+        );
+        let projected_status = if workflow.status == surface::SurfaceWorkflowStatus::Stopping {
+            TaskStatus::Stopped
+        } else {
+            record.status
+        };
+        let (
+            task_status,
+            workflow_patches,
+            terminal_workflow_revision,
+            result_status,
+            result_content,
+            stop_reason,
+            terminal,
+        ) = match projected_status {
+            TaskStatus::Completed => (
+                surface::SurfaceTaskStatus::Completed,
+                vec![surface::WorkflowPatch::Completed {
+                    fence: workflow_fence.clone(),
+                    next_revision: next_workflow_revision,
+                }],
+                next_workflow_revision,
+                surface::SurfaceWorkflowResultStatus::Success,
+                surface::DisplayText::new(
+                    record
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| "Workflow completed".to_string()),
+                ),
+                surface::GenerationStopReason::Completed {
+                    status: surface::GenerationCompletionStatus::Success,
+                },
+                surface::OperationTerminal::Succeeded {
+                    usage: usage.clone(),
+                },
+            ),
+            TaskStatus::Stopped => {
+                let (patches, terminal_revision) =
+                    if workflow.status == surface::SurfaceWorkflowStatus::Stopping {
+                        (
+                            vec![surface::WorkflowPatch::Stopped {
+                                fence: workflow_fence.clone(),
+                                next_revision: next_workflow_revision,
+                                reason: display_reason.clone(),
+                            }],
+                            next_workflow_revision,
+                        )
+                    } else {
+                        (
+                            vec![
+                                surface::WorkflowPatch::Stopping {
+                                    fence: workflow_fence.clone(),
+                                    next_revision: next_workflow_revision,
+                                    reason: display_reason.clone(),
+                                },
+                                surface::WorkflowPatch::Stopped {
+                                    fence: surface::SurfaceWorkflowFence {
+                                        workflow_run_id: workflow.workflow_run_id.clone(),
+                                        workflow_revision: next_workflow_revision,
+                                        parent: workflow.parent.clone(),
+                                    },
+                                    next_revision: second_workflow_revision,
+                                    reason: display_reason.clone(),
+                                },
+                            ],
+                            second_workflow_revision,
+                        )
+                    };
+                (
+                    surface::SurfaceTaskStatus::Stopped,
+                    patches,
+                    terminal_revision,
+                    surface::SurfaceWorkflowResultStatus::Failed,
+                    display_reason.clone(),
+                    shutdown_reason.map_or(
+                        surface::GenerationStopReason::Cancelled {
+                            cause: surface::TerminalizationCause::UserCancel,
+                        },
+                        |reason| surface::GenerationStopReason::Cancelled {
+                            cause: match reason {
+                                surface::SurfaceShutdownReason::HostShutdown => {
+                                    surface::TerminalizationCause::HostShutdown
+                                }
+                                surface::SurfaceShutdownReason::ThreadClose => {
+                                    surface::TerminalizationCause::ThreadClose
+                                }
+                            },
+                        },
+                    ),
+                    shutdown_reason.map_or(
+                        surface::OperationTerminal::Cancelled {
+                            reason: surface::CancelReason::User,
+                        },
+                        |reason| surface::OperationTerminal::Shutdown { reason },
+                    ),
+                )
+            }
+            TaskStatus::Cancelled => (
+                surface::SurfaceTaskStatus::Cancelled,
+                vec![surface::WorkflowPatch::Cancelled {
+                    fence: workflow_fence.clone(),
+                    next_revision: next_workflow_revision,
+                    reason: display_reason.clone(),
+                }],
+                next_workflow_revision,
+                surface::SurfaceWorkflowResultStatus::Failed,
+                display_reason.clone(),
+                surface::GenerationStopReason::Cancelled {
+                    cause: surface::TerminalizationCause::UserCancel,
+                },
+                surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User,
+                },
+            ),
+            _ => (
+                surface::SurfaceTaskStatus::Failed,
+                vec![surface::WorkflowPatch::Failed {
+                    fence: workflow_fence.clone(),
+                    next_revision: next_workflow_revision,
+                    error: display_reason.clone(),
+                }],
+                next_workflow_revision,
+                surface::SurfaceWorkflowResultStatus::Failed,
+                display_reason,
+                surface::GenerationStopReason::ExecutionFailed {
+                    class: surface::GenerationExecutionFailureClass::RuntimeInvariant,
+                    message: diagnostic.clone(),
+                },
+                surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::RuntimeInvariant,
+                    message: diagnostic,
+                },
+            ),
+        };
+        let result_workflow_revision = surface::WorkflowRevision::try_new(
+            terminal_workflow_revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "workflow result revision exhausted".to_string(),
+                })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "workflow result revision is invalid".to_string(),
+        })?;
+        let result = surface::SurfaceWorkflowResult {
+            result_id: surface::SurfaceWorkflowResultId::try_new(format!(
+                "workflow-result-{}",
+                typed.workflow_run_id.as_str()
+            ))
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "workflow result identity is invalid".to_string(),
+            })?,
+            tool_use_id: Some(typed.tool_use_id.clone()),
+            status: result_status,
+            content: result_content,
+            acknowledged_by_operation: None,
+        };
+        let finalize_intent_id =
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let terminal_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let operation_id = typed.fence.operation_fence.operation_id.clone();
+        let mut completion_events = vec![(
+            surface::SurfaceScope::Thread,
+            surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                task_id: typed.task_id.clone(),
+                expected_revision: task.revision,
+                next_revision: next_task_revision,
+                status: task_status,
+                completed_at: record.completed_at_ms.map(surface::UnixMillis::new),
+                result: record.result.map(surface::DisplayText::new),
+                error: record.error.map(surface::DisplayText::new),
+            }),
+        )];
+        completion_events.extend(workflow_patches.into_iter().map(|patch| {
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(patch),
+            )
+        }));
+        completion_events.extend([
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::ResultReady {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow.workflow_run_id,
+                        workflow_revision: terminal_workflow_revision,
+                        parent: workflow.parent,
+                    },
+                    next_revision: result_workflow_revision,
+                    result,
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: typed.fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+                    fence: typed.fence.operation_fence.clone(),
+                    reason: stop_reason.clone(),
+                    usage_delta: usage.clone(),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: typed.fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::FinalizationStarted {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal_commit_id: terminal_commit_id.clone(),
+                    selected_cause: surface::OperationFinalizationCause::GenerationStop(
+                        stop_reason,
+                    ),
+                    suspended_cause: None,
+                    expected_settlements: Vec::new(),
+                }),
+            ),
+        ]);
+        let completion_batch = self.surface_event_batch_with_commit_id(completion_events, None);
+        Ok(PreparedTypedWorkflowCompletion {
+            typed,
+            shutdown_reason,
+            operation_id: operation_id.clone(),
+            finalize_intent_id,
+            terminal_commit_id,
+            completion_batch,
+            terminal,
+            usage,
+            terminal_batch: None,
+            terminal_value: None,
+            stage: TypedWorkflowCompletionStage::Completion,
+            rebuild_after_foreign_incomplete: false,
+            retry_at: tokio::time::Instant::now(),
+        })
+    }
+
+    pub(super) fn settle_typed_workflow_completion(
+        &mut self,
+        pending: &mut PreparedTypedWorkflowCompletion,
+    ) -> Result<(), RuntimeHostError> {
+        if pending.stage == TypedWorkflowCompletionStage::Completion {
+            if self.resident_surface.coordinator.has_incomplete_batch()
+                && !self
+                    .resident_surface
+                    .coordinator
+                    .incomplete_batch_is(&pending.completion_batch)
+            {
+                pending.rebuild_after_foreign_incomplete = true;
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message:
+                        "typed workflow completion is waiting for another prepared surface batch"
+                            .to_string(),
+                });
+            }
+            let current_cursor = self
+                .resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .cursor
+                .clone();
+            if !self.resident_surface.coordinator.has_incomplete_batch()
+                && (pending.rebuild_after_foreign_incomplete
+                    || pending.completion_batch.cursor_before != current_cursor)
+            {
+                *pending = self.prepare_typed_workflow_completion(
+                    pending.typed.clone(),
+                    pending.shutdown_reason.clone(),
+                )?;
+            }
+            self.resident_surface
+                .coordinator
+                .commit_workflow_background_stop_batch(
+                    pending.typed.fence.clone(),
+                    pending.operation_id.clone(),
+                    pending.finalize_intent_id.clone(),
+                    &pending.completion_batch,
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to commit typed workflow completion: {error:?}"),
+                })?;
+            pending.stage = TypedWorkflowCompletionStage::Terminal;
+        }
+        if self.resident_surface.coordinator.has_incomplete_batch()
+            && !pending
+                .terminal_batch
+                .as_ref()
+                .is_some_and(|batch| self.resident_surface.coordinator.incomplete_batch_is(batch))
+        {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "typed workflow terminal is waiting for another prepared surface batch"
+                    .to_string(),
+            });
+        }
+        let current_cursor = self
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .cursor
+            .clone();
+        let terminal_batch_is_stale = pending
+            .terminal_batch
+            .as_ref()
+            .is_some_and(|batch| batch.cursor_before != current_cursor)
+            && !self.resident_surface.coordinator.has_incomplete_batch();
+        if pending.terminal_batch.is_none() || terminal_batch_is_stale {
+            let terminal_batch = self.surface_event_batch_with_commit_id(
+                vec![(
+                    surface::SurfaceScope::Background {
+                        fence: pending.typed.fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                        record: surface::OperationTerminalRecord {
+                            operation_id: pending.operation_id.clone(),
+                            finalize_intent_id: pending.finalize_intent_id.clone(),
+                            terminal: pending.terminal.clone(),
+                            usage: pending.usage.clone(),
+                            source_diagnostic_digest: None,
+                            settlement_receipts: Vec::new(),
+                            completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                                "background workflow terminal has no verifier proof",
+                            ),
+                            committed_at: surface::UnixMillis::new(
+                                chrono::Utc::now().timestamp_millis(),
+                            ),
+                        },
+                    }),
+                )],
+                Some(pending.terminal_commit_id.clone()),
+            );
+            pending.terminal_value = Some(surface::OperationTerminalAtCursor {
+                operation_id: pending.operation_id.clone(),
+                terminal: pending.terminal.clone(),
+                completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                    "background workflow terminal has no verifier proof",
+                ),
+                cursor: terminal_batch.cursor_after.clone(),
+                commit_class: terminal_batch.commit_class.clone(),
+                batch_digest: terminal_batch.batch_digest.clone(),
+            });
+            pending.terminal_batch = Some(terminal_batch);
+        }
+        let terminal_batch = pending
+            .terminal_batch
+            .as_ref()
+            .expect("terminal stage owns an exact terminal batch");
+        self.resident_surface
+            .coordinator
+            .commit_finalizer_batch(
+                pending.operation_id.clone(),
+                pending.finalize_intent_id.clone(),
+                terminal_batch,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to commit typed workflow terminal: {error:?}"),
+            })?;
+        self.cache_surface_terminal(
+            pending
+                .terminal_value
+                .clone()
+                .expect("terminal batch owns its public terminal value"),
+        );
+        Ok(())
+    }
+
+    pub(super) fn retry_typed_workflow_completion(
+        &mut self,
+        operation_id: &surface::SurfaceOperationId,
+    ) {
+        let key = BackgroundRetryKey::WorkflowCompletion(operation_id.clone());
+        let Some(BackgroundRetryEffect::WorkflowCompletion {
+            operation_id,
+            pending,
+        }) = self.background_controller.begin_retry(&key)
+        else {
+            return;
+        };
+        let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+        let (pending, resolution) = match pending {
+            PendingTypedWorkflowCompletion::Preparation {
+                typed,
+                shutdown_reason,
+                retry_at: previous_retry_at,
+            } => match self
+                .prepare_typed_workflow_completion(typed.clone(), shutdown_reason.clone())
+            {
+                Ok(mut completion) => {
+                    let resolution = if self
+                        .settle_typed_workflow_completion(&mut completion)
+                        .is_err()
+                    {
+                        BackgroundRetryResolution::RetryAt(retry_at)
+                    } else {
+                        BackgroundRetryResolution::Settled
+                    };
+                    (
+                        PendingTypedWorkflowCompletion::Completion(completion),
+                        resolution,
+                    )
+                }
+                Err(_) => (
+                    PendingTypedWorkflowCompletion::Preparation {
+                        typed,
+                        shutdown_reason,
+                        retry_at: previous_retry_at,
+                    },
+                    BackgroundRetryResolution::RetryAt(retry_at),
+                ),
+            },
+            PendingTypedWorkflowCompletion::Completion(mut completion) => {
+                let resolution = if self
+                    .settle_typed_workflow_completion(&mut completion)
+                    .is_err()
+                {
+                    BackgroundRetryResolution::RetryAt(retry_at)
+                } else {
+                    BackgroundRetryResolution::Settled
+                };
+                (
+                    PendingTypedWorkflowCompletion::Completion(completion),
+                    resolution,
+                )
+            }
+        };
+        self.background_controller.resolve_retry(
+            BackgroundRetryEffect::WorkflowCompletion {
+                operation_id,
+                pending,
+            },
+            resolution,
+        );
+        if !self.background_controller.has_pending_completion() {
+            self.operation_recovery.terminal_blocked = None;
+        }
+    }
+
+    pub(super) async fn shutdown_background_tasks(
+        &mut self,
+        reason: surface::SurfaceShutdownReason,
+        command_rx: &mut tokio_mpsc::Receiver<ThreadCommand>,
+    ) -> Result<(), RuntimeHostError> {
+        self.flush_deferred_provider_replies();
+        while let Some(task_id) = self.background_controller.try_recv_completion() {
+            self.reap_background_task(&task_id).await;
+        }
+        let tasks = self.background_controller.begin_shutdown();
+        let mut first_error = None;
+        for task in tasks {
+            let HostBackgroundTask {
+                mut join,
+                typed_workflow,
+                typed_provider,
+                ..
+            } = task;
+            // A cancelled workflow still flushes its final progress before
+            // exiting. Keep acknowledging that fenced ingress while joining.
+            loop {
+                tokio::select! {
+                    _ = &mut join => break,
+                    command = command_rx.recv(), if !command_rx.is_closed() => {
+                        match command {
+                            Some(ThreadCommand::SurfaceCommitWorkflowProgress {
+                                fence, progress, reply,
+                            }) => {
+                                let _ = reply.send(
+                                    self.commit_surface_workflow_progress(fence, &progress),
+                                );
+                            }
+                            // Keep the host waiting while background workers
+                            // flush progress and finish cancellation cleanup.
+                            Some(ThreadCommand::ShutdownThread { reply, .. }) => {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(ThreadShutdownAck::Retry);
+                                }
+                            }
+                            Some(command) => Self::reject_thread_command_unavailable(command),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            if let Some(typed_workflow) = typed_workflow {
+                if let Err(error) =
+                    self.commit_typed_workflow_completion(typed_workflow, Some(reason))
+                {
+                    self.operation_recovery.terminal_blocked = Some(error.to_string());
+                    first_error.get_or_insert(error);
+                }
+            }
+            if let Some(typed_provider) = typed_provider
+                && let Err(error) =
+                    self.commit_typed_provider_completion(typed_provider, Some(reason))
+            {
+                self.operation_recovery.terminal_blocked = Some(error.to_string());
+                first_error.get_or_insert(error);
+            }
+        }
+        command_rx.close();
+        Self::drain_closed_thread_commands(command_rx);
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            let operation_ids = self
+                .background_controller
+                .pending_completion_operation_ids();
+            for operation_id in operation_ids {
+                self.retry_typed_workflow_completion(&operation_id);
+                self.retry_typed_provider_preparation(&operation_id);
+                self.retry_typed_provider_completion(&operation_id);
+            }
+            self.flush_background_reply_history(true);
+            if !self.background_controller.has_pending_completion()
+                && self.deferred_provider_replies.is_empty()
+            {
+                return Ok(());
+            }
+            if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                tokio::time::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL).await;
+            }
+        }
+        if let Some(reply) = self.deferred_provider_replies.front() {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "unsaved background reply for task {}",
+                    reply.typed.task_id.as_str(),
+                ),
+            });
+        }
+        first_error.map_or_else(
+            || {
+                Err(RuntimeHostError::ThreadStartFailed {
+                    message: "typed background completion retry did not converge".to_string(),
+                })
+            },
+            Err,
+        )
+    }
+}
