@@ -10175,3 +10175,785 @@ mod jsonl_resume_generation_regression_tests {
                     class: surface::FailureClass::RuntimeInvariant,
                     message,
                 }] if message.as_str() == "failed to commit provider semantic batch: Ledger(AppendFailed)"
+            ),
+            "unexpected terminals: {terminals:?}"
+        );
+    }
+
+    #[test]
+    fn committed_interrupt_shutdown_reports_reply_checkpoint_exhaustion() {
+        let terminals = run_shutdown_after_a_committed_interrupt(
+            ShutdownGenerationExit::ReplyCheckpointFailure,
+        );
+        assert!(
+            terminals.is_empty(),
+            "an uncheckpointed reply blocks finalization: {terminals:?}"
+        );
+    }
+
+    #[test]
+    fn committed_interrupt_shutdown_probe_does_not_hide_an_unrelated_failure() {
+        let terminals =
+            run_shutdown_after_a_committed_interrupt(ShutdownGenerationExit::UnrelatedFailure);
+        assert!(
+            matches!(
+                terminals.as_slice(),
+                [surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::RuntimeInvariant,
+                    message,
+                }] if message.as_str() == "generation failed independently of shutdown"
+            ),
+            "unexpected terminals: {terminals:?}"
+        );
+    }
+
+    fn run_shutdown_after_a_committed_interrupt(
+        exit: ShutdownGenerationExit,
+    ) -> Vec<surface::OperationTerminal> {
+        let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+        let cwd = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let host = RuntimeHost::start_with_executor(Arc::new(GatedShutdownExecutor {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            exit,
+        }))
+        .expect("start gated shutdown host");
+        let gates = ReleaseGenerationGates(vec![release_tx]);
+        let thread = host
+            .start_thread(
+                RunConfig {
+                    cwd: Some(cwd.path().to_path_buf()),
+                    provider: deepanvil_core::config::ProviderKind::Mock,
+                    output_format: deepanvil_core::config::OutputFormat::Jsonl,
+                    history_mode: HistoryMode::Record,
+                    tools: deepanvil_core::config::ToolConfig {
+                        shell_enforcement_decision: Some(
+                            deepanvil_core::capability::SandboxEnforcementDecision::new(
+                                deepanvil_core::capability::EnforcementState::Enforced,
+                                "test-sandbox",
+                                Vec::new(),
+                            ),
+                        ),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "shut down after a committed JSONL interrupt",
+            )
+            .expect("start recorded JSONL thread");
+        let connection_id =
+            surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let handle = thread
+            .jsonl_surface_for_connection(connection_id)
+            .expect("bind JSONL connection");
+        let attachment = attach_jsonl(&handle);
+        let mut subscription = handle
+            .claim_subscription(&attachment.subscription)
+            .expect("claim JSONL subscription");
+        let snapshot = &attachment.baseline.snapshot;
+        let legacy_turn_id =
+            surface::LegacyTurnId(surface::DisplayText::new(TurnId::new().to_string()));
+        let reserved = committed(
+            attachment
+                .client
+                .reserve_operation(
+                    request_id(),
+                    surface::OperationRequestIntent {
+                        correlation: surface::OperationIngressCorrelation::JsonlThreadTurn {
+                            rpc_id_digest: surface::Sha256Digest::new(
+                                Sha256::digest(b"shutdown-after-interrupt").into(),
+                            ),
+                            legacy_turn_id: legacy_turn_id.clone(),
+                        },
+                        kind: surface::OperationKind::UserTurn,
+                        input: Some(surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new("run until shut down"),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        }),
+                        replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
+                        settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
+                            expected_settings_revision: snapshot.settings.thread_revision,
+                            expected_policy_epoch: snapshot.settings.effective.policy_epoch,
+                        },
+                    },
+                )
+                .expect("reserve JSONL turn"),
+        );
+        let operation_id = reserved.operation_id.clone();
+        assert!(matches!(
+            committed(
+                attachment
+                    .client
+                    .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id)
+                    .expect("admit JSONL turn")
+            ),
+            surface::AdmissionOutput::Admitted { .. }
+        ));
+        let cancel = entered_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("generation entry");
+        let (_, interrupt) = resolved_control(
+            host.handle()
+                .control_jsonl_turn(
+                    attachment.client.clone(),
+                    request_id(),
+                    Some(attachment.client.thread_id().clone()),
+                    legacy_turn_id.clone(),
+                    surface::JsonlTurnControlAction::Interrupt,
+                )
+                .expect("interrupt the running generation"),
+        );
+        assert_eq!(
+            interrupt.echo.status,
+            surface::JsonlResolvedTurnControlStatus::Interrupted
+        );
+        assert!(cancel.is_cancelled());
+        assert!(matches!(
+            attach_jsonl(&handle)
+                .baseline
+                .snapshot
+                .foreground_operation
+                .as_ref()
+                .and_then(|operation| operation.pending_control.as_ref()),
+            Some(surface::PendingControlIntent::Interrupt { .. })
+        ));
+
+        let transcript_path = SessionStore::new()
+            .load_session(thread.thread_id())
+            .expect("load runtime transcript")
+            .path;
+        match exit {
+            ShutdownGenerationExit::ReplyAppendFailure => {
+                surface::JsonlSurfaceCommitLedger::inject_provider_response_append_failures(
+                    &transcript_path,
+                    SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+                );
+            }
+            ShutdownGenerationExit::ReplyCheckpointFailure => {
+                surface::JsonlSurfaceCommitLedger::inject_provider_response_checkpoint_failures(
+                    &transcript_path,
+                    SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+                );
+            }
+            _ => {}
+        }
+
+        let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = shutdown_tx.send(host.shutdown());
+        });
+        wait_for_shutdown_refusal(&thread);
+        gates.0[0].send(()).expect("release the generation");
+        let shutdown = shutdown_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("host shutdown hung");
+
+        let ledger =
+            surface::JsonlSurfaceCommitLedger::new(transcript_path, snapshot.cursor.clone());
+        if matches!(exit, ShutdownGenerationExit::ReplyCheckpointFailure) {
+            let error =
+                shutdown.expect_err("the prepared reply blocks a different finalization batch");
+            assert!(
+                matches!(error, RuntimeHostError::ThreadStartFailed { message }
+                if message.contains("typed surface generation stop and finalization start failed: CursorRangeAlreadyConsumed"))
+            );
+            let recovered = ledger
+                .recover_batches()
+                .expect("recover recorded surface batches");
+            assert!(
+                recovered
+                    .prepared
+                    .is_some_and(|batch| batch.events.as_slice().iter().any(|event| {
+                        matches!(
+                            &event.event,
+                            surface::SurfaceEvent::Assistant(
+                                surface::AssistantPatch::ResponseKept {
+                                    reason: CutShort::Interrupted,
+                                    ..
+                                }
+                            )
+                        )
+                    }))
+            );
+        } else {
+            shutdown.expect("host completes shutdown");
+        }
+
+        if matches!(exit, ShutdownGenerationExit::InterruptedReply) {
+            let recovered = ledger
+                .recover_batches()
+                .expect("recover recorded surface batches");
+            let replies = recovered
+                .committed
+                .iter()
+                .flat_map(|batch| batch.events.as_slice())
+                .filter_map(|event| match &event.event {
+                    surface::SurfaceEvent::Assistant(surface::AssistantPatch::ResponseKept {
+                        response,
+                        reason,
+                    }) => Some((
+                        response
+                            .message_item
+                            .as_ref()
+                            .map(|item| item.text.as_str()),
+                        *reason,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(replies, [(Some(REPLY_PREFIX), CutShort::Interrupted)]);
+        }
+
+        let mut terminals = Vec::new();
+        while let Some(item) = subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            for envelope in batch.events.as_slice() {
+                if let surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                    record,
+                }) = &envelope.event
+                    && record.operation_id == operation_id
+                {
+                    terminals.push(record.terminal.clone());
+                }
+            }
+        }
+        terminals
+    }
+
+    fn wait_for_shutdown_refusal(thread: &RuntimeThreadHandle) {
+        let deadline = std::time::Instant::now() + GATE_TIMEOUT;
+        loop {
+            let (reply, response) = mpsc::sync_channel(1);
+            match thread
+                .command_tx
+                .try_send(ThreadCommand::ReadState { reply })
+            {
+                Ok(()) => {
+                    if matches!(
+                        response.recv_timeout(
+                            deadline.saturating_duration_since(std::time::Instant::now())
+                        ),
+                        Ok(Err(RuntimeHostError::ThreadUnavailable))
+                    ) {
+                        return;
+                    }
+                }
+                Err(TrySendError::Full(_)) => std::thread::yield_now(),
+                Err(TrySendError::Closed(_)) => panic!("mailbox closed before shutdown refusal"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shutdown did not refuse ReadState"
+            );
+        }
+    }
+
+    fn run_gated_jsonl_resume(interrupt_successor: bool) {
+        let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+        let cwd = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let generation_count = if interrupt_successor { 3 } else { 2 };
+        let (release_senders, release_receivers): (Vec<_>, Vec<_>) =
+            (0..generation_count).map(|_| mpsc::channel()).unzip();
+        let host = RuntimeHost::start_with_executor(Arc::new(GatedJsonlResumeExecutor {
+            entered: entered_tx,
+            releases: Mutex::new(release_receivers),
+        }))
+        .expect("start gated JSONL resume host");
+        let gates = ReleaseGenerationGates(release_senders);
+        let thread = host
+            .start_thread(
+                RunConfig {
+                    cwd: Some(cwd.path().to_path_buf()),
+                    output_format: deepanvil_core::config::OutputFormat::Jsonl,
+                    history_mode: HistoryMode::Record,
+                    tools: deepanvil_core::config::ToolConfig {
+                        shell_enforcement_decision: Some(
+                            deepanvil_core::capability::SandboxEnforcementDecision::new(
+                                deepanvil_core::capability::EnforcementState::Enforced,
+                                "test-sandbox",
+                                Vec::new(),
+                            ),
+                        ),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "duplicate JSONL resume across actual generation restart",
+            )
+            .expect("start recorded JSONL resume thread");
+        let connection_id =
+            surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let handle = thread
+            .jsonl_surface_for_connection(connection_id)
+            .expect("bind JSONL connection");
+        let attachment = attach_jsonl(&handle);
+        let snapshot = &attachment.baseline.snapshot;
+        let legacy_turn_id =
+            surface::LegacyTurnId(surface::DisplayText::new(TurnId::new().to_string()));
+        let reserved = committed(
+            attachment
+                .client
+                .reserve_operation(
+                    request_id(),
+                    surface::OperationRequestIntent {
+                        correlation: surface::OperationIngressCorrelation::JsonlThreadTurn {
+                            rpc_id_digest: surface::Sha256Digest::new(
+                                Sha256::digest(b"gated-jsonl-resume").into(),
+                            ),
+                            legacy_turn_id: legacy_turn_id.clone(),
+                        },
+                        kind: surface::OperationKind::UserTurn,
+                        input: Some(surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "resume before cancellation checkpoint",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        }),
+                        replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
+                        settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
+                            expected_settings_revision: snapshot.settings.thread_revision,
+                            expected_policy_epoch: snapshot.settings.effective.policy_epoch,
+                        },
+                    },
+                )
+                .expect("reserve gated JSONL turn"),
+        );
+        let operation_id = reserved.operation_id.clone();
+        assert!(matches!(
+            committed(
+                attachment
+                    .client
+                    .admit_reserved(request_id(), operation_id.clone(), reserved.lease.lease_id,)
+                    .expect("admit gated JSONL turn")
+            ),
+            surface::AdmissionOutput::Admitted { .. }
+        ));
+        let (first_runtime_fence, first_is_resume, first_cancel) = entered_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("first generation entry");
+        assert!(!first_is_resume);
+        assert!(!first_cancel.is_cancelled());
+        let initial = attach_jsonl(&handle).baseline.snapshot;
+        let initial_operation = initial.foreground_operation.as_ref().unwrap();
+        assert_eq!(initial_operation.operation_id, operation_id);
+        assert_eq!(initial_operation.generations.len(), 1);
+        let first_surface_fence = initial_operation.generations[0].fence.clone();
+        let control = |action| {
+            host.handle().control_jsonl_turn(
+                attachment.client.clone(),
+                request_id(),
+                Some(attachment.client.thread_id().clone()),
+                legacy_turn_id.clone(),
+                action,
+            )
+        };
+        let (_, interrupt) = resolved_control(
+            control(surface::JsonlTurnControlAction::Interrupt)
+                .expect("interrupt first generation before checkpoint"),
+        );
+        assert_eq!(
+            interrupt.echo.status,
+            surface::JsonlResolvedTurnControlStatus::Interrupted
+        );
+        assert!(first_cancel.is_cancelled());
+        let (_, first_resume) = resolved_control(
+            control(surface::JsonlTurnControlAction::Resume)
+                .expect("commit first resume before cancellation checkpoint"),
+        );
+        assert_eq!(
+            first_resume.echo.status,
+            surface::JsonlResolvedTurnControlStatus::Resumed
+        );
+        let queued = attach_jsonl(&handle).baseline.snapshot;
+        let queued_operation = queued.foreground_operation.as_ref().unwrap();
+        assert_eq!(queued_operation.generations.len(), 1);
+        assert!(matches!(&queued_operation.pending_control,
+            Some(surface::PendingControlIntent::ResumeAfterInterruptedStop { generation_fence })
+                if generation_fence == &first_surface_fence));
+
+        gates.0[0]
+            .send(())
+            .expect("release first cancellation checkpoint");
+        let (second_runtime_fence, second_is_resume, second_cancel) = entered_rx
+            .recv_timeout(GATE_TIMEOUT)
+            .expect("actual successor generation entry");
+        assert_eq!(second_runtime_fence, first_runtime_fence.next());
+        assert!(second_is_resume);
+        assert!(!second_cancel.is_cancelled());
+        let restarted = attach_jsonl(&handle).baseline.snapshot;
+        let restarted_operation = restarted.foreground_operation.as_ref().unwrap();
+        assert_eq!(restarted_operation.operation_id, operation_id);
+        assert_eq!(restarted_operation.generations.len(), 2);
+        assert_eq!(
+            restarted_operation.generations[0].phase,
+            surface::GenerationPhase::Stopped
+        );
+        let successor = &restarted_operation.generations[1];
+        assert_eq!(successor.predecessor.as_ref(), Some(&first_surface_fence));
+        assert_eq!(
+            successor.attempt,
+            surface::GenerationAttempt::RecoveryReplacement
+        );
+        assert_eq!(successor.phase, surface::GenerationPhase::Started);
+        assert_eq!(
+            successor.logical_turn_id,
+            restarted_operation.generations[0].logical_turn_id
+        );
+        assert!(successor.started_witness.is_some());
+        assert!(restarted_operation.pending_control.is_none());
+
+        if interrupt_successor {
+            // A new interrupt on the successor must create a new resume intent, not replay generation 0.
+            let (new_interrupt_mutation, new_interrupt) = resolved_control(
+                control(surface::JsonlTurnControlAction::Interrupt)
+                    .expect("interrupt actual successor"),
+            );
+            assert_eq!(
+                new_interrupt_mutation.disposition,
+                surface::MutationDisposition::Accepted
+            );
+            assert_eq!(
+                new_interrupt.echo.status,
+                surface::JsonlResolvedTurnControlStatus::Interrupted
+            );
+            assert!(second_cancel.is_cancelled());
+            let interrupted = attach_jsonl(&handle).baseline.snapshot;
+            assert!(
+                matches!(&interrupted.foreground_operation.as_ref().unwrap().pending_control,
+                Some(surface::PendingControlIntent::Interrupt { generation_fence })
+                    if generation_fence == &successor.fence)
+            );
+            let (new_resume_mutation, new_resume) = resolved_control(
+                control(surface::JsonlTurnControlAction::Resume)
+                    .expect("resume newly interrupted successor"),
+            );
+            assert_eq!(
+                new_resume_mutation.disposition,
+                surface::MutationDisposition::Accepted
+            );
+            assert_eq!(new_resume.operation_id, operation_id);
+            assert_eq!(
+                new_resume.echo.status,
+                surface::JsonlResolvedTurnControlStatus::Resumed
+            );
+            assert_ne!(new_resume.committed_cursor, first_resume.committed_cursor);
+            let newly_queued = attach_jsonl(&handle).baseline.snapshot;
+            let newly_queued_operation = newly_queued.foreground_operation.as_ref().unwrap();
+            assert_eq!(newly_queued_operation.generations.len(), 2);
+            assert_eq!(newly_queued.cursor, new_resume.committed_cursor);
+            assert!(matches!(&newly_queued_operation.pending_control,
+                Some(surface::PendingControlIntent::ResumeAfterInterruptedStop { generation_fence })
+                    if generation_fence == &successor.fence));
+            let (current_replay_mutation, current_replay) = resolved_control(
+                control(surface::JsonlTurnControlAction::Resume)
+                    .expect("replay current queued resume"),
+            );
+            assert_eq!(
+                current_replay_mutation.disposition,
+                surface::MutationDisposition::AlreadyApplied
+            );
+            assert_eq!(current_replay.committed_cursor, new_resume.committed_cursor);
+            assert_eq!(
+                attach_jsonl(&handle).baseline.snapshot.cursor,
+                newly_queued.cursor
+            );
+
+            gates.0[1]
+                .send(())
+                .expect("release successor cancellation checkpoint");
+            let (third_runtime_fence, third_is_resume, third_cancel) = entered_rx
+                .recv_timeout(GATE_TIMEOUT)
+                .expect("second actual generation restart");
+            assert_eq!(third_runtime_fence, second_runtime_fence.next());
+            assert!(third_is_resume);
+            assert!(!third_cancel.is_cancelled());
+            let restarted_again = attach_jsonl(&handle).baseline.snapshot;
+            let restarted_again_operation = restarted_again.foreground_operation.as_ref().unwrap();
+            assert_eq!(restarted_again_operation.operation_id, operation_id);
+            assert_eq!(restarted_again_operation.generations.len(), 3);
+            let third_generation = &restarted_again_operation.generations[2];
+            assert_eq!(
+                third_generation.predecessor.as_ref(),
+                Some(&successor.fence)
+            );
+            assert_eq!(
+                third_generation.attempt,
+                surface::GenerationAttempt::RecoveryReplacement
+            );
+            assert_eq!(third_generation.phase, surface::GenerationPhase::Started);
+            assert_eq!(third_generation.logical_turn_id, successor.logical_turn_id);
+            assert!(restarted_again_operation.pending_control.is_none());
+            let (latest_replay_mutation, latest_replay) = resolved_control(
+                control(surface::JsonlTurnControlAction::Resume)
+                    .expect("replay immediate predecessor after second restart"),
+            );
+            assert_eq!(
+                latest_replay_mutation.disposition,
+                surface::MutationDisposition::AlreadyApplied
+            );
+            assert_eq!(latest_replay.committed_cursor, new_resume.committed_cursor);
+            assert_ne!(
+                latest_replay.committed_cursor,
+                first_resume.committed_cursor
+            );
+            let after_latest_replay = attach_jsonl(&handle).baseline.snapshot;
+            assert_eq!(after_latest_replay.cursor, restarted_again.cursor);
+            assert_eq!(
+                after_latest_replay.foreground_operation.as_ref(),
+                Some(restarted_again_operation)
+            );
+            assert!(!third_cancel.is_cancelled());
+        } else {
+            // Sending only after actual successor entry forces the ordering seen on Windows ARM64.
+            let (duplicate_mutation, duplicate) = resolved_control(control(surface::JsonlTurnControlAction::Resume)
+                .expect("duplicate resume after actual generation restart must replay its committed acknowledgement"));
+            assert_eq!(duplicate.operation_id, operation_id);
+            assert_eq!(duplicate.echo, first_resume.echo);
+            assert_eq!(duplicate.committed_cursor, first_resume.committed_cursor);
+            assert_eq!(
+                duplicate_mutation.disposition,
+                surface::MutationDisposition::AlreadyApplied
+            );
+            let after_duplicate = attach_jsonl(&handle).baseline.snapshot;
+            assert_eq!(after_duplicate.cursor, restarted.cursor);
+            assert_eq!(
+                after_duplicate.foreground_operation.as_ref(),
+                Some(restarted_operation)
+            );
+            assert!(!second_cancel.is_cancelled());
+        }
+
+        gates.0[generation_count - 1]
+            .send(())
+            .expect("release successful successor");
+        let deadline = Instant::now() + GATE_TIMEOUT;
+        let terminal_snapshot = loop {
+            let current = attach_jsonl(&handle).baseline.snapshot;
+            if current.operation_history.iter().any(|operation| {
+                operation.operation_id == operation_id && operation.terminal.is_some()
+            }) {
+                break current;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "resumed operation did not reach terminal history"
+            );
+            std::thread::yield_now();
+        };
+        let terminals = terminal_snapshot
+            .operation_history
+            .iter()
+            .filter(|operation| operation.operation_id == operation_id)
+            .collect::<Vec<_>>();
+        assert_eq!(terminals.len(), 1);
+        assert_eq!(terminals[0].generations.len(), generation_count);
+        assert!(matches!(
+            &terminals[0].terminal.as_ref().unwrap().terminal,
+            surface::OperationTerminal::Succeeded { .. }
+        ));
+        host.shutdown()
+            .expect("shutdown JSONL resume regression host");
+    }
+}
+
+/// An image of a queued message as the input block a surface operation is
+/// requested with. `None` for one that could not have been attached.
+/// Why the surface would refuse a turn's `images`, when it would: all of
+/// them over its inline limit, each within it, or one it cannot take.
+pub(super) fn surface_refused_images(
+    images: &[deepanvil_core::conversation::ImageInput],
+) -> Option<String> {
+    let request = images
+        .iter()
+        .map(surface_image_request_block)
+        .collect::<Option<Vec<_>>>()
+        .map(|blocks| surface::SurfaceInputRequest::prompt("", None, blocks));
+    if request.as_ref().and_then(surface_request_images).is_some() {
+        return None;
+    }
+    let inline_bytes = images
+        .iter()
+        .filter_map(|image| match &image.source {
+            deepanvil_core::conversation::ImageSource::Base64 { data, .. } => {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
+                    .ok()
+                    .map(|bytes| bytes.len())
+            }
+            _ => None,
+        })
+        .sum::<usize>();
+    Some(if inline_bytes > 5 * 1024 * 1024 {
+        "attached images exceed DeepAnvil's 5 MiB inline limit".to_string()
+    } else {
+        "an attached image could not be sent".to_string()
+    })
+}
+
+fn surface_image_request_block(
+    image: &deepanvil_core::conversation::ImageInput,
+) -> Option<surface::SurfaceInputRequestBlock> {
+    use deepanvil_core::conversation::{ImageDetail, ImageSource};
+    let detail = match image.detail {
+        ImageDetail::Low => surface::SurfaceImageDetail::Low,
+        ImageDetail::High => surface::SurfaceImageDetail::High,
+        ImageDetail::Original => surface::SurfaceImageDetail::Original,
+        ImageDetail::Auto => surface::SurfaceImageDetail::Auto,
+    };
+    let source = match &image.source {
+        ImageSource::Base64 { media_type, data } => surface::SurfaceImageSource::Base64 {
+            media_type: surface::CanonicalMime::try_new(media_type.clone()).ok()?,
+            data: data.clone(),
+            digest: surface::Sha256Digest::digest(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data.as_bytes(),
+                )
+                .ok()?,
+            ),
+        },
+        ImageSource::Url { url } => surface::SurfaceImageSource::Url {
+            url: surface::CanonicalUri::try_new(url.clone()).ok()?,
+        },
+        ImageSource::File { file_id } => surface::SurfaceImageSource::File {
+            file_id: surface::NonEmptyText::try_new(file_id.clone()).ok()?,
+        },
+    };
+    Some(surface::SurfaceInputRequestBlock::Image { source, detail })
+}
+
+#[cfg(test)]
+mod kept_subagent_stop_tests {
+    use super::is_running_kept_subagent;
+    use crate::runtime_surface as surface;
+
+    fn uuid_v7() -> [u8; 16] {
+        *uuid::Uuid::now_v7().as_bytes()
+    }
+
+    fn fence() -> surface::SurfaceOperationFence {
+        surface::SurfaceOperationFence {
+            thread_id: surface::SurfaceThreadId::try_from_bytes(uuid_v7()).unwrap(),
+            thread_owner_epoch: surface::ThreadOwnerEpoch::new(1),
+            operation_id: surface::SurfaceOperationId::try_from_bytes(uuid_v7()).unwrap(),
+            generation_id: surface::SurfaceGenerationId::new(0),
+        }
+    }
+
+    /// A child running under the turn whose fence is `fence`, on a thread
+    /// of its own when `child_thread_id` is given.
+    fn running_child(
+        task_id: &str,
+        fence: &surface::SurfaceOperationFence,
+        child_thread_id: Option<surface::SurfaceThreadId>,
+    ) -> surface::SurfaceSubagent {
+        surface::SurfaceSubagent {
+            subagent_id: surface::SurfaceSubagentId::try_new(task_id).unwrap(),
+            task_id: surface::SurfaceTaskId::try_new(task_id).unwrap(),
+            revision: surface::SubagentRevision::try_new(3).unwrap(),
+            description: surface::DisplayText::new("explore the provider"),
+            batch_id: surface::NonEmptyText::try_new("batch").unwrap(),
+            batch_size: 1,
+            child_thread_id,
+            status: surface::SurfaceSubagentStatus::Running,
+            activity: None,
+            subagent_activity_history: Vec::new(),
+            turn: Some(1),
+            usage: None,
+            output: None,
+            error: None,
+            continuation: None,
+            owner: surface::SurfaceSubagentOwner::Generation {
+                fence: fence.clone(),
+            },
+            source: surface::SurfaceSubagentSource::new(
+                surface::SurfaceTaskAttemptId::try_new("attempt-1").unwrap(),
+                deepanvil_core::thread_identity::TurnId::new(),
+                3,
+                surface::UnixMillis::new(2),
+                surface::SurfaceCommitId::try_from_bytes(uuid_v7()).unwrap(),
+                surface::Sha256Digest::new([8; 32]),
+            ),
+        }
+    }
+
+    /// Only a child with a thread of its own is stopped as one the turn
+    /// keeps: a child that runs in the process without one reports as the
+    /// turn's too, but its stop would not reach it. A child with one is
+    /// stopped from the moment its row is shown, before the row names its
+    /// thread.
+    #[test]
+    fn only_a_child_with_a_thread_of_its_own_is_stopped_as_kept() {
+        let registry = crate::tasks::TaskRegistry::new("kept-stop".to_string());
+        let on_a_thread = registry.create_subagent("explore the provider".to_string(), None);
+        let without = registry.create_subagent("explore the docs".to_string(), None);
+        registry
+            .get(&on_a_thread.id)
+            .expect("the child's record")
+            .control
+            .mark_runs_on_its_own_thread();
+        let threaded_record = registry.get(&on_a_thread.id).expect("the child's record");
+        let threadless_record = registry.get(&without.id).expect("the other child's record");
+        let fence = fence();
+        let threaded = running_child(
+            &on_a_thread.id,
+            &fence,
+            Some(surface::SurfaceThreadId::try_from_bytes(uuid_v7()).unwrap()),
+        );
+        let not_yet_bound = running_child(&on_a_thread.id, &fence, None);
+        let threadless = running_child(&without.id, &fence, None);
+
+        assert!(is_running_kept_subagent(
+            Some(&fence),
+            &threaded,
+            true,
+            Some(&threaded_record)
+        ));
+        assert!(is_running_kept_subagent(
+            Some(&fence),
+            &not_yet_bound,
+            true,
+            Some(&threaded_record)
+        ));
+        assert!(!is_running_kept_subagent(
+            Some(&fence),
+            &threadless,
+            true,
+            Some(&threadless_record)
+        ));
+        // With a thread, the rest still holds: the very turn, a keeping
+        // host, and a subagent's record.
+        assert!(!is_running_kept_subagent(
+            Some(&self::fence()),
+            &threaded,
+            true,
+            Some(&threaded_record)
+        ));
+        assert!(!is_running_kept_subagent(
+            Some(&fence),
+            &threaded,
+            false,
+            Some(&threaded_record)
+        ));
+        assert!(!is_running_kept_subagent(
+            Some(&fence),
+            &threaded,
+            true,
+            None
+        ));
+    }
+}
