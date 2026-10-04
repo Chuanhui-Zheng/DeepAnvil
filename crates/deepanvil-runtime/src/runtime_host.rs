@@ -12205,3 +12205,816 @@ fn recover_cold_permission_owners_on_start(
             fence: interaction.fence,
             kind: interaction.kind,
             request: interaction.request,
+            response_token: surface::SurfaceResponseToken::new(random_token_bytes()),
+            answer_policy: surface::BrokerInteractionAnswerPolicy::NativeStrict,
+            recovery_disposition: interaction.recovery_disposition,
+        };
+        interactions.insert(
+            owner.interaction_id.clone(),
+            ResidentSurfaceInteraction {
+                record,
+                route: surface::BrokerInteractionResponseRoute::Unassigned { epoch: next_epoch },
+                revision: next_revision,
+                waiter: None,
+                private_response: None,
+                pending_background_route: None,
+                winning_receipt: None,
+                resolution_ack: None,
+                projected_cursor: None,
+                cancelled: None,
+            },
+        );
+        owners.insert(owner.interaction_id.clone(), owner);
+    }
+    Ok((owners, interactions, failures))
+}
+
+/// Rebuild only UserInput/MCP checkpoints whose durable intent still matches
+/// the recovered thread configuration. The original waiter and call stack are
+/// never reconstructed; only the typed request route is re-established.
+fn recover_continuation_turn_owners_on_start(
+    config: &RunConfig,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<
+    (
+        HashMap<surface::SurfaceInteractionId, ContinuationTurnCheckpointOwner>,
+        HashMap<surface::SurfaceInteractionId, ResidentSurfaceInteraction>,
+        HashMap<surface::SurfaceOperationId, ColdRecoveryCheckpointFailure>,
+    ),
+    RuntimeHostError,
+> {
+    let observed_fingerprint =
+        cold_recovery_thread_config_fingerprint(config, coordinator.state().snapshot());
+    let cold_owner_epoch = coordinator.state().snapshot().thread.owner_epoch;
+    let recovered_batches = coordinator.ledger().replay_batches().map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to recover continuation answer facts: {error:?}"),
+        }
+    })?;
+    let recovered_resolutions = recovered_continuation_resolutions_from_batches(recovered_batches)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to replay continuation answer facts: {error:?}"),
+        })?;
+    let candidates = coordinator
+        .state()
+        .snapshot()
+        .interactions
+        .iter()
+        .filter(|interaction| {
+            matches!(
+                interaction.kind,
+                surface::SurfaceInteractionKind::UserInput
+                    | surface::SurfaceInteractionKind::McpElicitation
+            ) && matches!(
+                interaction.lifecycle,
+                surface::SurfaceInteractionLifecycle::Requested
+                    | surface::SurfaceInteractionLifecycle::Resolved { .. }
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut owners = HashMap::new();
+    let mut interactions = HashMap::new();
+    let mut failures = HashMap::new();
+    for interaction in candidates {
+        let capsule =
+            match classify_restartable_cold_recovery_capsule(&interaction, &observed_fingerprint) {
+                Ok(capsule) => capsule,
+                Err(failure) => {
+                    merge_cold_recovery_checkpoint_failure(
+                        &mut failures,
+                        interaction.fence.operation_id.clone(),
+                        failure,
+                    );
+                    continue;
+                }
+            };
+        if !matches!(
+            capsule.restart_intent(&observed_fingerprint),
+            Ok(surface::DurableInteractionContinuationIntent::ContinuationTurn(_))
+        ) {
+            merge_cold_recovery_checkpoint_failure(
+                &mut failures,
+                interaction.fence.operation_id.clone(),
+                ColdRecoveryCheckpointFailure::Unsupported,
+            );
+            continue;
+        }
+        let owner = ContinuationTurnCheckpointOwner {
+            interaction_id: interaction.interaction_id.clone(),
+            historical_fence: interaction.fence.clone(),
+            cold_owner_epoch,
+            thread_config_fingerprint: observed_fingerprint.clone(),
+            capsule,
+        };
+        if let surface::SurfaceInteractionLifecycle::Resolved { receipt } = &interaction.lifecycle {
+            let Some(resolution) = recovered_resolutions
+                .get(&interaction.interaction_id)
+                .filter(|resolution| resolution.receipt == *receipt)
+            else {
+                merge_cold_recovery_checkpoint_failure(
+                    &mut failures,
+                    interaction.fence.operation_id.clone(),
+                    ColdRecoveryCheckpointFailure::Missing,
+                );
+                continue;
+            };
+            let requires_dispatch = continuation_resolution_requires_dispatch(receipt);
+            match (requires_dispatch, resolution.answer.as_ref()) {
+                (true, Some(answer)) if answer.validate(&owner.capsule, receipt).is_ok() => {}
+                (true, Some(_)) => {
+                    merge_cold_recovery_checkpoint_failure(
+                        &mut failures,
+                        interaction.fence.operation_id.clone(),
+                        ColdRecoveryCheckpointFailure::StaleContext,
+                    );
+                    continue;
+                }
+                (true, None) => {
+                    merge_cold_recovery_checkpoint_failure(
+                        &mut failures,
+                        interaction.fence.operation_id.clone(),
+                        ColdRecoveryCheckpointFailure::Missing,
+                    );
+                    continue;
+                }
+                (false, None) => {}
+                (false, Some(_)) => {
+                    merge_cold_recovery_checkpoint_failure(
+                        &mut failures,
+                        interaction.fence.operation_id.clone(),
+                        ColdRecoveryCheckpointFailure::StaleContext,
+                    );
+                    continue;
+                }
+            }
+            let Ok(expected_identity) = owner.continuation_operation_identity(receipt) else {
+                merge_cold_recovery_checkpoint_failure(
+                    &mut failures,
+                    interaction.fence.operation_id.clone(),
+                    ColdRecoveryCheckpointFailure::StaleContext,
+                );
+                continue;
+            };
+            let dispatch_identity_valid = match &resolution.dispatch_state {
+                RecoveredContinuationDispatchState::Pending => true,
+                RecoveredContinuationDispatchState::Started {
+                    dispatch_id,
+                    operation_id,
+                    turn_id,
+                }
+                | RecoveredContinuationDispatchState::Consumed {
+                    dispatch_id,
+                    operation_id,
+                    turn_id,
+                } => {
+                    dispatch_id == expected_identity.dispatch_id()
+                        && operation_id == expected_identity.operation_id()
+                        && turn_id == expected_identity.turn_id()
+                }
+            };
+            if !dispatch_identity_valid {
+                merge_cold_recovery_checkpoint_failure(
+                    &mut failures,
+                    interaction.fence.operation_id.clone(),
+                    ColdRecoveryCheckpointFailure::StaleContext,
+                );
+                continue;
+            }
+            let current_epoch = match interaction.route {
+                surface::SurfaceInteractionRoute::Unassigned { epoch }
+                | surface::SurfaceInteractionRoute::Exclusive { epoch, .. }
+                | surface::SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => epoch,
+            };
+            let record = surface::BrokerInteractionRequestRecord {
+                thread_id: interaction.fence.thread_id.clone(),
+                interaction_id: interaction.interaction_id.clone(),
+                fence: interaction.fence,
+                kind: interaction.kind,
+                request: interaction.request,
+                response_token: surface::SurfaceResponseToken::new(random_token_bytes()),
+                answer_policy: surface::BrokerInteractionAnswerPolicy::NativeStrict,
+                recovery_disposition: interaction.recovery_disposition,
+            };
+            interactions.insert(
+                owner.interaction_id.clone(),
+                ResidentSurfaceInteraction {
+                    record,
+                    route: surface::BrokerInteractionResponseRoute::Unassigned {
+                        epoch: current_epoch,
+                    },
+                    revision: interaction.revision,
+                    waiter: None,
+                    private_response: None,
+                    pending_background_route: None,
+                    winning_receipt: Some(receipt.clone()),
+                    resolution_ack: Some(resolution.acknowledgement.clone()),
+                    projected_cursor: Some(resolution.projected_cursor.clone()),
+                    cancelled: None,
+                },
+            );
+            owners.insert(owner.interaction_id.clone(), owner);
+            continue;
+        }
+        let current_epoch = match interaction.route {
+            surface::SurfaceInteractionRoute::Unassigned { epoch }
+            | surface::SurfaceInteractionRoute::Exclusive { epoch, .. }
+            | surface::SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => epoch,
+        };
+        let next_epoch =
+            surface::ResponseRouteEpoch::try_new(current_epoch.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "cold-recovery continuation route epoch exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "cold-recovery continuation route epoch is invalid".to_string(),
+            })?;
+        let next_revision = surface::InteractionRevision::try_new(
+            interaction.revision.get().checked_add(1).ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "cold-recovery continuation revision exhausted".to_string(),
+                }
+            })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "cold-recovery continuation revision is invalid".to_string(),
+        })?;
+        let snapshot = coordinator.state().snapshot().clone();
+        let batch = runtime_surface_event_batch(
+            &snapshot,
+            vec![(
+                surface::SurfaceScope::Generation {
+                    fence: interaction.fence.clone(),
+                },
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                    interaction_id: interaction.interaction_id.clone(),
+                    expected_revision: interaction.revision,
+                    next_revision,
+                    route: surface::SurfaceInteractionRoute::Unassigned { epoch: next_epoch },
+                }),
+            )],
+            None,
+        );
+        coordinator
+            .commit_generation_batch(interaction.fence.clone(), &batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to re-park cold-recovery continuation interaction: {error:?}"
+                ),
+            })?;
+        let record = surface::BrokerInteractionRequestRecord {
+            thread_id: interaction.fence.thread_id.clone(),
+            interaction_id: interaction.interaction_id.clone(),
+            fence: interaction.fence,
+            kind: interaction.kind,
+            request: interaction.request,
+            response_token: surface::SurfaceResponseToken::new(random_token_bytes()),
+            answer_policy: surface::BrokerInteractionAnswerPolicy::NativeStrict,
+            recovery_disposition: interaction.recovery_disposition,
+        };
+        interactions.insert(
+            owner.interaction_id.clone(),
+            ResidentSurfaceInteraction {
+                record,
+                route: surface::BrokerInteractionResponseRoute::Unassigned { epoch: next_epoch },
+                revision: next_revision,
+                waiter: None,
+                private_response: None,
+                pending_background_route: None,
+                winning_receipt: None,
+                resolution_ack: None,
+                projected_cursor: None,
+                cancelled: None,
+            },
+        );
+        owners.insert(owner.interaction_id.clone(), owner);
+    }
+    Ok((owners, interactions, failures))
+}
+
+fn bootstrap_runtime_surface(
+    thread: &mut RuntimeThread,
+    config: &RunConfig,
+    title: &str,
+    host_incarnation: surface::HostIncarnation,
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    capability_change_tx: tokio_mpsc::Sender<()>,
+    surface_owner: PreparedSurfaceOwner,
+    surface_hub_config: surface::SurfaceHubConfig,
+) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
+    if matches!(
+        &surface_owner.persistence,
+        PreparedSurfacePersistence::Recorded { .. }
+    ) {
+        bootstrap_recorded_surface(
+            thread,
+            config,
+            title,
+            host_incarnation,
+            command_tx,
+            capability_change_tx,
+            surface_owner,
+            surface_hub_config,
+        )
+    } else {
+        bootstrap_ephemeral_surface(
+            thread,
+            config,
+            title,
+            host_incarnation,
+            command_tx,
+            capability_change_tx,
+            surface_owner,
+            surface_hub_config,
+        )
+    }
+}
+
+fn bootstrap_recorded_surface(
+    thread: &mut RuntimeThread,
+    config: &RunConfig,
+    title: &str,
+    host_incarnation: surface::HostIncarnation,
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    capability_change_tx: tokio_mpsc::Sender<()>,
+    surface_owner: PreparedSurfaceOwner,
+    surface_hub_config: surface::SurfaceHubConfig,
+) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
+    let PreparedSurfacePersistence::Recorded {
+        path,
+        resume_scope_replacement,
+    } = surface_owner.persistence
+    else {
+        unreachable!("recorded surface bootstrap received ephemeral persistence")
+    };
+    let materialized_path = thread.session().surface_commit_path().ok_or_else(|| {
+        RuntimeHostError::ThreadStartFailed {
+            message: "typed runtime surface requires recorded session history".to_string(),
+        }
+    })?;
+    if materialized_path != path || thread.thread_id() != surface_owner.thread_id {
+        return Err(RuntimeHostError::ThreadStartFailed {
+            message: "prepared surface owner identity changed during materialization".to_string(),
+        });
+    }
+    let raw_thread_id = uuid::Uuid::parse_str(&surface_owner.thread_id)
+        .expect("prepared surface thread identity was validated");
+    let thread_id = surface_owner.surface_thread_id;
+    let mut incarnation_bytes = *raw_thread_id.as_bytes();
+    incarnation_bytes[6] = 0x70 | (incarnation_bytes[6] & 0x0f);
+    incarnation_bytes[8] = 0x80 | (incarnation_bytes[8] & 0x3f);
+    let incarnation = surface::SurfaceIncarnation::try_from_bytes(incarnation_bytes)
+        .expect("normalized thread UUID is v7");
+    let bootstrap_state = crate::thread_store::read_recorded_surface_bootstrap_state(&path)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to restore latest provider context: {error}"),
+        })?;
+
+    let mut owner_lease = surface_owner.owner_lease;
+    let mut snapshot = initial_surface_snapshot(
+        thread_id,
+        incarnation,
+        surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch()),
+        surface::ThreadPersistence::RecordedCatalogued,
+        config,
+        title,
+        bootstrap_state.latest_context_tokens,
+    )?;
+    // Seed recovery timestamps from the recorded session metadata so replaying
+    // historical `MetadataChanged` events does not fail with `StaleRevision`
+    // against recovery wall-clock time.
+    if let Some(created_at_ms) = bootstrap_state.created_at_ms {
+        let created_at = surface::UnixMillis::new(created_at_ms);
+        snapshot.thread.created_at = created_at;
+        snapshot.thread.updated_at = created_at;
+    }
+    let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
+    // Archive moves and older compressed resumes can leave the epoch sidecar
+    // behind. Keep the acquired lock and fence the epochs in the transcript.
+    let recorded_epoch = ledger
+        .latest_recorded_owner_epoch(owner_lease.owner_epoch())
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to recover typed runtime surface: {error:?}"),
+        })?;
+    owner_lease
+        .advance_past_recorded_epoch(recorded_epoch)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to advance typed surface owner lease: {error:?}"),
+        })?;
+    let current_owner_epoch = surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch());
+    let initial_owner_epoch = current_owner_epoch.get().saturating_sub(1).max(1);
+    snapshot.thread.owner_epoch = surface::ThreadOwnerEpoch::new(initial_owner_epoch);
+    let mut coordinator = surface::RuntimeCommitCoordinator::recover_with_owned_lease(
+        ledger,
+        surface::SurfaceReducerState::new(snapshot),
+        owner_lease,
+    )
+    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+        message: match error {
+            surface::SurfaceCommitError::Ledger(surface::SurfaceLedgerError::CheckpointIo(
+                cause,
+            )) => {
+                format!("failed to write the conversation commit checkpoint: {cause}")
+            }
+            _ => format!("failed to recover typed runtime surface: {error:?}"),
+        },
+    })?;
+    thread
+        .session_mut()
+        .append_runtime_resume_usage()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
+    reconcile_foreground_history_on_start(thread, &mut coordinator, config)?;
+    if let Some(replacement) = resume_scope_replacement {
+        SessionStore::new()
+            .update_thread_metadata(
+                &surface_owner.thread_id,
+                ThreadMetadataPatch {
+                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
+                    additional_working_directories: Some(
+                        replacement.additional_working_directories,
+                    ),
+                    ..ThreadMetadataPatch::default()
+                },
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to persist replacement runtime scope: {error}"),
+            })?;
+    }
+    thread
+        .session_mut()
+        .finish_runtime_resume()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
+    let mut cold_recovery_owners = HashMap::new();
+    let mut cold_recovery_permission_owners = HashMap::new();
+    let mut continuation_turn_owners = HashMap::new();
+    let mut recovered_tool_approval_interactions = HashMap::new();
+    let mut recovered_permission_interactions = HashMap::new();
+    let mut recovered_continuation_interactions = HashMap::new();
+    if current_owner_epoch.get() > initial_owner_epoch {
+        let materialization = surface::MaterializationCause::ColdOwnerTakeover {
+            new_incarnation: surface::SurfaceIncarnation::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("generated UUID is v7"),
+            new_owner_epoch: current_owner_epoch,
+        };
+        coordinator
+            .materialize_cold_owner_takeover(&materialization)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to materialize typed surface owner: {error:?}"),
+            })?;
+        // Keep unresolved detached permission interactions available during
+        // cold-owner recovery. Their mailbox is the child process boundary;
+        // treating them as unavailable here would discard the only durable
+        // prompt and cause a restart to issue a second request.
+        let detached_permission_requests = thread
+            .session()
+            .task_registry()
+            .detached_permission_requests()
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to read detached permission mailbox during recovery: {error}"
+                ),
+            })?;
+        let (recovered_tool_owners, recovered_tool_requests, mut cold_recovery_checkpoint_failures) =
+            recover_cold_tool_approval_owners_on_start(config, &mut coordinator)?;
+        cold_recovery_owners = recovered_tool_owners;
+        recovered_tool_approval_interactions = recovered_tool_requests;
+        let (recovered_permission_owners, recovered_permission_requests, permission_failures) =
+            recover_cold_permission_owners_on_start(config, &mut coordinator)?;
+        cold_recovery_permission_owners = recovered_permission_owners;
+        recovered_permission_interactions = recovered_permission_requests;
+        for (operation_id, failure) in permission_failures {
+            merge_cold_recovery_checkpoint_failure(
+                &mut cold_recovery_checkpoint_failures,
+                operation_id,
+                failure,
+            );
+        }
+        let (recovered_continuation_owners, recovered_continuation_requests, continuation_failures) =
+            recover_continuation_turn_owners_on_start(config, &mut coordinator)?;
+        continuation_turn_owners = recovered_continuation_owners;
+        recovered_continuation_interactions = recovered_continuation_requests;
+        for (operation_id, failure) in continuation_failures {
+            merge_cold_recovery_checkpoint_failure(
+                &mut cold_recovery_checkpoint_failures,
+                operation_id,
+                failure,
+            );
+        }
+        cold_recovery_owners.retain(|_, owner| {
+            !cold_recovery_checkpoint_failures.contains_key(owner.operation_id())
+        });
+        recovered_tool_approval_interactions.retain(|_, interaction| {
+            !cold_recovery_checkpoint_failures.contains_key(&interaction.record.fence.operation_id)
+        });
+        cold_recovery_permission_owners.retain(|_, owner| {
+            !cold_recovery_checkpoint_failures.contains_key(owner.operation_id())
+        });
+        recovered_permission_interactions.retain(|_, interaction| {
+            !cold_recovery_checkpoint_failures.contains_key(&interaction.record.fence.operation_id)
+        });
+        continuation_turn_owners.retain(|_, owner| {
+            !cold_recovery_checkpoint_failures.contains_key(owner.operation_id())
+        });
+        recovered_continuation_interactions.retain(|_, interaction| {
+            !cold_recovery_checkpoint_failures.contains_key(&interaction.record.fence.operation_id)
+        });
+        let recovered_continuation_operation_owners = continuation_turn_owners
+            .iter()
+            .filter_map(|(interaction_id, owner)| {
+                recovered_continuation_interactions
+                    .get(interaction_id)
+                    .and_then(|interaction| interaction.winning_receipt.as_ref())
+                    .and_then(|receipt| owner.continuation_operation_identity(receipt).ok())
+                    .map(|identity| (identity.operation_id().clone(), interaction_id.clone()))
+            })
+            .collect::<HashMap<_, _>>();
+        adopt_legacy_active_main_session_tasks_on_start(
+            thread,
+            &mut coordinator,
+            &host_incarnation,
+        )?;
+        reconcile_durable_workflow_outcomes_on_start(thread, config, &mut coordinator)?;
+        reconcile_durable_provider_outcomes_on_start(
+            thread,
+            config,
+            &mut coordinator,
+            &host_incarnation,
+        )?;
+        let operation_ids = coordinator
+            .state()
+            .snapshot()
+            .foreground_operation
+            .iter()
+            .chain(coordinator.state().snapshot().queued_operations.iter())
+            .chain(coordinator.state().snapshot().operation_history.iter())
+            .map(|operation| operation.operation_id.clone())
+            .collect::<Vec<_>>();
+        for operation_id in operation_ids {
+            let durable_compaction = thread
+                .session()
+                .manual_compaction_snapshot(&operation_id)
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to read durable manual compaction snapshot: {error}"),
+                })?;
+            coordinator
+                .recover_interrupted_manual_compaction(&operation_id, durable_compaction.as_ref())
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!(
+                        "failed to reconcile typed manual compaction context: {error:?}"
+                    ),
+                })?;
+            let checkpoint_failure = cold_recovery_checkpoint_failures
+                .get(&operation_id)
+                .copied();
+            if checkpoint_failure.is_none() {
+                let detached_interaction_ids = detached_permission_requests
+                    .iter()
+                    .filter(|request| request.is_pending())
+                    .filter_map(|request| {
+                        coordinator
+                            .state()
+                            .snapshot()
+                            .interactions
+                            .iter()
+                            .find(|interaction| {
+                                interaction.interaction_id == request.interaction_id
+                                    && interaction.fence.operation_id == operation_id
+                            })
+                            .map(|_| request.interaction_id.clone())
+                    });
+                coordinator
+                    .recover_unavailable_interactions_except(
+                        &operation_id,
+                        &materialization,
+                        &cold_recovery_owners
+                            .values()
+                            .filter(|owner| owner.operation_id() == &operation_id)
+                            .map(|owner| owner.interaction_id.clone())
+                            .chain(
+                                cold_recovery_permission_owners
+                                    .values()
+                                    .filter(|owner| owner.operation_id() == &operation_id)
+                                    .map(|owner| owner.interaction_id.clone()),
+                            )
+                            .chain(
+                                continuation_turn_owners
+                                    .values()
+                                    .filter(|owner| owner.operation_id() == &operation_id)
+                                    .map(|owner| owner.interaction_id.clone()),
+                            )
+                            .chain(detached_interaction_ids)
+                            .collect::<Vec<_>>(),
+                    )
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to reconcile typed interaction availability: {error:?}"
+                        ),
+                    })?;
+            }
+            coordinator
+                .recover_interrupted_capability_calls(&operation_id, &materialization)
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!(
+                        "failed to reconcile typed capability availability: {error:?}"
+                    ),
+                })?;
+            if cold_recovery_owners
+                .values()
+                .any(|owner| owner.operation_id() == &operation_id)
+                || cold_recovery_permission_owners
+                    .values()
+                    .any(|owner| owner.operation_id() == &operation_id)
+                || continuation_turn_owners
+                    .values()
+                    .any(|owner| owner.operation_id() == &operation_id)
+                || recovered_continuation_operation_owners.contains_key(&operation_id)
+            {
+                continue;
+            }
+            let mut checkpoint_failure_pending = checkpoint_failure;
+            loop {
+                let before = coordinator.state().snapshot().cursor.clone();
+                let action = match checkpoint_failure_pending.take() {
+                    Some(failure) => coordinator.recover_operation_checkpoint_rejection(
+                        &operation_id,
+                        &materialization,
+                        failure.failure_class(),
+                        failure.diagnostic(),
+                    ),
+                    None => coordinator.recover_operation(&operation_id, &materialization),
+                }
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to reconcile typed operation: {error:?}"),
+                })?;
+                if matches!(
+                    action,
+                    surface::RecoveryAction::ExposeRecoveryRequired
+                        | surface::RecoveryAction::ExposeRetryFinalization
+                        | surface::RecoveryAction::ExposeRetryProjection
+                        | surface::RecoveryAction::NoOp
+                ) {
+                    break;
+                }
+                let terminal = coordinator
+                    .state()
+                    .snapshot()
+                    .foreground_operation
+                    .iter()
+                    .chain(coordinator.state().snapshot().queued_operations.iter())
+                    .chain(coordinator.state().snapshot().operation_history.iter())
+                    .find(|operation| operation.operation_id == operation_id)
+                    .is_some_and(|operation| {
+                        matches!(operation.phase, surface::OperationPhase::Terminal)
+                    });
+                if terminal {
+                    break;
+                }
+                if coordinator.state().snapshot().cursor == before {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: "typed operation recovery made no durable progress".to_string(),
+                    });
+                }
+            }
+        }
+        reconcile_terminal_main_session_tasks(thread.session().task_registry(), &mut coordinator)?;
+        reconcile_interrupted_workflow_surfaces_on_start(&mut coordinator)?;
+    }
+    reconcile_legacy_terminal_main_session_tasks_on_start(thread, &mut coordinator)?;
+    recover_background_approval_routes_on_start(&mut coordinator)?;
+    reconcile_goal_surface_outbox_on_start(thread, &mut coordinator)?;
+    // A crash between a rewind's record and its surface batch, or a file an
+    // older version rewound, still shows what the rewind removed. Opening the
+    // conversation does not depend on it: the rows stay if this fails.
+    let mut unended_backtrack = None;
+    if bootstrap_state.holds_rewind
+        && let Err(error) = crate::rewind_view::cut_rewound_items(
+            &mut coordinator,
+            &materialized_path,
+            &host_incarnation,
+        )
+    {
+        tracing::warn!(
+            error = %error.error,
+            unended = error.unended.is_some(),
+            "a reopened conversation keeps rewound messages in view"
+        );
+        // An end that did not commit goes to the thread's actor once it
+        // runs, as after Esc, so the operation does not hold the next turn.
+        unended_backtrack = error.unended;
+    }
+    reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
+    if matches!(config.history_mode, HistoryMode::ResumeAt { .. }) {
+        thread
+            .session_mut()
+            .reload_runtime_resume_history(config)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to reload the saved message boundary: {error}"),
+            })?;
+    } else {
+        hydrate_session_pinned_context_from_surface(
+            thread,
+            coordinator
+                .state()
+                .snapshot()
+                .pinned_context
+                .entries
+                .as_slice(),
+        );
+    }
+    persist_surface_settings_metadata(
+        thread.thread_id(),
+        &coordinator.state().snapshot().settings.effective,
+    )
+    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to persist effective typed surface settings: {error}"),
+    })?;
+    let terminals = recovered_surface_terminals(&coordinator).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to replay terminal facts: {error:?}"),
+        }
+    })?;
+    let mut interactions =
+        recovered_background_approval_interactions(&coordinator).map_err(|error| {
+            RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to replay background approval facts: {error:?}"),
+            }
+        })?;
+    interactions.extend(recovered_tool_approval_interactions);
+    interactions.extend(recovered_permission_interactions);
+    interactions.extend(recovered_continuation_interactions);
+    let coordinator = coordinator.map_ledger(surface::RuntimeSurfaceCommitLedger::Recorded);
+    let (handle, mut resident) = bind_runtime_surface(
+        coordinator,
+        host_incarnation,
+        command_tx,
+        capability_change_tx,
+        surface_hub_config,
+        terminals,
+        interactions,
+        cold_recovery_owners,
+        cold_recovery_permission_owners,
+        continuation_turn_owners,
+    )?;
+    match unended_backtrack.map(later_backtrack_end) {
+        Some(LaterBacktrackEnd::Repair(repair)) => {
+            resident.commit.prepare_admission_repair(*repair);
+        }
+        Some(LaterBacktrackEnd::Terminal(terminal)) => {
+            resident.commit.prepare_admission_terminal(*terminal);
+        }
+        None => {}
+    }
+    Ok((handle, resident))
+}
+
+fn bootstrap_ephemeral_surface(
+    thread: &mut RuntimeThread,
+    config: &RunConfig,
+    title: &str,
+    host_incarnation: surface::HostIncarnation,
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    capability_change_tx: tokio_mpsc::Sender<()>,
+    surface_owner: PreparedSurfaceOwner,
+    surface_hub_config: surface::SurfaceHubConfig,
+) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
+    let persistence = surface_owner.persistence;
+    let close_after = match persistence {
+        PreparedSurfacePersistence::EphemeralNonCataloguedOneShot { close_after } => {
+            Some(close_after)
+        }
+        PreparedSurfacePersistence::EphemeralAttached => None,
+        PreparedSurfacePersistence::Recorded { .. } => {
+            unreachable!("ephemeral surface bootstrap received recorded persistence")
+        }
+    };
+
+    if thread.session().session_id().is_some() || thread.thread_id() != surface_owner.thread_id {
+        return Err(RuntimeHostError::ThreadStartFailed {
+            message: "prepared ephemeral surface identity changed during materialization"
+                .to_string(),
+        });
+    }
+    let raw_thread_id = uuid::Uuid::parse_str(&surface_owner.thread_id)
+        .expect("prepared ephemeral surface thread identity was validated");
+    let incarnation = surface::SurfaceIncarnation::try_from_bytes(*raw_thread_id.as_bytes())
+        .expect("ephemeral runtime thread UUID is v7");
+    let owner_epoch = surface::ThreadOwnerEpoch::new(surface_owner.owner_lease.owner_epoch());
+    let persistence = match close_after {
+        Some(close_after) => {
+            surface::ThreadPersistence::EphemeralNonCataloguedOneShot { close_after }
+        }
+        None => surface::ThreadPersistence::EphemeralAttached,
+    };
+    let snapshot = initial_surface_snapshot(
+        surface_owner.surface_thread_id,
+        incarnation,
+        owner_epoch,
+        persistence,
+        config,
