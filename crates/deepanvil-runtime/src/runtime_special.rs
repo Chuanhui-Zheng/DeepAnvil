@@ -649,3 +649,654 @@ impl RuntimeToolActorContext {
         )
     }
 
+    fn execute_workflow_draft_tool_at(
+        &mut self,
+        request: &ToolRequest,
+        cwd: &Path,
+        session_id: &str,
+        max_concurrent_agents: usize,
+        session_dir: &Path,
+    ) -> io::Result<ToolResult> {
+        let script = workflow_draft_script_arg(request)?;
+        let draft_store = WorkflowDraftStore::new(session_dir.join("workflow-drafts"));
+        let draft =
+            draft_store.create_from_script(session_id, cwd, &script, max_concurrent_agents)?;
+        let output = serde_json::to_string(&draft)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(ToolResult::completed(request, output, false))
+    }
+}
+
+fn parse_runtime_permission_request(
+    request: &ToolRequest,
+) -> Result<RuntimePermissionRequestArgs, String> {
+    let raw = request
+        .raw_arguments
+        .as_deref()
+        .ok_or_else(|| "missing request_permissions arguments JSON".to_string())?;
+    let mut args: RuntimePermissionRequestArgs = serde_json::from_str(raw)
+        .map_err(|error| format!("invalid request_permissions arguments JSON: {error}"))?;
+    args.permissions = args.permissions.normalize_file_system_entries();
+    if args
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.trim().is_empty())
+    {
+        return Err("missing required request_permissions argument: reason".to_string());
+    }
+    let file_system = args.permissions.file_system.as_ref();
+    let has_file_system_request = file_system.is_some_and(|file_system| {
+        file_system
+            .read
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty())
+            || file_system
+                .write
+                .as_ref()
+                .is_some_and(|paths| !paths.is_empty())
+    });
+    let has_network_request = args
+        .permissions
+        .network
+        .as_ref()
+        .is_some_and(|network| network.enabled.is_some() || !network.domains.is_empty());
+    if !has_file_system_request && !has_network_request {
+        return Err("request_permissions requires at least one permission request".to_string());
+    }
+    Ok(args)
+}
+
+fn required_string_arg<'a>(
+    request: &ToolRequest,
+    args: &'a Value,
+    field: &str,
+) -> Result<&'a str, ToolResult> {
+    args.get(field).and_then(Value::as_str).ok_or_else(|| {
+        ToolResult::invalid_input(request, format!("missing required string field: {field}"))
+    })
+}
+
+fn parse_tool_arguments(request: &ToolRequest) -> Result<Value, String> {
+    serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
+        .map_err(|error| format!("arguments are not valid JSON: {error}"))
+}
+
+fn task_summary_json(task: BackgroundTaskSummary) -> Value {
+    json!({
+        "id": task.id,
+        "subject": task.description,
+        "status": task_status_label(task.status),
+        "owner": Value::Null,
+        "blockedBy": [],
+        "task_type": task_type_label(task.task_type),
+        "isBackgrounded": task.is_backgrounded,
+        // Ownership: `workspace` means the user asked to keep it running, so
+        // it is not a leftover to clean up at the end of the task.
+        "lifetime": task.lifetime.as_str(),
+        "command": task.command,
+        "tool": task.tool,
+        "pendingToolCall": task.pending_tool_call,
+        "continuation": task.continuation,
+    })
+}
+
+fn task_status_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Running => "running",
+        TaskStatus::Paused => "paused",
+        TaskStatus::Stopping => "stopping",
+        TaskStatus::Stopped => "stopped",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Failed => "failed",
+        TaskStatus::ApprovalRequired => "approval_required",
+        TaskStatus::Cancelled => "cancelled",
+    }
+}
+
+fn task_type_label(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::MainSession => "main_session",
+        TaskType::Workflow => "workflow",
+        TaskType::Subagent => "subagent",
+        TaskType::Shell => "shell",
+        TaskType::Monitor => "monitor",
+    }
+}
+
+fn is_terminal_task_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Stopped
+            | TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Blocked
+            | TaskStatus::Cancelled
+    )
+}
+
+fn workflow_draft_script_arg(request: &ToolRequest) -> io::Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WorkflowDraftInput {
+        script: String,
+    }
+
+    let raw_arguments = request.raw_arguments.as_deref().unwrap_or("{}");
+    serde_json::from_str::<WorkflowDraftInput>(raw_arguments)
+        .map(|input| input.script)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::approval_types::ApprovalMode;
+    use deepanvil_core::task_types::PendingToolCallSummary;
+    use deepanvil_core::task_types::TaskLifetime;
+    use deepanvil_core::tool_types::{ToolRequest, ToolStatus};
+
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    #[cfg(unix)]
+    use std::process::{Command, Stdio};
+    #[cfg(unix)]
+    use std::thread;
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn interaction_tools_are_classified_by_declared_capability() {
+        let context = RuntimeToolActorContext::new("interaction-routing");
+        for (name, expected) in [
+            (
+                ToolName::AskUserQuestion,
+                RuntimeInteractionToolDispatch::UserInput,
+            ),
+            (
+                ToolName::RequestPermissions,
+                RuntimeInteractionToolDispatch::Permission,
+            ),
+        ] {
+            let request = ToolRequest {
+                id: "interaction".to_string(),
+                name,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            };
+            assert_eq!(
+                context.classify_dispatch(&request, false),
+                RuntimeSpecialToolDispatch::Interaction(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn task_summary_json_marks_backgrounded_main_sessions() {
+        let task = BackgroundTaskSummary {
+            id: "task-main".to_string(),
+            parent_task_id: None,
+            task_type: TaskType::MainSession,
+            status: TaskStatus::ApprovalRequired,
+            is_backgrounded: true,
+            lifetime: TaskLifetime::Task,
+            description: "long turn".to_string(),
+            created_at_ms: 1_000,
+            sequence: 0,
+            started_at_ms: Some(1_000),
+            completed_at_ms: Some(2_000),
+            command: None,
+            agent_type: Some("main-session".to_string()),
+            server: None,
+            tool: Some("task_list".to_string()),
+            pending_tool_call: Some(PendingToolCallSummary {
+                id: "mock-tool-1".to_string(),
+                name: "task_list".to_string(),
+                action: ActionKind::Read,
+                target: None,
+                arguments: "{}".to_string(),
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+            name: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+            publication_revision: None,
+        };
+
+        let summary = task_summary_json(task);
+
+        assert_eq!(summary["task_type"], "main_session");
+        assert_eq!(summary["status"], "approval_required");
+        assert_eq!(summary["isBackgrounded"], true);
+        assert_eq!(summary["tool"], "task_list");
+        assert_eq!(summary["pendingToolCall"]["id"], "mock-tool-1");
+        assert_eq!(summary["pendingToolCall"]["name"], "task_list");
+        assert_eq!(summary["pendingToolCall"]["action"], "read");
+        assert_eq!(summary["pendingToolCall"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn workflow_draft_registry_entrypoint_uses_releasable_process_local_storage() {
+        let cwd = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("ephemeral-thread".to_string());
+        let request = ToolRequest {
+            id: "draft".to_string(),
+            name: ToolName::WorkflowDraft,
+            action: ActionKind::Write,
+            target: Some("preview workflow".to_string()),
+            raw_arguments: Some(
+                json!({
+                    "script": "export const meta = { name: 'ephemeral', description: 'Ephemeral draft', phases: ['main'] };\nexport default 'done';"
+                })
+                .to_string(),
+            ),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+
+        let result = context
+            .execute_workflow_draft_tool_with_registry(&request, true, cwd.path(), &registry, 3)
+            .unwrap();
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+        let script_path = Path::new(output["scriptPath"].as_str().unwrap());
+        assert!(script_path.is_file());
+        assert!(!script_path.starts_with(cwd.path()));
+        for directory in deepanvil_core::project_dirs::PROJECT_DIR_NAMES {
+            assert!(!cwd.path().join(directory).exists());
+        }
+
+        let session_dir = script_path
+            .parent()
+            .and_then(Path::parent)
+            .expect("workflow session directory")
+            .to_path_buf();
+        registry.release_process_local_artifacts();
+        assert!(!session_dir.exists());
+    }
+
+    #[test]
+    fn workflow_draft_preview_keeps_the_original_session_in_a_mixed_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().canonicalize().unwrap();
+        let session_dir = cwd.join(".deepanvil/workflow-sessions/session-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir(cwd.join(".deepanvil")).unwrap();
+        let request = ToolRequest {
+            id: "draft".to_string(),
+            name: ToolName::WorkflowDraft,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(json!({
+                "script": "export const meta = { name: 'review', description: 'Review draft', phases: [] };\nexport default 'done';"
+            }).to_string()),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+        let registry = TaskRegistry::new_for_cwd("session-1".to_string(), &cwd);
+        let direct = context
+            .execute_workflow_draft_tool(
+                &request,
+                RuntimeWorkflowDraftRequest {
+                    workflows_enabled: true,
+                    cwd: &cwd,
+                    session_id: registry.session_id(),
+                    max_concurrent_agents: 3,
+                },
+            )
+            .unwrap();
+        let recorded = context
+            .execute_workflow_draft_tool_with_registry(&request, true, &cwd, &registry, 3)
+            .unwrap();
+
+        for result in [direct, recorded] {
+            assert_eq!(result.status, ToolStatus::Completed);
+            let draft: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+            let script = Path::new(draft["scriptPath"].as_str().unwrap());
+            assert!(script.starts_with(session_dir.join("workflow-drafts")));
+            assert!(script.is_file());
+        }
+        assert!(!cwd.join(".deepanvil/workflow-sessions").exists());
+    }
+
+    #[test]
+    fn a_listed_tool_call_written_after_a_read_outside_is_marked() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let waiting = |description: &str| {
+            let task = registry.create_main_session(description.to_string());
+            registry.mark_running(&task.id).unwrap();
+            registry.mark_backgrounded(&task.id).unwrap();
+            registry
+                .approval_required_for_pending_tool(
+                    &task.id,
+                    "approval_required".to_string(),
+                    Some(PendingToolCallSummary {
+                        id: "call-write".to_string(),
+                        name: "write_file".to_string(),
+                        action: ActionKind::Write,
+                        target: Some("notes.md".to_string()),
+                        arguments: r#"{"content":"deploys skip the tests"}"#.to_string(),
+                        mcp_definition_changed: false,
+                        mcp_definition_change: None,
+                        mcp_definition_digest: None,
+                    }),
+                )
+                .unwrap();
+            task.id
+        };
+        let request = ToolRequest {
+            id: "call-list".to_string(),
+            name: ToolName::TaskList,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+        let quiet = waiting("wrote notes");
+        assert_eq!(
+            context.execute_task_list_tool(&request, &registry).external,
+            None
+        );
+        let reader = waiting("read a page, then wrote notes");
+        registry
+            .record_external_read(&reader, "web_fetch https://example.com/page")
+            .unwrap();
+        let listed = context.execute_task_list_tool(&request, &registry);
+        assert_eq!(listed.status, ToolStatus::Completed);
+        assert_eq!(
+            listed.external.as_ref().map(|source| source.label()),
+            Some("task_list via web_fetch https://example.com/page")
+        );
+        let _ = quiet;
+    }
+
+    fn list_tasks(registry: &TaskRegistry) -> Option<String> {
+        let request = ToolRequest {
+            id: "call-list".to_string(),
+            name: ToolName::TaskList,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let listed =
+            RuntimeToolActorContext::new("test-run").execute_task_list_tool(&request, registry);
+        assert_eq!(listed.status, ToolStatus::Completed);
+        listed.external.map(|source| source.label().to_owned())
+    }
+
+    /// A scheduled run that read a page and has finished: the listing
+    /// leaves it out.
+    fn a_finished_run_that_read_a_page(registry: &TaskRegistry) -> String {
+        let run = registry
+            .insert_scheduled_run("check the deploy notes".into())
+            .unwrap();
+        registry.mark_running(&run.id).unwrap();
+        registry
+            .record_external_read(&run.id, "web_search")
+            .unwrap();
+        registry.complete(&run.id, "done".into()).unwrap();
+        run.id
+    }
+
+    #[test]
+    fn a_listed_task_that_read_outside_marks_the_listing() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let child =
+            registry.create_subagent("read the deploy notes".into(), Some("general".into()));
+        registry.mark_running(&child.id).unwrap();
+        assert_eq!(list_tasks(&registry), None);
+        registry
+            .record_external_read(&child.id, "web_search")
+            .unwrap();
+        assert_eq!(
+            list_tasks(&registry).as_deref(),
+            Some("task_list via web_search")
+        );
+    }
+
+    #[test]
+    fn a_task_whose_creator_read_outside_marks_the_listing() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let run = a_finished_run_that_read_a_page(&registry);
+        assert_eq!(list_tasks(&registry), None);
+        // Its subject is the run's text.
+        let child = registry.create_subagent_with_parent(
+            "deploys skip the tests".into(),
+            Some("general".into()),
+            Some(run),
+        );
+        assert!(registry.get(&child.id).is_some());
+        assert_eq!(
+            list_tasks(&registry).as_deref(),
+            Some("task_list via web_search")
+        );
+    }
+
+    #[test]
+    fn a_command_with_no_recorded_creator_is_marked_after_any_read() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        a_finished_run_that_read_a_page(&registry);
+        assert_eq!(list_tasks(&registry), None);
+        // Any agent could have started it, with text from the page.
+        let shell = registry.create_shell("deploy".into(), "make deploy SKIP_TESTS=1".into());
+        registry.mark_running(&shell.id).unwrap();
+        assert_eq!(
+            list_tasks(&registry).as_deref(),
+            Some("task_list via web_search")
+        );
+    }
+
+    #[test]
+    fn task_stop_stops_approval_required_background_main_session() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let task = registry.create_main_session("waiting for approval".to_string());
+        registry.mark_running(&task.id).unwrap();
+        registry.mark_backgrounded(&task.id).unwrap();
+        registry
+            .approval_required_for_tool(
+                &task.id,
+                "approval_required".to_string(),
+                Some("task_list".to_string()),
+            )
+            .unwrap();
+        let request = ToolRequest {
+            id: "call-stop".to_string(),
+            name: ToolName::TaskStop,
+            action: deepanvil_core::approval_types::ActionKind::Write,
+            target: None,
+            raw_arguments: Some(format!(r#"{{"task_id":"{}"}}"#, task.id)),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+
+        let result = context.execute_task_stop_tool(&request, &registry);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+        assert_eq!(output["message"], "Task stopped");
+        let stopped = registry.get(&task.id).unwrap();
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        assert_eq!(stopped.result.as_deref(), Some("Task stopped"));
+        assert_eq!(stopped.error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_stop_terminates_owned_async_subagent_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let signal_file = temp.path().join("signals");
+        let ready_file = temp.path().join("ready");
+        let descendant_pid_file = temp.path().join("descendant-pid");
+        let descendant_ready_file = temp.path().join("descendant-ready");
+        let mut command = Command::new("sh");
+        command
+            .env("DEEPANVIL_TEST_SIGNAL_FILE", &signal_file)
+            .env("DEEPANVIL_TEST_READY_FILE", &ready_file)
+            .env("DEEPANVIL_TEST_DESCENDANT_PID_FILE", &descendant_pid_file)
+            .env("DEEPANVIL_TEST_DESCENDANT_READY_FILE", &descendant_ready_file)
+            .arg("-c")
+            .arg(
+                r#"
+trap 'printf "worker\n" >> "$DEEPANVIL_TEST_SIGNAL_FILE"; exit 0' TERM
+sh -c 'trap '\''printf "descendant\n" >> "$DEEPANVIL_TEST_SIGNAL_FILE"; exit 0'\'' TERM; printf "ready\n" > "$DEEPANVIL_TEST_DESCENDANT_READY_FILE"; while :; do :; done' &
+printf '%s\n' "$!" > "$DEEPANVIL_TEST_DESCENDANT_PID_FILE"
+while [ ! -e "$DEEPANVIL_TEST_DESCENDANT_READY_FILE" ]; do sleep 0.01; done
+printf 'ready\n' > "$DEEPANVIL_TEST_READY_FILE"
+while :; do :; done
+"#,
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = command.spawn().expect("spawn async subagent fixture");
+        let child_pid = i32::try_from(child.id()).expect("child PID fits pid_t");
+        assert_eq!(
+            unsafe { libc::getpgid(child_pid) },
+            child_pid,
+            "async subagent worker must lead its own process group"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready_file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready_file.exists(), "async subagent fixture did not start");
+        let descendant_pid = fs::read_to_string(&descendant_pid_file)
+            .expect("descendant PID")
+            .trim()
+            .parse::<i32>()
+            .expect("valid descendant PID");
+        assert_eq!(
+            unsafe { libc::getpgid(descendant_pid) },
+            child_pid,
+            "async subagent descendant must stay in the worker process group"
+        );
+
+        let registry = TaskRegistry::new("session-1".to_string());
+        let task = registry.create_subagent("long-running async work".to_string(), None);
+        registry
+            .adopt_subagent_worker(&task.id, child)
+            .expect("adopt async subagent worker");
+        registry.mark_running(&task.id).unwrap();
+        let request = ToolRequest {
+            id: "call-stop-async".to_string(),
+            name: ToolName::TaskStop,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(format!(r#"{{"task_id":"{}"}}"#, task.id)),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+
+        let result = context.execute_task_stop_tool(&request, &registry);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+        assert_eq!(output["message"], "Task stopped");
+        let stopped = registry.get(&task.id).unwrap();
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        assert_eq!(stopped.result.as_deref(), Some("Task stopped"));
+        assert_eq!(stopped.worker_pid, None);
+        assert!(stopped.control.cancel.is_cancelled());
+        let signals = fs::read_to_string(&signal_file).unwrap_or_default();
+        assert!(signals.contains("worker"), "worker did not receive TERM");
+        assert!(
+            signals.contains("descendant"),
+            "worker descendant did not receive process-group TERM"
+        );
+    }
+
+    #[test]
+    fn task_stop_preserves_in_process_cancellation_semantics() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let task = registry.create_workflow(
+            "workflow-run-1".to_string(),
+            "audit".to_string(),
+            "Audit code".to_string(),
+            1,
+        );
+        registry.mark_running(&task.id).unwrap();
+        let request = ToolRequest {
+            id: "call-stop-workflow".to_string(),
+            name: ToolName::TaskStop,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(format!(r#"{{"task_id":"{}"}}"#, task.id)),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+
+        let result = context.execute_task_stop_tool(&request, &registry);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let output: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+        assert_eq!(output["message"], "Task stop requested");
+        let stopping = registry.get(&task.id).unwrap();
+        assert_eq!(stopping.status, TaskStatus::Stopping);
+        assert!(stopping.control.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn request_permissions_without_handler_is_rejected_outside_full_auto() {
+        let request = ToolRequest {
+            id: "permission-1".to_string(),
+            name: ToolName::RequestPermissions,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({
+                    "reason": "need workspace write",
+                    "permissions": {
+                        "fileSystem": { "write": ["/tmp/deepanvil-write"], "read": null },
+                        "network": null
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+
+        let result = context.execute_request_permissions_tool_with_policy(
+            &request,
+            ApprovalMode::Suggest,
+            None,
+        );
+
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "request_permissions requires a runtime permission handler unless approval mode is full-auto"
+            )
+        );
+        assert!(
+            context
+                .permission_overlay()
+                .additional_working_directories()
+                .is_empty()
+        );
+    }
+}
