@@ -2532,3 +2532,847 @@ fn execute_acquired_sync_subagent(
     );
     let child = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
+            cwd: &child_cwd,
+            events: &mut child_events,
+            sink: &mut child_sink,
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &mcp_registry,
+            hooks: &hooks,
+            cancel: &child_cancel,
+            lifecycle: Some(&mut lifecycle),
+            task_registry: Some(&task_registry),
+            root_task_id: root_task_id.as_deref(),
+            child_task_id: Some(registry_task_id.as_str()),
+            checkpoint_observer: Some(&checkpoint_observer),
+            permission_handler: child_permission_handler,
+            turn_id: Some(child_turn_id),
+            executor: child_executor,
+        });
+        run_child_agent(&child_config, &child_request, &mut runtime)
+    }));
+    let _ = cancel_watch_stop.send(());
+    let _ = cancel_watcher.join();
+    let claim_cleanup_error = child_request
+        .workflow_ipc
+        .as_ref()
+        .and_then(|ipc| ipc.release_child_claims().err());
+    let worktree = worktree_execution.finish();
+    let (output, panicked) = match child {
+        Ok((mut child, cost_tracker)) => {
+            if let Some(error) = claim_cleanup_error {
+                child.status = RunStatus::Failed;
+                child.error = Some(match child.error {
+                    Some(existing) => format!("{existing}\n{error}"),
+                    None => error,
+                });
+            }
+            (
+                finish_child_output(
+                    tool_request,
+                    description,
+                    schema.as_ref(),
+                    child,
+                    cost_tracker,
+                    worktree,
+                    lifecycle,
+                    started_task,
+                ),
+                false,
+            )
+        }
+        Err(payload) => {
+            let mut error = format!(
+                "Subagent worker panicked after execution started: {}. Inspect external state before retrying.",
+                panic_payload_message(payload)
+            );
+            if let Some(cleanup_error) = claim_cleanup_error {
+                error.push_str(&format!("\n{cleanup_error}"));
+            }
+            match worktree {
+                Ok(worktree) => append_worktree_outcome(&mut error, worktree.as_ref()),
+                Err(cleanup_error) => error.push_str(&format!(
+                    "\n\nFailed to finish subagent worktree after panic: {cleanup_error}"
+                )),
+            }
+            let task = lifecycle
+                .finish_task(RunStatus::Failed)
+                .cloned()
+                .unwrap_or_else(|| started_task.with_status(RuntimeTaskStatus::Failed));
+            (
+                RuntimeSubagentCallOutput {
+                    result: ToolResult::indeterminate_after_start(&tool_request, &error),
+                    tool_request,
+                    description,
+                    task: Some(task),
+                    status: RunStatus::Failed,
+                    event_output: None,
+                    event_error: Some(error),
+                    cost_tracker: CostTracker::new(child_config.model.as_deref()),
+                    child_budget_usage: None,
+                },
+                true,
+            )
+        }
+    };
+    drop(heartbeat);
+    let mut output = finalize_started_sync_subagent_with_revision(
+        output,
+        &coordinator,
+        &lease,
+        &shared_revision,
+        &task_registry,
+        &registry_task_id,
+        panicked,
+        durable_reservation.clone(),
+    );
+    let terminal_status = match output.status {
+        RunStatus::Success => SurfaceSubagentTerminalStatus::Completed,
+        RunStatus::Cancelled => SurfaceSubagentTerminalStatus::Cancelled,
+        RunStatus::Failed | RunStatus::ApprovalRequired | RunStatus::VerificationFailed => {
+            SurfaceSubagentTerminalStatus::Failed
+        }
+        RunStatus::Blocked { .. } => SurfaceSubagentTerminalStatus::Blocked,
+    };
+    if let Err(error) = activity.publish_payload(SubagentActivityPayload::Completed {
+        status: terminal_status,
+        output: output.event_output.as_deref().map(DisplayText::new),
+        error: output.event_error.as_deref().map(DisplayText::new),
+        usage: Some(output.cost_tracker.totals()),
+    }) {
+        let message = format!("child activity terminal could not be durably published: {error}");
+        output.event_error = Some(match output.event_error.take() {
+            Some(existing) => format!("{existing}\n\n{message}"),
+            None => message,
+        });
+        output.result = ToolResult::indeterminate_after_start(
+            &output.tool_request,
+            output.event_error.clone().unwrap_or_else(|| {
+                "child activity terminal could not be durably published".to_string()
+            }),
+        );
+        output.status = RunStatus::Failed;
+        output.task = output
+            .task
+            .take()
+            .map(|task| task.with_status(RuntimeTaskStatus::Failed));
+    }
+    output
+}
+
+enum SyncWorktreeExecution {
+    Plain(PathBuf),
+    Fresh(WorktreeGuard),
+    Inherited(WorktreeBinding),
+}
+
+impl SyncWorktreeExecution {
+    fn cwd(&self) -> &Path {
+        match self {
+            Self::Plain(path) => path,
+            Self::Fresh(guard) => guard.path(),
+            Self::Inherited(binding) => Path::new(&binding.path),
+        }
+    }
+
+    fn binding(&self) -> Option<WorktreeBinding> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Fresh(guard) => Some(WorktreeBinding {
+                repo_root: guard.repo_root().display().to_string(),
+                path: guard.path().display().to_string(),
+            }),
+            Self::Inherited(binding) => Some(binding.clone()),
+        }
+    }
+
+    fn finish(self) -> io::Result<Option<WorktreeOutcome>> {
+        match self {
+            Self::Plain(_) => Ok(None),
+            Self::Fresh(guard) => guard.finish().map(Some),
+            Self::Inherited(binding) => Ok(Some(WorktreeOutcome {
+                path: PathBuf::from(binding.path),
+                preserved: true,
+            })),
+        }
+    }
+}
+
+fn prepare_sync_worktree(
+    source: Option<&PreparedContinuation>,
+    isolation: SubagentIsolation,
+    parent_cwd: &Path,
+) -> Result<SyncWorktreeExecution, String> {
+    if let Some(source) = source {
+        let effective_cwd = PathBuf::from(&source.compatibility.effective_cwd);
+        if !effective_cwd.is_dir() {
+            return Err(
+                "continuation_incompatible: inherited effective cwd is missing or not a directory"
+                    .to_string(),
+            );
+        }
+        return match isolation {
+            SubagentIsolation::None => Ok(SyncWorktreeExecution::Plain(effective_cwd)),
+            SubagentIsolation::Worktree => source
+                .compatibility
+                .worktree
+                .clone()
+                .map(SyncWorktreeExecution::Inherited)
+                .ok_or_else(|| {
+                    "continuation_incompatible: worktree continuation has no durable binding"
+                        .to_string()
+                }),
+        };
+    }
+
+    match isolation {
+        SubagentIsolation::None => Ok(SyncWorktreeExecution::Plain(parent_cwd.to_path_buf())),
+        SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd)
+            .map(SyncWorktreeExecution::Fresh)
+            .map_err(|error| format!("failed to create subagent worktree: {error}")),
+    }
+}
+
+/// Records a caller-supplied execution deadline on a freshly created task.
+///
+/// The registry clamps it to the ancestors' deadlines, so a descendant can
+/// never outlive the work that spawned it.
+fn arm_subagent_deadline(task_registry: &TaskRegistry, task_id: &str, deadline_ms: Option<u64>) {
+    let Some(deadline_ms) = deadline_ms else {
+        return;
+    };
+    let deadline_at_ms = now_unix_ms().saturating_add(deadline_ms.min(i64::MAX as u64) as i64);
+    let _ = task_registry.set_deadline_at(task_id, deadline_at_ms, "caller deadline_ms");
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+pub(crate) fn serialized_subagent_type(subagent_type: &SubagentType) -> Option<String> {
+    // One source of truth: the role catalog owns every built-in identifier.
+    match subagent_type {
+        SubagentType::Custom(value) => Some(value.clone()),
+        builtin => builtin
+            .builtin()
+            .map(|descriptor| descriptor.name.to_string()),
+    }
+}
+
+pub(crate) fn validate_resume_overrides(
+    tool_request: &ToolRequest,
+    requested_subagent_type: &SubagentType,
+    requested_model: Option<&str>,
+    requested_isolation: SubagentIsolation,
+    source: &PreparedContinuation,
+) -> Result<(), String> {
+    let raw = tool_request.raw_arguments.as_deref().unwrap_or("{}");
+    let arguments = serde_json::from_str::<Value>(raw).map_err(|_| {
+        "continuation_incompatible: resume arguments are not valid JSON".to_string()
+    })?;
+    let arguments = arguments.as_object().ok_or_else(|| {
+        "continuation_incompatible: resume arguments must be a JSON object".to_string()
+    })?;
+    if arguments.contains_key("subagent_type")
+        && serialized_subagent_type(requested_subagent_type).as_deref()
+            != Some(source.compatibility.subagent_type.as_str())
+    {
+        return Err(
+            "continuation_incompatible: explicit subagent_type conflicts with the source continuation"
+                .to_string(),
+        );
+    }
+    let requested_model = requested_model.map(deepanvil_core::model::canonical_model_name);
+    let source_model = source
+        .compatibility
+        .model
+        .as_deref()
+        .map(deepanvil_core::model::canonical_model_name);
+    if arguments.contains_key("model") && requested_model != source_model {
+        return Err(
+            "continuation_incompatible: explicit model conflicts with the source continuation"
+                .to_string(),
+        );
+    }
+    if arguments.contains_key("isolation") && requested_isolation != source.compatibility.isolation
+    {
+        return Err(
+            "continuation_incompatible: explicit isolation conflicts with the source continuation"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn build_checkpoint_observer(
+    coordinator: ChildAgentCoordinator,
+    lease: ContinuationLease,
+    prepared: &PreparedContinuation,
+) -> (
+    ChildAgentCheckpointObserver<'static>,
+    Arc<Mutex<ContinuationRevision>>,
+) {
+    let shared_revision = Arc::new(Mutex::new(lease.revision));
+    let observer_revision = Arc::clone(&shared_revision);
+    let boundary_revision = Arc::clone(&shared_revision);
+    let boundary_coordinator = coordinator.clone();
+    let boundary_lease = lease.clone();
+    let base_turn = prepared
+        .checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.turn)
+        .unwrap_or(0);
+    let base_usage = prepared
+        .checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.usage)
+        .unwrap_or_default();
+    let mut next_sequence = prepared
+        .checkpoint
+        .as_ref()
+        .map(|checkpoint| checkpoint.sequence.saturating_add(1))
+        .unwrap_or(0);
+    let mut pending_checkpoint: Option<AgentCheckpoint> = None;
+    let attempt_id = prepared.attempt_id.clone();
+    let observer = ChildAgentCheckpointObserver::new_with_tool_boundary(
+        move |observation| {
+            let checkpoint = if let Some(checkpoint) = pending_checkpoint.clone() {
+                checkpoint
+            } else {
+                let turn = base_turn.checked_add(observation.turn).ok_or_else(|| {
+                    AgentContinuationError::CorruptRecord {
+                        message: "continuation checkpoint turn is exhausted".to_string(),
+                    }
+                })?;
+                let next_turn =
+                    turn.checked_add(1)
+                        .ok_or_else(|| AgentContinuationError::CorruptRecord {
+                            message: "continuation checkpoint next turn is exhausted".to_string(),
+                        })?;
+                let (conversation, captured_boundary) =
+                    ChildConversationSnapshot::try_capture_safe(
+                        observation.conversation,
+                        next_turn,
+                    )?;
+                if captured_boundary != observation.last_tool_boundary {
+                    return Err(AgentContinuationError::CorruptRecord {
+                        message: "child checkpoint boundary changed during capture".to_string(),
+                    });
+                }
+                let mut usage = base_usage;
+                usage.merge(observation.usage);
+                let mut checkpoint = AgentCheckpoint {
+                    checkpoint_id: AgentCheckpointId::new(),
+                    attempt_id: attempt_id.clone(),
+                    sequence: next_sequence,
+                    conversation,
+                    turn,
+                    usage,
+                    last_tool_boundary: captured_boundary,
+                    created_at_ms: unix_time_ms(),
+                    digest: crate::runtime_surface::Sha256Digest::new([0; 32]),
+                    full_digest: None,
+                };
+                checkpoint.seal()?;
+                pending_checkpoint = Some(checkpoint.clone());
+                checkpoint
+            };
+            let mut expected_revision =
+                observer_revision
+                    .lock()
+                    .map_err(|_| AgentContinuationError::Persistence {
+                        message: "continuation checkpoint revision lock is poisoned".to_string(),
+                    })?;
+            let projection = commit_continuation_write_with_retry(
+                &coordinator,
+                &lease,
+                *expected_revision,
+                |revision| coordinator.commit_checkpoint(&lease, revision, checkpoint.clone()),
+            )?;
+            *expected_revision = projection.revision;
+            next_sequence = projection
+                .checkpoint_sequence
+                .and_then(|sequence| sequence.checked_add(1))
+                .ok_or_else(|| AgentContinuationError::CorruptRecord {
+                    message: "continuation checkpoint sequence is exhausted".to_string(),
+                })?;
+            pending_checkpoint = None;
+            Ok(())
+        },
+        move |boundary| {
+            let mut expected_revision =
+                boundary_revision
+                    .lock()
+                    .map_err(|_| AgentContinuationError::Persistence {
+                        message: "continuation tool-boundary revision lock is poisoned".to_string(),
+                    })?;
+            let projection = commit_continuation_write_with_retry(
+                &boundary_coordinator,
+                &boundary_lease,
+                *expected_revision,
+                |revision| {
+                    boundary_coordinator.commit_tool_boundary(
+                        &boundary_lease,
+                        revision,
+                        boundary.clone(),
+                    )
+                },
+            )?;
+            *expected_revision = projection.revision;
+            Ok(())
+        },
+    );
+    (observer, shared_revision)
+}
+
+pub(crate) fn commit_continuation_write_with_retry<F>(
+    coordinator: &ChildAgentCoordinator,
+    lease: &ContinuationLease,
+    expected_revision: ContinuationRevision,
+    mut commit: F,
+) -> Result<ContinuationProjection, AgentContinuationError>
+where
+    F: FnMut(ContinuationRevision) -> Result<ContinuationProjection, AgentContinuationError>,
+{
+    match commit(expected_revision) {
+        Ok(projection) => Ok(projection),
+        Err(AgentContinuationError::RevisionConflict { .. }) => {
+            let refreshed_revision = coordinator
+                .projection(lease.continuation_id.as_str())?
+                .revision;
+            commit(refreshed_revision)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn finalize_started_sync_subagent(
+    output: RuntimeSubagentCallOutput,
+    coordinator: &ChildAgentCoordinator,
+    lease: &ContinuationLease,
+    task_registry: &TaskRegistry,
+    registry_task_id: &str,
+    panicked: bool,
+    durable_reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+) -> RuntimeSubagentCallOutput {
+    let shared_revision = Arc::new(Mutex::new(lease.revision));
+    finalize_started_sync_subagent_with_revision(
+        output,
+        coordinator,
+        lease,
+        &shared_revision,
+        task_registry,
+        registry_task_id,
+        panicked,
+        durable_reservation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_started_sync_subagent_with_revision(
+    mut output: RuntimeSubagentCallOutput,
+    coordinator: &ChildAgentCoordinator,
+    lease: &ContinuationLease,
+    shared_revision: &Arc<Mutex<ContinuationRevision>>,
+    task_registry: &TaskRegistry,
+    registry_task_id: &str,
+    panicked: bool,
+    durable_reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+) -> RuntimeSubagentCallOutput {
+    let expected_revision = coordinator
+        .projection(lease.continuation_id.as_str())
+        .map(|projection| projection.revision)
+        .or_else(|_| {
+            shared_revision
+                .lock()
+                .map(|revision| *revision)
+                .map_err(|_| AgentContinuationError::Persistence {
+                    message: "continuation terminal revision lock is poisoned".to_string(),
+                })
+        });
+    let terminal = continuation_terminal(&output, panicked);
+    let projection = expected_revision.and_then(|revision| {
+        commit_continuation_write_with_retry(coordinator, lease, revision, |revision| {
+            coordinator.commit_terminal(lease, revision, terminal.clone())
+        })
+    });
+    let projection = match projection {
+        Ok(projection) => projection,
+        Err(error) => {
+            let mut message =
+                continuation_error("failed to commit child continuation terminal", &error);
+            if let Some(child_error) = output.event_error.as_deref() {
+                message.push_str(&format!("\n\nChild error: {child_error}"));
+            }
+            let footer_projection = coordinator.projection(lease.continuation_id.as_str()).ok();
+            output.result = ToolResult::indeterminate_after_start(&output.tool_request, &message);
+            output.status = RunStatus::Failed;
+            output.task = output
+                .task
+                .take()
+                .map(|task| task.with_status(RuntimeTaskStatus::Failed));
+            output.event_error = Some(message);
+            if let Some(projection) = footer_projection.as_ref() {
+                append_continuation_footer(&mut output, projection);
+            }
+            settle_registry_task(
+                &mut output,
+                task_registry,
+                registry_task_id,
+                footer_projection.as_ref(),
+                durable_reservation,
+            );
+            return output;
+        }
+    };
+    append_continuation_footer(&mut output, &projection);
+    settle_registry_task(
+        &mut output,
+        task_registry,
+        registry_task_id,
+        Some(&projection),
+        durable_reservation,
+    );
+    output
+}
+
+fn continuation_terminal(output: &RuntimeSubagentCallOutput, panicked: bool) -> AgentTerminal {
+    if panicked {
+        return AgentTerminal::Indeterminate {
+            reason: output
+                .event_error
+                .clone()
+                .unwrap_or_else(|| "subagent panicked after execution started".to_string()),
+        };
+    }
+    match output.status {
+        RunStatus::Success => AgentTerminal::Completed {
+            result: output.event_output.clone(),
+        },
+        RunStatus::Cancelled => AgentTerminal::Cancelled {
+            reason: output.event_error.clone(),
+        },
+        _ => AgentTerminal::Failed {
+            error: output
+                .event_error
+                .clone()
+                .unwrap_or_else(|| "subagent failed".to_string()),
+        },
+    }
+}
+
+fn append_continuation_footer(
+    output: &mut RuntimeSubagentCallOutput,
+    projection: &ContinuationProjection,
+) {
+    let footer = continuation_footer(projection);
+    if let Some(result_output) = output.result.output.as_mut() {
+        result_output.push_str("\n\n");
+        result_output.push_str(&footer);
+    } else {
+        output.result.append_error(&format!("\n\n{footer}"));
+    }
+    match output.status {
+        RunStatus::Success => {
+            let event_output = output.event_output.get_or_insert_with(String::new);
+            event_output.push_str("\n\n");
+            event_output.push_str(&footer);
+        }
+        _ => {
+            let event_error = output.event_error.get_or_insert_with(String::new);
+            event_error.push_str("\n\n");
+            event_error.push_str(&footer);
+        }
+    }
+}
+
+pub(crate) fn continuation_footer(projection: &ContinuationProjection) -> String {
+    format!(
+        "[agent_continuation]\nresume_from={}\nattempt_id={}\ncheckpoint_id={}",
+        projection.continuation_id,
+        projection.attempt_id,
+        projection
+            .checkpoint_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    )
+}
+
+fn settle_registry_task(
+    output: &mut RuntimeSubagentCallOutput,
+    task_registry: &TaskRegistry,
+    registry_task_id: &str,
+    footer_projection: Option<&ContinuationProjection>,
+    durable_reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+) {
+    // Persist the receipt before making the task terminal/claimable. Otherwise
+    // the parent could finish after seeing the result but before seeing its bill.
+    //
+    // Settle the durable reservation owned by the invocation (not the registry
+    // clone) so the file-ledger write shares the terminal transition's
+    // happens-before chain. Relying only on `task.budget_reservation` (read back
+    // from the registry) leaves a window on slow filesystems where the parent
+    // observes `Completed` before the receipt flush is visible.
+    let receipt = output.child_budget_usage.or_else(|| {
+        (output.result.terminal().started == deepanvil_core::tool_types::ToolInvocationStarted::No)
+            .then_some(deepanvil_core::budget::BudgetUsage::default())
+    });
+    if let Some(reservation) = durable_reservation.or_else(|| {
+        task_registry
+            .get(registry_task_id)
+            .and_then(|task| task.budget_reservation)
+    }) && let Some(usage) = receipt
+        && let Err(error) = reservation.settle(usage)
+    {
+        let message = format!("child budget settlement failed: {error}");
+        output.result = ToolResult::indeterminate_after_start(&output.tool_request, &message);
+        output.status = RunStatus::Failed;
+        output.event_error = Some(message);
+    }
+    let usage = Some(output.cost_tracker.totals());
+    let settlement = match &output.status {
+        RunStatus::Success => task_registry.complete_with_usage(
+            registry_task_id,
+            output
+                .event_output
+                .clone()
+                .unwrap_or_else(|| "subagent completed".to_string()),
+            usage,
+        ),
+        RunStatus::Cancelled => task_registry.stop_with_usage(
+            registry_task_id,
+            output
+                .event_error
+                .clone()
+                .unwrap_or_else(|| "subagent cancelled".to_string()),
+            usage,
+        ),
+        RunStatus::Blocked { blocker } => {
+            task_registry.block_summary_with_usage(registry_task_id, blocker.clone(), usage)
+        }
+        _ => task_registry.fail_with_usage(
+            registry_task_id,
+            output
+                .event_error
+                .clone()
+                .unwrap_or_else(|| "subagent failed".to_string()),
+            usage,
+        ),
+    };
+    if let Err(error) = settlement {
+        let mut message = format!(
+            "synchronous subagent continuation settled but task registry settlement failed: {error}"
+        );
+        if let Some(projection) = footer_projection {
+            message.push_str("\n\n");
+            message.push_str(&continuation_footer(projection));
+        }
+        output.result = ToolResult::failed_after_start(&output.tool_request, &message, None);
+        output.status = RunStatus::Failed;
+        output.task = output
+            .task
+            .take()
+            .map(|task| task.with_status(RuntimeTaskStatus::Failed));
+        output.event_error = Some(message);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_setup_failure(
+    tool_request: ToolRequest,
+    description: String,
+    mut lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    config: &RunConfig,
+    task_registry: &TaskRegistry,
+    registry_task_id: &str,
+    mut error: String,
+) -> RuntimeSubagentCallOutput {
+    if let Err(settlement_error) = task_registry.fail(registry_task_id, error.clone()) {
+        error.push_str(&format!(
+            "\n\nTask registry settlement also failed: {settlement_error}"
+        ));
+    }
+    let task = lifecycle
+        .finish_task(RunStatus::Failed)
+        .cloned()
+        .unwrap_or_else(|| started_task.with_status(RuntimeTaskStatus::Failed));
+    RuntimeSubagentCallOutput {
+        result: ToolResult::failed_after_start(&tool_request, &error, None),
+        tool_request,
+        description,
+        task: Some(task.with_status(RuntimeTaskStatus::Failed)),
+        status: RunStatus::Failed,
+        event_output: None,
+        event_error: Some(error),
+        cost_tracker: CostTracker::new(config.model.as_deref()),
+        child_budget_usage: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_setup_failure_with_worktree(
+    tool_request: ToolRequest,
+    description: String,
+    lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    config: &RunConfig,
+    task_registry: &TaskRegistry,
+    registry_task_id: &str,
+    mut error: String,
+    worktree: io::Result<Option<WorktreeOutcome>>,
+) -> RuntimeSubagentCallOutput {
+    match worktree {
+        Ok(worktree) => append_worktree_outcome(&mut error, worktree.as_ref()),
+        Err(cleanup_error) => error.push_str(&format!(
+            "\n\nFailed to finish subagent worktree: {cleanup_error}"
+        )),
+    }
+    sync_setup_failure(
+        tool_request,
+        description,
+        lifecycle,
+        started_task,
+        config,
+        task_registry,
+        registry_task_id,
+        error,
+    )
+}
+
+fn continuation_started_failure(
+    tool_request: ToolRequest,
+    description: String,
+    mut lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    config: &RunConfig,
+    mut error: String,
+    worktree: io::Result<Option<WorktreeOutcome>>,
+) -> RuntimeSubagentCallOutput {
+    match worktree {
+        Ok(worktree) => append_worktree_outcome(&mut error, worktree.as_ref()),
+        Err(cleanup_error) => error.push_str(&format!(
+            "\n\nFailed to finish subagent worktree: {cleanup_error}"
+        )),
+    }
+    let task = lifecycle
+        .finish_task(RunStatus::Failed)
+        .cloned()
+        .unwrap_or_else(|| started_task.with_status(RuntimeTaskStatus::Failed));
+    RuntimeSubagentCallOutput {
+        result: ToolResult::failed_after_start(&tool_request, &error, None),
+        tool_request,
+        description,
+        task: Some(task.with_status(RuntimeTaskStatus::Failed)),
+        status: RunStatus::Failed,
+        event_output: None,
+        event_error: Some(error),
+        cost_tracker: CostTracker::new(config.model.as_deref()),
+        child_budget_usage: None,
+    }
+}
+
+pub(crate) fn continuation_error(context: &str, error: &AgentContinuationError) -> String {
+    if matches!(error, AgentContinuationError::ScheduledRun) {
+        return error.to_string();
+    }
+    format!("{} [{}]: {error}", context, error.contract_code())
+}
+
+fn unix_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+pub(crate) fn blocked_subagent_output(blocker: &deepanvil_core::goal_runtime::BlockerSummary) -> String {
+    let kind = serde_json::to_value(blocker.kind).expect("blocker kind serializes");
+    let mut output = format!(
+        "Subagent status: Blocked\nkind: {}\nsummary: {}",
+        kind.as_str().expect("snake_case kind"),
+        blocker.summary
+    );
+    if let Some(question) = &blocker.question {
+        output.push_str(&format!("\nquestion: {question}"));
+    }
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_child_output(
+    tool_request: ToolRequest,
+    description: String,
+    schema: Option<&Value>,
+    child: crate::agent_child::ChildAgentResult,
+    cost_tracker: CostTracker,
+    worktree: io::Result<Option<WorktreeOutcome>>,
+    mut lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+) -> RuntimeSubagentCallOutput {
+    let completed_task = lifecycle
+        .finish_task(child.status.clone())
+        .cloned()
+        .unwrap_or_else(|| started_task.clone());
+    let worktree = match worktree {
+        Ok(worktree) => worktree,
+        Err(cleanup_error) => {
+            let mut error = format!(
+                "failed to finish subagent worktree after child status {:?}: {cleanup_error}",
+                child.status
+            );
+            if let Some(child_error) = child.error.as_deref() {
+                error.push_str(&format!("\n\nChild error: {child_error}"));
+            }
+            return RuntimeSubagentCallOutput {
+                result: ToolResult::failed_after_start(
+                    &tool_request,
+                    format!("Subagent status: Failed\n\n{error}"),
+                    None,
+                ),
+                tool_request,
+                description,
+                task: Some(completed_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: child.final_message,
+                event_error: Some(error),
+                cost_tracker,
+                child_budget_usage: child.budget_usage,
+            };
+        }
+    };
+
+    match child.status {
+        RunStatus::Success => {
+            let mut output = child
+                .final_message
+                .unwrap_or_else(|| "(subagent completed without a final message)".to_string());
+            output = match validate_subagent_output_schema(&description, schema, &output) {
+                Ok(normalized) => normalized,
+                Err(mut error) => {
+                    append_worktree_outcome(&mut error, worktree.as_ref());
+                    return RuntimeSubagentCallOutput {
+                        result: ToolResult::failed_after_start(
+                            &tool_request,
+                            format!("Subagent status: Failed\n\n{error}"),
+                            None,
+                        ),
+                        tool_request,
+                        description,
+                        task: Some(completed_task.with_status(RuntimeTaskStatus::Failed)),
+                        status: RunStatus::Failed,
+                        event_output: Some(output),
+                        event_error: Some(error),
+                        cost_tracker,
+                        child_budget_usage: child.budget_usage,
+                    };
+                }
+            };
+            append_worktree_outcome(&mut output, worktree.as_ref());
+            RuntimeSubagentCallOutput {
+                result: ToolResult::completed(
+                    &tool_request,
