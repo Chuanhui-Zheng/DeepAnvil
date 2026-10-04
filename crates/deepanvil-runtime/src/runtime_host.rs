@@ -17083,3 +17083,816 @@ struct ActiveGeneration {
 struct OperationTaskResult {
     state: ThreadActorState,
     writer: Box<dyn HostedOperationWriter>,
+    outcome: GenerationTaskOutcome,
+    usage_delta: UsageTotals,
+    reply: Option<String>,
+}
+
+struct PendingManualCompactionCompletion {
+    active: ActiveOperation,
+    result: OperationTaskResult,
+    batch: surface::SurfaceCommitBatch,
+    retry_at: tokio::time::Instant,
+    allow_resume: bool,
+}
+
+struct PendingSurfaceGoalCompletionRecovery {
+    active: ActiveOperation,
+    message: String,
+    retry_at: tokio::time::Instant,
+}
+
+enum GenerationTaskOutcome {
+    Executed(ThreadOperationOutcome),
+    ExecutionFailed {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    Panicked {
+        message: String,
+    },
+}
+
+struct HostBackgroundTask {
+    cancel: CancelToken,
+    join: JoinHandle<()>,
+    typed_workflow: Option<TypedWorkflowBackground>,
+    typed_provider: Option<TypedProviderBackground>,
+}
+
+impl ManagedBackgroundTask<TypedWorkflowBackground, TypedProviderBackground>
+    for HostBackgroundTask
+{
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    fn workflow(&self) -> Option<&TypedWorkflowBackground> {
+        self.typed_workflow.as_ref()
+    }
+
+    fn provider(&self) -> Option<&TypedProviderBackground> {
+        self.typed_provider.as_ref()
+    }
+
+    fn attach_workflow(&mut self, workflow: TypedWorkflowBackground) {
+        self.typed_workflow = Some(workflow);
+    }
+}
+
+#[derive(Clone)]
+struct TypedWorkflowBackground {
+    fence: surface::SurfaceBackgroundFence,
+    task_id: surface::SurfaceTaskId,
+    task_registry: TaskRegistry,
+    workflow_run_id: surface::SurfaceWorkflowRunId,
+    tool_use_id: surface::SurfaceToolCallId,
+}
+
+#[derive(Clone)]
+struct TypedProviderBackground {
+    fence: surface::SurfaceBackgroundFence,
+    task_id: surface::SurfaceTaskId,
+    task_registry: TaskRegistry,
+    history_writer: Option<crate::history::SessionWriter>,
+    external_tools: Vec<deepanvil_core::external_config::ExternalToolConfig>,
+    apply_patch: bool,
+    alarms: deepanvil_core::config::AlarmsConfig,
+    outcome: Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>,
+}
+
+#[derive(Clone)]
+struct TypedProviderBackgroundOutcome {
+    response: Option<crate::model_response::RuntimeModelResponse>,
+    status: RunStatus,
+    error: Option<String>,
+    usage: Option<UsageTotals>,
+    operation_terminal: Option<deepanvil_core::budget::OperationTerminal>,
+    completed_at_ms: i64,
+}
+
+#[derive(Clone)]
+struct PreparedBackgroundApprovalInteraction {
+    interaction_id: surface::SurfaceInteractionId,
+    record: surface::BrokerInteractionRequestRecord,
+    route: surface::BrokerInteractionResponseRoute,
+    revision: surface::InteractionRevision,
+}
+
+fn durable_typed_provider_outcome(
+    outcome: &TypedProviderBackgroundOutcome,
+) -> DurableTypedProviderOutcome {
+    DurableTypedProviderOutcome {
+        status: if matches!(
+            outcome.operation_terminal,
+            Some(deepanvil_core::budget::OperationTerminal::Stopped { .. })
+        ) {
+            TaskStatus::Stopped
+        } else {
+            match outcome.status {
+                RunStatus::Success => TaskStatus::Completed,
+                RunStatus::Blocked { .. } => TaskStatus::Blocked,
+                RunStatus::ApprovalRequired => TaskStatus::ApprovalRequired,
+                RunStatus::Cancelled => TaskStatus::Cancelled,
+                RunStatus::Failed | RunStatus::VerificationFailed => TaskStatus::Failed,
+            }
+        },
+        response: outcome.response.clone(),
+        error: outcome.error.clone(),
+        usage: outcome.usage,
+        operation_terminal: outcome.operation_terminal.clone(),
+        completed_at_ms: outcome.completed_at_ms,
+    }
+}
+
+#[derive(Clone)]
+struct PendingTypedProviderPreparation {
+    typed: TypedProviderBackground,
+    shutdown_reason: Option<surface::SurfaceShutdownReason>,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledBackgroundRetry for PendingTypedProviderPreparation {
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TypedProviderCompletionStage {
+    Completion,
+    Terminal,
+}
+
+struct PendingBackgroundReply {
+    typed: TypedProviderBackground,
+    reply: crate::model_response::RuntimeModelResponse,
+    published: bool,
+    retry: bool,
+    retry_at: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct PendingTypedProviderCompletion {
+    typed: TypedProviderBackground,
+    shutdown_reason: Option<surface::SurfaceShutdownReason>,
+    operation_id: surface::SurfaceOperationId,
+    finalize_intent_id: surface::SurfaceFinalizeIntentId,
+    terminal_commit_id: surface::SurfaceCommitId,
+    completion_batch: surface::SurfaceCommitBatch,
+    reply: Option<crate::model_response::RuntimeModelResponse>,
+    terminal: surface::OperationTerminal,
+    usage: surface::UsageTotals,
+    terminal_batch: Option<surface::SurfaceCommitBatch>,
+    terminal_value: Option<surface::OperationTerminalAtCursor>,
+    background_approval: Option<PreparedBackgroundApprovalInteraction>,
+    stage: TypedProviderCompletionStage,
+    rebuild_after_foreign_incomplete: bool,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledBackgroundRetry for PendingTypedProviderCompletion {
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TypedWorkflowCompletionStage {
+    Completion,
+    Terminal,
+}
+
+#[derive(Clone)]
+enum PendingTypedWorkflowCompletion {
+    Preparation {
+        typed: TypedWorkflowBackground,
+        shutdown_reason: Option<surface::SurfaceShutdownReason>,
+        retry_at: tokio::time::Instant,
+    },
+    Completion(PreparedTypedWorkflowCompletion),
+}
+
+#[derive(Clone)]
+struct PreparedTypedWorkflowCompletion {
+    typed: TypedWorkflowBackground,
+    shutdown_reason: Option<surface::SurfaceShutdownReason>,
+    operation_id: surface::SurfaceOperationId,
+    finalize_intent_id: surface::SurfaceFinalizeIntentId,
+    terminal_commit_id: surface::SurfaceCommitId,
+    completion_batch: surface::SurfaceCommitBatch,
+    terminal: surface::OperationTerminal,
+    usage: surface::UsageTotals,
+    terminal_batch: Option<surface::SurfaceCommitBatch>,
+    terminal_value: Option<surface::OperationTerminalAtCursor>,
+    stage: TypedWorkflowCompletionStage,
+    rebuild_after_foreign_incomplete: bool,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledBackgroundRetry for PendingTypedWorkflowCompletion {
+    fn retry_at(&self) -> tokio::time::Instant {
+        match self {
+            Self::Preparation { retry_at, .. } => *retry_at,
+            Self::Completion(pending) => pending.retry_at,
+        }
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        match self {
+            Self::Preparation {
+                retry_at: pending_retry_at,
+                ..
+            } => *pending_retry_at = retry_at,
+            Self::Completion(pending) => pending.retry_at = retry_at,
+        }
+    }
+}
+
+struct ProviderBackgroundTaskContext {
+    task_registry: TaskRegistry,
+    history_writer: Option<crate::history::SessionWriter>,
+    observer: Option<Arc<dyn EventObserver>>,
+    events: EventFactory,
+    model: Option<String>,
+    task_id: String,
+    usage_ledger: RuntimeUsageLedger,
+    response_identity: ModelResponseIdentity,
+    cwd: PathBuf,
+    apply_patch: bool,
+    surface_outcome: Option<Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>>,
+    surface_provider_ingress: Option<Arc<dyn surface::RuntimeProviderResponseIngress>>,
+}
+
+struct WorkflowBackgroundTaskContext {
+    task_registry: TaskRegistry,
+    observer: Option<Arc<dyn EventObserver>>,
+    events: EventFactory,
+}
+
+enum GoalSurfaceCommand {
+    Set {
+        session_id: String,
+        objective: String,
+        at: i64,
+    },
+    Edit {
+        session_id: String,
+        objective: String,
+        at: i64,
+    },
+    Clear {
+        session_id: String,
+    },
+}
+
+enum TypedGoalSurfaceWork {
+    CreateAndRun {
+        input: CreateGoalAndPrepareRunForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    },
+    EditAndRun {
+        input: EditGoalAndPrepareRunForSurfaceInput,
+        contexts: [GoalSurfaceMutationContext; 2],
+    },
+    Edit {
+        session_id: String,
+        goal_id: deepanvil_core::goal_runtime::GoalId,
+        expected_revision: u32,
+        objective: String,
+        token_budget: GoalSurfaceTokenBudgetUpdate,
+        at: i64,
+        context: GoalSurfaceMutationContext,
+    },
+    Clear {
+        session_id: String,
+        goal_id: deepanvil_core::goal_runtime::GoalId,
+        expected_revision: u32,
+        context: GoalSurfaceMutationContext,
+    },
+    PrepareRun {
+        input: PrepareGoalRunForSurfaceInput,
+        context: GoalSurfaceMutationContext,
+    },
+}
+
+enum TypedGoalSurfaceCommit {
+    Single,
+    EditAndRun,
+}
+
+struct TypedGoalSurfaceWorkerResult {
+    runtime: GoalRuntimeHandle,
+    mutations: Vec<GoalSurfaceMutationRecord>,
+    primary_start: usize,
+    commit: TypedGoalSurfaceCommit,
+}
+
+fn prepare_typed_goal_surface_worker(
+    runtime: GoalRuntimeHandle,
+    session_id: String,
+    work: TypedGoalSurfaceWork,
+) -> Result<TypedGoalSurfaceWorkerResult, RuntimeHostError> {
+    let goal_error =
+        |error: crate::goal_actor::GoalActorError| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        };
+    let mut mutations = runtime
+        .pending_surface_mutations(&session_id)
+        .map_err(goal_error)?;
+    let primary_start = mutations.len();
+    let commit = match work {
+        TypedGoalSurfaceWork::CreateAndRun { input, context } => {
+            mutations.push(
+                runtime
+                    .create_and_prepare_run_for_surface(input, context)
+                    .map_err(goal_error)?,
+            );
+            TypedGoalSurfaceCommit::Single
+        }
+        TypedGoalSurfaceWork::EditAndRun { input, contexts } => {
+            mutations.extend(
+                runtime
+                    .edit_and_prepare_run_for_surface(input, contexts)
+                    .map_err(goal_error)?,
+            );
+            TypedGoalSurfaceCommit::EditAndRun
+        }
+        TypedGoalSurfaceWork::Edit {
+            session_id,
+            goal_id,
+            expected_revision,
+            objective,
+            token_budget,
+            at,
+            context,
+        } => {
+            mutations.push(
+                runtime
+                    .edit_for_surface(
+                        &session_id,
+                        goal_id,
+                        expected_revision,
+                        objective,
+                        token_budget,
+                        at,
+                        context,
+                    )
+                    .map_err(goal_error)?,
+            );
+            TypedGoalSurfaceCommit::Single
+        }
+        TypedGoalSurfaceWork::Clear {
+            session_id,
+            goal_id,
+            expected_revision,
+            context,
+        } => {
+            mutations.push(
+                runtime
+                    .clear_for_surface(&session_id, goal_id, expected_revision, context)
+                    .map_err(goal_error)?,
+            );
+            TypedGoalSurfaceCommit::Single
+        }
+        TypedGoalSurfaceWork::PrepareRun { input, context } => {
+            mutations.push(
+                runtime
+                    .prepare_run_for_surface(input, context)
+                    .map_err(goal_error)?,
+            );
+            TypedGoalSurfaceCommit::Single
+        }
+    };
+    Ok(TypedGoalSurfaceWorkerResult {
+        runtime,
+        mutations,
+        primary_start,
+        commit,
+    })
+}
+
+fn prepare_goal_surface_worker(
+    runtime: GoalRuntimeHandle,
+    snapshot: surface::SurfaceSnapshot,
+    command: GoalSurfaceCommand,
+) -> Result<GoalSurfaceWorkerResult, RuntimeHostError> {
+    let goal_error =
+        |error: crate::goal_actor::GoalActorError| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        };
+    let session_id = match &command {
+        GoalSurfaceCommand::Set { session_id, .. }
+        | GoalSurfaceCommand::Edit { session_id, .. }
+        | GoalSurfaceCommand::Clear { session_id } => session_id.clone(),
+    };
+    let mut mutations = runtime
+        .pending_surface_mutations(&session_id)
+        .map_err(goal_error)?;
+    let existing = runtime.read(&session_id).map_err(goal_error)?;
+    if snapshot.goal.is_none() && existing.is_some() {
+        let mutation = runtime
+            .adopt_for_surface(
+                &session_id,
+                GoalSurfaceMutationContext {
+                    store_commit_id: uuid::Uuid::now_v7().to_string(),
+                    command_digest: *surface_sha256(
+                        &serde_json::to_vec(&("adopt_goal", &session_id, &existing))
+                            .expect("Goal adoption digest input is serializable"),
+                    )
+                    .as_bytes(),
+                    goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+                },
+            )
+            .map_err(goal_error)?;
+        mutations.push(mutation);
+    }
+
+    let mutation = match command {
+        GoalSurfaceCommand::Set {
+            session_id,
+            objective,
+            at,
+        } => {
+            let context = GoalSurfaceMutationContext {
+                store_commit_id: uuid::Uuid::now_v7().to_string(),
+                command_digest: *surface_sha256(
+                    &serde_json::to_vec(&("set_goal", &session_id, objective.as_str(), at))
+                        .expect("Goal command digest input is serializable"),
+                )
+                .as_bytes(),
+                goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+            };
+            match existing {
+                None => runtime
+                    .create_for_surface(
+                        CreateGoalInput {
+                            session_id,
+                            objective,
+                            token_budget: None,
+                            now: at,
+                        },
+                        context,
+                    )
+                    .map_err(goal_error)?,
+                Some(existing) => {
+                    let goal = snapshot.goal.as_ref().ok_or_else(|| {
+                        RuntimeHostError::GoalControlFailed {
+                            message: "legacy Goal exists without a durable typed-surface migration receipt"
+                                .to_string(),
+                        }
+                    })?;
+                    if goal.goal_id.as_str() != existing.goal_id.as_str() {
+                        return Err(RuntimeHostError::GoalControlFailed {
+                            message: "Goal store identity disagrees with typed surface state"
+                                .to_string(),
+                        });
+                    }
+                    runtime
+                        .edit_for_surface(
+                            &session_id,
+                            existing.goal_id,
+                            goal.goal_revision.get().try_into().map_err(|_| {
+                                RuntimeHostError::GoalControlFailed {
+                                    message: "Goal revision exceeds the durable store range"
+                                        .to_string(),
+                                }
+                            })?,
+                            objective,
+                            GoalSurfaceTokenBudgetUpdate::Keep,
+                            at,
+                            context,
+                        )
+                        .map_err(goal_error)?
+                }
+            }
+        }
+        GoalSurfaceCommand::Edit {
+            session_id,
+            objective,
+            at,
+        } => {
+            let Some(existing) = existing else {
+                return Ok(GoalSurfaceWorkerResult {
+                    runtime,
+                    mutations,
+                    projected_goal: None,
+                });
+            };
+            let goal =
+                snapshot
+                    .goal
+                    .as_ref()
+                    .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                        message:
+                            "legacy Goal exists without a durable typed-surface migration receipt"
+                                .to_string(),
+                    })?;
+            if goal.goal_id.as_str() != existing.goal_id.as_str() {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "Goal store identity disagrees with typed surface state".to_string(),
+                });
+            }
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&("edit_goal", &session_id, objective.as_str(), at))
+                    .expect("Goal command digest input is serializable"),
+            )
+            .as_bytes();
+            runtime
+                .edit_for_surface(
+                    &session_id,
+                    existing.goal_id,
+                    goal.goal_revision.get().try_into().map_err(|_| {
+                        RuntimeHostError::GoalControlFailed {
+                            message: "Goal revision exceeds the durable store range".to_string(),
+                        }
+                    })?,
+                    objective,
+                    GoalSurfaceTokenBudgetUpdate::Keep,
+                    at,
+                    GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest,
+                        goal_owner_epoch: goal.goal_owner_epoch.get(),
+                    },
+                )
+                .map_err(goal_error)?
+        }
+        GoalSurfaceCommand::Clear { session_id } => {
+            let Some(existing) = existing else {
+                return Ok(GoalSurfaceWorkerResult {
+                    runtime,
+                    mutations,
+                    projected_goal: None,
+                });
+            };
+            let goal =
+                snapshot
+                    .goal
+                    .as_ref()
+                    .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                        message:
+                            "legacy Goal exists without a durable typed-surface migration receipt"
+                                .to_string(),
+                    })?;
+            if goal.goal_id.as_str() != existing.goal_id.as_str() {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "Goal store identity disagrees with typed surface state".to_string(),
+                });
+            }
+            runtime
+                .clear_for_surface(
+                    &session_id,
+                    existing.goal_id,
+                    goal.goal_revision.get().try_into().map_err(|_| {
+                        RuntimeHostError::GoalControlFailed {
+                            message: "Goal revision exceeds the durable store range".to_string(),
+                        }
+                    })?,
+                    GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest: *surface_sha256(
+                            &serde_json::to_vec(&("clear_goal", &session_id))
+                                .expect("Goal command digest input is serializable"),
+                        )
+                        .as_bytes(),
+                        goal_owner_epoch: goal.goal_owner_epoch.get(),
+                    },
+                )
+                .map_err(goal_error)?
+        }
+    };
+    mutations.push(mutation);
+    let projected_goal = runtime
+        .project_thread_goal(&session_id)
+        .map_err(goal_error)?;
+    Ok(GoalSurfaceWorkerResult {
+        runtime,
+        mutations,
+        projected_goal,
+    })
+}
+
+fn prepare_goal_pause_worker(
+    control: ActiveGoalControl,
+    reason: deepanvil_core::goal_runtime::GoalPauseReason,
+    message: String,
+) -> Result<Option<PendingGoalPauseEvent>, RuntimeHostError> {
+    let goal_error =
+        |error: crate::goal_actor::GoalActorError| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        };
+    let previous = control
+        .runtime
+        .read(&control.session_id)
+        .map_err(goal_error)?;
+    control
+        .runtime
+        .pause(
+            &control.session_id,
+            reason,
+            &message,
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(goal_error)?;
+    let next = control
+        .runtime
+        .read(&control.session_id)
+        .map_err(goal_error)?;
+    let Some((previous, next)) = previous.zip(next) else {
+        return Ok(None);
+    };
+    let deepanvil_core::goal_runtime::GoalState::Paused { reason, message } = &next.state else {
+        return Ok(None);
+    };
+    if previous.state == next.state {
+        return Ok(None);
+    }
+    Ok(Some(PendingGoalPauseEvent {
+        goal_id: next.goal_id.clone(),
+        goal_run_id: previous
+            .current_run
+            .as_ref()
+            .map(|run| run.goal_run_id.clone()),
+        outer_turn_id: previous
+            .current_run
+            .as_ref()
+            .and_then(|run| run.outer_turn_id.clone()),
+        previous_state: previous.state,
+        next_state: next.state.clone(),
+        reason: *reason,
+        message: message.clone(),
+        reason_code: next
+            .last_transition
+            .as_ref()
+            .map(|transition| transition.reason_code.clone())
+            .unwrap_or_else(|| "paused".to_string()),
+    }))
+}
+
+fn prepare_quiescent_goal_pause_worker(
+    runtime: GoalRuntimeHandle,
+    session_id: String,
+    input: PauseQuiescentGoalForSurfaceInput,
+    context: GoalSurfaceMutationContext,
+) -> Result<GoalSurfaceWorkerResult, RuntimeHostError> {
+    let goal_error =
+        |error: crate::goal_actor::GoalActorError| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        };
+    let mut mutations = runtime
+        .pending_surface_mutations(&session_id)
+        .map_err(goal_error)?;
+    mutations.push(
+        runtime
+            .pause_quiescent_for_surface(input, context)
+            .map_err(goal_error)?,
+    );
+    Ok(GoalSurfaceWorkerResult {
+        runtime,
+        mutations,
+        projected_goal: None,
+    })
+}
+
+fn prepare_running_goal_pause_worker(
+    runtime: GoalRuntimeHandle,
+    input: PauseGoalForSurfaceInput,
+    context: GoalSurfaceMutationContext,
+) -> Result<GoalSurfaceWorkerResult, RuntimeHostError> {
+    let mutation = runtime.pause_for_surface(input, context).map_err(|error| {
+        RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        }
+    })?;
+    Ok(GoalSurfaceWorkerResult {
+        runtime,
+        mutations: vec![mutation],
+        projected_goal: None,
+    })
+}
+
+fn prepare_goal_admission_worker(
+    work: PreparedGoalAdmissionWork,
+) -> Result<(GoalRuntimeHandle, GoalSurfaceMutationRecord), RuntimeHostError> {
+    let mutation = work
+        .runtime
+        .begin_outer_turn_for_surface(work.input, work.context)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    Ok((work.runtime, mutation))
+}
+
+fn verify_goal_surface_intent(
+    control: &ActiveGoalControl,
+    outer_turn_id: &str,
+    intent: deepanvil_core::goal_runtime::GoalUpdateIntent,
+    config: RunConfig,
+    cancel: CancelToken,
+    active_workflow: bool,
+    last_model_response: Option<String>,
+) -> Result<GoalVerifierOutput, RuntimeHostError> {
+    let record = control
+        .runtime
+        .read(&control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "Goal disappeared before terminal verification".to_string(),
+        })?;
+    let mut request = GoalVerificationRequest::new(record.objective, intent);
+    request.goal_state = record.state;
+    request.budget_remaining = record
+        .token_budget
+        .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
+    request.active_workflow = active_workflow;
+    request.last_model_response = last_model_response;
+    let verdict = if config.provider == deepanvil_core::config::ProviderKind::DeepSeek {
+        DeepSeekGoalVerifier::new(
+            deepanvil_provider::ProviderConfig {
+                api_key: config.api_key,
+                base_url: config.base_url,
+                model: config.model.as_option(),
+                reasoning_effort: config.reasoning_effort,
+                tools_override: Some(Vec::new()),
+                mcp_registry: None,
+                external_tools: Vec::new(),
+                max_output_tokens: None,
+            },
+            cancel,
+        )
+        .with_context(&control.session_id, record.goal_id.as_str(), outer_turn_id)
+        .verify(&request)
+    } else {
+        DeterministicGoalVerifier.verify(&request)
+    };
+    Ok(verdict.unwrap_or_else(|error| GoalVerifierOutput {
+        result: deepanvil_core::goal_runtime::GoalVerificationResult::Indeterminate {
+            message: error.to_string(),
+        },
+        usage: Default::default(),
+        failure: Some(error.failure()),
+        provider_retried: false,
+        parse_error: None,
+    }))
+}
+
+fn core_goal_turn_usage(usage: &surface::UsageTotals) -> deepanvil_core::goal_runtime::GoalUsage {
+    deepanvil_core::goal_runtime::GoalUsage {
+        charged_input_tokens: i64::try_from(usage.input_tokens).unwrap_or(i64::MAX),
+        output_tokens: i64::try_from(usage.output_tokens).unwrap_or(i64::MAX),
+        cache_tokens: i64::try_from(usage.cache_tokens).unwrap_or(i64::MAX),
+        cost_micros: i64::try_from(usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
+        ..Default::default()
+    }
+}
+
+fn surface_goal_usage(usage: deepanvil_core::goal_runtime::GoalUsage) -> surface::GoalUsage {
+    surface::GoalUsage {
+        charged_input_tokens: usage.charged_input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_tokens: usage.cache_tokens,
+        verifier_tokens: usage.verifier_tokens,
+        cost_micros: usage.cost_micros,
+        elapsed_seconds: usage.elapsed_seconds,
+    }
+}
+
+fn prepare_goal_surface_finalization_worker(
+    work: GoalSurfaceFinalizationWork,
+) -> Result<GoalSurfaceFinalizationWorkerResult, RuntimeHostError> {
+    let pending = work
+        .control
+        .runtime
+        .pending_surface_mutations(&work.control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    if !pending.is_empty() {
+        let runtime = work.control.runtime.clone();
+        return Ok(GoalSurfaceFinalizationWorkerResult::Reconcile {
+            work,
+            worker: GoalSurfaceWorkerResult {
+                runtime,
+                mutations: pending,
+                projected_goal: None,
+            },
+        });
+    }
+
+    let GoalSurfaceFinalizationWork {
+        control,
+        identity,
+        goal_revision,
+        terminalization,
+        terminal,
