@@ -13018,3 +13018,816 @@ fn bootstrap_ephemeral_surface(
         owner_epoch,
         persistence,
         config,
+        title,
+        None,
+    )?;
+    let ledger = surface::RuntimeSurfaceCommitLedger::Ephemeral(
+        surface::InMemorySurfaceCommitLedger::new(snapshot.cursor.clone()),
+    );
+    let coordinator = surface::RuntimeCommitCoordinator::new_with_owned_lease(
+        ledger,
+        surface::SurfaceReducerState::new(snapshot),
+        surface_owner.owner_lease,
+    )
+    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to initialize ephemeral runtime surface: {error:?}"),
+    })?;
+    bind_runtime_surface(
+        coordinator,
+        host_incarnation,
+        command_tx,
+        capability_change_tx,
+        surface_hub_config,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+    )
+}
+
+fn bind_runtime_surface(
+    mut coordinator: surface::RuntimeCommitCoordinator<
+        'static,
+        surface::RuntimeSurfaceCommitLedger,
+    >,
+    host_incarnation: surface::HostIncarnation,
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    capability_change_tx: tokio_mpsc::Sender<()>,
+    surface_hub_config: surface::SurfaceHubConfig,
+    terminals: HashMap<surface::SurfaceOperationId, surface::OperationTerminalAtCursor>,
+    interactions: HashMap<surface::SurfaceInteractionId, ResidentSurfaceInteraction>,
+    cold_recovery_owners: HashMap<surface::SurfaceInteractionId, ColdRecoveryToolApprovalOwner>,
+    cold_recovery_permission_owners: HashMap<
+        surface::SurfaceInteractionId,
+        ColdRecoveryPermissionOwner,
+    >,
+    continuation_turn_owners: HashMap<
+        surface::SurfaceInteractionId,
+        ContinuationTurnCheckpointOwner,
+    >,
+) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
+    let authority = surface::SurfaceAttachAuthority::new(
+        host_incarnation,
+        coordinator.state().snapshot().thread.thread_id.clone(),
+        surface::SurfaceAttachmentRole::Tui,
+        surface::NonEmptySet::try_new(BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+            surface::SurfaceCapability::ManageWorkflow,
+            surface::SurfaceCapability::ManageGoal,
+            surface::SurfaceCapability::ManageThreadSettings,
+            surface::SurfaceCapability::ManagePinnedContext,
+            surface::SurfaceCapability::RespondGrantedInteraction,
+            surface::SurfaceCapability::RepairThread,
+        ]))
+        .expect("production TUI grant is non-empty"),
+        surface::NonEmptySet::try_new(BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]))
+            .expect("production TUI required grant is non-empty"),
+        BTreeSet::from([
+            surface::SurfaceInteractionKind::ToolApproval,
+            surface::SurfaceInteractionKind::PermissionRequest,
+            surface::SurfaceInteractionKind::UserInput,
+            surface::SurfaceInteractionKind::McpElicitation,
+            surface::SurfaceInteractionKind::BackgroundApproval,
+        ]),
+    );
+    let hub = surface::SurfaceHub::from_authority(
+        coordinator.state().snapshot().clone(),
+        authority,
+        surface_hub_config,
+    )
+    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to create typed runtime surface: {error:?}"),
+    })?
+    .with_dispatcher(Arc::new(ThreadSurfaceDispatcher {
+        command_tx,
+        capability_change_tx,
+    }));
+    coordinator.bind_surface_hub(hub.clone()).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to bind typed runtime surface: {error:?}"),
+        }
+    })?;
+    Ok((
+        surface::RuntimeSurfaceHandle::from_hub(hub.clone()),
+        ResidentSurfaceState {
+            coordinator,
+            hub: hub.clone(),
+            capability: RuntimeCapabilityController::new(),
+            interactions: ResidentInteractionController::new(
+                interactions,
+                cold_recovery_owners,
+                cold_recovery_permission_owners,
+                continuation_turn_owners,
+            ),
+            commit: SurfaceCommitController::new(terminals),
+        },
+    ))
+}
+
+/// What the thread's actor tries again later for the end of a Backtrack
+/// operation that did not commit: its stop and Terminal, or its Terminal.
+enum LaterBacktrackEnd {
+    Repair(Box<PendingSurfaceAdmissionRepair>),
+    Terminal(Box<PendingSurfaceAdmissionTerminal>),
+}
+
+/// Hands the end of a Backtrack operation that did not commit to the
+/// actor's admission repair, as for a turn whose admission failed.
+fn later_backtrack_end(unended: Box<crate::rewind_view::UnendedBacktrack>) -> LaterBacktrackEnd {
+    let crate::rewind_view::UnendedBacktrack {
+        fence,
+        request_id,
+        finalize_intent_id,
+        terminal_commit_id,
+        terminal,
+        batch,
+        stopped,
+    } = *unended;
+    let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+    if !stopped {
+        return LaterBacktrackEnd::Repair(Box::new(PendingSurfaceAdmissionRepair {
+            fence,
+            batch,
+            original_request_id: request_id,
+            finalize_intent_id,
+            terminal_commit_id,
+            terminal,
+            legacy_completion: None,
+            legacy_terminal: None,
+            goal_recovery_owned: false,
+            retry_at,
+        }));
+    }
+    let operation_id = fence.operation_id.clone();
+    let repair = surface::RetryFinalizationToken::new(
+        request_id,
+        fence.thread_id,
+        operation_id.clone(),
+        finalize_intent_id.clone(),
+        terminal_commit_id.clone(),
+        fence.thread_owner_epoch,
+        batch.batch_digest,
+    );
+    let value = surface::OperationTerminalAtCursor {
+        operation_id: operation_id.clone(),
+        terminal,
+        completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+            "a backtrack runs no tools and has no verifier",
+        ),
+        cursor: batch.cursor_after.clone(),
+        commit_class: batch.commit_class.clone(),
+        batch_digest: batch.batch_digest,
+    };
+    LaterBacktrackEnd::Terminal(Box::new(PendingSurfaceAdmissionTerminal {
+        pending: PendingSurfaceTerminalCommit {
+            batch,
+            value,
+            failure: surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                operation_id,
+                finalize_intent_id,
+                commit_id: terminal_commit_id,
+                repair,
+            },
+            legacy_completion: None,
+            legacy_terminal: None,
+        },
+        goal_recovery_owned: false,
+        retry_at,
+    }))
+}
+
+fn hydrate_session_pinned_context_from_surface(
+    thread: &mut RuntimeThread,
+    entries: &[surface::SurfacePinnedContextEntry],
+) {
+    let missing = entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, surface::SurfacePinnedContextKind::User))
+        .filter(|entry| {
+            !thread
+                .session()
+                .conversation()
+                .messages
+                .iter()
+                .any(|message| {
+                    matches!(
+                        message,
+                        Message::User {
+                            content,
+                            pinned: true,
+                            ..
+                        } if content == entry.content.as_str()
+                    )
+                })
+        })
+        .map(|entry| entry.content.as_str().to_string())
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return;
+    }
+    let session = thread.session_mut();
+    for content in missing {
+        session.add_pinned_context(content);
+    }
+}
+
+/// The context meter's ceiling: the line where automatic compaction starts,
+/// so "ctx 100%" means compaction is due rather than that requests will fail.
+fn surface_context_limit_tokens(config: &RunConfig) -> u64 {
+    deepanvil_provider::context::ContextConfig::for_selection(
+        &config.model,
+        &config.model_runtime,
+        config.reasoning_effort,
+    )
+    .soft_limit()
+    .max(1) as u64
+}
+
+/// Moves the meter's ceiling to the compaction line of `config` and keeps
+/// usage under it, or `None` when both already hold. Every Context event
+/// carries the ceiling forward, so a resumed ledger replays the one it
+/// recorded and a settings change would otherwise keep the old line.
+fn surface_context_limit_event(
+    snapshot: &surface::SurfaceSnapshot,
+    config: &RunConfig,
+) -> Option<(surface::SurfaceScope, surface::SurfaceEvent)> {
+    let limit_tokens = surface_context_limit_tokens(config);
+    if snapshot.context.limit_tokens == limit_tokens && snapshot.context.used_tokens <= limit_tokens
+    {
+        return None;
+    }
+    let mut context = snapshot.context.clone();
+    context.revision =
+        surface::ContextRevision::try_new(context.revision.get().checked_add(1)?).ok()?;
+    context.limit_tokens = limit_tokens;
+    if matches!(
+        context.compaction,
+        surface::CompactionState::Completed { .. }
+    ) {
+        context.compaction = surface::CompactionState::Idle;
+    }
+    // The reducer rejects usage above the ceiling; provider usage is clamped
+    // to it the same way.
+    context.used_tokens = context.used_tokens.min(limit_tokens);
+    Some((
+        surface::SurfaceScope::Thread,
+        surface::SurfaceEvent::Context(context),
+    ))
+}
+
+/// Commits a recovered thread's ceiling refresh. Ledger failures are retried
+/// like other actor commits, since a partial append or failed checkpoint
+/// leaves the batch incomplete and blocks later commits. A final failure that
+/// leaves the coordinator clean is only logged: a stale meter must not stop
+/// the thread starting. One that leaves the batch incomplete fails the start,
+/// since the thread could commit nothing after it.
+fn refresh_recovered_context_limit<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, L>,
+    config: &RunConfig,
+) -> Result<(), RuntimeHostError> {
+    let Some(event) = surface_context_limit_event(coordinator.state().snapshot(), config) else {
+        return Ok(());
+    };
+    let batch = runtime_surface_event_batch(coordinator.state().snapshot(), vec![event], None);
+    for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+        match coordinator.commit_actor_batch(&batch) {
+            Ok(_) => return Ok(()),
+            Err(surface::SurfaceCommitError::Ledger(
+                surface::SurfaceLedgerError::AppendFailed
+                | surface::SurfaceLedgerError::PartialAppend
+                | surface::SurfaceLedgerError::CheckpointFailed,
+            )) if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS => {}
+            Err(error) if coordinator.has_incomplete_batch() => {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to refresh the context limit: {error:?}"),
+                });
+            }
+            Err(error) => {
+                eprintln!("deepanvil: failed to refresh the context limit: {error:?}");
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply the explicit launch choice after ledger replay and before the actor
+/// can admit work. Publish the config only once the typed commit succeeds.
+fn apply_startup_approval_mode<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, L>,
+    config: &mut RunConfig,
+    mode: ApprovalMode,
+) -> Result<(), RuntimeHostError> {
+    let current = &coordinator.state().snapshot().settings;
+    let mut next_settings = current.clone();
+    let mut next_config = config.clone();
+    let patch = match mode {
+        ApprovalMode::FullAuto => surface::RuntimeSettingsPatch::EnableFullAccess,
+        mode => surface::RuntimeSettingsPatch::SetApprovalMode {
+            mode: match mode {
+                ApprovalMode::Suggest => surface::SurfaceApprovalMode::Suggest,
+                ApprovalMode::AutoEdit => surface::SurfaceApprovalMode::AutoEdit,
+                ApprovalMode::Plan => surface::SurfaceApprovalMode::Plan,
+                ApprovalMode::FullAuto => unreachable!(),
+            },
+        },
+    };
+    apply_runtime_settings_patch(&mut next_config, &mut next_settings.effective, &patch).map_err(
+        |error| RuntimeHostError::ThreadStartFailed {
+            message: format!("invalid startup approval settings: {error:?}"),
+        },
+    )?;
+    if next_settings.effective == current.effective {
+        *config = next_config;
+        return Ok(());
+    }
+    let revision = current.thread_revision.get().checked_add(1);
+    let policy_epoch = current.effective.policy_epoch.get().checked_add(1);
+    next_settings.thread_revision = revision
+        .and_then(|value| surface::SettingsRevision::try_new(value).ok())
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "startup settings revision overflow".to_string(),
+        })?;
+    next_settings.effective.policy_epoch = policy_epoch
+        .and_then(|value| surface::PolicyEpoch::try_new(value).ok())
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "startup policy epoch overflow".to_string(),
+        })?;
+    next_settings.pending = None;
+    let batch = runtime_surface_event_batch(
+        coordinator.state().snapshot(),
+        vec![(
+            surface::SurfaceScope::Thread,
+            surface::SurfaceEvent::Settings(surface::SettingsPatch::Committed {
+                previous_revision: current.thread_revision,
+                snapshot: next_settings,
+            }),
+        )],
+        None,
+    );
+    for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+        match coordinator.commit_actor_batch(&batch) {
+            Ok(_) => {
+                *config = next_config;
+                return Ok(());
+            }
+            Err(surface::SurfaceCommitError::Ledger(
+                surface::SurfaceLedgerError::AppendFailed
+                | surface::SurfaceLedgerError::PartialAppend
+                | surface::SurfaceLedgerError::CheckpointFailed,
+            )) if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS => {}
+            Err(error) => {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to commit startup approval settings: {error:?}"),
+                });
+            }
+        }
+    }
+    unreachable!("commit loop returns on its last attempt")
+}
+
+fn initial_surface_snapshot(
+    thread_id: surface::SurfaceThreadId,
+    incarnation: surface::SurfaceIncarnation,
+    owner_epoch: surface::ThreadOwnerEpoch,
+    persistence: surface::ThreadPersistence,
+    config: &RunConfig,
+    title: &str,
+    restored_context_tokens: Option<u64>,
+) -> Result<surface::SurfaceSnapshot, RuntimeHostError> {
+    let cwd = config.cwd.clone().unwrap_or_else(|| {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+    });
+    let cwd = surface::CanonicalPath::try_new(cwd).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: format!("invalid surface cwd: {error:?}"),
+        }
+    })?;
+    let workspace_roots = config
+        .runtime_workspace_roots
+        .clone()
+        .unwrap_or_else(|| vec![cwd.as_path().to_path_buf()])
+        .into_iter()
+        .map(surface::CanonicalPath::try_new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("invalid surface workspace root: {error:?}"),
+        })?;
+    let additional_working_directories = config
+        .additional_working_directories
+        .iter()
+        .map(|directory| {
+            Ok(surface::SurfaceAdditionalWorkingDirectory {
+                path: surface::CanonicalPath::try_new(directory.path.clone()).map_err(|error| {
+                    RuntimeHostError::ThreadStartFailed {
+                        message: format!("invalid surface additional working directory: {error:?}"),
+                    }
+                })?,
+                source: surface::NonEmptyText::try_new(directory.source.clone()).map_err(
+                    |error| RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "invalid surface additional working directory source: {error:?}"
+                        ),
+                    },
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>, RuntimeHostError>>()?;
+    let now = surface::UnixMillis::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64,
+    );
+    let approval_mode = match config.approval_mode {
+        ApprovalMode::Suggest => surface::SurfaceApprovalMode::Suggest,
+        ApprovalMode::AutoEdit => surface::SurfaceApprovalMode::AutoEdit,
+        ApprovalMode::FullAuto => surface::SurfaceApprovalMode::FullAuto,
+        ApprovalMode::Plan => surface::SurfaceApprovalMode::Plan,
+    };
+    let reasoning_effort = match config.reasoning_effort {
+        deepanvil_core::config::ReasoningEffort::Low => surface::SurfaceReasoningEffort::Low,
+        deepanvil_core::config::ReasoningEffort::High => surface::SurfaceReasoningEffort::High,
+        deepanvil_core::config::ReasoningEffort::Max => surface::SurfaceReasoningEffort::Max,
+    };
+    let active_permission_profile = config
+        .active_permission_profile
+        .as_ref()
+        .map(|profile| {
+            Ok(surface::SurfaceActivePermissionProfile {
+                id: surface::NonEmptyText::try_new(profile.id.clone()).map_err(|error| {
+                    RuntimeHostError::ThreadStartFailed {
+                        message: format!("invalid active permission profile id: {error:?}"),
+                    }
+                })?,
+                extends: profile
+                    .extends
+                    .as_ref()
+                    .map(|value| surface::NonEmptyText::try_new(value.clone()))
+                    .transpose()
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: format!("invalid active permission profile parent: {error:?}"),
+                    })?,
+            })
+        })
+        .transpose()?;
+    let permission_rules = config
+        .permission_rules
+        .rules
+        .iter()
+        .map(|rule| {
+            Ok(surface::SurfacePermissionRule {
+                tool: surface::NonEmptyText::try_new(rule.tool.clone()).map_err(|error| {
+                    RuntimeHostError::ThreadStartFailed {
+                        message: format!("invalid permission rule tool: {error:?}"),
+                    }
+                })?,
+                pattern: rule
+                    .pattern
+                    .clone()
+                    .map(surface::NonEmptyText::try_new)
+                    .transpose()
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: format!("invalid permission rule pattern: {error:?}"),
+                    })?,
+                decision: match rule.decision {
+                    deepanvil_core::approval_types::Decision::Allow => {
+                        surface::SurfacePermissionDecision::Allow
+                    }
+                    deepanvil_core::approval_types::Decision::Prompt => {
+                        surface::SurfacePermissionDecision::Prompt
+                    }
+                    deepanvil_core::approval_types::Decision::Deny => {
+                        surface::SurfacePermissionDecision::Deny
+                    }
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, RuntimeHostError>>()?;
+    let permission_rules_digest = surface_sha256(
+        &serde_json::to_vec(&permission_rules).expect("surface permission rules are serializable"),
+    );
+    let context_limit_tokens = surface_context_limit_tokens(config);
+    let settings = surface::SurfaceRuntimeSettings {
+        model: surface::NonEmptyText::try_new(
+            config
+                .model
+                .as_history_value()
+                .unwrap_or_else(|| "runtime-default".to_string()),
+        )
+        .expect("runtime model is non-empty"),
+        reasoning_effort,
+        approval_mode,
+        cwd: cwd.clone(),
+        workspace_roots: workspace_roots.clone(),
+        active_permission_profile,
+        permission_rules: surface::SurfacePermissionRuleSet {
+            ordered_rules: permission_rules,
+            digest: permission_rules_digest,
+        },
+        additional_working_directories,
+        network_permissions: surface::SurfaceNetworkPermissions {
+            enabled: None,
+            domains: Vec::new(),
+        },
+        policy_epoch: surface::PolicyEpoch::try_new(1).expect("one is a valid revision"),
+    };
+    let source_revision = match &persistence {
+        surface::ThreadPersistence::RecordedCatalogued => surface::CursorSourceRevision::Recorded {
+            durable_revision: surface::DurableRevision::try_new(1)
+                .expect("one is a valid revision"),
+        },
+        surface::ThreadPersistence::EphemeralNonCataloguedOneShot { .. }
+        | surface::ThreadPersistence::EphemeralAttached => {
+            surface::CursorSourceRevision::Ephemeral {
+                live_revision: surface::LiveRevision::try_new(1).expect("one is a valid revision"),
+            }
+        }
+    };
+    let cursor = surface::SurfaceCursor {
+        thread_id: thread_id.clone(),
+        incarnation,
+        next_seq: surface::SequenceNumber::new(0),
+        source_revision,
+    };
+    let context_window_id = surface::ContextWindowId::initial_for_thread(&thread_id);
+    Ok(surface::SurfaceSnapshot {
+        cursor,
+        thread: surface::SurfaceThreadSnapshot {
+            thread_id,
+            owner_epoch,
+            persistence,
+            title: surface::DisplayText::new(title),
+            metadata_revision: surface::SessionMetadataRevision::try_new(1)
+                .expect("one is a valid revision"),
+            created_at: now,
+            updated_at: now,
+            cwd: cwd.clone(),
+            workspace_roots,
+            closed: false,
+        },
+        foreground_operation: None,
+        queued_operations: Vec::new(),
+        background_operations: Vec::new(),
+        operation_history: Vec::new(),
+        items: Vec::new(),
+        transcript_positions: Default::default(),
+        background_reply_items: Default::default(),
+        assistant_streams: Vec::new(),
+        tools: Vec::new(),
+        plan: surface::SurfacePlanSnapshot {
+            revision: surface::PlanRevision::try_new(1).expect("one is a valid revision"),
+            explanation: None,
+            items: Vec::new(),
+            causative_generation: None,
+        },
+        usage: surface::SurfaceUsageSnapshot {
+            revision: surface::UsageRevision::try_new(1).expect("one is a valid revision"),
+            thread_total: surface::UsageTotals::default(),
+            active_operation: None,
+            goal: None,
+            workflow: Vec::new(),
+        },
+        context: surface::SurfaceContextSnapshot {
+            revision: surface::ContextRevision::try_new(1).expect("one is a valid revision"),
+            window_id: context_window_id,
+            // A legacy session's last request can sit past the compaction
+            // line; the reducer rejects any later context update above it.
+            used_tokens: restored_context_tokens
+                .unwrap_or(0)
+                .min(context_limit_tokens),
+            limit_tokens: context_limit_tokens,
+            compaction: surface::CompactionState::Idle,
+            fragments: Vec::new(),
+            provider_replay: surface::ProviderReplayHealth::None,
+        },
+        interactions: Vec::new(),
+        tasks: Vec::new(),
+        workflows: Vec::new(),
+        subagents: Vec::new(),
+        goal: None,
+        settings: surface::SurfaceSettingsSnapshot {
+            host_revision: surface::SettingsRevision::try_new(1).expect("one is a valid revision"),
+            thread_revision: surface::SettingsRevision::try_new(1)
+                .expect("one is a valid revision"),
+            effective: settings,
+            pending: None,
+            frozen_generation_revision: None,
+        },
+        mcp_catalog: surface::SurfaceMcpCatalogSnapshot {
+            revision: surface::McpCatalogRevision::try_new(1).expect("one is a valid revision"),
+            servers: Vec::new(),
+            tools: Vec::new(),
+            prompts: Vec::new(),
+            resources: Vec::new(),
+            resource_templates: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        pinned_context: surface::SurfacePinnedContextSnapshot {
+            revision: surface::PinnedContextRevision::try_new(1).expect("one is a valid revision"),
+            entries: Vec::new(),
+        },
+        session_health: surface::SurfaceSessionHealth {
+            revision: surface::SessionHealthRevision::try_new(1).expect("one is a valid revision"),
+            accepting_admission: true,
+            issues: Vec::new(),
+            closing: false,
+            closed: false,
+        },
+    })
+}
+
+fn apply_runtime_settings_patch(
+    config: &mut RunConfig,
+    settings: &mut surface::SurfaceRuntimeSettings,
+    patch: &surface::RuntimeSettingsPatch,
+) -> Result<(), surface::SurfaceClientCommandError> {
+    match patch {
+        surface::RuntimeSettingsPatch::SetModel { model } => {
+            let model = surface::NonEmptyText::try_new(
+                deepanvil_core::model::canonical_model_name(model.as_str()).to_string(),
+            )
+            .expect("canonical model names remain non-empty");
+            config.model = config
+                .model
+                .with_value_unchecked(Some(model.as_str().to_string()));
+            settings.model = model;
+        }
+        surface::RuntimeSettingsPatch::SetReasoning { effort } => {
+            config.reasoning_effort = match effort {
+                surface::SurfaceReasoningEffort::Low => deepanvil_core::config::ReasoningEffort::Low,
+                surface::SurfaceReasoningEffort::Medium => {
+                    return Err(surface::SurfaceClientCommandError::Unauthorized);
+                }
+                surface::SurfaceReasoningEffort::High => deepanvil_core::config::ReasoningEffort::High,
+                surface::SurfaceReasoningEffort::Max => deepanvil_core::config::ReasoningEffort::Max,
+            };
+            settings.reasoning_effort = *effort;
+        }
+        surface::RuntimeSettingsPatch::SetApprovalMode { mode } => {
+            config.approval_mode = match mode {
+                surface::SurfaceApprovalMode::Suggest => ApprovalMode::Suggest,
+                surface::SurfaceApprovalMode::AutoEdit => ApprovalMode::AutoEdit,
+                surface::SurfaceApprovalMode::FullAuto => ApprovalMode::FullAuto,
+                surface::SurfaceApprovalMode::Plan => ApprovalMode::Plan,
+            };
+            config.execution_profile = if config.approval_mode == ApprovalMode::FullAuto
+                && config.active_permission_profile.is_some()
+            {
+                deepanvil_core::capability::ExecutionProfile::Workspace
+            } else {
+                deepanvil_core::capability::ExecutionProfile::for_approval_mode(config.approval_mode)
+            };
+            settings.approval_mode = *mode;
+        }
+        surface::RuntimeSettingsPatch::EnableFullAccess => {
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.execution_profile = deepanvil_core::capability::ExecutionProfile::TrustedHost;
+            config.active_permission_profile = None;
+            settings.approval_mode = surface::SurfaceApprovalMode::FullAuto;
+            settings.active_permission_profile = None;
+        }
+        surface::RuntimeSettingsPatch::SetCwd { cwd } => {
+            crate::command::config::accept_workspace(config, cwd.as_path())
+                .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+            config.cwd = Some(cwd.as_path().to_path_buf());
+            settings.cwd = cwd.clone();
+        }
+        surface::RuntimeSettingsPatch::SetWorkspaceRoots { roots } => {
+            config.runtime_workspace_roots = Some(
+                roots
+                    .iter()
+                    .map(|root| root.as_path().to_path_buf())
+                    .collect(),
+            );
+            settings.workspace_roots = roots.clone();
+        }
+        surface::RuntimeSettingsPatch::SetActivePermissionProfile { profile } => {
+            config.active_permission_profile =
+                profile
+                    .as_ref()
+                    .map(|profile| deepanvil_core::config::ActivePermissionProfile {
+                        id: profile.id.as_str().to_string(),
+                        extends: profile
+                            .extends
+                            .as_ref()
+                            .map(|value| value.as_str().to_string()),
+                    });
+            config.execution_profile = if config.approval_mode == ApprovalMode::FullAuto
+                && config.active_permission_profile.is_some()
+            {
+                deepanvil_core::capability::ExecutionProfile::Workspace
+            } else {
+                deepanvil_core::capability::ExecutionProfile::for_approval_mode(config.approval_mode)
+            };
+            settings.active_permission_profile = profile.clone();
+        }
+        surface::RuntimeSettingsPatch::ReplacePermissionRules { rules } => {
+            config.permission_rules = deepanvil_core::approval_rules::PermissionRules {
+                rules: rules
+                    .iter()
+                    .map(|rule| deepanvil_core::approval_rules::PermissionRule {
+                        tool: rule.tool.as_str().to_string(),
+                        pattern: rule
+                            .pattern
+                            .as_ref()
+                            .map(|pattern| pattern.as_str().to_string()),
+                        decision: match rule.decision {
+                            surface::SurfacePermissionDecision::Allow => {
+                                deepanvil_core::approval_types::Decision::Allow
+                            }
+                            surface::SurfacePermissionDecision::Prompt => {
+                                deepanvil_core::approval_types::Decision::Prompt
+                            }
+                            surface::SurfacePermissionDecision::Deny => {
+                                deepanvil_core::approval_types::Decision::Deny
+                            }
+                        },
+                    })
+                    .collect(),
+            };
+            settings.permission_rules = surface::SurfacePermissionRuleSet {
+                ordered_rules: rules.clone(),
+                digest: surface_sha256(
+                    &serde_json::to_vec(rules).expect("surface permission rules are serializable"),
+                ),
+            };
+        }
+        surface::RuntimeSettingsPatch::ReplaceAdditionalWorkingDirectories { directories } => {
+            config.additional_working_directories = directories
+                .iter()
+                .map(|directory| deepanvil_core::config::AdditionalWorkingDirectory {
+                    path: directory.path.as_path().to_path_buf(),
+                    source: directory.source.as_str().to_string(),
+                })
+                .collect();
+            settings.additional_working_directories = directories.clone();
+        }
+        surface::RuntimeSettingsPatch::ReplaceNetworkPermissions { permissions } => {
+            settings.network_permissions = permissions.clone();
+        }
+        surface::RuntimeSettingsPatch::ApplyPermissionUpdate { .. } => {
+            return Err(surface::SurfaceClientCommandError::Unauthorized);
+        }
+    }
+    Ok(())
+}
+
+fn runtime_settings_patch_affects_policy(patch: &surface::RuntimeSettingsPatch) -> bool {
+    matches!(
+        patch,
+        surface::RuntimeSettingsPatch::SetApprovalMode { .. }
+            | surface::RuntimeSettingsPatch::EnableFullAccess
+            | surface::RuntimeSettingsPatch::SetCwd { .. }
+            | surface::RuntimeSettingsPatch::SetWorkspaceRoots { .. }
+            | surface::RuntimeSettingsPatch::SetActivePermissionProfile { .. }
+            | surface::RuntimeSettingsPatch::ReplacePermissionRules { .. }
+            | surface::RuntimeSettingsPatch::ReplaceAdditionalWorkingDirectories { .. }
+            | surface::RuntimeSettingsPatch::ReplaceNetworkPermissions { .. }
+            | surface::RuntimeSettingsPatch::ApplyPermissionUpdate { .. }
+    )
+}
+
+pub fn hydrate_run_config_from_surface_settings(
+    config: &mut RunConfig,
+    settings: &surface::SurfaceRuntimeSettings,
+) -> Result<(), surface::SurfaceClientCommandError> {
+    config.startup_approval_mode = None;
+    let mut restored = settings.clone();
+    apply_runtime_settings_patch(
+        config,
+        &mut restored,
+        &surface::RuntimeSettingsPatch::SetModel {
+            model: settings.model.clone(),
+        },
+    )?;
+    apply_runtime_settings_patch(
+        config,
+        &mut restored,
+        &surface::RuntimeSettingsPatch::SetReasoning {
+            effort: settings.reasoning_effort,
+        },
+    )?;
+    let full_access = settings.approval_mode == surface::SurfaceApprovalMode::FullAuto
+        && settings.active_permission_profile.is_none();
+    let approval_patch = if full_access {
+        surface::RuntimeSettingsPatch::EnableFullAccess
+    } else {
+        surface::RuntimeSettingsPatch::SetApprovalMode {
+            mode: settings.approval_mode,
+        }
+    };
+    apply_runtime_settings_patch(config, &mut restored, &approval_patch)?;
+    if config.cwd.as_deref() != Some(settings.cwd.as_path())
+        || config.tools.workspace_read_root.is_none()
+    {
+        apply_runtime_settings_patch(
+            config,
+            &mut restored,
+            &surface::RuntimeSettingsPatch::SetCwd {
+                cwd: settings.cwd.clone(),
