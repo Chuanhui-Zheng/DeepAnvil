@@ -21148,3 +21148,816 @@ impl ThreadActor {
                                 .is_some_and(|fence| {
                                     self.resident_surface
                                         .coordinator
+                                        .state()
+                                        .snapshot()
+                                        .foreground_operation
+                                        .as_ref()
+                                        .filter(|operation| operation.operation_id == fence.operation_id)
+                                        .and_then(|operation| operation.pending_control.as_ref())
+                                        .is_some_and(|intent| {
+                                            matches!(
+                                                intent,
+                                                surface::PendingControlIntent::Interrupt {
+                                                    generation_fence,
+                                                } if generation_fence == fence
+                                            )
+                                        })
+                                });
+                            if current_interrupt_is_durable {
+                                let pause_result = self.pause_active_goal(
+                                    &mut active,
+                                    "goal run paused during runtime shutdown",
+                                );
+                                if pause_result.is_ok() && self.goal_controller.is_blocking() {
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(ThreadShutdownAck::Retry);
+                                    }
+                                    self.active = Some(active);
+                                    continue;
+                                }
+                                active.generation.cancel.cancel();
+                                // The interrupted generation still needs its actor to
+                                // acknowledge the reply before it can finish.
+                                let mut reply_ack_failed = false;
+                                let generation_result = loop {
+                                    let command = tokio::select! {
+                                        biased;
+                                        result = &mut active.generation.join => break result,
+                                        command = command_rx.recv() => command,
+                                    };
+                                    match command {
+                                        Some(ThreadCommand::SurfaceCommitProviderResponse {
+                                            fence, response, reply,
+                                        }) if active.surface_operation.as_ref() == Some(&fence) => {
+                                            let result = self.commit_surface_provider_response(
+                                                &mut active, fence, &response,
+                                            );
+                                            if result.is_err() {
+                                                reply_ack_failed = true;
+                                                active.mailbox_closed_under_generation = false;
+                                            }
+                                            let _ = reply.send(result);
+                                        }
+                                        Some(ThreadCommand::ShutdownThread { reply, .. }) => {
+                                            if let Some(reply) = reply {
+                                                let _ = reply.send(ThreadShutdownAck::Retry);
+                                            }
+                                        }
+                                        Some(command) => {
+                                            if !reply_ack_failed
+                                                && command.surface_operation_fence().is_some_and(|fence| {
+                                                    active.surface_operation.as_ref() == Some(fence)
+                                                })
+                                            {
+                                                active.mailbox_closed_under_generation = true;
+                                            }
+                                            Self::reject_thread_command_unavailable(command);
+                                        }
+                                        None => break (&mut active.generation.join).await,
+                                    }
+                                };
+                                command_rx.close();
+                                Self::drain_closed_thread_commands(&mut command_rx);
+                                let finish_result =
+                                    self.finish_generation(active, generation_result, false);
+                                let background_shutdown =
+                                    self.shutdown_background_tasks(reason, &mut command_rx).await;
+                                let shutdown_result = finish_result
+                                    .and(background_shutdown)
+                                    .and(pause_result);
+                                if let Some(reply) = reply {
+                                    match shutdown_result {
+                                        Ok(()) => shutdown_reply = Some(reply),
+                                        Err(error) => {
+                                            let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            if active.surface_operation.as_ref().is_some_and(|fence| {
+                                self.resident_surface.capability.any_claimed_durable_call(
+                                    self.resident_surface.coordinator.state().snapshot(),
+                                    |call| {
+                                        Self::surface_capability_write_blocks_terminalization(
+                                            call, fence,
+                                        )
+                                    },
+                                )
+                            }) {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(ThreadShutdownAck::Retry);
+                                }
+                                self.active = Some(active);
+                                continue;
+                            }
+                            // Taken before the terminalization cancels the
+                            // generation; see `mailbox_closed_under_generation`.
+                            let ended_before_close = active.generation.join.is_finished();
+                            if let Err(error) = self
+                                .commit_surface_terminalization(&mut active, terminalization)
+                            {
+                                if self.resident_surface.commit.has_terminalization() {
+                                    if let Some(reply) = reply.as_ref() {
+                                        let _ = reply.send(ThreadShutdownAck::Retry);
+                                    }
+                                    self.active = Some(active);
+                                    continue;
+                                }
+                                if reason == surface::SurfaceShutdownReason::HostShutdown {
+                                    command_rx.close();
+                                    active.generation.cancel.cancel();
+                                    Self::drain_closed_thread_commands(&mut command_rx);
+                                    let _ = (&mut active.generation.join).await;
+                                    let _ = self.shutdown_background_tasks(reason, &mut command_rx).await;
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                    }
+                                    break;
+                                }
+                                if let Some(reply) = reply.as_ref() {
+                                    let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                }
+                                self.active = Some(active);
+                                continue;
+                            }
+                            let pause_result = self.pause_active_goal(
+                                &mut active,
+                                "goal run paused during runtime shutdown",
+                            );
+                            if pause_result.is_ok() && self.goal_controller.is_blocking() {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(ThreadShutdownAck::Retry);
+                                }
+                                self.active = Some(active);
+                                continue;
+                            }
+                            active.mailbox_closed_under_generation = !ended_before_close;
+                            command_rx.close();
+                            active.generation.cancel.cancel();
+                            Self::drain_closed_thread_commands(&mut command_rx);
+                            let result = (&mut active.generation.join).await;
+                            let finish_result = self.finish_generation(active, result, false);
+                            let background_shutdown =
+                                self.shutdown_background_tasks(reason, &mut command_rx).await;
+                            if let Err(error) = finish_result {
+                                if let Some(reply) = reply.as_ref() {
+                                    let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                }
+                                if reason == surface::SurfaceShutdownReason::HostShutdown {
+                                    break;
+                                }
+                                std::future::pending::<()>().await;
+                            }
+                            if let Err(error) = background_shutdown {
+                                if let Some(reply) = reply.as_ref() {
+                                    let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                }
+                                if reason == surface::SurfaceShutdownReason::HostShutdown
+                                    || !self.deferred_provider_replies.is_empty()
+                                {
+                                    break;
+                                }
+                                std::future::pending::<()>().await;
+                            }
+                            if let Some(reply) = reply {
+                                match pause_result {
+                                    Ok(()) => shutdown_reply = Some(reply),
+                                    Err(error) => {
+                                        let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        Some(ThreadCommand::PauseGoalRun {
+                            operation_id,
+                            reply,
+                        }) => {
+                            self.request_goal_pause_with_reply(
+                                &mut active,
+                                operation_id,
+                                reply,
+                            );
+                            self.active = Some(active);
+                        }
+                        Some(command) => {
+                            self.handle_running_command(command, &mut active);
+                            self.active = Some(active);
+                        }
+                        None => {
+                            self.shutdown_scheduled_runs().await;
+                            let _ = self.pause_active_goal(
+                                &mut active,
+                                "goal run paused because runtime command channel closed",
+                            );
+                            active.generation.cancel.cancel();
+                            let result = (&mut active.generation.join).await;
+                            let finish_result = self.finish_generation(active, result, false);
+                            let _ = self
+                                .shutdown_background_tasks(
+                                    surface::SurfaceShutdownReason::ThreadClose,
+                                    &mut command_rx,
+                                )
+                                .await;
+                            if let Err(error) = finish_result {
+                                eprintln!("deepanvil: operation finalization failed: {error}");
+                                std::future::pending::<()>().await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                result = &mut active.generation.join, if !goal_blocking_in_flight => {
+                    if let Err(error) = self.finish_generation(active, result, true) {
+                        eprintln!("deepanvil: operation finalization failed: {error}");
+                        self.operation_recovery.terminal_blocked = Some(error.to_string());
+                    }
+                }
+                task_id = self.background_controller.recv_completion(), if has_background_tasks => {
+                    if let Some(task_id) = task_id {
+                        self.reap_background_task(&task_id).await;
+                    }
+                    self.active = Some(active);
+                }
+            }
+        }
+        self.close_task_prompt_queue(crate::prompt_queue::QueueCloseReason::Stopped, None);
+        // Recap workers are runtime-owned and may still be waiting on the
+        // provider when the actor is asked to close. Cancel first, then join
+        // each bounded worker before sealing the surface so no recap thread
+        // can outlive its runtime thread.
+        for cancel in self.recap_cancellations.values() {
+            cancel.cancel();
+        }
+        for (_, worker) in self.recap_workers.drain() {
+            let _ = worker.join();
+        }
+        self.recap_cancellations.clear();
+        self.recap_inflight_keys.clear();
+        self.seal_resident_surface(subscription_seal_reason);
+        drop(self.resident_surface.0.take());
+        if let Some(reply) = shutdown_reply {
+            // Complete means this conversation's file writes are finished and its owner lease is free.
+            let _ = reply.send(ThreadShutdownAck::Complete);
+        }
+        #[cfg(test)]
+        {
+            let hold = shutdown_reply_holds()
+                .lock()
+                .unwrap()
+                .remove(self.handle.thread_id());
+            if let Some(hold) = hold {
+                let _ = hold.recv_timeout(Duration::from_secs(30));
+            }
+        }
+        self.handle
+            .prompt_queue_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.handle
+            .set_prompt_queue_interaction_handlers(PromptQueueInteractionHandlers::default());
+        if let Some(state) = self.state.as_ref() {
+            state
+                .thread
+                .session()
+                .task_registry()
+                .release_process_local_artifacts();
+        }
+    }
+
+    fn drain_closed_thread_commands(command_rx: &mut tokio_mpsc::Receiver<ThreadCommand>) {
+        while let Ok(command) = command_rx.try_recv() {
+            match command {
+                ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ScheduleRunNow { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
+                ThreadCommand::ScheduleControl { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
+                ThreadCommand::ClearScheduleHistory { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
+                ThreadCommand::AlarmControl { reply, .. } => {
+                    let _ = reply.send(Err(AlarmError::RuntimeUnavailable));
+                }
+                ThreadCommand::PromptQueue { reply, .. } => {
+                    let _ = reply.send(Err(
+                        crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable,
+                    ));
+                }
+                ThreadCommand::SurfaceDetach {
+                    client,
+                    request,
+                    reply,
+                } => {
+                    let _ = reply.send(surface::DetachResult::StaleAttachment {
+                        request_id: request.request_id,
+                        attachment_id: client.attachment_id().clone(),
+                    });
+                }
+                ThreadCommand::SurfaceReserveOperation { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceAdmitReserved { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceAdmitReservedWithOutput { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceCancelOperation { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceCancelAcpPromptBinding { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceTransferBackground { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfacePauseGoalOperation { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceResumeOperation { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceWaitOperationTerminal { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceControlJsonlTurn { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceManualCompact { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfacePrepareManualCompaction { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceUpdateSettings { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceUpdateSessionMetadata { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfacePinnedContextMutation { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceGoalMutation { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceWorkflowControl { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceTaskControl { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceReadTaskTranscript { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceMcpServerControl { reply, .. }
+                | ThreadCommand::SurfaceMcpServerReconnected { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceExpandMcpPrompt { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceCommitProviderResponse { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitSubagentActivity { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceDrainSubagentRelay { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitProviderFailure { reply, .. }
+                | ThreadCommand::SurfaceCommitProviderAttemptFailure { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitProviderStep { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "runtime thread is shutting down",
+                        )));
+                    }
+                }
+                ThreadCommand::SurfaceCommitToolResults { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitToolOutput { .. } => {}
+                ThreadCommand::SurfaceCommitPlanUpdate { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitWorkflowStarted { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitWorkflowFinished { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceCommitWorkflowProgress { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestToolApproval { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestPermission { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestUserInput { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestMcpElicitation { reply, .. } => {
+                    let _ = reply.send(Err("runtime thread is shutting down".to_string()));
+                }
+                ThreadCommand::SurfaceRequestAcpReadTextFile { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestAcpWriteTextFile { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestAcpTerminalCreate { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestAcpTerminalObservation { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceRequestAcpTerminalCleanup { reply, .. } => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "runtime thread is shutting down",
+                    )));
+                }
+                ThreadCommand::SurfaceClaimAcpReadTextFileWrite { reply, .. }
+                | ThreadCommand::SurfaceAcpReadTextFileWritten { reply, .. }
+                | ThreadCommand::SurfaceAcpReadTextFileSettled { reply, .. }
+                | ThreadCommand::SurfacePermitAcpWriteTextFileDelivery { reply, .. }
+                | ThreadCommand::SurfaceAcpWriteTextFileWritten { reply, .. }
+                | ThreadCommand::SurfaceAcpWriteTextFileSettled { reply, .. }
+                | ThreadCommand::SurfacePermitAcpTerminalCreateDelivery { reply, .. }
+                | ThreadCommand::SurfaceAcpTerminalCreateWritten { reply, .. }
+                | ThreadCommand::SurfaceAcpTerminalCreateSettled { reply, .. }
+                | ThreadCommand::SurfaceClaimAcpTerminalObservationWrite { reply, .. }
+                | ThreadCommand::SurfaceAcpTerminalObservationWritten { reply, .. }
+                | ThreadCommand::SurfaceAcpTerminalObservationSettled { reply, .. }
+                | ThreadCommand::SurfaceAcpTerminalCleanupWritten { reply, .. }
+                | ThreadCommand::SurfaceAcpTerminalCleanupSettled { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                #[cfg(test)]
+                ThreadCommand::SurfaceRespondInteraction { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceRespondInteractionById { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceProjectHeadlessInteraction { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceRespondInteractionByIdWithPolicy { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                ThreadCommand::SurfaceRetryFinalization { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                #[cfg(test)]
+                ThreadCommand::SurfaceSuspendOperationForTest { reply, .. } => {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                }
+                #[cfg(test)]
+                ThreadCommand::SurfaceActorTestProbe { reply, .. } => drop(reply),
+                ThreadCommand::StartTurn { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::StartDelegatedTurnOnSurface { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::LaunchWorkflow { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::InterruptOperation { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::InterruptActive { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::PauseGoalRun { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ResumeOperation { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::SteerOperation { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::AdmitGeneration { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ReadState { reply } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ForkEvents { reply } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ReadSnapshot { reply } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ReadToolResultImages { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::RequestRecap { request, reply } => {
+                    let _ = reply.send(crate::recap::RecapResult::Skipped {
+                        request_id: request.request_id,
+                        reason: crate::recap::RecapSkipReason::Cancelled,
+                    });
+                }
+                ThreadCommand::CancelRecap { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::GoalRuntime { reply } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::SetGoal { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                #[cfg(test)]
+                ThreadCommand::SetGoalForTest { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::EditGoal { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ClearGoal { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::MutateIdle { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::BacktrackLastUser { reply } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ListRewindCheckpoints { reply } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::RewindCheckpoint { reply, .. } => {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                }
+                ThreadCommand::ShutdownThread { reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(ThreadShutdownAck::Failed(
+                            RuntimeHostError::ThreadUnavailable,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn reject_thread_command_unavailable(command: ThreadCommand) {
+        let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+        command_tx
+            .try_send(command)
+            .expect("fresh rejection mailbox has capacity");
+        drop(command_tx);
+        Self::drain_closed_thread_commands(&mut command_rx);
+    }
+
+    fn start_recap_worker(
+        &mut self,
+        request: crate::recap::RecapRequest,
+        reply: SyncSender<crate::recap::RecapResult>,
+    ) {
+        self.reap_finished_recap_workers();
+        let provider_fingerprint = self.recap_provider_fingerprint();
+        let dedupe_key = crate::recap::dedupe_key(&request, &provider_fingerprint);
+        if self.recap_inflight_keys.contains_key(&dedupe_key) {
+            let _ = reply.send(crate::recap::RecapResult::Skipped {
+                request_id: request.request_id,
+                reason: crate::recap::RecapSkipReason::Duplicate,
+            });
+            return;
+        }
+        if request.evidence.input_tokens > crate::recap::RECAP_INPUT_TOKEN_LIMIT
+            || request.evidence.text.is_empty()
+        {
+            let _ = reply.send(crate::recap::RecapResult::Skipped {
+                request_id: request.request_id,
+                reason: crate::recap::RecapSkipReason::EmptyEvidence,
+            });
+            return;
+        }
+        let cancel = CancelToken::new();
+        self.recap_cancellations
+            .insert(request.request_id, cancel.clone());
+        self.recap_inflight_keys
+            .insert(dedupe_key.clone(), request.request_id);
+        let provider_kind = self.config.provider;
+        let provider_config = deepanvil_provider::ProviderConfig {
+            api_key: self.config.api_key.clone(),
+            base_url: self.config.base_url.clone(),
+            model: self.config.model.as_option(),
+            reasoning_effort: self.config.reasoning_effort,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let request_id = request.request_id;
+        let worker = thread::spawn(move || {
+            let result = crate::recap::request_recap(
+                provider_kind,
+                &provider_config,
+                &request,
+                &cancel,
+                Instant::now() + crate::recap::RECAP_DEADLINE,
+            );
+            let _ = reply.send(result);
+        });
+        self.recap_workers.insert(request_id, worker);
+    }
+
+    /// Cancel one recap worker without waiting for it: it may be blocked on
+    /// the provider, and the actor must stay responsive meanwhile. The worker
+    /// sees the cancellation at its next poll and exits; the next reap joins
+    /// it. Its content key is released now, so a new request for the same
+    /// content starts a fresh worker instead of being skipped as a duplicate.
+    fn cancel_recap_worker(&mut self, request_id: crate::recap::RecapRequestId) {
+        if let Some(cancel) = self.recap_cancellations.remove(&request_id) {
+            cancel.cancel();
+        }
+        self.recap_inflight_keys
+            .retain(|_, inflight_id| *inflight_id != request_id);
+        self.reap_finished_recap_workers();
+    }
+
+    fn recap_provider_fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(format!(
+            "{:?}|{:?}|{:?}|{:?}",
+            self.config.provider,
+            self.config.base_url,
+            self.config.model,
+            self.config.reasoning_effort,
+        ));
+        if let Some(api_key) = self.config.api_key.as_deref() {
+            hasher.update(api_key.as_bytes());
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn reap_finished_recap_workers(&mut self) {
+        let finished = self
+            .recap_workers
+            .iter()
+            .filter_map(|(request_id, worker)| worker.is_finished().then_some(*request_id))
+            .collect::<Vec<_>>();
+        for request_id in finished {
+            if let Some(worker) = self.recap_workers.remove(&request_id) {
+                let _ = worker.join();
+            }
+            self.recap_cancellations.remove(&request_id);
+            self.recap_inflight_keys
+                .retain(|_, inflight_id| *inflight_id != request_id);
+        }
+    }
+
+    /// Refuses a rewind that would take back, or cut before, a message of
+    /// a turn that still runs in the background: that turn goes on writing
+    /// into the conversation.
+    fn keep_background_turns(
+        &self,
+        target: crate::rewind_background::RewindTarget<'_>,
+        mode: deepanvil_core::rewind::RewindMode,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(resident) = self.resident_surface.0.as_ref() else {
+            let a_turn_runs_in_the_background = self
+                .background_controller
+                .tasks()
+                .any(|task| task.provider().is_some());
+            if crate::rewind_background::cuts_without_a_surface(a_turn_runs_in_the_background, mode)
+            {
+                return Err(RuntimeHostError::RewindFailed {
+                    message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+                });
+            }
+            return Ok(());
+        };
+        let saved = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.session().writer_path());
+        match crate::rewind_background::cuts_a_background_turn(
+            resident.coordinator.state().snapshot(),
+            self.pending_background_reply_operations(),
+            saved,
+            target,
+            mode,
+        ) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(RuntimeHostError::RewindFailed {
+                message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+            }),
+            Err(error) => Err(RuntimeHostError::RewindFailed {
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// Takes what a rewind or Esc removed out of the surface's view, before
+    /// the reply lets a client read the surface again: the items of the turns
+    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
+    /// saved nowhere has no surface to cut.
+    fn cut_rewound_surface_items(&mut self) {
+        let Some(path) = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.session().surface_commit_path())
+        else {
+            return;
+        };
+        let Some(resident) = self.resident_surface.0.as_mut() else {
+            return;
+        };
+        let host_incarnation = resident.hub.authority().host_incarnation().clone();
+        let Err(failure) = crate::rewind_view::cut_rewound_items(
+            &mut resident.coordinator,
+            &path,
+            &host_incarnation,
+        ) else {
+            return;
+        };
+        tracing::warn!(error = %failure.error, "a rewind left removed messages in view");
+        if let Some(unended) = failure.unended {
+            self.end_backtrack_later(unended);
+        }
+    }
+
+    /// Tries again later the end of a Backtrack operation that did not
+    /// commit, as for a turn whose admission failed, so the operation does
+    /// not hold the next turn.
+    fn end_backtrack_later(&mut self, unended: Box<crate::rewind_view::UnendedBacktrack>) {
+        match later_backtrack_end(unended) {
+            LaterBacktrackEnd::Repair(repair) => {
+                self.resident_surface
+                    .commit
+                    .prepare_admission_repair(*repair);
+            }
+            LaterBacktrackEnd::Terminal(terminal) => {
