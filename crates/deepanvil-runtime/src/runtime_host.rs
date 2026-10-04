@@ -10579,3 +10579,816 @@ fn mirror_main_session_task_terminal_projection(
         surface::SurfaceTaskStatus::Blocked => {
             let _ = task_registry.apply_main_session_terminal_update(
                 projection.task_id.as_str(),
+                MainSessionTerminalUpdate::Blocked {
+                    error: projection
+                        .error
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_else(|| "Background turn blocked".to_string()),
+                },
+                Some(legacy_usage),
+            );
+        }
+        surface::SurfaceTaskStatus::Failed => {
+            let _ = task_registry.apply_main_session_terminal_update(
+                projection.task_id.as_str(),
+                MainSessionTerminalUpdate::Failed {
+                    error: projection
+                        .error
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_else(|| "Background turn failed".to_string()),
+                },
+                Some(legacy_usage),
+            );
+        }
+        surface::SurfaceTaskStatus::Stopped | surface::SurfaceTaskStatus::Cancelled => {
+            let _ = task_registry.stop(
+                projection.task_id.as_str(),
+                projection
+                    .result
+                    .as_ref()
+                    .map(|value| value.as_str().to_string())
+                    .unwrap_or_else(|| "Background turn stopped".to_string()),
+            );
+        }
+        _ => unreachable!("terminal projection maps only terminal task states"),
+    }
+}
+
+fn reconcile_main_session_task_mirror(task_registry: &TaskRegistry, task: &surface::SurfaceTask) {
+    if task.task_type != surface::SurfaceTaskType::MainSession {
+        return;
+    }
+    let Some(legacy) = task_registry.get(task.task_id.as_str()) else {
+        return;
+    };
+    if legacy.is_backgrounded != task.backgrounded {
+        if let Err(error) = task_registry
+            .reconcile_main_session_backgrounded(task.task_id.as_str(), task.backgrounded)
+        {
+            eprintln!(
+                "deepanvil: durable task ownership could not refresh legacy mirror during startup: {error}"
+            );
+        }
+    }
+    if matches!(
+        legacy.status,
+        TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Blocked
+            | TaskStatus::Cancelled
+            | TaskStatus::Stopped
+    ) {
+        return;
+    }
+    let usage = task.usage.as_ref().map(surface::UsageTotals::to_core);
+    let result = match task.status {
+        surface::SurfaceTaskStatus::Completed => task_registry
+            .apply_main_session_terminal_update(
+                task.task_id.as_str(),
+                MainSessionTerminalUpdate::Completed {
+                    result: task
+                        .result
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_default(),
+                },
+                usage,
+            )
+            .map(|_| ()),
+        surface::SurfaceTaskStatus::Blocked => task_registry
+            .apply_main_session_terminal_update(
+                task.task_id.as_str(),
+                MainSessionTerminalUpdate::Blocked {
+                    error: task
+                        .error
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_else(|| "Background turn blocked".to_string()),
+                },
+                usage,
+            )
+            .map(|_| ()),
+        surface::SurfaceTaskStatus::Failed => task_registry
+            .apply_main_session_terminal_update(
+                task.task_id.as_str(),
+                MainSessionTerminalUpdate::Failed {
+                    error: task
+                        .error
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_else(|| "Background turn failed".to_string()),
+                },
+                usage,
+            )
+            .map(|_| ()),
+        surface::SurfaceTaskStatus::Stopped | surface::SurfaceTaskStatus::Cancelled => {
+            task_registry.stop(
+                task.task_id.as_str(),
+                task.result
+                    .as_ref()
+                    .or(task.error.as_ref())
+                    .map(|value| value.as_str().to_string())
+                    .unwrap_or_else(|| "Background turn stopped".to_string()),
+            )
+        }
+        surface::SurfaceTaskStatus::Running if legacy.status == TaskStatus::Running => Ok(()),
+        surface::SurfaceTaskStatus::Queued
+        | surface::SurfaceTaskStatus::Paused
+        | surface::SurfaceTaskStatus::Stopping
+        | surface::SurfaceTaskStatus::ApprovalRequired
+        | surface::SurfaceTaskStatus::Running => Ok(()),
+    };
+    if let Err(error) = result {
+        eprintln!(
+            "deepanvil: durable task state could not refresh legacy mirror during startup: {error}"
+        );
+    }
+}
+
+fn reconcile_main_session_task_mirrors_on_start(
+    thread: &RuntimeThread,
+    snapshot: &surface::SurfaceSnapshot,
+) {
+    let task_registry = thread.session().task_registry();
+    for task in &snapshot.tasks {
+        // A command's task has no provider outcome to clear: only main
+        // sessions have one, and each clear is a write.
+        if task.task_type == surface::SurfaceTaskType::Shell {
+            continue;
+        }
+        reconcile_main_session_task_mirror(&task_registry, task);
+        if matches!(
+            task.status,
+            surface::SurfaceTaskStatus::Completed
+                | surface::SurfaceTaskStatus::Failed
+                | surface::SurfaceTaskStatus::Blocked
+                | surface::SurfaceTaskStatus::Stopped
+                | surface::SurfaceTaskStatus::Cancelled
+                | surface::SurfaceTaskStatus::ApprovalRequired
+        ) && let Err(error) = task_registry.clear_typed_provider_outcome(task.task_id.as_str())
+        {
+            eprintln!(
+                "deepanvil: stale typed provider outcome cleanup failed for {}: {error}",
+                task.task_id.as_str()
+            );
+        }
+    }
+}
+
+/// Whether this thread's surface is the one its task registry's session
+/// belongs to. An agent's child thread shares its parent's registry, whose
+/// main-session tasks are the parent's turns: the child has nothing of its own
+/// to import from them, and the commit authority refuses the attempt, which
+/// used to fail the child's start once the parent had finished a turn.
+fn owns_task_registry_session(
+    task_registry: &TaskRegistry,
+    coordinator: &surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> bool {
+    let thread_id = &coordinator.state().snapshot().thread.thread_id;
+    task_registry.session_id() == uuid::Uuid::from_bytes(*thread_id.as_bytes()).to_string()
+}
+
+fn reconcile_legacy_terminal_main_session_tasks_on_start(
+    thread: &RuntimeThread,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    let task_registry = thread.session().task_registry();
+    if !owns_task_registry_session(task_registry, coordinator) {
+        return Ok(());
+    }
+    let reconciliation = task_registry
+        .with_terminal_main_session_reconciliation(|receipt| {
+            let snapshot = coordinator.state().snapshot().clone();
+            let current_task_ids = snapshot
+                .tasks
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect::<BTreeSet<_>>();
+            let additions = receipt
+                .reconciled_surface_tasks()
+                .into_iter()
+                .filter(|task| !current_task_ids.contains(&task.task_id))
+                .collect::<Vec<_>>();
+            if additions.is_empty() {
+                return Ok(());
+            }
+
+            let mut tasks = snapshot.tasks.clone();
+            tasks.extend(additions);
+            let source_revision = tasks
+                .iter()
+                .map(|task| task.revision.get())
+                .max()
+                .unwrap_or(1)
+                .max(receipt.publication_horizon());
+            let batch = runtime_surface_event_batch(
+                &snapshot,
+                vec![(
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::Reconciled {
+                        source_revision: surface::TaskRevision::try_new(source_revision)
+                            .expect("legacy publication horizon is non-zero"),
+                        tasks,
+                    }),
+                )],
+                None,
+            );
+            for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                match coordinator.commit_terminal_task_reconciliation_batch(receipt, &batch) {
+                    Ok(_) => return Ok(()),
+                    Err(surface::SurfaceCommitError::Ledger(error))
+                        if matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) =>
+                    {
+                        if attempt + 1 == SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        return Err(RuntimeHostError::ThreadStartFailed {
+                            message: format!(
+                                "failed to reconcile legacy terminal main-session tasks: {error:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(RuntimeHostError::ThreadStartFailed {
+                message:
+                    "legacy terminal main-session task reconciliation exhausted bounded retries"
+                        .to_string(),
+            })
+        })
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to read legacy terminal main-session tasks: {error}"),
+        })?;
+    reconciliation.unwrap_or(Ok(()))
+}
+
+fn adopt_legacy_active_main_session_tasks_on_start(
+    thread: &RuntimeThread,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+    host_incarnation: &surface::HostIncarnation,
+) -> Result<(), RuntimeHostError> {
+    let task_registry = thread.session().task_registry();
+    if !owns_task_registry_session(task_registry, coordinator) {
+        return Ok(());
+    }
+    let adoption = task_registry
+        .with_active_main_session_adoption(|receipt| {
+            let snapshot = coordinator.state().snapshot().clone();
+            // Legacy task rows carry no typed operation identity. Any recovered
+            // operation makes a Running row ambiguous with its compatibility mirror.
+            if snapshot.foreground_operation.is_some()
+                || !snapshot.queued_operations.is_empty()
+                || !snapshot.operation_history.is_empty()
+                || !snapshot.background_operations.is_empty()
+            {
+                return Ok(());
+            }
+            let current_task_ids = snapshot
+                .tasks
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect::<BTreeSet<_>>();
+            let records = receipt
+                .records()
+                .iter()
+                .filter(|record| {
+                    surface::SurfaceTaskId::try_new(record.id())
+                        .is_ok_and(|task_id| !current_task_ids.contains(&task_id))
+                })
+                .collect::<Vec<_>>();
+            if records.is_empty() {
+                return Ok(());
+            }
+
+            let commit_id =
+                surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let fingerprint = surface::legacy_active_task_adoption_capability_fingerprint();
+            let replayability = surface::Replayability::NonReplayable {
+                reason: surface::NonReplayableReason::Missing,
+                live_capsule: surface::LiveOperationCapsule::Unavailable,
+            };
+            let replayability_digest = surface::canonical_replayability_digest(&replayability);
+            let mut reservation_sequence = snapshot
+                .foreground_operation
+                .iter()
+                .chain(snapshot.queued_operations.iter())
+                .chain(snapshot.operation_history.iter())
+                .map(|operation| operation.reservation.reservation_sequence.get())
+                .max()
+                .unwrap_or(0);
+            let mut events = Vec::with_capacity(records.len() * 5);
+
+            for record in records {
+                reservation_sequence = reservation_sequence.checked_add(1).ok_or_else(|| {
+                    RuntimeHostError::ThreadStartFailed {
+                        message: "legacy active-task reservation sequence exhausted".to_string(),
+                    }
+                })?;
+                let operation_id =
+                    surface::SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                        .expect("generated UUID is v7");
+                let logical_turn_id = surface::SurfaceTurnId::new();
+                let fence = surface::SurfaceOperationFence {
+                    thread_id: snapshot.thread.thread_id.clone(),
+                    thread_owner_epoch: snapshot.thread.owner_epoch,
+                    operation_id: operation_id.clone(),
+                    generation_id: surface::SurfaceGenerationId::new(0),
+                };
+                let generation = surface::GenerationRecord {
+                    fence: fence.clone(),
+                    logical_turn_id: logical_turn_id.clone(),
+                    input: surface::GenerationInputState::NotApplicable,
+                    predecessor: None,
+                    attempt: surface::GenerationAttempt::Initial,
+                    goal_identity: None,
+                    replayability: replayability.clone(),
+                    required_capabilities: BTreeSet::new(),
+                    capability_fingerprint: fingerprint.clone(),
+                    phase: surface::GenerationPhase::Reserved,
+                    started_witness: None,
+                    stop_reason: None,
+                };
+                let operation = surface::OperationRecord {
+                    operation_id: operation_id.clone(),
+                    request_id: surface::SurfaceRequestId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .expect("generated UUID is v7"),
+                    intent: surface::OperationIntent {
+                        origin: surface::OperationOrigin::TuiUser,
+                        kind: surface::OperationKind::UserTurn,
+                        initial_replayability: replayability.clone(),
+                        busy_disposition: surface::BusyDisposition::Queue,
+                        interrupt_settlement:
+                            surface::InterruptSettlement::SuspendUntilExplicitControl,
+                        legacy_visibility: surface::LegacyVisibility::PublishAfterAdmitted,
+                        settings_revision: snapshot.settings.thread_revision,
+                        policy_epoch: snapshot.settings.effective.policy_epoch,
+                        required_capabilities: BTreeSet::new(),
+                        capability_fingerprint: fingerprint.clone(),
+                        settings_receipt: surface::OperationSettingsPreparationReceipt::Current {
+                            settings_revision: snapshot.settings.thread_revision,
+                            policy_epoch: snapshot.settings.effective.policy_epoch,
+                        },
+                    },
+                    phase: surface::OperationPhase::Requested,
+                    reservation: surface::ReservationLease::new(
+                        surface::SurfaceAdmissionLeaseId::try_from_bytes(
+                            *uuid::Uuid::now_v7().as_bytes(),
+                        )
+                        .expect("generated UUID is v7"),
+                        operation_id.clone(),
+                        surface::SequenceNumber::new(reservation_sequence),
+                        host_incarnation.clone(),
+                        surface::MonotonicInstant {
+                            clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                                *uuid::Uuid::now_v7().as_bytes(),
+                            )
+                            .expect("generated UUID is v7"),
+                            tick: surface::MonotonicTick::new(0),
+                        },
+                    ),
+                    ready_for_admission: false,
+                    initial_logical_turn_id: None,
+                    initial_input_item_id: None,
+                    generations: Vec::new(),
+                    agent_loop_turns: Vec::new(),
+                    pending_control: None,
+                    finalization: None,
+                    terminal: None,
+                };
+                let background_fence = surface::SurfaceBackgroundFence {
+                    operation_fence: fence.clone(),
+                    background_owner_token: surface::SurfaceBackgroundOwnerToken::new(
+                        random_token_bytes(),
+                    ),
+                };
+                let task_id = surface::SurfaceTaskId::try_new(record.id())
+                    .expect("active-task receipt validates task identities");
+                let task = surface::SurfaceTask {
+                    task_id: task_id.clone(),
+                    revision: surface::TaskRevision::try_new(1)
+                        .expect("one is a valid task revision"),
+                    task_type: surface::SurfaceTaskType::MainSession,
+                    status: surface::SurfaceTaskStatus::Running,
+                    backgrounded: true,
+                    description: surface::DisplayText::new(record.description()),
+                    created_at: surface::UnixMillis::new(record.created_at_ms()),
+                    started_at: record.started_at_ms().map(surface::UnixMillis::new),
+                    completed_at: None,
+                    parent_operation: Some(operation_id.clone()),
+                    parent_task_id: None,
+                    background_fence: Some(background_fence.clone()),
+                    workflow_run_id: None,
+                    subagent_id: None,
+                    pending_interaction_id: None,
+                    usage: record.usage().copied().map(surface::UsageTotals::from_core),
+                    result: None,
+                    error: None,
+                    retry_count: record.retry_count(),
+                    output_truncated: record.output_truncated(),
+                };
+                events.extend([
+                    (
+                        surface::SurfaceScope::Operation {
+                            operation_id: operation_id.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(surface::OperationPatch::Requested {
+                            operation,
+                        }),
+                    ),
+                    (
+                        surface::SurfaceScope::Operation {
+                            operation_id: operation_id.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(surface::OperationPatch::Admitted {
+                            operation_id: operation_id.clone(),
+                            logical_turn_id,
+                            input: surface::AdmittedInput::NotApplicable,
+                            first_generation: generation,
+                        }),
+                    ),
+                    (
+                        surface::SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::GenerationStarted {
+                                fence: fence.clone(),
+                                witness: surface::GenerationStartedWitness {
+                                    started_commit_id: commit_id.clone(),
+                                    settings_revision: snapshot.settings.thread_revision,
+                                    policy_epoch: snapshot.settings.effective.policy_epoch,
+                                    durable_replayability_digest: replayability_digest.clone(),
+                                    capability_fingerprint: fingerprint.clone(),
+                                },
+                            },
+                        ),
+                    ),
+                    (
+                        surface::SurfaceScope::Thread,
+                        surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                            expected_revision: None,
+                            task,
+                        }),
+                    ),
+                    (
+                        surface::SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        },
+                        surface::SurfaceEvent::Operation(
+                            surface::OperationPatch::GenerationTransferred {
+                                fence,
+                                background_fence,
+                                task_id: Some(task_id),
+                            },
+                        ),
+                    ),
+                ]);
+            }
+
+            let batch = runtime_surface_event_batch(&snapshot, events, Some(commit_id));
+            for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                match coordinator.commit_active_task_adoption_batch(receipt, &batch) {
+                    Ok(_) => return Ok(()),
+                    Err(surface::SurfaceCommitError::Ledger(error))
+                        if matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) =>
+                    {
+                        if attempt + 1 == SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        return Err(RuntimeHostError::ThreadStartFailed {
+                            message: format!("failed to adopt legacy active task: {error:?}"),
+                        });
+                    }
+                }
+            }
+            Err(RuntimeHostError::ThreadStartFailed {
+                message: "legacy active-task adoption exhausted bounded retries".to_string(),
+            })
+        })
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to read legacy active main-session tasks: {error}"),
+        })?;
+    adoption.unwrap_or(Ok(()))
+}
+
+fn recover_background_approval_routes_on_start(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    loop {
+        let snapshot = coordinator.state().snapshot().clone();
+        let Some((interaction, background_fence, current_epoch)) =
+            snapshot.interactions.iter().find_map(|interaction| {
+                if interaction.kind != surface::SurfaceInteractionKind::BackgroundApproval
+                    || !matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+                {
+                    return None;
+                }
+                let current_epoch = match &interaction.route {
+                    surface::SurfaceInteractionRoute::Unassigned { .. } => return None,
+                    surface::SurfaceInteractionRoute::Exclusive { epoch, .. }
+                    | surface::SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => {
+                        *epoch
+                    }
+                };
+                let background_fence = snapshot
+                    .background_operations
+                    .iter()
+                    .find(|background| {
+                        background.operation_id == interaction.fence.operation_id
+                            && background.fence.operation_fence == interaction.fence
+                    })?
+                    .fence
+                    .clone();
+                Some((interaction.clone(), background_fence, current_epoch))
+            })
+        else {
+            return Ok(());
+        };
+        let next_revision =
+            surface::InteractionRevision::try_new(interaction.revision.get().saturating_add(1))
+                .expect("interaction revision did not exhaust");
+        let next_epoch =
+            surface::ResponseRouteEpoch::try_new(current_epoch.get().saturating_add(1))
+                .expect("interaction route epoch did not exhaust");
+        let batch = runtime_surface_event_batch(
+            &snapshot,
+            vec![(
+                surface::SurfaceScope::Background {
+                    fence: background_fence.clone(),
+                },
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                    interaction_id: interaction.interaction_id,
+                    expected_revision: interaction.revision,
+                    next_revision,
+                    route: surface::SurfaceInteractionRoute::Unassigned { epoch: next_epoch },
+                }),
+            )],
+            None,
+        );
+        coordinator
+            .commit_provider_background_interaction_route_batch(background_fence, &batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to recover background approval response route: {error:?}"),
+            })?;
+    }
+}
+
+fn recovered_background_approval_interactions(
+    coordinator: &surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<
+    HashMap<surface::SurfaceInteractionId, ResidentSurfaceInteraction>,
+    surface::SurfaceLedgerError,
+> {
+    let snapshot = coordinator.state().snapshot();
+    let mut committed_resolutions = HashMap::new();
+    {
+        let recovered = coordinator.ledger().replay_batches()?;
+        for entry in recovered {
+            let (committed, batch) = entry?;
+            if !committed {
+                continue;
+            }
+            for envelope in batch.events.as_slice() {
+                let surface::SurfaceEvent::Interaction(surface::InteractionPatch::Resolved {
+                    interaction_id,
+                    ..
+                }) = &envelope.event
+                else {
+                    continue;
+                };
+                committed_resolutions.insert(
+                    interaction_id.clone(),
+                    (
+                        surface::MutationCommitAck::ThreadLocalCursor {
+                            cursor: batch.cursor_after.clone(),
+                            family: surface::SurfaceFactFamily::Interaction,
+                            event_id: envelope.event_id.clone(),
+                            commit_class: batch.commit_class.clone(),
+                        },
+                        batch.cursor_after.clone(),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(snapshot
+        .interactions
+        .iter()
+        .filter_map(|interaction| {
+            if interaction.kind != surface::SurfaceInteractionKind::BackgroundApproval {
+                return None;
+            }
+            let (winning_receipt, resolution_ack, projected_cursor) = match &interaction.lifecycle {
+                surface::SurfaceInteractionLifecycle::Requested => (None, None, None),
+                surface::SurfaceInteractionLifecycle::Resolved { receipt } => {
+                    let (ack, cursor) = committed_resolutions
+                        .get(&interaction.interaction_id)?
+                        .clone();
+                    (Some(receipt.clone()), Some(ack), Some(cursor))
+                }
+                surface::SurfaceInteractionLifecycle::Cancelled { .. }
+                | surface::SurfaceInteractionLifecycle::Expired { .. }
+                | surface::SurfaceInteractionLifecycle::Transferred { .. } => return None,
+            };
+            let epoch = match &interaction.route {
+                surface::SurfaceInteractionRoute::Unassigned { epoch }
+                | surface::SurfaceInteractionRoute::Exclusive { epoch, .. }
+                | surface::SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => *epoch,
+            };
+            let record = surface::BrokerInteractionRequestRecord {
+                thread_id: interaction.fence.thread_id.clone(),
+                interaction_id: interaction.interaction_id.clone(),
+                fence: interaction.fence.clone(),
+                kind: interaction.kind,
+                request: interaction.request.clone(),
+                response_token: surface::SurfaceResponseToken::new(random_token_bytes()),
+                answer_policy: surface::BrokerInteractionAnswerPolicy::NativeStrict,
+                recovery_disposition: interaction.recovery_disposition.clone(),
+            };
+            Some((
+                interaction.interaction_id.clone(),
+                ResidentSurfaceInteraction {
+                    record,
+                    route: surface::BrokerInteractionResponseRoute::Unassigned { epoch },
+                    revision: interaction.revision,
+                    waiter: None,
+                    private_response: None,
+                    pending_background_route: None,
+                    winning_receipt,
+                    resolution_ack,
+                    projected_cursor,
+                    cancelled: None,
+                },
+            ))
+        })
+        .collect())
+}
+
+fn recovered_background_approval_resolutions(
+    snapshot: &surface::SurfaceSnapshot,
+) -> HashMap<surface::SurfaceOperationId, PendingBackgroundApprovalResolution> {
+    snapshot
+        .interactions
+        .iter()
+        .filter_map(|interaction| {
+            let surface::SurfaceInteractionRequest::BackgroundApproval { task, tool, .. } =
+                &interaction.request
+            else {
+                return None;
+            };
+            let surface::SurfaceInteractionLifecycle::Resolved { receipt } = &interaction.lifecycle
+            else {
+                return None;
+            };
+            let surface::SurfaceInteractionSafeProjection::BackgroundApproval { allowed } =
+                receipt.safe_projection
+            else {
+                return None;
+            };
+            let suspended_background = snapshot.background_operations.iter().any(|background| {
+                background.operation_id == interaction.fence.operation_id
+                    && background.fence.operation_fence == interaction.fence
+            });
+            let committed_successor = snapshot
+                .foreground_operation
+                .iter()
+                .chain(snapshot.queued_operations.iter())
+                .chain(snapshot.operation_history.iter())
+                .any(|operation| {
+                    operation.operation_id == interaction.fence.operation_id
+                        && operation.terminal.is_none()
+                        && operation.generations.iter().any(|generation| {
+                            generation.fence.generation_id > interaction.fence.generation_id
+                        })
+                });
+            (suspended_background || committed_successor).then(|| {
+                (
+                    interaction.fence.operation_id.clone(),
+                    PendingBackgroundApprovalResolution {
+                        fence: interaction.fence.clone(),
+                        task: task.clone(),
+                        tool: tool.clone(),
+                        decision: if allowed {
+                            surface::SurfaceAllowDeny::Allow
+                        } else {
+                            surface::SurfaceAllowDeny::Deny
+                        },
+                        pending_commit: None,
+                        retry_at: tokio::time::Instant::now(),
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct ColdRecoveryToolApprovalOwner {
+    interaction_id: surface::SurfaceInteractionId,
+    historical_fence: surface::SurfaceOperationFence,
+    cold_owner_epoch: surface::ThreadOwnerEpoch,
+    thread_config_fingerprint: surface::Sha256Digest,
+    capsule: surface::DurableInteractionContinuationCapsule,
+}
+
+#[derive(Clone)]
+struct ColdRecoveryPermissionOwner {
+    interaction_id: surface::SurfaceInteractionId,
+    historical_fence: surface::SurfaceOperationFence,
+    cold_owner_epoch: surface::ThreadOwnerEpoch,
+    thread_config_fingerprint: surface::Sha256Digest,
+    capsule: surface::DurableInteractionContinuationCapsule,
+}
+
+#[derive(Clone)]
+struct ContinuationTurnCheckpointOwner {
+    interaction_id: surface::SurfaceInteractionId,
+    historical_fence: surface::SurfaceOperationFence,
+    cold_owner_epoch: surface::ThreadOwnerEpoch,
+    thread_config_fingerprint: surface::Sha256Digest,
+    capsule: surface::DurableInteractionContinuationCapsule,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RecoveredContinuationDispatchState {
+    Pending,
+    Started {
+        dispatch_id: surface::SurfaceSettlementId,
+        operation_id: surface::SurfaceOperationId,
+        turn_id: TurnId,
+    },
+    Consumed {
+        dispatch_id: surface::SurfaceSettlementId,
+        operation_id: surface::SurfaceOperationId,
+        turn_id: TurnId,
+    },
+}
+
+#[derive(Clone)]
+struct RecoveredContinuationResolution {
+    receipt: surface::SurfaceInteractionResolutionReceipt,
+    answer: Option<surface::DurableInteractionContinuationAnswer>,
+    dispatch_state: RecoveredContinuationDispatchState,
+    acknowledgement: surface::MutationCommitAck,
+    projected_cursor: surface::SurfaceCursor,
+}
+
+fn recovered_continuation_resolutions_from_batches(
+    batches: impl IntoIterator<
+        Item = Result<(bool, surface::SurfaceCommitBatch), surface::SurfaceLedgerError>,
+    >,
+) -> Result<
+    HashMap<surface::SurfaceInteractionId, RecoveredContinuationResolution>,
+    surface::SurfaceLedgerError,
+> {
+    let mut recovered = HashMap::new();
+    for entry in batches {
+        let (committed, batch) = entry?;
+        if !committed {
+            continue;
+        }
+        for envelope in batch.events.as_slice() {
+            match &envelope.event {
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::Resolved {
+                    interaction_id,
+                    receipt,
+                    continuation,
+                    ..
+                }) if matches!(
+                    receipt.kind,
+                    surface::SurfaceInteractionKind::UserInput
+                        | surface::SurfaceInteractionKind::McpElicitation
+                ) =>
+                {
+                    recovered.insert(
+                        interaction_id.clone(),
+                        RecoveredContinuationResolution {
+                            receipt: receipt.clone(),
+                            answer: continuation.clone(),
+                            dispatch_state: RecoveredContinuationDispatchState::Pending,
+                            acknowledgement: surface::MutationCommitAck::ThreadLocalCursor {
+                                cursor: batch.cursor_after.clone(),
+                                family: surface::SurfaceFactFamily::Interaction,
+                                event_id: envelope.event_id.clone(),
