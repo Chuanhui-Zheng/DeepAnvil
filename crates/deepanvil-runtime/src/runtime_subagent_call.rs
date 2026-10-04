@@ -1688,3 +1688,847 @@ fn threaded_sync_surface_activity(
             io::ErrorKind::InvalidInput,
             "threaded synchronous subagent has an invalid surface task id",
         )
+    })?;
+    let subagent_id = SurfaceSubagentId::try_new(subagent_id.to_string()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "threaded synchronous subagent has an invalid surface subagent id",
+        )
+    })?;
+    let turn_id = TurnId::new();
+    let emitter = ChildAgentActivityEmitter::new(
+        SubagentActivityIdentity {
+            task_id: task_id.clone(),
+            subagent_id: subagent_id.clone(),
+            attempt_id: crate::agent_continuation::AgentAttemptId::new(),
+            turn_id: turn_id.clone(),
+            owner: activity_ingress.owner(),
+        },
+        Arc::new(RuntimeSubagentActivitySink {
+            ingress: activity_ingress,
+        }),
+    );
+    // A kept child's end may arrive after the parent stops accepting its
+    // progress. Allow the end even if a pending progress report fails again.
+    let emitter = Arc::new(if kept_in_process {
+        emitter.end_takes_a_refused_reports_place()
+    } else {
+        emitter
+    });
+    Ok(ThreadedSyncSurfaceActivity {
+        permission_identity: ChildPermissionIdentity::new(
+            task_id,
+            subagent_id,
+            turn_id,
+            emitter.revision_source(),
+        ),
+        surface_activity: AgentSurfaceActivity {
+            emitter,
+            description: description.to_string(),
+            batch_id: batch_id.to_string(),
+            batch_size,
+        },
+    })
+}
+
+/// A child runs on a hosted thread of its own when there is a controller to
+/// host it, it has no isolation, is not a custom agent, is not continued from
+/// a checkpoint (the hosted path refuses `resume_from`), and has no finite
+/// budget (a budgeted child is run without the controller).
+///
+/// This rule must stay at least as strict as `request_for_controller`,
+/// the test by which a worker runs a child on a thread: every child it lets
+/// through must be one that test also runs on a thread, or a child placed
+/// here for a thread of its own would run without one.
+pub(crate) fn child_qualifies_for_thread(
+    request: &SubagentRequest,
+    has_controller: bool,
+    budget_unlimited: bool,
+) -> bool {
+    has_controller
+        && budget_unlimited
+        && request.isolation == SubagentIsolation::None
+        && !matches!(request.subagent_type, SubagentType::Custom(_))
+        && request.resume_from.is_none()
+        && !has_accepted_fork(request)
+}
+
+fn has_accepted_fork(request: &SubagentRequest) -> bool {
+    request.captured_fork_prefix.is_some() || request.fork_prefix_ref.is_some()
+}
+
+/// The request to run on a hosted thread, including the fresh-start note
+/// when a fork cannot inherit its saved history.
+fn request_for_controller(invocation: &RuntimeSubagentInvocation) -> Option<SubagentRequest> {
+    let resumes_custom = invocation
+        .request
+        .resume_from
+        .as_deref()
+        .is_some_and(|selector| {
+            ChildAgentCoordinator::new(invocation.task_registry.clone())
+                .and_then(|coordinator| coordinator.prepared(selector))
+                .is_ok_and(|source| source.compatibility.frozen_agent.is_some())
+        });
+    let mut request = invocation.request.clone();
+    let fallback = if request.context == RoleContextPolicy::Fork {
+        match validate_saved_fork_prefix(invocation) {
+            Ok(()) => return None,
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+    request.captured_fork_prefix = None;
+    request.fork_prefix_ref = None;
+    if !request_runs_through_the_controller(
+        &request,
+        invocation.agent_controller.is_some(),
+        resumes_custom,
+    ) {
+        return None;
+    }
+    if let Some(reason) = fallback {
+        request.prompt = crate::subagent::fresh_fork_prompt(&request.prompt, &reason);
+        request.context = RoleContextPolicy::Fresh;
+    }
+    Some(request)
+}
+
+fn validate_saved_fork_prefix(invocation: &RuntimeSubagentInvocation) -> Result<(), String> {
+    let prefix = match &invocation.request.captured_fork_prefix {
+        Some(prefix) => Arc::clone(prefix),
+        None => {
+            let reference = invocation
+                .request
+                .fork_prefix_ref
+                .ok_or_else(|| "no parent history was saved for this child".to_string())?;
+            invocation
+                .task_registry
+                .continuation_store()?
+                .load_fork_prefix(reference)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    crate::subagent::validate_fork_prefix(&invocation.config, &prefix)
+}
+
+fn request_runs_through_the_controller(
+    request: &SubagentRequest,
+    has_controller: bool,
+    resumes_custom: bool,
+) -> bool {
+    has_controller
+        && request.isolation == SubagentIsolation::None
+        && !matches!(request.subagent_type, SubagentType::Custom(_))
+        && request.resume_from.is_none()
+        && !resumes_custom
+        && !has_accepted_fork(request)
+}
+
+/// Whether the worker that runs `invocation` gives the child's turn a
+/// thread of its own that its record's stop ends, which
+/// `run_threaded_agent_worker` marks once that thread starts: the child
+/// runs through the controller, reports to a surface, and is not a
+/// resume, which that path refuses before it starts (a worker runs every
+/// child in sync mode). It is asked when the child is accepted, of the
+/// invocation its worker will run, so the child's record says so before
+/// any thread exists, a child queued for capacity included.
+fn gets_a_thread_of_its_own(invocation: &RuntimeSubagentInvocation) -> bool {
+    invocation.request.resume_from.is_none()
+        && invocation.activity_ingress.is_some()
+        && request_for_controller(invocation).is_some()
+}
+
+fn run_subagent_worker(
+    mut invocation: RuntimeSubagentInvocation,
+    lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    cancel: CancelToken,
+) -> RuntimeSubagentCallOutput {
+    if let Some(request) = request_for_controller(&invocation) {
+        invocation.request = request;
+        return run_threaded_agent_worker(invocation, lifecycle, started_task, cancel);
+    }
+    let RuntimeSubagentInvocation {
+        tool_request,
+        request,
+        config,
+        cwd,
+        instructions,
+        memory,
+        mcp_registry,
+        hooks,
+        workflow_ipc,
+        child_depth,
+        child_executor,
+        activity_ingress,
+        permission_handler,
+        task_registry,
+        root_task_id,
+        agent_controller: _,
+        agent_catalog: _,
+        batch_id: _,
+        batch_size: _,
+        submitted_task_id,
+    } = invocation;
+    let SubagentRequest {
+        budget_reservation,
+        description,
+        mut prompt,
+        subagent_type: requested_subagent_type,
+        model: requested_model,
+        reasoning_effort,
+        mut context,
+        mut fork_prefix_ref,
+        captured_fork_prefix,
+        mode: _,
+        isolation: requested_isolation,
+        schema,
+        resume_from,
+        deadline_ms,
+        delegation,
+        frozen_agent,
+    } = request;
+    let delegation = delegation.unwrap_or_else(|| DelegationSnapshot::from_config(&config));
+    let coordinator_result = ChildAgentCoordinator::new(task_registry.clone());
+    let source_result = match (&coordinator_result, resume_from.as_deref()) {
+        (Ok(coordinator), Some(selector)) => coordinator.prepared(selector).map(Some),
+        (Err(error), _) => Err(error.clone()),
+        (_, None) => Ok(None),
+    };
+    let task_agent_type = source_result
+        .as_ref()
+        .ok()
+        .and_then(|source| source.as_ref())
+        .map(|source| source.compatibility.subagent_type.clone())
+        .or_else(|| serialized_subagent_type(&requested_subagent_type));
+    // Adopt the record created at admission when there is one; see the
+    // thread-backed path for why a second record must not be created.
+    let registry_task_id = match submitted_task_id {
+        Some(task_id) => task_id,
+        None => {
+            let registry_task = task_registry.create_subagent_with_parent(
+                description.clone(),
+                task_agent_type,
+                root_task_id.clone(),
+            );
+            arm_subagent_deadline(&task_registry, &registry_task.id, deadline_ms);
+            registry_task.id
+        }
+    };
+    if let Err(error) = task_registry.mark_running(&registry_task_id) {
+        return sync_setup_failure(
+            tool_request,
+            description,
+            lifecycle,
+            started_task,
+            &config,
+            &task_registry,
+            &registry_task_id,
+            format!("failed to mark synchronous subagent task running: {error}"),
+        );
+    }
+    let coordinator = match coordinator_result {
+        Ok(coordinator) => coordinator,
+        Err(error) => {
+            return sync_setup_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to initialize child continuation", &error),
+            );
+        }
+    };
+    let source = match source_result {
+        Ok(source) => source,
+        Err(error) => {
+            return sync_setup_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to resolve child continuation", &error),
+            );
+        }
+    };
+    if let Some(source) = source.as_ref()
+        && let Err(error) = validate_resume_overrides(
+            &tool_request,
+            &requested_subagent_type,
+            requested_model.as_deref(),
+            requested_isolation,
+            source,
+        )
+    {
+        return sync_setup_failure(
+            tool_request,
+            description,
+            lifecycle,
+            started_task,
+            &config,
+            &task_registry,
+            &registry_task_id,
+            error,
+        );
+    }
+
+    let subagent_type = source
+        .as_ref()
+        .map(|source| SubagentType::from_str(&source.compatibility.subagent_type))
+        .unwrap_or(requested_subagent_type);
+    let model = source
+        .as_ref()
+        .map(|source| source.compatibility.model.clone())
+        .unwrap_or(requested_model);
+    let isolation = source
+        .as_ref()
+        .map(|source| source.compatibility.isolation)
+        .unwrap_or(requested_isolation);
+    let mut child_config = config.clone();
+    delegation.apply_to(&mut child_config, model.clone());
+    // A custom agent's effort is frozen with it, beside its definition: a
+    // resume takes the continuation's, a launch the one `freeze_agent_request`
+    // chose.
+    let frozen_effort = match source.as_ref() {
+        Some(source) => source.compatibility.reasoning_effort,
+        None => frozen_agent.as_ref().and(reasoning_effort),
+    };
+    let frozen_agent = match source.as_ref() {
+        Some(source) => crate::subagent::restore_frozen_agent(&config, source),
+        None => Ok(frozen_agent),
+    };
+    let frozen_agent = match frozen_agent.and_then(|frozen| {
+        crate::subagent::apply_frozen_agent(
+            &mut child_config,
+            &subagent_type,
+            frozen.as_ref(),
+            frozen_effort,
+        )?;
+        Ok(frozen)
+    }) {
+        Ok(frozen) => frozen,
+        Err(error) => {
+            return sync_setup_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                error,
+            );
+        }
+    };
+    let delegation = frozen_agent
+        .as_ref()
+        .map(|frozen| frozen.delegation.clone())
+        .unwrap_or(delegation);
+    let effective_model = child_config.model.as_option();
+
+    let worktree_execution = match prepare_sync_worktree(source.as_ref(), isolation, &cwd) {
+        Ok(worktree) => worktree,
+        Err(error) => {
+            return sync_setup_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                error,
+            );
+        }
+    };
+    let child_cwd = worktree_execution.cwd().to_path_buf();
+    let worktree_binding = worktree_execution.binding();
+    let effective_cwd = child_cwd.display().to_string();
+    let (compatibility_model, compatibility_hash) = match compute_resumable_model_compatibility(
+        source.as_ref(),
+        &subagent_type,
+        effective_model.as_deref(),
+        isolation,
+        &effective_cwd,
+        worktree_binding.as_ref(),
+        &delegation,
+        &mcp_registry,
+        &child_config.external_tools,
+        frozen_agent.as_ref(),
+    ) {
+        Ok(compatibility) => compatibility,
+        Err(error) => {
+            let worktree = worktree_execution.finish();
+            return sync_setup_failure_with_worktree(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to compute child compatibility", &error),
+                worktree,
+            );
+        }
+    };
+    let compatibility = ContinuationCompatibility {
+        subagent_type: serialized_subagent_type(&subagent_type)
+            .unwrap_or_else(|| "general".to_string()),
+        reasoning_effort: frozen_agent.as_ref().and(frozen_effort),
+        frozen_agent,
+        model: compatibility_model,
+        isolation,
+        effective_cwd,
+        worktree: worktree_binding,
+        compatibility_hash,
+    };
+    let prompt_id = AgentPromptId::new();
+    let parent_fence = activity_ingress
+        .as_ref()
+        .and_then(|ingress| ingress.parent_fence());
+    let prepared = match source.as_ref() {
+        Some(_) => {
+            let input = ResumeContinuationInput {
+                selector: resume_from.expect("resume source requires selector"),
+                parent_task_id: root_task_id.clone(),
+                task_id: registry_task_id.clone(),
+                prompt_id,
+                compatibility,
+            };
+            coordinator
+                .prepare_resume_with_parent_fence(input.clone(), parent_fence.as_ref())
+                .or_else(|_| {
+                    coordinator.prepare_resume_with_parent_fence(input, parent_fence.as_ref())
+                })
+        }
+        None => {
+            let input = CreateContinuationInput {
+                continuation_id: Some(AgentContinuationId::new()),
+                parent_task_id: root_task_id.clone(),
+                task_id: registry_task_id.clone(),
+                prompt_id,
+                compatibility,
+            };
+            let mut create = |input| {
+                coordinator.create_with_fork_policy(input, fork_prefix_ref, |loaded| {
+                    if context == RoleContextPolicy::Fresh {
+                        return loaded;
+                    }
+                    let reason = match loaded {
+                        Ok(Some(prefix)) => {
+                            match crate::subagent::validate_fork_prefix(&child_config, &prefix) {
+                                Ok(()) => return Ok(Some(prefix)),
+                                Err(reason) => reason,
+                            }
+                        }
+                        Ok(None) => "no parent history was saved for this child".to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    prompt = crate::subagent::fresh_fork_prompt(&prompt, &reason);
+                    context = RoleContextPolicy::Fresh;
+                    fork_prefix_ref = None;
+                    Ok(None)
+                })
+            };
+            create(input.clone()).or_else(|_| create(input))
+        }
+    };
+    let mut prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let worktree = worktree_execution.finish();
+            return sync_setup_failure_with_worktree(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to prepare child continuation", &error),
+                worktree,
+            );
+        }
+    };
+    if prepared.fork_prefix.is_some()
+        && let Some(prefix) = captured_fork_prefix
+    {
+        prepared.fork_prefix = Some(prefix);
+    }
+    let lease = match coordinator
+        .acquire(&prepared)
+        .or_else(|_| coordinator.acquire(&prepared))
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            let worktree = worktree_execution.finish();
+            return sync_setup_failure_with_worktree(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to acquire child continuation", &error),
+                worktree,
+            );
+        }
+    };
+    let panic_request = tool_request.clone();
+    let panic_description = description.clone();
+    let panic_task = started_task.clone();
+    let panic_model = config.model.as_option();
+    let execution = panic::catch_unwind(AssertUnwindSafe(|| {
+        execute_acquired_sync_subagent(
+            tool_request,
+            description,
+            prompt,
+            subagent_type,
+            effective_model,
+            reasoning_effort,
+            schema,
+            source.is_some(),
+            prepared,
+            coordinator.clone(),
+            lease.clone(),
+            child_config,
+            child_cwd,
+            worktree_execution,
+            instructions,
+            memory,
+            mcp_registry,
+            hooks,
+            workflow_ipc,
+            child_depth,
+            child_executor,
+            activity_ingress,
+            permission_handler,
+            task_registry.clone(),
+            root_task_id,
+            lifecycle,
+            started_task,
+            cancel,
+            registry_task_id.clone(),
+            config.output_format,
+            budget_reservation.clone(),
+        )
+    }));
+    match execution {
+        Ok(output) => output,
+        Err(payload) => {
+            let error = format!(
+                "Subagent worker panicked after continuation acquisition: {}. Inspect external state before retrying.",
+                panic_payload_message(payload)
+            );
+            let output = RuntimeSubagentCallOutput {
+                result: ToolResult::indeterminate_after_start(&panic_request, &error),
+                tool_request: panic_request,
+                description: panic_description,
+                task: Some(panic_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: None,
+                event_error: Some(error),
+                cost_tracker: CostTracker::new(panic_model.as_deref()),
+                child_budget_usage: None,
+            };
+            finalize_started_sync_subagent(
+                output,
+                &coordinator,
+                &lease,
+                &task_registry,
+                &registry_task_id,
+                true,
+                budget_reservation.clone(),
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_acquired_sync_subagent(
+    tool_request: ToolRequest,
+    description: String,
+    prompt: String,
+    subagent_type: SubagentType,
+    effective_model: Option<String>,
+    reasoning_effort: Option<deepanvil_core::config::ReasoningEffort>,
+    schema: Option<Value>,
+    is_resume: bool,
+    prepared: PreparedContinuation,
+    coordinator: ChildAgentCoordinator,
+    lease: ContinuationLease,
+    child_config: RunConfig,
+    child_cwd: PathBuf,
+    worktree_execution: SyncWorktreeExecution,
+    instructions: ProjectInstructions,
+    memory: MemoryBlock,
+    mcp_registry: McpRegistry,
+    hooks: HookRunner,
+    workflow_ipc: Option<WorkflowIpcContext>,
+    child_depth: u32,
+    child_executor: ChildAgentExecutor<io::Sink>,
+    activity_ingress: Option<Arc<dyn RuntimeSubagentActivityIngress>>,
+    permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+    task_registry: TaskRegistry,
+    root_task_id: Option<String>,
+    mut lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    cancel: CancelToken,
+    registry_task_id: String,
+    output_format: deepanvil_core::config::OutputFormat,
+    durable_reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+) -> RuntimeSubagentCallOutput {
+    match coordinator.validate_live_lease(&lease) {
+        Ok(()) => {}
+        Err(error) => {
+            let worktree = worktree_execution.finish();
+            let _ = coordinator.fail_before_execution(
+                &lease,
+                continuation_error("failed to validate child continuation lease", &error),
+            );
+            return sync_setup_failure_with_worktree(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &child_config,
+                &task_registry,
+                &registry_task_id,
+                continuation_error("failed to validate child continuation lease", &error),
+                worktree,
+            );
+        }
+    }
+    let child_cancel = task_registry
+        .get(&registry_task_id)
+        .map(|task| task.control.cancel)
+        .unwrap_or_else(CancelToken::new);
+    let continuation_start = if is_resume {
+        let Some(checkpoint) = prepared.checkpoint.clone() else {
+            let output = continuation_started_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &child_config,
+                "continuation_checkpoint_missing: resume source has no safe checkpoint".to_string(),
+                worktree_execution.finish(),
+            );
+            return finalize_started_sync_subagent(
+                output,
+                &coordinator,
+                &lease,
+                &task_registry,
+                &registry_task_id,
+                false,
+                durable_reservation.clone(),
+            );
+        };
+        match ChildAgentContinuationStart::new(
+            prepared.continuation_id.clone(),
+            prepared.attempt_id.clone(),
+            prepared.prompt_id.clone(),
+            checkpoint,
+            ChildAgentCompatibilityIdentity::new(prepared.compatibility.compatibility_hash),
+        ) {
+            Ok(start) => Some(start),
+            Err(error) => {
+                let output = continuation_started_failure(
+                    tool_request,
+                    description,
+                    lifecycle,
+                    started_task,
+                    &child_config,
+                    continuation_error("failed to construct child continuation start", &error),
+                    worktree_execution.finish(),
+                );
+                return finalize_started_sync_subagent(
+                    output,
+                    &coordinator,
+                    &lease,
+                    &task_registry,
+                    &registry_task_id,
+                    false,
+                    durable_reservation.clone(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let (checkpoint_observer, shared_revision) =
+        build_checkpoint_observer(coordinator.clone(), lease.clone(), &prepared);
+    let child_request = ChildAgentRequest {
+        prompt,
+        subagent_type,
+        model: effective_model,
+        reasoning_effort,
+        depth: child_depth,
+        emit_deltas: true,
+        headless_root: child_config.tools.headless_exec,
+        allowed_tools: None,
+        tool_policy_label: None,
+        workflow_ipc: workflow_ipc
+            .as_ref()
+            .map(WorkflowIpcContext::for_nested_attempt),
+        continuation: continuation_start,
+        fork_prefix: prepared.fork_prefix.clone(),
+    };
+    let surface_task_id = match SurfaceTaskId::try_new(registry_task_id.clone()) {
+        Ok(task_id) => task_id,
+        Err(error) => {
+            let output = continuation_started_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &child_config,
+                format!("child permission identity unavailable: invalid task id ({error})"),
+                worktree_execution.finish(),
+            );
+            return finalize_started_sync_subagent(
+                output,
+                &coordinator,
+                &lease,
+                &task_registry,
+                &registry_task_id,
+                false,
+                durable_reservation.clone(),
+            );
+        }
+    };
+    let surface_subagent_id = match SurfaceSubagentId::try_new(registry_task_id.clone()) {
+        Ok(subagent_id) => subagent_id,
+        Err(error) => {
+            let output = continuation_started_failure(
+                tool_request,
+                description,
+                lifecycle,
+                started_task,
+                &child_config,
+                format!("child permission identity unavailable: invalid subagent id ({error})"),
+                worktree_execution.finish(),
+            );
+            return finalize_started_sync_subagent(
+                output,
+                &coordinator,
+                &lease,
+                &task_registry,
+                &registry_task_id,
+                false,
+                durable_reservation.clone(),
+            );
+        }
+    };
+    // Synchronous children are part of the foreground surface generation.
+    // Without a live surface ingress, fail closed instead of creating a
+    // second presentation path through the task registry.
+    let (activity_owner, activity_sink): (SubagentActivityOwner, Arc<dyn ChildAgentActivitySink>) =
+        match activity_ingress {
+            Some(activity_ingress) => (
+                activity_ingress.owner(),
+                Arc::new(RuntimeSubagentActivitySink {
+                    ingress: activity_ingress,
+                }),
+            ),
+            None => (
+                SubagentActivityOwner::Generation {
+                    operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .expect("UUIDv7 produces a valid legacy operation id"),
+                },
+                Arc::new(LegacySubagentActivitySink),
+            ),
+        };
+    // Allocate the child logical turn before the first activity envelope. The
+    // exact value is then shared by the surface source cursor, runtime turn,
+    // and child permission identity for this attempt.
+    let child_turn_id = TurnId::new();
+    let activity = Arc::new(ChildAgentActivityEmitter::new(
+        SubagentActivityIdentity {
+            task_id: surface_task_id.clone(),
+            subagent_id: surface_subagent_id.clone(),
+            attempt_id: prepared.attempt_id.clone(),
+            turn_id: child_turn_id.clone(),
+            owner: activity_owner,
+        },
+        activity_sink,
+    ));
+    if let Err(error) = activity.publish_payload(SubagentActivityPayload::Started {
+        description: DisplayText::new(&description),
+        batch_id: format!("sync-{registry_task_id}"),
+        batch_size: 1,
+    }) {
+        let output = continuation_started_failure(
+            tool_request,
+            description,
+            lifecycle,
+            started_task,
+            &child_config,
+            format!("child activity start could not be durably published: {error}"),
+            worktree_execution.finish(),
+        );
+        return finalize_started_sync_subagent(
+            output,
+            &coordinator,
+            &lease,
+            &task_registry,
+            &registry_task_id,
+            false,
+            durable_reservation.clone(),
+        );
+    }
+    let child_permission_handler = permission_handler.map(|parent| {
+        Arc::new(ChildPermissionHandler::new(
+            parent,
+            ChildPermissionIdentity::new(
+                surface_task_id.clone(),
+                surface_subagent_id,
+                child_turn_id.clone(),
+                activity.revision_source(),
+            ),
+        )) as Arc<dyn RuntimePermissionRequestHandler + Send + Sync>
+    });
+    let mut child_events = EventFactory::new(format!("subagent-{}", tool_request.id));
+    let mut child_sink = EventSink::new(child_event_output(), output_format).with_observer(
+        Arc::new(ChildEventActivityObserver {
+            emitter: Arc::clone(&activity),
+        }),
+    );
+    let (cancel_watch_stop, cancel_watch_receiver) = mpsc::channel();
+    let parent_cancel = cancel;
+    let child_cancel_watch = child_cancel.clone();
+    let cancel_watcher = thread::spawn(move || {
+        loop {
+            match cancel_watch_receiver.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if parent_cancel.is_cancelled() {
+                child_cancel_watch.cancel();
+                return;
+            }
+            if child_cancel_watch.is_cancelled() {
+                return;
+            }
+        }
+    });
+    let heartbeat = SubagentLeaseHeartbeat::start(
+        None,
+        coordinator.clone(),
+        lease.clone(),
+        Arc::clone(&shared_revision),
+        Some(child_cancel.clone()),
+    );
+    let child = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
