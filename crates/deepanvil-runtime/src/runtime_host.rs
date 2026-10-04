@@ -1626,3 +1626,817 @@ impl RuntimeSurfaceReadTextFileHandler {
                 io::ErrorKind::BrokenPipe,
                 "runtime capability actor closed before read settlement",
             )
+        })?
+    }
+}
+
+impl RuntimeSurfaceWriteTextFileHandler {
+    fn write_text_file(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        path: PathBuf,
+        content: String,
+    ) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestAcpWriteTextFile {
+                fence: self.fence.clone(),
+                request: request.clone(),
+                path,
+                content,
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime capability mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime capability actor is unavailable",
+                ),
+            })?;
+        reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime capability actor closed before write settlement",
+            )
+        })?
+    }
+}
+
+impl RuntimeSurfaceTerminalCreateHandler {
+    fn create_terminal(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: Option<PathBuf>,
+        output_byte_limit: Option<u64>,
+    ) -> io::Result<String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestAcpTerminalCreate {
+                fence: self.fence.clone(),
+                request: request.clone(),
+                command,
+                args,
+                env,
+                cwd,
+                output_byte_limit,
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime capability mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime capability actor is unavailable",
+                ),
+            })?;
+        reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime capability actor closed before terminal create settlement",
+            )
+        })?
+    }
+
+    fn observe_terminal(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        terminal_id: String,
+        kind: surface::SurfaceCapabilityCallKind,
+    ) -> io::Result<RuntimeAcpTerminalObservation> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestAcpTerminalObservation {
+                fence: self.fence.clone(),
+                request: request.clone(),
+                terminal_id,
+                kind,
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime capability mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime capability actor is unavailable",
+                ),
+            })?;
+        reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime capability actor closed before terminal observation settlement",
+            )
+        })?
+    }
+
+    fn cleanup_terminal(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        terminal_id: String,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        let close_detail = terminal_id.clone();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let mut command = ThreadCommand::SurfaceRequestAcpTerminalCleanup {
+            fence: self.fence.clone(),
+            request: request.clone(),
+            terminal_id,
+            reply: reply_tx,
+        };
+        loop {
+            match self.command_tx.try_send(command) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    command = returned;
+                    std::thread::yield_now();
+                }
+                Err(TrySendError::Closed(_)) => {
+                    #[cfg(test)]
+                    crate::acp_stall_trace::record("worker_close_broken_pipe", &close_detail);
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "runtime capability actor is unavailable",
+                    ));
+                }
+            }
+        }
+        let result = reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime capability actor closed before terminal cleanup settlement",
+            )
+        })?;
+        #[cfg(test)]
+        crate::acp_stall_trace::record("worker_close_return", &close_detail);
+        result
+    }
+}
+
+struct RuntimeSurfaceUserInputHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+    cancel: CancelToken,
+}
+
+enum SurfaceInteractionReply<T> {
+    Received(T),
+    Cancelled,
+    Closed,
+}
+
+fn wait_for_surface_interaction_reply<T>(
+    receiver: &mpsc::Receiver<T>,
+    cancel: &CancelToken,
+) -> SurfaceInteractionReply<T> {
+    loop {
+        if cancel.is_cancelled() {
+            return SurfaceInteractionReply::Cancelled;
+        }
+        match receiver.recv_timeout(Duration::from_millis(25)) {
+            Ok(value) => return SurfaceInteractionReply::Received(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return SurfaceInteractionReply::Closed;
+            }
+        }
+    }
+}
+
+impl RuntimeUserInputHandler for RuntimeSurfaceUserInputHandler {
+    fn request_user_input(
+        &self,
+        request: &crate::lifecycle::RuntimeUserInputRequest,
+    ) -> io::Result<Option<crate::lifecycle::RuntimeUserInputResponse>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestUserInput {
+                fence: self.fence.clone(),
+                request: request.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime interaction mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime interaction actor is unavailable",
+                ),
+            })?;
+        match wait_for_surface_interaction_reply(&reply_rx, &self.cancel) {
+            SurfaceInteractionReply::Received(result) => result,
+            SurfaceInteractionReply::Cancelled => Ok(None),
+            SurfaceInteractionReply::Closed => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime interaction actor closed while waiting for user input",
+            )),
+        }
+    }
+}
+
+struct RuntimeSurfaceMcpElicitationHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+    cancel: CancelToken,
+}
+
+struct RuntimeSurfaceApprovalHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+    cancel: CancelToken,
+}
+
+impl RuntimeApprovalHandler for RuntimeSurfaceApprovalHandler {
+    fn resolve_interactive(
+        &self,
+        approval: &deepanvil_core::approval_types::ApprovalRequest,
+        request: &deepanvil_core::tool_types::ToolRequest,
+    ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+        self.request_tool_approval(approval, request, None)
+    }
+
+    fn resolve_interactive_if_answerable(
+        &self,
+        approval: &deepanvil_core::approval_types::ApprovalRequest,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        why: NeedsPerson,
+    ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+        self.request_tool_approval(approval, request, Some(why))
+    }
+}
+
+impl RuntimeSurfaceApprovalHandler {
+    fn request_tool_approval(
+        &self,
+        approval: &deepanvil_core::approval_types::ApprovalRequest,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        needs_person: Option<NeedsPerson>,
+    ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestToolApproval {
+                fence: self.fence.clone(),
+                approval: approval.clone(),
+                request: request.clone(),
+                only_if_answerable: needs_person.is_some(),
+                mcp_definition_changed: needs_person
+                    .is_some_and(NeedsPerson::mcp_definition_changed),
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime interaction mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime interaction actor is unavailable",
+                ),
+            })?;
+        match wait_for_surface_interaction_reply(&reply_rx, &self.cancel) {
+            SurfaceInteractionReply::Received(result) => result,
+            SurfaceInteractionReply::Cancelled => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "tool approval was cancelled before resolution",
+            )),
+            SurfaceInteractionReply::Closed => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime interaction actor closed while waiting for tool approval",
+            )),
+        }
+    }
+}
+
+struct RuntimeSurfacePermissionHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+    cancel: CancelToken,
+}
+
+impl RuntimePermissionRequestHandler for RuntimeSurfacePermissionHandler {
+    fn request_permissions(
+        &self,
+        request: &crate::runtime_permission::RuntimePermissionRequest,
+    ) -> io::Result<crate::runtime_permission::RuntimePermissionResponse> {
+        self.request_permissions_with_retry_overlay(request, None)
+    }
+
+    fn request_permissions_pre_side_effect(
+        &self,
+        request: &crate::runtime_permission::RuntimePermissionRequest,
+        permission_overlay: &crate::runtime_permission::TurnPermissionOverlay,
+    ) -> io::Result<crate::runtime_permission::RuntimePermissionResponse> {
+        self.request_permissions_with_retry_overlay(request, Some(permission_overlay.clone()))
+    }
+}
+
+impl RuntimeSurfacePermissionHandler {
+    fn request_permissions_with_retry_overlay(
+        &self,
+        request: &crate::runtime_permission::RuntimePermissionRequest,
+        retry_overlay: Option<crate::runtime_permission::TurnPermissionOverlay>,
+    ) -> io::Result<crate::runtime_permission::RuntimePermissionResponse> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestPermission {
+                fence: self.fence.clone(),
+                request: request.clone(),
+                retry_overlay,
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime interaction mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime interaction actor is unavailable",
+                ),
+            })?;
+        match wait_for_surface_interaction_reply(&reply_rx, &self.cancel) {
+            SurfaceInteractionReply::Received(result) => result,
+            SurfaceInteractionReply::Cancelled => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "permission request was cancelled before resolution",
+            )),
+            SurfaceInteractionReply::Closed => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime interaction actor closed while waiting for permission response",
+            )),
+        }
+    }
+}
+
+impl McpElicitationHandler for RuntimeSurfaceMcpElicitationHandler {
+    fn handle_elicitation(
+        &self,
+        request: deepanvil_mcp::McpElicitationRequest,
+    ) -> Result<deepanvil_mcp::McpElicitationResponse, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestMcpElicitation {
+                fence: self.fence.clone(),
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "runtime interaction mailbox is full".to_string(),
+                TrySendError::Closed(_) => "runtime interaction actor is unavailable".to_string(),
+            })?;
+        match wait_for_surface_interaction_reply(&reply_rx, &self.cancel) {
+            SurfaceInteractionReply::Received(result) => result,
+            SurfaceInteractionReply::Cancelled => Ok(deepanvil_mcp::McpElicitationResponse::Decline),
+            SurfaceInteractionReply::Closed => Err(
+                "runtime interaction actor closed while waiting for MCP elicitation".to_string(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RuntimeSurfaceProviderResponseIngress {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+}
+
+impl surface::RuntimeProviderResponseIngress for RuntimeSurfaceProviderResponseIngress {
+    fn commit_response(
+        &self,
+        response: &mut crate::model_response::RuntimeModelResponse,
+    ) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitProviderResponse {
+                fence: self.fence.clone(),
+                response: response.clone(),
+                reply: reply_tx,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        let committed = reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime semantic ingress actor closed before commit acknowledgement",
+            )
+        })??;
+        // Later stages (the conversation, the tool results) must use the names
+        // the surface stored, not the provider's originals.
+        *response = committed;
+        Ok(())
+    }
+
+    fn commit_provider_failure(
+        &self,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        message: &str,
+    ) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitProviderFailure {
+                fence: self.fence.clone(),
+                identity: identity.clone(),
+                message: message.to_string(),
+                reply: reply_tx,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+
+    fn commit_provider_attempt_failure(
+        &self,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        retry: &deepanvil_core::provider_types::ProviderRetry,
+    ) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitProviderAttemptFailure {
+                fence: self.fence.clone(),
+                identity: identity.clone(),
+                retry: retry.clone(),
+                reply: reply_tx,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+
+    fn commit_provider_step(
+        &self,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        step: &ProviderStep,
+    ) -> io::Result<()> {
+        self.commit_provider_steps(identity, std::slice::from_ref(step))
+    }
+
+    fn commit_provider_steps(
+        &self,
+        identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        steps: &[ProviderStep],
+    ) -> io::Result<()> {
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitProviderStep {
+                fence: self.fence.clone(),
+                identity: identity.clone(),
+                steps: steps.to_vec(),
+                reply: None,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        Ok(())
+    }
+
+    fn publish_provider_steps(
+        &self,
+        identity: &ModelResponseIdentity,
+        steps: &[ProviderStep],
+    ) -> io::Result<()> {
+        loop {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            send_thread_command_retrying_full(
+                &self.command_tx,
+                ThreadCommand::SurfaceCommitProviderStep {
+                    fence: self.fence.clone(),
+                    identity: identity.clone(),
+                    steps: steps.to_vec(),
+                    reply: Some(reply_tx),
+                },
+            )
+            .map_err(surface_semantic_ingress_send_error)?;
+            let result = reply_rx
+                .recv()
+                .map_err(|_| surface_semantic_ingress_ack_error())?;
+            if matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                // Let the actor settle the earlier commit before publishing
+                // and acknowledging this batch's delivered text.
+                thread::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL);
+                continue;
+            }
+            return result;
+        }
+    }
+
+    fn commit_tool_results(&self, results: &[deepanvil_core::tool_types::ToolResult]) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitToolResults {
+                fence: self.fence.clone(),
+                results: results.to_vec(),
+                reply: reply_tx,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime semantic ingress actor closed before commit acknowledgement",
+            )
+        })?
+    }
+
+    fn commit_tool_output(&self, tool_call_id: &str, chunk: &str) -> io::Result<()> {
+        // Not waited for: the mailbox keeps it ahead of the tool's result.
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitToolOutput {
+                fence: self.fence.clone(),
+                tool_call_id: tool_call_id.to_string(),
+                chunk: chunk.to_string(),
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)
+    }
+
+    fn commit_plan_update(&self, update: &deepanvil_core::plan_types::UpdatePlanArgs) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitPlanUpdate {
+                fence: self.fence.clone(),
+                update: update.clone(),
+                reply: reply_tx,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeSurfaceWorkflowLifecycleIngress {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+}
+
+impl surface::RuntimeWorkflowLifecycleIngress for RuntimeSurfaceWorkflowLifecycleIngress {
+    fn commit_started(
+        &self,
+        started: &surface::RuntimeWorkflowStarted,
+    ) -> io::Result<surface::RuntimeWorkflowIngressReceipt> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceCommitWorkflowStarted {
+                fence: self.fence.clone(),
+                started: started.clone(),
+                reply: reply_tx,
+            })
+            .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+
+    fn commit_finished(&self, finished: &surface::RuntimeWorkflowFinished) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceCommitWorkflowFinished {
+                fence: self.fence.clone(),
+                finished: finished.clone(),
+                reply: reply_tx,
+            })
+            .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+
+    fn progress_ingress(&self) -> Option<Arc<dyn surface::RuntimeWorkflowProgressIngress>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn subagent_activity_ingress(
+        &self,
+    ) -> Option<Arc<dyn surface::RuntimeSubagentActivityIngress>> {
+        Some(Arc::new(RuntimeSurfaceSubagentActivityIngress {
+            command_tx: self.command_tx.clone(),
+            fence: self.fence.clone(),
+            seen: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        }))
+    }
+
+    fn drain_subagent_relay(&self, task_id: &str, attempt_id: &str) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceDrainSubagentRelay {
+                fence: self.fence.clone(),
+                task_id: task_id.to_string(),
+                attempt_id: attempt_id.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+}
+
+impl surface::RuntimeWorkflowProgressIngress for RuntimeSurfaceWorkflowLifecycleIngress {
+    fn commit_progress(&self, progress: &surface::RuntimeWorkflowProgress) -> io::Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceCommitWorkflowProgress {
+                fence: self.fence.clone(),
+                progress: progress.clone(),
+                reply: reply_tx,
+            })
+            .map_err(surface_semantic_ingress_send_error)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?
+    }
+}
+
+#[derive(Debug)]
+struct RuntimeSurfaceSubagentActivityIngress {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+    seen: Arc<Mutex<VecDeque<SeenSubagentActivity>>>,
+}
+
+#[derive(Debug)]
+struct SeenSubagentActivity {
+    commit_id: surface::SurfaceCommitId,
+    digest: surface::Sha256Digest,
+    receipt: SubagentActivityReceipt,
+}
+
+#[cfg(test)]
+type HeldAgentEnd = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
+
+#[cfg(test)]
+fn held_agent_ends_before_ingress() -> &'static std::sync::Mutex<HashMap<String, HeldAgentEnd>> {
+    static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, HeldAgentEnd>>> =
+        std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn held_provider_completion_notifications()
+-> &'static Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>> {
+    static GATES: std::sync::OnceLock<
+        Mutex<HashMap<surface::SurfaceOperationId, mpsc::Receiver<()>>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn held_queue_close_for_test() -> &'static Mutex<HashMap<String, HeldAgentEnd>> {
+    static GATES: std::sync::OnceLock<Mutex<HashMap<String, HeldAgentEnd>>> =
+        std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn held_queue_admission_for_test() -> &'static Mutex<HashMap<String, HeldAgentEnd>> {
+    static GATES: std::sync::OnceLock<Mutex<HashMap<String, HeldAgentEnd>>> =
+        std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+impl surface::RuntimeSubagentActivityIngress for RuntimeSurfaceSubagentActivityIngress {
+    fn owner(&self) -> SubagentActivityOwner {
+        SubagentActivityOwner::Generation {
+            operation_id: self.fence.operation_id.clone(),
+        }
+    }
+
+    fn parent_fence(&self) -> Option<surface::SurfaceOperationFence> {
+        Some(self.fence.clone())
+    }
+
+    fn commit_activity(&self, event: SubagentActivityEvent) -> io::Result<SubagentActivityReceipt> {
+        #[cfg(test)]
+        if matches!(
+            event.payload,
+            crate::child_agent_types::SubagentActivityPayload::Completed { .. }
+        ) {
+            let gate = held_agent_ends_before_ingress()
+                .lock()
+                .unwrap()
+                .remove(event.task_id.as_str());
+            if let Some((reached, release)) = gate {
+                let _ = reached.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        if !event.verify_digest() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "child activity digest verification failed",
+            ));
+        }
+        {
+            let seen = self
+                .seen
+                .lock()
+                .map_err(|_| io::Error::other("activity ingress dedupe state poisoned"))?;
+            if let Some(previous) = seen
+                .iter()
+                .find(|previous| previous.commit_id == event.surface_commit_id)
+            {
+                if previous.digest == event.digest {
+                    return Ok(previous.receipt);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "child activity commit id was reused with a conflicting digest",
+                ));
+            }
+        }
+        let commit_id = event.surface_commit_id.clone();
+        let digest = event.digest.clone();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::SurfaceCommitSubagentActivity {
+                fence: self.fence.clone(),
+                event,
+                reply: reply_tx,
+            },
+        )
+        .map_err(surface_semantic_ingress_send_error)?;
+        let result = reply_rx
+            .recv()
+            .map_err(|_| surface_semantic_ingress_ack_error())?;
+        if let Ok(receipt) = result {
+            let mut seen = self
+                .seen
+                .lock()
+                .map_err(|_| io::Error::other("activity ingress dedupe state poisoned"))?;
+            if seen.len() >= SUBAGENT_ACTIVITY_DEDUPE_CAPACITY {
+                seen.pop_front();
+            }
+            seen.push_back(SeenSubagentActivity {
+                commit_id,
+                digest,
+                receipt,
+            });
+        }
+        result
+    }
+}
+
+fn surface_semantic_ingress_send_error<T>(error: TrySendError<T>) -> io::Error {
+    match error {
+        TrySendError::Full(_) => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "runtime semantic ingress mailbox is full",
+        ),
+        TrySendError::Closed(_) => io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "runtime semantic ingress actor is unavailable",
+        ),
+    }
+}
+
+fn surface_semantic_ingress_ack_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "runtime semantic ingress actor closed before commit acknowledgement",
+    )
+}
+
+struct LegacyThreadOperationExecutor;
+
+impl ThreadOperationExecutor for LegacyThreadOperationExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        if request.operation_kind() == &HostedOperationKind::ManualCompaction {
+            let config = generation.config();
+            let cwd = config.cwd.clone().unwrap_or(std::env::current_dir()?);
+            let before_messages = thread.session().conversation().messages.len();
+            let mut sink = EventSink::new(writer, config.output_format)
+                .with_optional_observer(request.event_observer());
+            sink.emit(events.context_compaction_started("manual", before_messages))?;
+            let session_tools = thread.thread_extensions_handle();
+            let compaction =
+                thread
