@@ -843,3 +843,848 @@ impl RuntimeSubagentBatch {
                         child_budget_usage: None,
                     }),
                     event_error: None,
+                };
+            }
+            (worker_cancel, Some(stop))
+        } else {
+            (self.cancel.clone(), None)
+        };
+        // The worker adopts the record this batch submitted instead of
+        // creating its own, so capacity accounting and the model's view of the
+        // task describe the same task.
+        invocation.submitted_task_id = Some(task_id.clone());
+        let (registry, child_task_id) = (self.registry.clone(), task_id.clone());
+        let join = match thread::Builder::new()
+            .name(format!("deepanvil-subagent-{}", tool_request.id))
+            .spawn(move || {
+                // Disconnect the parent watcher when the worker exits.
+                let _parent_watcher_stop = parent_watcher_stop;
+                let mut output =
+                    run_subagent_worker(invocation, lifecycle, started_task, worker_cancel);
+                if let Some(cancel) = threaded_cancel {
+                    cancel.cancel();
+                }
+                mark_what_the_child_read(&registry, &child_task_id, &mut output.result);
+                output
+            }) {
+            Ok(join) => join,
+            Err(error) => {
+                if !hosted {
+                    self.cancel.cancel();
+                }
+                let message = format!("failed to start subagent worker: {error}");
+                let _ = self.registry.fail(&task_id, message.clone());
+                return SpawnOutcome {
+                    immediate: Some(RuntimeSubagentCallOutput {
+                        tool_request: panic_request.clone(),
+                        description: panic_description,
+                        task: Some(panic_task.with_status(RuntimeTaskStatus::Failed)),
+                        status: RunStatus::Failed,
+                        result: ToolResult::failed_before_start(&panic_request, &message, None),
+                        event_output: None,
+                        event_error: Some(message),
+                        cost_tracker: CostTracker::new(None),
+                        child_budget_usage: None,
+                    }),
+                    event_error: None,
+                };
+            }
+        };
+        self.workers.push(RuntimeSubagentWorker {
+            index,
+            tool_request,
+            description,
+            started_task: panic_task,
+            join,
+        });
+        SpawnOutcome {
+            immediate: None,
+            event_error: None,
+        }
+    }
+
+    /// Waits for every child, admitting queued ones as leases free.
+    ///
+    /// A parent that blocks here gives up its own execution lease first, and
+    /// takes one again before it continues: waiting is not running, and coming
+    /// back from a wait is not a way around the capacity bound. That is what
+    /// lets a tree make progress when every running task is a parent waiting
+    /// for a descendant.
+    pub(crate) fn finish(
+        &mut self,
+        publish_started: &mut dyn FnMut(usize, &RuntimeTaskLifecycle, &str, &str) -> io::Result<()>,
+    ) -> (Vec<(usize, RuntimeSubagentCallOutput)>, Option<io::Error>) {
+        // The scope borrows a registry handle of its own so the wait loop can
+        // still take `&mut self` to start and reap children.
+        let registry = self.registry.clone();
+        let scope = registry.execution_scope(&self.limits);
+        let mut completed: Vec<(usize, RuntimeSubagentCallOutput)> = Vec::new();
+        let mut event_error = None;
+        let waiting_parent = self
+            .parent_task_id
+            .clone()
+            .filter(|_| !self.pending.is_empty() || !self.workers.is_empty());
+        if let Some(parent) = waiting_parent.as_ref() {
+            self.registry
+                .requeue_for_resume(parent, crate::task_view::WaitReason::Dependency);
+        }
+        loop {
+            self.collect_finished(&mut completed);
+            let mut started = Vec::new();
+            self.start_pending(&scope, publish_started, &mut started, &mut event_error);
+            completed.extend(started);
+            if self.workers.is_empty() && self.pending.is_empty() {
+                break;
+            }
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let _ = scope.wait_for_capacity(Some(&self.cancel), BATCH_WAIT_SLICE);
+        }
+        self.collect_finished(&mut completed);
+        for worker in std::mem::take(&mut self.workers) {
+            completed.push((worker.index, join_worker(worker)));
+        }
+        // Every accepted child has a result, including one that never got a
+        // lease: the batch reports it as not started and closes the record, so
+        // it neither looks runnable later nor leaves a queue position behind.
+        for item in std::mem::take(&mut self.pending) {
+            if let Some(output) = self.abandoned_output(&item) {
+                completed.push((item.index, output));
+                continue;
+            }
+            let _ = self.registry.stop(
+                &item.task_id,
+                "the batch ended before this task could start".to_string(),
+            );
+            completed.push((item.index, not_started_output(&item)));
+        }
+        if let Some(parent) = waiting_parent.as_ref() {
+            self.wait_for_parent_lease(&scope, parent);
+        }
+        (completed, event_error)
+    }
+
+    /// Starts whatever pending children the scope will admit now.
+    ///
+    /// A child that was stopped, cancelled, or whose deadline passed while it
+    /// waited is reported instead of started: a queued task never begins after
+    /// the reason it was waiting has expired.
+    fn start_pending(
+        &mut self,
+        scope: &crate::execution_scope::ExecutionScope<'_>,
+        publish_started: &mut dyn FnMut(usize, &RuntimeTaskLifecycle, &str, &str) -> io::Result<()>,
+        started: &mut Vec<(usize, RuntimeSubagentCallOutput)>,
+        event_error: &mut Option<io::Error>,
+    ) {
+        let mut pending = Vec::new();
+        for item in std::mem::take(&mut self.pending) {
+            if let Some(output) = self.abandoned_output(&item) {
+                started.push((item.index, output));
+                continue;
+            }
+            match scope.acquire(&item.task_id, now_unix_ms()) {
+                Admission::Started => {
+                    let PendingSubagentWorker {
+                        index,
+                        invocation,
+                        task_id,
+                        tool_id,
+                        description,
+                    } = item;
+                    let outcome = self.spawn(
+                        index,
+                        *invocation,
+                        task_id,
+                        tool_id,
+                        description,
+                        publish_started,
+                    );
+                    if event_error.is_none() {
+                        *event_error = outcome.event_error;
+                    }
+                    if let Some(output) = outcome.immediate {
+                        started.push((index, output));
+                    }
+                }
+                Admission::Queued => pending.push(item),
+            }
+        }
+        self.pending = pending;
+    }
+
+    /// The result for a queued child that must not start.
+    fn abandoned_output(&self, item: &PendingSubagentWorker) -> Option<RuntimeSubagentCallOutput> {
+        let record = self.registry.get(&item.task_id)?;
+        let cancelled = record.control.cancel.is_cancelled()
+            || matches!(record.status, deepanvil_core::task_types::TaskStatus::Cancelled);
+        let stopped = matches!(
+            record.status,
+            deepanvil_core::task_types::TaskStatus::Stopped
+                | deepanvil_core::task_types::TaskStatus::Completed
+                | deepanvil_core::task_types::TaskStatus::Failed
+                | deepanvil_core::task_types::TaskStatus::Blocked
+        );
+        if !cancelled && !stopped {
+            return None;
+        }
+        let reason = record
+            .error
+            .clone()
+            .or(record.result.clone())
+            .unwrap_or_else(|| "the task was closed before it started".to_string());
+        let (status, result) = if cancelled {
+            (
+                RunStatus::Cancelled,
+                ToolResult::cancelled_before_start(&item.invocation.tool_request, &reason),
+            )
+        } else {
+            (
+                RunStatus::Failed,
+                ToolResult::failed_before_start(&item.invocation.tool_request, &reason, None),
+            )
+        };
+        Some(RuntimeSubagentCallOutput {
+            tool_request: item.invocation.tool_request.clone(),
+            description: item.invocation.request.description.clone(),
+            task: None,
+            status,
+            result,
+            event_output: None,
+            event_error: None,
+            cost_tracker: CostTracker::new(None),
+            child_budget_usage: None,
+        })
+    }
+
+    fn collect_finished(&mut self, completed: &mut Vec<(usize, RuntimeSubagentCallOutput)>) {
+        let mut remaining = Vec::new();
+        for worker in std::mem::take(&mut self.workers) {
+            if worker.join.is_finished() {
+                completed.push((worker.index, join_worker(worker)));
+            } else {
+                remaining.push(worker);
+            }
+        }
+        self.workers = remaining;
+    }
+
+    /// Takes a lease again before the parent continues past the wait.
+    ///
+    /// The parent is `queued` while it waits, so nothing else has to infer
+    /// that it is awake; it becomes `running` only when the scope admits it.
+    fn wait_for_parent_lease(
+        &self,
+        scope: &crate::execution_scope::ExecutionScope<'_>,
+        parent: &str,
+    ) {
+        loop {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            match self.registry.get(parent) {
+                // The parent was stopped while it waited: the caller's own
+                // loop reports the cancellation instead of resuming.
+                None => return,
+                Some(record)
+                    if record.control.cancel.is_cancelled()
+                        || matches!(
+                            record.status,
+                            deepanvil_core::task_types::TaskStatus::Stopped
+                                | deepanvil_core::task_types::TaskStatus::Completed
+                                | deepanvil_core::task_types::TaskStatus::Failed
+                                | deepanvil_core::task_types::TaskStatus::Blocked
+                                | deepanvil_core::task_types::TaskStatus::Cancelled
+                        ) =>
+                {
+                    return;
+                }
+                Some(_) => {}
+            }
+            if scope.acquire(parent, now_unix_ms()) == Admission::Started {
+                return;
+            }
+            let _ = scope.wait_for_capacity(Some(&self.cancel), BATCH_WAIT_SLICE);
+        }
+    }
+}
+
+impl Drop for RuntimeSubagentBatch {
+    /// Nothing queued by this batch is left behind when it goes away.
+    ///
+    /// A child that was accepted but never started is stopped with a reason,
+    /// so it neither holds a queue position forever nor looks runnable after
+    /// the turn that submitted it has ended.
+    fn drop(&mut self) {
+        for item in std::mem::take(&mut self.pending) {
+            let _ = self.registry.stop(
+                &item.task_id,
+                "the submitting turn ended before this task could start".to_string(),
+            );
+        }
+    }
+}
+
+/// Marks a child's result as external when the child, or a task below it,
+/// read content from outside the workspace.
+pub(crate) fn mark_what_the_child_read(
+    registry: &TaskRegistry,
+    task_id: &str,
+    result: &mut ToolResult,
+) {
+    if result.external.is_none()
+        && let Some(read) = registry.external_read_in_tree(task_id)
+    {
+        result.external = Some(deepanvil_core::external_content::ExternalSource::new(
+            result.name.as_str(),
+            Some(&format!("via {read}")),
+        ));
+    }
+}
+
+fn join_worker(worker: RuntimeSubagentWorker) -> RuntimeSubagentCallOutput {
+    match worker.join.join() {
+        Ok(output) => output,
+        Err(payload) => {
+            let error = format!(
+                "Subagent worker panicked after execution started: {}. Inspect external state before retrying.",
+                panic_payload_message(payload)
+            );
+            RuntimeSubagentCallOutput {
+                result: ToolResult::indeterminate_after_start(&worker.tool_request, &error),
+                tool_request: worker.tool_request,
+                description: worker.description,
+                task: Some(worker.started_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: None,
+                event_error: Some(error),
+                cost_tracker: CostTracker::new(None),
+                child_budget_usage: None,
+            }
+        }
+    }
+}
+
+/// The result for a child that was accepted and never started.
+fn not_started_output(item: &PendingSubagentWorker) -> RuntimeSubagentCallOutput {
+    let message = "the task was accepted but did not start before the submitting turn ended";
+    RuntimeSubagentCallOutput {
+        result: ToolResult::cancelled_before_start(&item.invocation.tool_request, message),
+        tool_request: item.invocation.tool_request.clone(),
+        description: item.invocation.request.description.clone(),
+        task: None,
+        status: RunStatus::Cancelled,
+        event_output: None,
+        event_error: None,
+        cost_tracker: CostTracker::new(None),
+        child_budget_usage: None,
+    }
+}
+
+fn cancelled_task_output(
+    invocation: RuntimeSubagentInvocation,
+    registry: &TaskRegistry,
+    task_id: &str,
+) -> RuntimeSubagentCallOutput {
+    let message = registry
+        .get(task_id)
+        .and_then(|record| record.error.or(record.result))
+        .unwrap_or_else(|| {
+            "the task tree was already cancelled when this task was submitted".to_string()
+        });
+    RuntimeSubagentCallOutput {
+        result: ToolResult::cancelled_before_start(&invocation.tool_request, &message),
+        tool_request: invocation.tool_request,
+        description: invocation.request.description,
+        task: None,
+        status: RunStatus::Cancelled,
+        event_output: None,
+        event_error: None,
+        cost_tracker: CostTracker::new(None),
+        child_budget_usage: None,
+    }
+}
+
+/// Marks, when dropped, that a child whose turn ran on a thread of its own
+/// is done saying how it ended; see `TaskControl::end_reported`.
+struct EndReportedWhenDone(crate::tasks::TaskControl);
+
+impl Drop for EndReportedWhenDone {
+    fn drop(&mut self) {
+        self.0.mark_end_reported();
+    }
+}
+
+fn relay_threaded_agent_cancellation(
+    registry: &TaskRegistry,
+    task_id: &str,
+    parent_cancel: &CancelToken,
+    task_cancel: &CancelToken,
+) {
+    loop {
+        if parent_cancel.is_cancelled() {
+            task_cancel.cancel();
+            break;
+        }
+        let terminal = registry
+            .get(task_id)
+            .is_none_or(|task| !task.status.is_active() && !task.status.requires_attention());
+        if terminal {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn run_threaded_agent_worker(
+    invocation: RuntimeSubagentInvocation,
+    _lifecycle: RuntimeSessionLifecycle,
+    started_task: RuntimeTaskLifecycle,
+    cancel: CancelToken,
+) -> RuntimeSubagentCallOutput {
+    let RuntimeSubagentInvocation {
+        tool_request,
+        request,
+        config,
+        child_depth: _,
+        activity_ingress,
+        permission_handler,
+        agent_controller,
+        batch_id,
+        batch_size,
+        task_registry,
+        root_task_id,
+        submitted_task_id,
+        ..
+    } = invocation;
+    let controller = agent_controller.expect("threaded agent branch requires controller");
+    let kept_in_process = controller.keeps_subagents_in_process();
+    let description = request.description.clone();
+    let mode = match request.mode {
+        crate::subagent::SubagentMode::Sync => AgentRunMode::Sync,
+        crate::subagent::SubagentMode::Async => AgentRunMode::Async,
+    };
+    // Held until this worker is done, whichever way it ends: until then the
+    // child's row may still show it running after its record has ended.
+    let mut _end_reported = None;
+    let (surface_activity, permission_handler, registry_task_id, launch_cancel) = if mode
+        == AgentRunMode::Sync
+        && activity_ingress.is_some()
+        && request.isolation == SubagentIsolation::None
+    {
+        if request.resume_from.is_some() {
+            let message = "hosted_sync_resume_unsupported: synchronous hosted subagents cannot resume a continuation";
+            // The task was already accepted when this invocation was
+            // submitted, so a rejection here has to settle it: a record left
+            // behind would keep a queue position for work that never ran.
+            if let Some(task_id) = submitted_task_id.as_deref() {
+                let _ = task_registry.fail(task_id, message.to_string());
+            }
+            return RuntimeSubagentCallOutput {
+                result: ToolResult::failed_before_start(&tool_request, message, None),
+                tool_request,
+                description,
+                task: Some(started_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: None,
+                event_error: Some(message.to_string()),
+                cost_tracker: CostTracker::new(config.model.as_deref()),
+                child_budget_usage: None,
+            };
+        }
+        // The admission step already recorded this task; adopting its id is
+        // what keeps one child from becoming two records. Only a caller that
+        // bypassed admission creates its own record here.
+        let registry_task_id = match submitted_task_id {
+            Some(task_id) => task_id,
+            None => {
+                let registry_task = task_registry.create_subagent_with_parent(
+                    description.clone(),
+                    serialized_subagent_type(&request.subagent_type),
+                    root_task_id.clone(),
+                );
+                arm_subagent_deadline(&task_registry, &registry_task.id, request.deadline_ms);
+                registry_task.id
+            }
+        };
+        if let Err(error) = task_registry.mark_running(&registry_task_id) {
+            let message = format!("failed to mark threaded subagent task running: {error}");
+            let _ = task_registry.fail(&registry_task_id, message.clone());
+            return RuntimeSubagentCallOutput {
+                result: ToolResult::failed_before_start(&tool_request, &message, None),
+                tool_request,
+                description,
+                task: Some(started_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: None,
+                event_error: Some(message),
+                cost_tracker: CostTracker::new(config.model.as_deref()),
+                child_budget_usage: None,
+            };
+        }
+        // Execute against the canonical task's own cancel token. `task_stop`
+        // flips this exact token, so there is no polling race between marking
+        // the task running and installing a cancellation watcher.
+        let task_control = task_registry
+            .get(&registry_task_id)
+            .expect("threaded subagent task exists after mark_running")
+            .control;
+        // Said before the launch shows the child's row, which names the
+        // child's thread only once it has started: a person's stop of that
+        // row reaches the turn through this token from the start.
+        task_control.mark_runs_on_its_own_thread();
+        _end_reported = Some(EndReportedWhenDone(task_control.clone()));
+        let task_cancel = task_control.cancel;
+        // Parent cancellation remains a separate one-way edge. Stopping this
+        // child must never cancel its parent or a sibling.
+        let registry_for_cancel = task_registry.clone();
+        let parent_cancel = cancel.clone();
+        let watcher_task_cancel = task_cancel.clone();
+        let task_id_for_cancel = registry_task_id.clone();
+        let watcher = std::thread::Builder::new()
+            .name(format!("deepanvil-agent-cancel-{}", task_id_for_cancel))
+            .spawn(move || {
+                relay_threaded_agent_cancellation(
+                    &registry_for_cancel,
+                    &task_id_for_cancel,
+                    &parent_cancel,
+                    &watcher_task_cancel,
+                );
+            });
+        if let Err(error) = watcher {
+            let message = format!("failed to watch child cancellation: {error}");
+            let _ = task_registry.fail(&registry_task_id, message.clone());
+            return RuntimeSubagentCallOutput {
+                result: ToolResult::failed_before_start(&tool_request, &message, None),
+                tool_request,
+                description,
+                task: Some(started_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: None,
+                event_error: Some(message),
+                cost_tracker: CostTracker::new(config.model.as_deref()),
+                child_budget_usage: None,
+            };
+        }
+        match threaded_sync_surface_activity(
+            &registry_task_id,
+            &registry_task_id,
+            &description,
+            &batch_id,
+            batch_size,
+            activity_ingress.as_ref().cloned(),
+            kept_in_process,
+        ) {
+            Ok(activity) => {
+                let permission_handler = permission_handler.map(|parent| {
+                    Arc::new(ChildPermissionHandler::new(
+                        parent,
+                        activity.permission_identity,
+                    )) as Arc<dyn RuntimePermissionRequestHandler + Send + Sync>
+                });
+                (
+                    Some(activity.surface_activity),
+                    permission_handler,
+                    Some(registry_task_id),
+                    task_cancel,
+                )
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let _ = task_registry.fail(&registry_task_id, message.clone());
+                return RuntimeSubagentCallOutput {
+                    result: ToolResult::failed_before_start(&tool_request, &message, None),
+                    tool_request,
+                    description,
+                    task: Some(started_task.with_status(RuntimeTaskStatus::Failed)),
+                    status: RunStatus::Failed,
+                    event_output: None,
+                    event_error: Some(message),
+                    cost_tracker: CostTracker::new(config.model.as_deref()),
+                    child_budget_usage: None,
+                };
+            }
+        }
+    } else {
+        // Without a surface ingress the child still is a task in this tree:
+        // admission recorded it, so it has to be marked running here. A record
+        // left `queued` while the child actually executes would keep a queue
+        // position it is not using and hide the lease it does hold.
+        let registry_task_id = submitted_task_id.map(|task_id| {
+            let _ = task_registry.mark_running(&task_id);
+            task_id
+        });
+        (None, permission_handler, registry_task_id, cancel.clone())
+    };
+    // A child the host keeps in its process asks nobody: there is no one
+    // it could ask from here, so what would need an approval or a grant is
+    // refused, and the child says in its reply what it could not do.
+    //
+    // Any other child never inherits an interactive approval handler. The
+    // parent's `RuntimeApprovalHandler` exists only as a non-'static borrow
+    // scoped to the parent turn, so it cannot cross this worker boundary; the
+    // legacy sync child path is identical. Such a child resolves per-tool
+    // approvals from its own RunConfig (RuntimeConfigApprovalHandler), while
+    // user-facing escalations flow through the scoped permission handler.
+    let approval_handler = kept_in_process.then(|| {
+        Arc::new(crate::child_refusal::RefusingApprovalHandler)
+            as Arc<dyn crate::lifecycle::RuntimeApprovalHandler + Send + Sync>
+    });
+    let permission_handler = if kept_in_process {
+        Some(Arc::new(crate::child_refusal::RefusingPermissionHandler)
+            as Arc<dyn RuntimePermissionRequestHandler + Send + Sync>)
+    } else {
+        permission_handler
+    };
+    let launch_surface_activity = surface_activity.clone();
+    let registry_agent_id = registry_task_id
+        .clone()
+        .unwrap_or_else(|| tool_request.id.clone());
+    let launch = controller.launch(AgentLaunchRequest {
+        agent_id: registry_agent_id,
+        task_registry: task_registry.clone(),
+        description: description.clone(),
+        prompt: request.prompt,
+        // The model wrote the prompt: a skill it names is not invoked.
+        typed: Some(deepanvil_core::conversation::TypedParts::none()),
+        model: request.model,
+        reasoning_effort: request.reasoning_effort,
+        subagent_type: request.subagent_type,
+        mode,
+        config: config.clone(),
+        cancel: launch_cancel,
+        // Refusing for a child the host keeps, `None` for any other (see above).
+        approval_handler,
+        permission_handler,
+        surface_activity,
+        scheduled_run: None,
+        batch_id: batch_id.clone(),
+        batch_size,
+    });
+
+    match launch {
+        Ok(launch) => {
+            if let Some(id) = registry_task_id.as_deref() {
+                let _ = task_registry.bind_subagent_thread(id, &launch.thread_id);
+            }
+            let mut status = launch.status;
+            // Only a person's stop of this one child marks its record, and
+            // only in a host that keeps its children here. An interrupt, a
+            // quit, a `deadline_ms` expiry and the `task_stop` tool do not:
+            // their child ends cancelled, as it always has.
+            let stop_origin =
+                (kept_in_process && !launch.running && status == RunStatus::Cancelled)
+                    .then(|| {
+                        registry_task_id
+                            .as_deref()
+                            .and_then(|task_id| task_registry.get(task_id))
+                            .and_then(|record| record.control.stopped_by_person())
+                    })
+                    .flatten();
+            // A person's stop ends the child and not the turn waiting on it:
+            // the turn is told it was stopped and goes on. A stop that came
+            // with the parent's own cancel is the turn's, and still ends it.
+            let stopped_alone = stop_origin.filter(|_| !cancel.is_cancelled());
+            let mut output = if launch.running {
+                let agent_id = registry_task_id
+                    .as_deref()
+                    .unwrap_or(tool_request.id.as_str());
+                serde_json::json!({
+                    "agent_id": agent_id,
+                    "thread_id": launch.thread_id,
+                    "status": "running",
+                })
+                .to_string()
+            } else {
+                launch
+                    .final_message
+                    .clone()
+                    .unwrap_or_else(|| format!("agent {} completed", tool_request.id))
+            };
+            let schema_error = if status == RunStatus::Success {
+                match validate_subagent_output_schema(
+                    &description,
+                    request.schema.as_ref(),
+                    &output,
+                ) {
+                    Ok(normalized) => {
+                        output = normalized;
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            } else {
+                None
+            };
+            if schema_error.is_some() {
+                status = RunStatus::Failed;
+            }
+            if let RunStatus::Blocked { blocker } = &status {
+                output = blocked_subagent_output(blocker);
+            }
+            let mut result = if let RunStatus::Blocked { .. } = &status {
+                let mut result =
+                    ToolResult::failed_after_start(&tool_request, output.clone(), None);
+                result.output = Some(output.clone());
+                result
+            } else if status == RunStatus::Success {
+                ToolResult::completed(&tool_request, output.clone(), false)
+            } else if status == RunStatus::Cancelled {
+                ToolResult::cancelled(
+                    &tool_request,
+                    launch
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "subagent cancelled".to_string()),
+                    None,
+                )
+            } else {
+                ToolResult::failed_after_start(
+                    &tool_request,
+                    schema_error
+                        .or_else(|| launch.error.clone())
+                        .unwrap_or_else(|| status.as_str().to_string()),
+                    None,
+                )
+            };
+            let mut cost_tracker = CostTracker::new(config.model.as_deref());
+            cost_tracker.merge_totals(launch.usage);
+            let usage = launch.usage;
+            let registry_result = if launch.running {
+                Ok(())
+            } else {
+                match (status.clone(), registry_task_id.as_deref()) {
+                    (RunStatus::Success, Some(task_id)) => {
+                        task_registry.complete_with_usage(task_id, output.clone(), Some(usage))
+                    }
+                    (RunStatus::Cancelled, Some(task_id)) => task_registry.stop_with_usage(
+                        task_id,
+                        if let Some(origin) = stop_origin {
+                            person_stop_result(origin).to_string()
+                        } else {
+                            launch
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "subagent cancelled".to_string())
+                        },
+                        Some(usage),
+                    ),
+                    (RunStatus::Blocked { blocker }, Some(task_id)) => task_registry
+                        .block_summary_with_usage(task_id, blocker.clone(), Some(usage)),
+                    (_, Some(task_id)) => task_registry.fail_with_usage(
+                        task_id,
+                        launch
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| status.as_str().to_string()),
+                        Some(usage),
+                    ),
+                    (_, None) => Ok(()),
+                }
+            };
+            let mut event_error = launch.error;
+            if let Err(error) = registry_result {
+                event_error = Some(match event_error {
+                    Some(existing) => {
+                        format!("{existing}; task registry settlement failed: {error}")
+                    }
+                    None => format!("task registry settlement failed: {error}"),
+                });
+            }
+            if let Some(activity) = launch_surface_activity.as_ref() {
+                if let Err(surface_error) = activity.publish_terminal(
+                    status.clone(),
+                    (status == RunStatus::Success).then_some(output.as_str()),
+                    event_error.as_deref(),
+                    usage,
+                ) {
+                    let message = format!(
+                        "surface terminal commit failed: {surface_error}; Inspect external state before retrying"
+                    );
+                    status = RunStatus::Failed;
+                    event_error = Some(message.clone());
+                    result = ToolResult::indeterminate_after_start(&tool_request, message);
+                }
+            }
+            let task_status = if launch.running {
+                RuntimeTaskStatus::Running
+            } else {
+                match &status {
+                    RunStatus::Success => RuntimeTaskStatus::Succeeded,
+                    RunStatus::Cancelled => RuntimeTaskStatus::Cancelled,
+                    RunStatus::Failed
+                    | RunStatus::ApprovalRequired
+                    | RunStatus::VerificationFailed => RuntimeTaskStatus::Failed,
+                    RunStatus::Blocked { .. } => RuntimeTaskStatus::Blocked,
+                }
+            };
+            let task = Some(started_task.with_status(task_status));
+            // Its record and its row end as stopped above, and its task as
+            // cancelled; only what the turn reads of it says it may go on.
+            if let Some(origin) = stopped_alone
+                && status == RunStatus::Cancelled
+            {
+                status = RunStatus::Success;
+                result = ToolResult::completed(
+                    &tool_request,
+                    person_stop_result(origin).to_string(),
+                    false,
+                );
+            }
+            RuntimeSubagentCallOutput {
+                tool_request,
+                description,
+                task,
+                status,
+                result,
+                event_output: (!launch.running).then_some(output),
+                event_error,
+                cost_tracker,
+                child_budget_usage: None,
+            }
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if let Some(task_id) = registry_task_id.as_deref() {
+                let _ = task_registry.fail(task_id, message.clone());
+            }
+            RuntimeSubagentCallOutput {
+                result: ToolResult::failed_before_start(&tool_request, &message, None),
+                tool_request,
+                description,
+                task: Some(started_task.with_status(RuntimeTaskStatus::Failed)),
+                status: RunStatus::Failed,
+                event_output: None,
+                event_error: Some(message),
+                cost_tracker: CostTracker::new(config.model.as_deref()),
+                child_budget_usage: None,
+            }
+        }
+    }
+}
+
+struct ThreadedSyncSurfaceActivity {
+    surface_activity: AgentSurfaceActivity,
+    permission_identity: ChildPermissionIdentity,
+}
+
+fn threaded_sync_surface_activity(
+    task_id: &str,
+    subagent_id: &str,
+    description: &str,
+    batch_id: &str,
+    batch_size: u32,
+    activity_ingress: Option<Arc<dyn RuntimeSubagentActivityIngress>>,
+    kept_in_process: bool,
+) -> io::Result<ThreadedSyncSurfaceActivity> {
+    let Some(activity_ingress) = activity_ingress else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "threaded synchronous subagent requires actor-owned activity ingress",
+        ));
+    };
+    let task_id = SurfaceTaskId::try_new(task_id.to_string()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "threaded synchronous subagent has an invalid surface task id",
+        )
