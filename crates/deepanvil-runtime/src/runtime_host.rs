@@ -23587,3 +23587,816 @@ impl ThreadActor {
                     {
                         self.control_surface_workflow(&client, request_id, action, true)
                     } else {
+                        Err(surface::SurfaceClientCommandError::Unauthorized)
+                    }
+                } else {
+                    Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                };
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceTaskControl {
+                client,
+                request_id,
+                action,
+                reply,
+            } => {
+                let result = if self
+                    .admits_surface_client(&client, surface::SurfaceCapability::ManageTask)
+                {
+                    self.control_surface_task(&client, request_id, action, Some(&*active))
+                } else {
+                    Err(surface::SurfaceClientCommandError::Unauthorized)
+                };
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceReadTaskTranscript {
+                client,
+                request_id,
+                task_id,
+                expected_revision,
+                reply,
+            } => {
+                let result = if self
+                    .admits_surface_client(&client, surface::SurfaceCapability::ReadSnapshot)
+                {
+                    self.read_surface_task_transcript(
+                        Some(&active.task_registry),
+                        request_id,
+                        task_id,
+                        expected_revision,
+                    )
+                } else {
+                    Err(surface::SurfaceClientCommandError::Unauthorized)
+                };
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceMcpServerControl {
+                client,
+                server,
+                action,
+                reply,
+            } => {
+                self.control_surface_mcp_server(&client, server, action, reply);
+            }
+            ThreadCommand::SurfaceMcpServerReconnected {
+                server,
+                result,
+                reply,
+            } => {
+                let _ = reply.send(self.finish_surface_mcp_server_reconnect(&server, result));
+            }
+            ThreadCommand::SurfaceExpandMcpPrompt {
+                client,
+                server,
+                prompt,
+                arguments,
+                reply,
+            } => {
+                self.expand_surface_mcp_prompt(&client, server, prompt, arguments, reply);
+            }
+            ThreadCommand::SurfaceCommitProviderResponse {
+                fence,
+                response,
+                reply,
+            } => {
+                let result = self.commit_surface_provider_response(active, fence, &response);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitSubagentActivity {
+                fence,
+                event,
+                reply,
+            } => {
+                let result = self.commit_surface_subagent_activity(active, fence, event);
+                let _ = reply.send(result);
+                // An agent of the turn that reports runs in this process: a
+                // hand-off asked for before it started is not left waiting
+                // for the generation to refuse it.
+                if let Some(control) = active.surface_background_control.as_ref() {
+                    control.refuse_waiting_transfer_if_kept_subagents_run();
+                }
+            }
+            ThreadCommand::SurfaceDrainSubagentRelay {
+                fence,
+                task_id,
+                attempt_id,
+                reply,
+            } => {
+                let result =
+                    self.drain_subagent_relay(active, fence.clone(), &task_id, &attempt_id);
+                if let Err(error) = &result {
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) {
+                        self.record_subagent_relay_failure(
+                            &task_id,
+                            &attempt_id,
+                            error,
+                            Some(fence),
+                        );
+                    }
+                } else {
+                    self.clear_subagent_relay_poll_failure(&task_id, &attempt_id);
+                }
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitProviderFailure {
+                fence,
+                identity,
+                message,
+                reply,
+            } => {
+                let result =
+                    self.commit_surface_provider_failure(active, fence, &identity, &message);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitProviderAttemptFailure {
+                fence,
+                identity,
+                retry,
+                reply,
+            } => {
+                let result = self.commit_surface_provider_attempt_failure(
+                    active,
+                    fence,
+                    &identity,
+                    Some(retry),
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitProviderStep {
+                fence,
+                identity,
+                steps,
+                reply,
+            } => {
+                let result =
+                    self.commit_surface_provider_steps(Some(active), fence, &identity, &steps);
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                } else if let Err(error) = result {
+                    // A queued delta can outlive a user/host cancellation. Once
+                    // terminalization has started, that stale ingress must not
+                    // turn the intended cancellation into a runtime failure.
+                    if active.surface_terminalization.is_none()
+                        && !active.generation.cancel.is_cancelled()
+                    {
+                        active.surface_execution_failure =
+                            Some(surface::GenerationExecutionFailureClass::RuntimeInvariant);
+                        active.surface_execution_failure_diagnostic =
+                            Some(surface_safe_diagnostic(
+                                &error.to_string(),
+                                "provider stream commit failed",
+                            ));
+                    }
+                }
+            }
+            ThreadCommand::SurfaceCommitToolResults {
+                fence,
+                results,
+                reply,
+            } => {
+                let result = self.commit_surface_tool_results(active, fence, &results);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitToolOutput {
+                fence,
+                tool_call_id,
+                chunk,
+            } => {
+                // Output that cannot be recorded now is recorded with the
+                // tool's result.
+                let _ = self.commit_surface_tool_output(active, fence, &tool_call_id, &chunk);
+            }
+            ThreadCommand::SurfaceCommitPlanUpdate {
+                fence,
+                update,
+                reply,
+            } => {
+                let result = self.commit_surface_plan_update(active, fence, &update);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitWorkflowStarted {
+                fence,
+                started,
+                reply,
+            } => {
+                let result = self.commit_surface_workflow_started(active, fence, &started);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitWorkflowFinished {
+                fence,
+                finished,
+                reply,
+            } => {
+                let result = self.commit_surface_workflow_finished(active, fence, &finished);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCommitWorkflowProgress {
+                fence,
+                progress,
+                reply,
+            } => {
+                let result = self.commit_surface_workflow_progress(fence, &progress);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRequestToolApproval {
+                fence,
+                approval,
+                request,
+                only_if_answerable,
+                mcp_definition_changed,
+                reply,
+            } => {
+                self.request_surface_tool_approval(
+                    active,
+                    fence,
+                    approval,
+                    request,
+                    only_if_answerable,
+                    mcp_definition_changed,
+                    reply,
+                );
+            }
+            ThreadCommand::SurfaceRequestPermission {
+                fence,
+                request,
+                retry_overlay,
+                reply,
+            } => {
+                self.request_surface_permission(active, fence, request, retry_overlay, reply);
+            }
+            ThreadCommand::SurfaceRequestUserInput {
+                fence,
+                request,
+                reply,
+            } => {
+                if Self::surface_interaction_admission_closed(active) {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "runtime generation is terminalizing",
+                    )));
+                } else {
+                    self.request_surface_user_input(active, fence, request, reply);
+                }
+            }
+            ThreadCommand::SurfaceRequestMcpElicitation {
+                fence,
+                request,
+                reply,
+            } => {
+                if Self::surface_interaction_admission_closed(active) {
+                    let _ = reply.send(Err("runtime generation is terminalizing".to_string()));
+                } else {
+                    self.request_surface_mcp_elicitation(active, fence, request, reply);
+                }
+            }
+            ThreadCommand::SurfaceRequestAcpReadTextFile {
+                fence,
+                request,
+                path,
+                line,
+                limit,
+                reply,
+            } => {
+                self.request_surface_acp_read_text_file(
+                    active, fence, request, path, line, limit, reply,
+                );
+            }
+            ThreadCommand::SurfaceClaimAcpReadTextFileWrite {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.claim_surface_acp_read_text_file_write(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpReadTextFileWritten {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.mark_surface_acp_read_text_file_written(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpReadTextFileSettled {
+                client,
+                call_id,
+                capability_revision,
+                settlement,
+                reply,
+            } => {
+                let result = self.settle_surface_acp_read_text_file(
+                    &client,
+                    call_id,
+                    capability_revision,
+                    settlement,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRequestAcpWriteTextFile {
+                fence,
+                request,
+                path,
+                content,
+                reply,
+            } => {
+                self.request_surface_acp_write_text_file(
+                    active, fence, request, path, content, reply,
+                );
+            }
+            ThreadCommand::SurfacePermitAcpWriteTextFileDelivery {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.permit_surface_acp_write_text_file_delivery(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpWriteTextFileWritten {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.mark_surface_acp_write_text_file_written(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpWriteTextFileSettled {
+                client,
+                call_id,
+                capability_revision,
+                settlement,
+                reply,
+            } => {
+                let result = self.settle_surface_acp_write_text_file(
+                    &client,
+                    call_id,
+                    capability_revision,
+                    settlement,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRequestAcpTerminalCreate {
+                fence,
+                request,
+                command,
+                args,
+                env,
+                cwd,
+                output_byte_limit,
+                reply,
+            } => {
+                self.request_surface_acp_terminal_create(
+                    active,
+                    fence,
+                    request,
+                    command,
+                    args,
+                    env,
+                    cwd,
+                    output_byte_limit,
+                    reply,
+                );
+            }
+            ThreadCommand::SurfacePermitAcpTerminalCreateDelivery {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.permit_surface_acp_terminal_create_delivery(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpTerminalCreateWritten {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.mark_surface_acp_terminal_create_written(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpTerminalCreateSettled {
+                client,
+                call_id,
+                capability_revision,
+                settlement,
+                reply,
+            } => {
+                let result = self.settle_surface_acp_terminal_create(
+                    &client,
+                    call_id,
+                    capability_revision,
+                    settlement,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRequestAcpTerminalObservation {
+                fence,
+                request,
+                terminal_id,
+                kind,
+                reply,
+            } => {
+                self.request_surface_acp_terminal_observation(
+                    active,
+                    fence,
+                    request,
+                    terminal_id,
+                    kind,
+                    reply,
+                );
+            }
+            ThreadCommand::SurfaceClaimAcpTerminalObservationWrite {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.claim_surface_acp_terminal_observation_write(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpTerminalObservationWritten {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.mark_surface_acp_terminal_observation_written(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpTerminalObservationSettled {
+                client,
+                call_id,
+                capability_revision,
+                settlement,
+                reply,
+            } => {
+                let result = self.settle_surface_acp_terminal_observation(
+                    &client,
+                    call_id,
+                    capability_revision,
+                    settlement,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRequestAcpTerminalCleanup {
+                fence,
+                request,
+                terminal_id,
+                reply,
+            } => {
+                self.request_surface_acp_terminal_cleanup(
+                    active,
+                    fence,
+                    request,
+                    terminal_id,
+                    reply,
+                );
+            }
+            ThreadCommand::SurfaceAcpTerminalCleanupWritten {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            } => {
+                let result = self.mark_surface_acp_terminal_cleanup_written(
+                    &client,
+                    call_id,
+                    capability_revision,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceAcpTerminalCleanupSettled {
+                client,
+                call_id,
+                capability_revision,
+                settlement,
+                reply,
+            } => {
+                let result = self.settle_surface_acp_terminal_cleanup(
+                    &client,
+                    call_id,
+                    capability_revision,
+                    settlement,
+                );
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            ThreadCommand::SurfaceRespondInteraction {
+                client,
+                request_id,
+                selector,
+                response,
+                reply,
+            } => {
+                let result =
+                    self.respond_surface_interaction(&client, request_id, selector, response);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRespondInteractionById {
+                client,
+                request_id,
+                interaction_id,
+                answer,
+                reply,
+            } => {
+                let result = self.respond_surface_interaction_by_id(
+                    &client,
+                    request_id,
+                    interaction_id,
+                    answer,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceProjectHeadlessInteraction {
+                client,
+                interaction_id,
+                reply,
+            } => {
+                let result = self.project_headless_interaction(&client, interaction_id);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRespondInteractionByIdWithPolicy {
+                client,
+                request_id,
+                interaction_id,
+                answer,
+                policy,
+                reply,
+            } => {
+                let result = self.respond_surface_interaction_by_id_with_policy(
+                    &client,
+                    request_id,
+                    interaction_id,
+                    answer,
+                    policy,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceRetryFinalization {
+                client,
+                token,
+                reply,
+            } => {
+                let result = if self
+                    .admits_surface_client(&client, surface::SurfaceCapability::RepairThread)
+                {
+                    Ok(self.retry_surface_finalization(token))
+                } else {
+                    Err(surface::SurfaceClientCommandError::Unauthorized)
+                };
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            ThreadCommand::SurfaceSuspendOperationForTest {
+                operation_id,
+                reply,
+            } => {
+                let result = (|| {
+                    let fence = active
+                        .surface_operation
+                        .as_ref()
+                        .filter(|fence| fence.operation_id == operation_id)
+                        .cloned()
+                        .ok_or(surface::SurfaceClientCommandError::Unauthorized)?;
+                    let request_id = Self::surface_operation_record(
+                        self.resident_surface.coordinator.state().snapshot(),
+                        &operation_id,
+                    )
+                    .map(|operation| operation.request_id.clone())
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+                    let interrupt_batch = self.surface_operation_batch(
+                        &operation_id,
+                        vec![surface::OperationPatch::ControlIntentCommitted {
+                            operation_id: operation_id.clone(),
+                            request_id,
+                            intent: surface::PendingControlIntent::Interrupt {
+                                generation_fence: fence.clone(),
+                            },
+                        }],
+                    );
+                    self.resident_surface
+                        .coordinator
+                        .commit_actor_generation_interrupt_batch(fence.clone(), &interrupt_batch)
+                        .map_err(|error| {
+                            eprintln!("deepanvil: test interrupt commit failed: {error:?}");
+                            surface::SurfaceClientCommandError::RuntimeUnavailable
+                        })?;
+                    let batch = self.surface_operation_batch(
+                        &operation_id,
+                        vec![
+                            surface::OperationPatch::GenerationStopped {
+                                fence: fence.clone(),
+                                reason: surface::GenerationStopReason::InterruptedResumable,
+                                usage_delta: surface::UsageTotals::default(),
+                            },
+                            surface::OperationPatch::Suspended {
+                                operation_id: operation_id.clone(),
+                                cause: surface::SuspensionCause::Interrupted {
+                                    generation_id: fence.generation_id,
+                                },
+                            },
+                        ],
+                    );
+                    self.resident_surface
+                        .coordinator
+                        .commit_live_generation_suspend_batch(fence, &batch)
+                        .map_err(|error| {
+                            eprintln!("deepanvil: test suspension commit failed: {error:?}");
+                            surface::SurfaceClientCommandError::RuntimeUnavailable
+                        })?;
+                    active.surface_operation = None;
+                    active.generation.cancel.cancel();
+                    Ok(())
+                })();
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            ThreadCommand::SurfaceActorTestProbe {
+                operation_id,
+                reply,
+            } => {
+                let legacy_completion = active
+                    .surface_operation
+                    .as_ref()
+                    .filter(|fence| fence.operation_id == operation_id)
+                    .map(|_| active.completion.clone());
+                let _ = reply.send(SurfaceActorTestProbe {
+                    waiter_count: self
+                        .resident_surface
+                        .commit
+                        .terminal_waiter_count(&operation_id),
+                    legacy_completion,
+                    pending_manual_compaction_completion: self
+                        .operation_recovery
+                        .pending_manual_compaction
+                        .is_some(),
+                    pending_workflow_completion: self
+                        .background_controller
+                        .has_pending_completion_operation(&operation_id),
+                    pending_admission_repair: self
+                        .resident_surface
+                        .commit
+                        .admission_repair(&operation_id)
+                        .is_some(),
+                    exact_interaction_selector: exact_interaction_selector_for_test(
+                        &self.resident_surface,
+                        &operation_id,
+                    ),
+                    cold_recovery_tool_approval_owner: self
+                        .resident_surface
+                        .interactions
+                        .cold_recovery_owners
+                        .values()
+                        .any(|owner| owner.operation_id() == &operation_id),
+                    resident_interaction_count: self.resident_surface.interactions.len(),
+                    secret_bearing_interaction_count: self
+                        .resident_surface
+                        .interactions
+                        .values()
+                        .filter(|interaction| interaction.private_response.is_some())
+                        .count(),
+                    pending_capability_loss: pending_capability_loss_for_test(
+                        &self.resident_surface,
+                    ),
+                    pending_terminalization: pending_terminalization_for_test(
+                        &self.resident_surface,
+                    ),
+                    interaction_admission_closed: Self::surface_interaction_admission_closed(
+                        active,
+                    ),
+                });
+            }
+            ThreadCommand::StartTurn { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::StartDelegatedTurnOnSurface { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::LaunchWorkflow { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::InterruptOperation {
+                operation_id,
+                reply,
+            } => {
+                if operation_id != active.operation_id {
+                    let _ = reply.send(Ok(InterruptOperationResult::Stale {
+                        requested_operation_id: operation_id,
+                        active: generation,
+                    }));
+                    return;
+                }
+                if !active.request.surface_goal_owned
+                    && self.goal_controller.has_active_control(active.operation_id)
+                {
+                    let already_requested = active.generation.cancel.is_cancelled();
+                    match self.pause_active_goal(active, "goal run interrupted by user") {
+                        Ok(()) => {
+                            let result = if already_requested {
+                                InterruptOperationResult::AlreadyRequested { generation }
+                            } else {
+                                InterruptOperationResult::Requested { generation }
+                            };
+                            active.pending_goal_interrupt_replies.push((reply, result));
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                    return;
+                }
+                let result = if active.generation.cancel.is_cancelled() {
+                    InterruptOperationResult::AlreadyRequested { generation }
+                } else {
+                    self.pause_prompt_queue_for_interrupt();
+                    active.generation.user_interrupted = true;
+                    Self::cancel_active_task_tree(active);
+                    InterruptOperationResult::Requested { generation }
+                };
+                let _ = reply.send(Ok(result));
+            }
+            ThreadCommand::InterruptActive {
+                expected_follow,
+                reply,
+            } => {
+                let _ = reply.send(self.interrupt_current_generation(
+                    active,
+                    expected_follow.as_ref(),
+                    true,
+                ));
+            }
+            ThreadCommand::PauseGoalRun {
+                operation_id,
+                reply,
+            } => {
+                self.request_goal_pause_with_reply(active, operation_id, reply);
+            }
+            ThreadCommand::ResumeOperation {
+                operation_id,
+                reply,
+            } => {
+                let result = if operation_id != active.operation_id {
+                    ResumeOperationResult::Stale {
+                        requested_operation_id: operation_id,
+                        active: generation,
+                    }
+                } else if !active.request.is_resumable() {
+                    ResumeOperationResult::NotResumable { generation }
+                } else if !active.generation.cancel.is_cancelled() {
+                    ResumeOperationResult::NotInterrupted { generation }
+                } else if active.resume_queued {
+                    ResumeOperationResult::AlreadyQueued { generation }
+                } else {
+                    active.resume_queued = true;
+                    ResumeOperationResult::Queued { generation }
+                };
+                let _ = reply.send(Ok(result));
+            }
+            ThreadCommand::SteerOperation {
+                operation_id,
+                input,
