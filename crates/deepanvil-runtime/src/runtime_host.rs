@@ -2440,3 +2440,817 @@ impl ThreadOperationExecutor for LegacyThreadOperationExecutor {
             let session_tools = thread.thread_extensions_handle();
             let compaction =
                 thread
+                    .session_mut()
+                    .compact(config, &cwd, &session_tools, cancel, |outcome| {
+                        generation.prepare_manual_compaction(outcome)
+                    })?;
+            if let Some(usage) = compaction.usage {
+                sink.emit(events.usage_updated(usage))?;
+            }
+            let before_messages = compaction.before.messages.len();
+            let after_messages = compaction.after.messages.len();
+            let mut completed = events.context_compacted(
+                "manual",
+                compaction.strategy,
+                before_messages,
+                after_messages,
+                before_messages.saturating_sub(after_messages),
+                "compacted context manually",
+            );
+            completed.payload["observation"] =
+                crate::compaction::compaction_observation_payload(&compaction.observation);
+            sink.emit(completed)?;
+            return Ok(ThreadOperationOutcome::Completed {
+                status: if cancel.is_cancelled() {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Success
+                },
+                end_reason: if cancel.is_cancelled() {
+                    crate::lifecycle::TurnEndReason::Cancelled
+                } else {
+                    crate::lifecycle::TurnEndReason::Unclassified
+                },
+                background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+                terminal: None,
+                verification: None,
+                // Manual compaction does not execute file-writing tools.
+                writes_applied: false,
+            });
+        }
+        if request.operation_kind() != &HostedOperationKind::Turn
+            && request.operation_kind() != &HostedOperationKind::GoalRun
+            && !matches!(
+                request.operation_kind(),
+                HostedOperationKind::BackgroundContinuation { .. }
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "runtime executor received an unsupported operation kind",
+            ));
+        }
+        thread
+            .run_request_with_event_factory_and_cancel_outcome_unbound(
+                generation.config(),
+                &request.thread_turn_request(generation),
+                writer,
+                events,
+                cancel.clone(),
+            )
+            .map(|outcome| match outcome {
+                crate::controller::ThreadTurnOutcome::Completed {
+                    status,
+                    end_reason,
+                    background_workflows,
+                    terminal,
+                    verification,
+                    writes_applied,
+                } => ThreadOperationOutcome::Completed {
+                    status,
+                    end_reason,
+                    background_workflows,
+                    terminal,
+                    verification,
+                    // Preserve the completed turn signal for the headless session emit.
+                    writes_applied,
+                },
+                crate::controller::ThreadTurnOutcome::ProviderSuspended {
+                    suspension,
+                    background_workflows,
+                } => ThreadOperationOutcome::ProviderSuspended {
+                    suspension,
+                    background_workflows,
+                },
+            })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeHostError {
+    HostUnavailable,
+    ThreadUnavailable,
+    MailboxFull { owner: &'static str },
+    ResponseChannelClosed { owner: &'static str },
+    OperationActive { operation_id: OperationId },
+    GoalControlFailed { message: String },
+    RewindFailed { message: String },
+    ThreadStartFailed { message: String },
+    WorkflowLaunchFailed { message: String },
+    RuntimeStartFailed { message: String },
+    ToolResultImagesReadFailed { message: String },
+    TerminalReadFailed { message: String },
+    TerminalStopFailed { message: String },
+    ThreadActorPanicked { thread_id: String, message: String },
+    ThreadShutdownTimedOut { thread_id: String },
+    SupervisorPanicked,
+}
+
+impl fmt::Display for RuntimeHostError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HostUnavailable => formatter.write_str("runtime host is unavailable"),
+            Self::ThreadUnavailable => formatter.write_str("runtime thread is unavailable"),
+            Self::MailboxFull { owner } => write!(formatter, "{owner} command mailbox is full"),
+            Self::ResponseChannelClosed { owner } => {
+                write!(formatter, "{owner} response channel closed")
+            }
+            Self::OperationActive { operation_id } => {
+                write!(formatter, "operation {operation_id:?} is already active")
+            }
+            Self::GoalControlFailed { message } => {
+                write!(formatter, "goal control command failed: {message}")
+            }
+            Self::RewindFailed { message } => {
+                write!(formatter, "rewind failed: {message}")
+            }
+            Self::ThreadStartFailed { message } => {
+                write!(formatter, "failed to start runtime thread: {message}")
+            }
+            Self::WorkflowLaunchFailed { message } => {
+                write!(formatter, "failed to launch workflow: {message}")
+            }
+            Self::RuntimeStartFailed { message } => {
+                write!(formatter, "failed to start runtime host: {message}")
+            }
+            Self::ToolResultImagesReadFailed { message } => {
+                write!(formatter, "failed to read tool result images: {message}")
+            }
+            Self::TerminalReadFailed { message } => {
+                write!(formatter, "could not read background commands: {message}")
+            }
+            Self::TerminalStopFailed { message } => {
+                write!(formatter, "could not stop the command: {message}")
+            }
+            Self::ThreadActorPanicked { thread_id, message } => {
+                write!(
+                    formatter,
+                    "runtime thread actor {thread_id} panicked: {message}"
+                )
+            }
+            Self::ThreadShutdownTimedOut { thread_id } => {
+                write!(formatter, "runtime thread {thread_id} shutdown timed out")
+            }
+            Self::SupervisorPanicked => formatter.write_str("runtime host supervisor panicked"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeHostError {}
+
+fn terminal_read_failed(error: io::Error) -> RuntimeHostError {
+    RuntimeHostError::TerminalReadFailed {
+        message: error.to_string(),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InterruptOperationResult {
+    Requested {
+        generation: GenerationFence,
+    },
+    AlreadyRequested {
+        generation: GenerationFence,
+    },
+    Stale {
+        requested_operation_id: OperationId,
+        active: GenerationFence,
+    },
+    Idle {
+        requested_operation_id: OperationId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PauseGoalRunResult {
+    Requested {
+        generation: GenerationFence,
+    },
+    AlreadyRequested {
+        generation: GenerationFence,
+    },
+    NotGoalRun {
+        generation: GenerationFence,
+    },
+    Stale {
+        requested_operation_id: OperationId,
+        active: GenerationFence,
+    },
+    Idle {
+        requested_operation_id: OperationId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResumeOperationResult {
+    Queued {
+        generation: GenerationFence,
+    },
+    AlreadyQueued {
+        generation: GenerationFence,
+    },
+    NotInterrupted {
+        generation: GenerationFence,
+    },
+    NotResumable {
+        generation: GenerationFence,
+    },
+    Stale {
+        requested_operation_id: OperationId,
+        active: GenerationFence,
+    },
+    Idle {
+        requested_operation_id: OperationId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SteerOperationResult {
+    Accepted {
+        generation: GenerationFence,
+    },
+    Rejected {
+        requested_operation_id: OperationId,
+        active: Option<GenerationFence>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GenerationAdmissionResult {
+    Accepted {
+        generation: GenerationFence,
+    },
+    Rejected {
+        requested: GenerationFence,
+        active: Option<GenerationFence>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenerationPhase {
+    Running,
+    Interrupted,
+    ResumeQueued,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeThreadState {
+    Idle,
+    Running {
+        generation: GenerationFence,
+        phase: GenerationPhase,
+    },
+    Unavailable,
+}
+
+pub struct RuntimeThreadStartRequest {
+    config: RunConfig,
+    title: String,
+    preloaded: Option<SessionTranscript>,
+    inherited_conversation: Option<Conversation>,
+    parent_thread_id: Option<String>,
+    agent_root_thread_id: Option<String>,
+    agent_depth: u32,
+    agent_type: Option<deepanvil_core::subagent_types::SubagentType>,
+    agent_task_id: Option<String>,
+    agent_task_registry: Option<TaskRegistry>,
+    scheduled_run: Option<Arc<crate::schedules::run::ScheduledRunContext>>,
+    mcp_registry: Option<McpRegistry>,
+    prepared_record_meta: Option<SessionMeta>,
+    prepared_runtime_thread_id: Option<String>,
+    ephemeral_one_shot: Option<surface::FirstOperationCompletionPolicy>,
+    ephemeral_reservation_timeout: Duration,
+    #[cfg(test)]
+    ephemeral_close_commit_failures: usize,
+    replace_resume_scope: bool,
+}
+
+impl RuntimeThreadStartRequest {
+    fn restore_agent_scope_from_meta(
+        &mut self,
+        meta: &SessionMeta,
+    ) -> Result<(), RuntimeHostError> {
+        if self.agent_type.is_some() {
+            return Ok(());
+        }
+        let Some(scope) = meta.agent_scope.as_ref() else {
+            return Ok(());
+        };
+        let registry = TaskRegistry::attach_for_cwd(
+            scope.task_registry_session_id.clone(),
+            std::path::Path::new(&meta.cwd),
+        );
+        let task =
+            registry
+                .get(&scope.task_id)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: format!(
+                        "subagent thread metadata references missing task {}",
+                        scope.task_id
+                    ),
+                })?;
+        if task.task_type != deepanvil_core::task_types::TaskType::Subagent
+            || task.subagent_child_thread_id.as_deref() != Some(meta.session_id.as_str())
+        {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "subagent thread metadata does not match its durable task binding"
+                    .to_string(),
+            });
+        }
+        self.parent_thread_id.clone_from(&meta.parent_id);
+        self.agent_root_thread_id = Some(scope.root_thread_id.clone());
+        self.agent_depth = scope.depth;
+        self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
+        self.agent_type = Some(scope.subagent_type.clone());
+        self.agent_task_id = Some(scope.task_id.clone());
+        self.agent_task_registry = Some(registry);
+        Ok(())
+    }
+
+    pub fn new(mut config: RunConfig, title: impl Into<String>) -> Self {
+        config.additional_working_directories.retain(|directory| {
+            directory.source != crate::runtime_permission::SESSION_METADATA_DIRECTORY_SOURCE
+        });
+        Self {
+            config,
+            title: title.into(),
+            preloaded: None,
+            inherited_conversation: None,
+            parent_thread_id: None,
+            agent_root_thread_id: None,
+            agent_depth: 0,
+            agent_type: None,
+            agent_task_id: None,
+            agent_task_registry: None,
+            scheduled_run: None,
+            mcp_registry: None,
+            prepared_record_meta: None,
+            prepared_runtime_thread_id: None,
+            ephemeral_one_shot: None,
+            ephemeral_reservation_timeout: Duration::from_millis(
+                surface::SURFACE_RESERVATION_LEASE_MS,
+            ),
+            #[cfg(test)]
+            ephemeral_close_commit_failures: 0,
+            replace_resume_scope: false,
+        }
+    }
+
+    pub fn with_preloaded(mut self, preloaded: SessionTranscript) -> Self {
+        self.preloaded = Some(preloaded);
+        self
+    }
+
+    pub(crate) fn with_agent_parent(
+        mut self,
+        parent_thread_id: impl Into<String>,
+        root_thread_id: impl Into<String>,
+        depth: u32,
+        agent_type: deepanvil_core::subagent_types::SubagentType,
+        agent_task_id: String,
+        agent_task_registry: TaskRegistry,
+    ) -> Self {
+        self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
+        self.config.startup_approval_mode = None;
+        self.parent_thread_id = Some(parent_thread_id.into());
+        self.agent_root_thread_id = Some(root_thread_id.into());
+        self.agent_depth = depth;
+        self.agent_type = Some(agent_type);
+        self.agent_task_id = Some(agent_task_id);
+        self.agent_task_registry = Some(agent_task_registry);
+        self
+    }
+
+    fn with_attached_side_context(
+        mut self,
+        parent_thread_id: impl Into<String>,
+        conversation: Conversation,
+    ) -> Self {
+        self.config.history_mode = HistoryMode::Disabled;
+        self.config.auto_memory = false;
+        self.config.approval_mode = ApprovalMode::Plan;
+        self.config.startup_approval_mode = None;
+        self.config.computer_use.interactive = false;
+        self.config.alarms.interactive = false;
+        self.inherited_conversation = Some(conversation);
+        self.parent_thread_id = Some(parent_thread_id.into());
+        self
+    }
+
+    /// Lends the thread `mcp_registry`, in place of the one it would start
+    /// for its config. The lender still owns it: the thread does not close
+    /// it when it ends, until the lender hands it over with
+    /// [`RuntimeThreadHandle::adopt_mcp_registry`].
+    pub fn with_mcp_registry(mut self, mcp_registry: McpRegistry) -> Self {
+        self.mcp_registry = Some(mcp_registry);
+        self
+    }
+
+    pub fn with_ephemeral_non_catalogued_one_shot(
+        mut self,
+        close_after: surface::FirstOperationCompletionPolicy,
+    ) -> Self {
+        self.ephemeral_one_shot = Some(close_after);
+        self
+    }
+
+    pub(crate) fn with_resume_scope_replacement(mut self) -> Self {
+        self.replace_resume_scope = true;
+        self
+    }
+
+    fn start(self, defer_resume_writes: bool) -> io::Result<RuntimeThread> {
+        let inherited_conversation = self.inherited_conversation;
+        // The servers connect in the background. A turn waits, before its
+        // first model request, only for those still connecting.
+        let mcp_registry = self.mcp_registry.unwrap_or_else(|| {
+            deepanvil_mcp::initialize_registry(
+                &self.config.mcp_servers,
+                self.config.mcp_credentials_path.clone(),
+            )
+        });
+        let mut thread = RuntimeThread::start_with_prepared_history_and_runtime_id(
+            &self.config,
+            self.title,
+            self.preloaded,
+            mcp_registry,
+            self.prepared_record_meta,
+            self.prepared_runtime_thread_id,
+            defer_resume_writes,
+        )?;
+        if let Some(mut conversation) = inherited_conversation {
+            // Preserve the inherited provider-cache prefix unless it advertises
+            // a capability that this side conversation cannot use.
+            if matches!(conversation.messages.first(), Some(Message::System { content, .. })
+                if content.lines().any(|line| line == "### computer"))
+                && let Some(system_prompt) =
+                    thread.session().conversation().messages.first().cloned()
+            {
+                conversation.messages[0] = system_prompt;
+            }
+            conversation.internal_context = Default::default();
+            conversation.add_system_pinned(SIDE_CONVERSATION_BOUNDARY.to_string());
+            *thread.session_mut().conversation_mut() = conversation;
+        }
+        Ok(thread)
+    }
+
+    fn prepare(mut self) -> Result<PreparedRuntimeThreadStart, RuntimeHostError> {
+        let cwd = self
+            .config
+            .cwd
+            .clone()
+            .map_or_else(std::env::current_dir, Ok)
+            .and_then(|cwd| {
+                // Hosted agents receive the parent's config for this cwd.
+                if self.agent_type.is_none()
+                    || self.config.cwd.is_none()
+                    || self.config.tools.workspace_read_root.is_none()
+                {
+                    crate::command::config::accept_workspace(&mut self.config, &cwd)?;
+                }
+                Ok(cwd)
+            })
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("cannot resolve workspace: {error}"),
+            })?;
+        self.config.cwd = Some(cwd);
+        if self.config.workflows.user_directory.is_none() {
+            self.config.workflows.user_directory =
+                crate::command::config::user_workflow_directory();
+        }
+        if self.inherited_conversation.is_some() {
+            if !matches!(self.config.history_mode, HistoryMode::Disabled) {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: "attached side conversation requires disabled history".to_string(),
+                });
+            }
+            self.parent_thread_id.as_deref().ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "attached side conversation requires a parent thread".to_string(),
+                }
+            })?;
+            let raw_thread_id = uuid::Uuid::now_v7();
+            let thread_id = raw_thread_id.to_string();
+            let surface_thread_id = surface::SurfaceThreadId::try_from_bytes(
+                *raw_thread_id.as_bytes(),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("invalid attached surface thread identity: {error:?}"),
+            })?;
+            let owner_lease = surface::ExclusiveOwnerLease::acquire_process_local_thread(
+                surface_thread_id.clone(),
+                &HostSurfaceClock::now(),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to acquire attached surface owner lease: {error:?}"),
+            })?;
+            self.config.subagents.max_depth = 0;
+            self.config.subagents.limits.max_running = 1;
+            self.prepared_runtime_thread_id = Some(thread_id.clone());
+            return Ok(PreparedRuntimeThreadStart {
+                request: self,
+                surface_owner: Some(PreparedSurfaceOwner {
+                    thread_id,
+                    surface_thread_id,
+                    owner_lease,
+                    persistence: PreparedSurfacePersistence::EphemeralAttached,
+                }),
+            });
+        }
+        if let Some(close_after) = self.ephemeral_one_shot {
+            if !matches!(self.config.history_mode, HistoryMode::Disabled) {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: "ephemeral one-shot surface requires disabled history".to_string(),
+                });
+            }
+            self.config.auto_memory = false;
+            let raw_thread_id = uuid::Uuid::now_v7();
+            let thread_id = raw_thread_id.to_string();
+            let surface_thread_id = surface::SurfaceThreadId::try_from_bytes(
+                *raw_thread_id.as_bytes(),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("invalid ephemeral surface thread identity: {error:?}"),
+            })?;
+            let owner_lease = surface::ExclusiveOwnerLease::acquire_process_local_thread(
+                surface_thread_id.clone(),
+                &HostSurfaceClock::now(),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to acquire ephemeral surface owner lease: {error:?}"),
+            })?;
+            self.prepared_runtime_thread_id = Some(thread_id.clone());
+            return Ok(PreparedRuntimeThreadStart {
+                request: self,
+                surface_owner: Some(PreparedSurfaceOwner {
+                    thread_id,
+                    surface_thread_id,
+                    owner_lease,
+                    persistence: PreparedSurfacePersistence::EphemeralNonCataloguedOneShot {
+                        close_after,
+                    },
+                }),
+            });
+        }
+        let (thread_id, path) = match self.config.history_mode.clone() {
+            HistoryMode::Record => {
+                let cwd = self.config.cwd.clone().unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+                });
+                let mut meta = SessionStore::new().create_meta_with_permissions(
+                    &cwd,
+                    self.config.provider.as_str(),
+                    self.config.model.as_history_value(),
+                    &self.title,
+                    self.config.active_permission_profile.clone(),
+                    self.config.approval_mode,
+                    self.config.permission_rules.clone(),
+                    self.config.additional_working_directories.clone(),
+                );
+                meta.parent_id.clone_from(&self.parent_thread_id);
+                if let (
+                    Some(root_thread_id),
+                    Some(subagent_type),
+                    Some(task_id),
+                    Some(task_registry),
+                ) = (
+                    self.agent_root_thread_id.as_ref(),
+                    self.agent_type.as_ref(),
+                    self.agent_task_id.as_ref(),
+                    self.agent_task_registry.as_ref(),
+                ) {
+                    meta.agent_scope = Some(crate::thread_store::StoredAgentScope {
+                        root_thread_id: root_thread_id.clone(),
+                        depth: self.agent_depth,
+                        subagent_type: subagent_type.clone(),
+                        task_id: task_id.clone(),
+                        task_registry_session_id: task_registry.session_id().to_string(),
+                    });
+                }
+                let path =
+                    crate::history::prospective_session_path(&meta.session_id, meta.created_at);
+                let thread_id = meta.session_id.clone();
+                self.prepared_record_meta = Some(meta);
+                (thread_id, path)
+            }
+            HistoryMode::Resume(selector) | HistoryMode::ResumeAt { selector, .. } => {
+                let transcript = match self.preloaded.take() {
+                    Some(transcript) => transcript,
+                    None => SessionStore::new()
+                        .load_session(&selector)
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: error.to_string(),
+                        })?,
+                };
+                self.restore_agent_scope_from_meta(&transcript.meta)?;
+                // Metadata seeds the policy for histories without typed settings.
+                // Replayed settings replace this seed; explicit launch overrides
+                // are still committed after recovery.
+                if let Some(mode) = transcript.meta.approval_mode {
+                    self.config.approval_mode = mode;
+                    self.config.active_permission_profile =
+                        transcript.meta.active_permission_profile.clone();
+                    self.config.execution_profile = if mode == ApprovalMode::FullAuto
+                        && self.config.active_permission_profile.is_some()
+                    {
+                        deepanvil_core::capability::ExecutionProfile::Workspace
+                    } else {
+                        deepanvil_core::capability::ExecutionProfile::for_approval_mode(mode)
+                    };
+                }
+                if self.agent_type.is_some() && self.config.startup_approval_mode.is_some() {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: "startup approval overrides are not allowed for child sessions"
+                            .to_string(),
+                    });
+                }
+                let thread_id = transcript.meta.session_id.clone();
+                let path = crate::thread_store::SessionWriter::append_path(&transcript.path);
+                self.preloaded = Some(transcript);
+                (thread_id, path)
+            }
+            HistoryMode::Fork(selector) => {
+                let transcript = match self.preloaded.take() {
+                    Some(transcript) => transcript,
+                    None => SessionStore::new()
+                        .load_session(&selector)
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: error.to_string(),
+                        })?,
+                };
+                let cwd = self.config.cwd.clone().unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+                });
+                let store = SessionStore::new();
+                let mut meta = store.create_fork_meta(
+                    &cwd,
+                    self.config.provider.as_str(),
+                    self.config.model.as_history_value(),
+                    &self.title,
+                    transcript.meta.session_id.clone(),
+                );
+                meta.active_permission_profile = self.config.active_permission_profile.clone();
+                meta.approval_mode = Some(self.config.approval_mode);
+                meta.permission_rules = self.config.permission_rules.clone();
+                meta.additional_working_directories =
+                    self.config.additional_working_directories.clone();
+                let path =
+                    crate::history::prospective_session_path(&meta.session_id, meta.created_at);
+                let thread_id = meta.session_id.clone();
+                self.prepared_record_meta = Some(meta);
+                self.preloaded = Some(transcript);
+                (thread_id, path)
+            }
+            _ => {
+                return Ok(PreparedRuntimeThreadStart {
+                    request: self,
+                    surface_owner: None,
+                });
+            }
+        };
+        let Ok(raw_thread_id) = uuid::Uuid::parse_str(&thread_id) else {
+            return Ok(PreparedRuntimeThreadStart {
+                request: self,
+                surface_owner: None,
+            });
+        };
+        let surface_thread_id = surface::SurfaceThreadId::try_from_bytes(*raw_thread_id.as_bytes())
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("invalid surface thread identity: {error:?}"),
+            })?;
+        let owner_lease = surface::ExclusiveOwnerLease::acquire_thread(
+            path.with_extension("surface-owner.lock"),
+            path.with_extension("surface-owner.epoch"),
+            surface_thread_id.clone(),
+            &HostSurfaceClock::now(),
+        )
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to acquire typed surface owner lease: {error:?}"),
+        })?;
+        let resume_scope_replacement = (self.replace_resume_scope
+            && matches!(
+                self.config.history_mode,
+                HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
+            ))
+        .then(|| ResumeScopeReplacement {
+            runtime_workspace_roots: self
+                .config
+                .runtime_workspace_roots
+                .clone()
+                .unwrap_or_else(|| self.config.cwd.clone().into_iter().collect::<Vec<_>>()),
+            additional_working_directories: self.config.additional_working_directories.clone(),
+        });
+        Ok(PreparedRuntimeThreadStart {
+            request: self,
+            surface_owner: Some(PreparedSurfaceOwner {
+                thread_id,
+                surface_thread_id,
+                owner_lease,
+                persistence: PreparedSurfacePersistence::Recorded {
+                    path,
+                    resume_scope_replacement,
+                },
+            }),
+        })
+    }
+}
+
+struct PreparedRuntimeThreadStart {
+    request: RuntimeThreadStartRequest,
+    surface_owner: Option<PreparedSurfaceOwner>,
+}
+
+struct ResumeScopeReplacement {
+    runtime_workspace_roots: Vec<std::path::PathBuf>,
+    additional_working_directories: Vec<deepanvil_core::config::AdditionalWorkingDirectory>,
+}
+
+struct PreparedSurfaceOwner {
+    thread_id: String,
+    surface_thread_id: surface::SurfaceThreadId,
+    owner_lease: surface::ExclusiveOwnerLease,
+    persistence: PreparedSurfacePersistence,
+}
+
+enum PreparedSurfacePersistence {
+    Recorded {
+        path: std::path::PathBuf,
+        resume_scope_replacement: Option<ResumeScopeReplacement>,
+    },
+    EphemeralNonCataloguedOneShot {
+        close_after: surface::FirstOperationCompletionPolicy,
+    },
+    EphemeralAttached,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeThreadMutation {
+    SetModel(Option<String>),
+    AddPinnedContext(String),
+    ReplaceSkillContext(Option<String>),
+    /// Records in the session how a run ended that ended before its turn
+    /// could record that itself, as one stopped by a signal while it starts.
+    RecordTerminal(deepanvil_core::budget::OperationTerminal),
+}
+
+impl RuntimeThreadMutation {
+    fn apply(self, thread: &mut RuntimeThread) {
+        match self {
+            Self::SetModel(model) => thread.session_mut().set_model(model.as_deref()),
+            Self::AddPinnedContext(content) => thread.session_mut().add_pinned_context(content),
+            Self::ReplaceSkillContext(content) => {
+                thread.session_mut().replace_skill_context(content);
+            }
+            Self::RecordTerminal(terminal) => {
+                thread.session_mut().complete_with_terminal(&terminal)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeThreadSnapshot {
+    thread_id: String,
+    session_id: Option<String>,
+    conversation: Conversation,
+    conversation_records: Option<Vec<crate::thread_store::StoredConversationRecord>>,
+    usage_totals: UsageTotals,
+    completion_error: Option<String>,
+    has_active_workflows: bool,
+    active_task_id: Option<String>,
+}
+
+impl RuntimeThreadSnapshot {
+    fn from_thread(thread: &RuntimeThread, usage_totals: UsageTotals) -> Self {
+        Self {
+            thread_id: thread.thread_id().to_string(),
+            session_id: thread.session().session_id().map(str::to_string),
+            conversation: thread.session().conversation().clone(),
+            conversation_records: thread.session().conversation_records(),
+            usage_totals,
+            completion_error: thread.session().completion_error().map(str::to_string),
+            has_active_workflows: thread.session().has_active_workflows(),
+            active_task_id: thread
+                .lifecycle()
+                .active_task()
+                .map(|task| task.id().to_string()),
+        }
+    }
+
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.conversation.messages
+    }
+
+    pub fn conversation(&self) -> &Conversation {
+        &self.conversation
