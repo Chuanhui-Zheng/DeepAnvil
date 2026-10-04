@@ -812,3 +812,817 @@ impl HostedTurnRequest {
     pub(crate) fn with_headless_root(mut self, headless: bool) -> Self {
         self.headless_root = headless;
         self
+    }
+
+    pub(crate) fn with_nobody_to_answer(mut self) -> Self {
+        self.nobody_to_answer = true;
+        self
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    /// What of the prompt a person typed, when not all of it: only that may
+    /// invoke a skill, and only that goes back in the composer when the
+    /// prompt is taken back.
+    pub fn with_typed_parts(mut self, typed: Option<deepanvil_core::conversation::TypedParts>) -> Self {
+        self.typed_parts = typed;
+        self
+    }
+
+    pub fn typed_parts(&self) -> Option<&deepanvil_core::conversation::TypedParts> {
+        self.typed_parts.as_ref()
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
+        self.images = images;
+        self
+    }
+
+    pub fn images(&self) -> &[ImageInput] {
+        &self.images
+    }
+
+    pub fn turn_id(&self) -> &TurnId {
+        &self.turn_id
+    }
+
+    pub fn with_turn_id(mut self, turn_id: TurnId) -> Self {
+        self.turn_id = turn_id;
+        self
+    }
+
+    pub fn with_options(mut self, options: ControllerRunOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn with_operation_kind(mut self, operation_kind: HostedOperationKind) -> Self {
+        self.operation_kind = operation_kind;
+        self
+    }
+
+    pub fn operation_kind(&self) -> &HostedOperationKind {
+        &self.operation_kind
+    }
+
+    pub fn with_task_description(mut self, description: impl Into<String>) -> Self {
+        self.task_description = Some(description.into());
+        self
+    }
+
+    pub fn task_description(&self) -> Option<&str> {
+        self.task_description.as_deref()
+    }
+
+    pub fn with_backtrack_target(mut self, backtrack_target: bool) -> Self {
+        self.backtrack_target = backtrack_target;
+        self
+    }
+
+    pub fn is_backtrack_target(&self) -> bool {
+        self.backtrack_target
+    }
+
+    pub fn with_goal_tools(mut self, allow_goal_tools: bool) -> Self {
+        self.allow_goal_tools = allow_goal_tools;
+        self
+    }
+
+    pub fn allows_goal_tools(&self) -> bool {
+        self.allow_goal_tools
+    }
+
+    /// A background continuation whose parked call was committed as a
+    /// `kind` call: the Allow given for it stands at the approval gate only
+    /// while the call's tool still makes it that kind of call, which the
+    /// gate checks once the turn has waited for the MCP servers to start.
+    pub fn with_preapproved_kind(mut self, kind: surface::SurfaceToolAction) -> Self {
+        self.preapproved_kind = Some(kind);
+        self
+    }
+
+    pub fn with_goal_usage_tracking(mut self, track_goal_usage: bool) -> Self {
+        self.track_goal_usage = track_goal_usage;
+        self
+    }
+
+    pub fn with_goal_turn_origin(
+        mut self,
+        origin: deepanvil_core::goal_runtime::GoalTurnOrigin,
+    ) -> Self {
+        self.goal_turn_origin = origin;
+        self
+    }
+
+    fn with_surface_goal_owned(mut self, turn: crate::goal_actor::GoalTurnContext) -> Self {
+        self.surface_goal_owned = true;
+        self.surface_goal_turn = Some(turn);
+        self
+    }
+
+    pub fn tracks_goal_usage(&self) -> bool {
+        self.track_goal_usage
+    }
+
+    pub fn with_wait_for_background_workflows(mut self, wait: bool) -> Self {
+        self.options.wait_for_background_workflows = wait;
+        self
+    }
+
+    pub fn with_session_completed_event(mut self, emit: bool) -> Self {
+        self.emit_session_completed = emit;
+        self
+    }
+
+    pub fn with_permission_handler(
+        mut self,
+        handler: Arc<dyn RuntimePermissionRequestHandler + Send + Sync>,
+    ) -> Self {
+        self.permission_handler = Some(handler);
+        self
+    }
+
+    pub fn with_approval_handler(
+        mut self,
+        handler: Arc<dyn RuntimeApprovalHandler + Send + Sync>,
+    ) -> Self {
+        self.approval_handler = Some(handler);
+        self
+    }
+
+    pub fn with_user_input_handler(
+        mut self,
+        handler: Arc<dyn RuntimeUserInputHandler + Send + Sync>,
+    ) -> Self {
+        self.user_input_handler = Some(handler);
+        self
+    }
+
+    pub fn with_mcp_elicitation_handler(
+        mut self,
+        handler: Arc<dyn McpElicitationHandler + Send + Sync>,
+    ) -> Self {
+        self.mcp_elicitation_handler = Some(handler);
+        self
+    }
+
+    pub fn with_event_observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
+        self.event_observer = Some(observer);
+        self
+    }
+
+    pub fn with_continuation(mut self, continuation: RuntimeTurnContinuation) -> Self {
+        self.continuation = Some(continuation);
+        self
+    }
+
+    pub fn with_existing_turn_prompt(mut self) -> Self {
+        self.resumes_existing_turn = true;
+        self
+    }
+
+    pub fn with_task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    pub fn task_id(&self) -> Option<&str> {
+        self.task_id.as_deref()
+    }
+
+    pub fn with_generation_handlers<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(GenerationFence, CancelToken) -> HostedGenerationHandlers + Send + Sync + 'static,
+    {
+        self.generation_handler_factory = Some(Arc::new(factory));
+        self
+    }
+
+    fn prepare_main_session_task(&mut self, registry: &TaskRegistry) -> Result<(), String> {
+        let Some(description) = self.task_description.as_ref() else {
+            return Ok(());
+        };
+        if let Some(task_id) = self.task_id.as_deref() {
+            registry.mark_running(task_id)?;
+            self.main_session_task_id = Some(task_id.to_string());
+            return Ok(());
+        }
+
+        let task = registry.create_main_session(description.clone());
+        if let Err(error) = registry.mark_running(&task.id) {
+            let _ = registry.fail(
+                &task.id,
+                format!("failed to start main-session task: {error}"),
+            );
+            return Err(error);
+        }
+        self.task_id = Some(task.id.clone());
+        self.main_session_task_id = Some(task.id);
+        Ok(())
+    }
+
+    fn prepare_background_continuation(
+        &mut self,
+        registry: &TaskRegistry,
+        config: &mut RunConfig,
+    ) -> Result<(), String> {
+        let HostedOperationKind::BackgroundContinuation { task_id } = &self.operation_kind else {
+            return Ok(());
+        };
+        let continuation =
+            crate::background_turn::take_approved_background_turn_continuation(registry, task_id)?
+                .ok_or_else(|| {
+                    format!(
+                        "background task {task_id} has no approved provider response to continue"
+                    )
+                })?;
+        self.turn_id = continuation.response.identity.turn_id.clone();
+        if let Some(patch) = continuation.response.background_patch {
+            config.tools.apply_patch = patch.enabled;
+        }
+        self.usage_credit = registry
+            .get(task_id)
+            .and_then(|task| task.usage)
+            .unwrap_or_default();
+        let mut continuation = continuation.into_runtime_turn_continuation();
+        continuation.preapproved_kind = self.preapproved_kind;
+        self.continuation = Some(continuation);
+        self.resumes_existing_turn = true;
+        self.task_id = Some(task_id.clone());
+        self.main_session_task_id = Some(task_id.clone());
+        Ok(())
+    }
+
+    pub fn thread_turn_request(&self, generation: &GenerationContext) -> ThreadTurnRequest {
+        let prompt_placement = if self.resumes_existing_turn || generation.resumes_existing_turn {
+            ThreadTurnPromptPlacement::ExistingTurn
+        } else if self.backtrack_target {
+            ThreadTurnPromptPlacement::BacktrackableUser
+        } else {
+            ThreadTurnPromptPlacement::PinnedUser
+        };
+        let tool_mode = if self.allow_goal_tools {
+            ThreadTurnToolMode::Goal
+        } else if self.headless_root || self.envelope == HostedOperationEnvelope::HeadlessSession {
+            ThreadTurnToolMode::Headless
+        } else {
+            ThreadTurnToolMode::Standard
+        };
+        let mut request = ThreadTurnRequest::new(self.prompt.clone())
+            .with_typed_parts(self.typed_parts.clone())
+            .with_jsonl_delta_coalescing(self.coalesce_jsonl_deltas)
+            .with_images(self.images.clone())
+            .with_turn_id(self.turn_id.clone())
+            .with_prompt_placement(prompt_placement)
+            .with_tool_mode(tool_mode)
+            .with_goal_turn_origin(self.goal_turn_origin)
+            .with_started_by_person(self.started_by_person)
+            .with_options(self.options)
+            .with_deferred_cancel_terminal(true)
+            .with_completion_evidence(
+                self.envelope == HostedOperationEnvelope::HeadlessSession
+                    || self.operation_kind == HostedOperationKind::GoalRun,
+            )
+            .with_session_completed_event(
+                self.envelope == HostedOperationEnvelope::Turn
+                    && self.emit_session_completed
+                    && self.operation_kind != HostedOperationKind::GoalRun,
+            )
+            .with_steer_handle(generation.steer_handle.clone())
+            .with_execution_policy(generation.execution_policy().clone());
+        if let Some(handler) = generation
+            .handlers
+            .approval_handler
+            .clone()
+            .or_else(|| self.approval_handler.clone())
+        {
+            request = request.with_approval_handler(handler);
+        }
+        if let Some(handler) = generation
+            .handlers
+            .permission_handler
+            .clone()
+            .or_else(|| self.permission_handler.clone())
+        {
+            request = request.with_permission_handler(handler);
+        }
+        if let Some(handler) = generation
+            .handlers
+            .user_input_handler
+            .clone()
+            .or_else(|| self.user_input_handler.clone())
+        {
+            request = request.with_threaded_user_input_handler(handler);
+        }
+        if let Some(handler) = generation
+            .handlers
+            .mcp_elicitation_handler
+            .clone()
+            .or_else(|| self.mcp_elicitation_handler.clone())
+        {
+            request = request.with_mcp_elicitation_handler(handler);
+        }
+        if let Some(observer) = self.event_observer.clone() {
+            request = request.with_event_observer(observer);
+        }
+        if let Some(continuation) = self.continuation.clone() {
+            request = request.with_continuation(continuation);
+        }
+        if let Some(control) = generation.handlers.provider_suspension_control.clone() {
+            request = request.with_provider_suspension_control(control);
+        }
+        if let Some(ingress) = generation.handlers.provider_response_ingress.clone() {
+            request = request.with_provider_response_ingress(ingress);
+        }
+        if let Some(ingress) = generation.handlers.workflow_lifecycle_ingress.clone() {
+            request = request.with_workflow_lifecycle_ingress(ingress);
+        }
+        if let Some(task_id) = self.main_session_task_id.as_deref() {
+            request = request.with_main_session_task_id(task_id);
+        }
+        if let Some(root_task_id) = self.root_task_id.as_deref() {
+            request = request.with_root_task_id(root_task_id);
+        }
+        request
+    }
+
+    pub fn event_observer(&self) -> Option<Arc<dyn EventObserver>> {
+        self.event_observer.clone()
+    }
+
+    fn is_resumable(&self) -> bool {
+        self.envelope == HostedOperationEnvelope::Turn
+    }
+}
+
+#[derive(Clone)]
+pub struct HostedWorkflowRequest {
+    name: String,
+    args: Option<Value>,
+    config: Option<RunConfig>,
+    tool_use_id: Option<String>,
+    event_observer: Option<Arc<dyn EventObserver>>,
+}
+
+impl HostedWorkflowRequest {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            args: None,
+            config: None,
+            tool_use_id: None,
+            event_observer: None,
+        }
+    }
+
+    pub fn with_args(mut self, args: Value) -> Self {
+        self.args = Some(args);
+        self
+    }
+
+    pub fn with_command_args(mut self, raw: &str) -> Result<Self, String> {
+        self.args = Some(parse_hosted_workflow_args(raw)?);
+        Ok(self)
+    }
+
+    pub fn with_config(mut self, config: RunConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    pub fn with_tool_use_id(mut self, tool_use_id: impl Into<String>) -> Self {
+        self.tool_use_id = Some(tool_use_id.into());
+        self
+    }
+
+    pub fn with_event_observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
+        self.event_observer = Some(observer);
+        self
+    }
+}
+
+impl fmt::Debug for HostedWorkflowRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostedWorkflowRequest")
+            .field("name", &self.name)
+            .field("args", &self.args)
+            .field("tool_use_id", &self.tool_use_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedWorkflowLaunch {
+    task_id: String,
+    run_id: String,
+    workflow_name: String,
+    tool_use_id: String,
+    output: WorkflowOutput,
+}
+
+impl HostedWorkflowLaunch {
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn workflow_name(&self) -> &str {
+        &self.workflow_name
+    }
+
+    pub fn tool_use_id(&self) -> &str {
+        &self.tool_use_id
+    }
+
+    pub fn output(&self) -> &WorkflowOutput {
+        &self.output
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenerationId(u64);
+
+impl GenerationId {
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct GenerationFence {
+    operation_id: OperationId,
+    generation_id: GenerationId,
+}
+
+impl GenerationFence {
+    fn initial(operation_id: OperationId) -> Self {
+        Self {
+            operation_id,
+            generation_id: GenerationId(0),
+        }
+    }
+
+    fn next(self) -> Self {
+        Self {
+            operation_id: self.operation_id,
+            generation_id: self.generation_id.next(),
+        }
+    }
+
+    pub fn operation_id(self) -> OperationId {
+        self.operation_id
+    }
+
+    pub fn generation_id(self) -> GenerationId {
+        self.generation_id
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GenerationContext {
+    fence: GenerationFence,
+    steer_handle: ThreadSteerHandle,
+    resumes_existing_turn: bool,
+    handlers: HostedGenerationHandlers,
+    config: RunConfig,
+    execution_policy: RuntimeExecutionPolicyHandle,
+}
+
+impl GenerationContext {
+    fn new(
+        fence: GenerationFence,
+        steer_handle: ThreadSteerHandle,
+        resumes_existing_turn: bool,
+        handlers: HostedGenerationHandlers,
+        config: RunConfig,
+        execution_policy: RuntimeExecutionPolicyHandle,
+    ) -> Self {
+        // The previous generation closed the handle when its turn ended.
+        steer_handle.reopen();
+        Self {
+            fence,
+            steer_handle,
+            resumes_existing_turn,
+            handlers,
+            config,
+            execution_policy,
+        }
+    }
+
+    pub fn fence(&self) -> GenerationFence {
+        self.fence
+    }
+
+    pub fn resumes_existing_turn(&self) -> bool {
+        self.resumes_existing_turn
+    }
+
+    pub fn config(&self) -> &RunConfig {
+        &self.config
+    }
+
+    fn execution_policy(&self) -> &RuntimeExecutionPolicyHandle {
+        &self.execution_policy
+    }
+
+    pub fn drain_steer_inputs(&self) -> Vec<String> {
+        self.steer_handle.drain()
+    }
+
+    pub fn user_input_handler(&self) -> Option<&dyn RuntimeUserInputHandler> {
+        self.handlers
+            .user_input_handler
+            .as_deref()
+            .map(|handler| handler as &dyn RuntimeUserInputHandler)
+    }
+
+    pub fn mcp_elicitation_handler(&self) -> Option<&(dyn McpElicitationHandler + Send + Sync)> {
+        self.handlers.mcp_elicitation_handler.as_deref()
+    }
+
+    pub fn read_text_file_from_acp_client(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        path: PathBuf,
+        line: Option<u32>,
+        limit: Option<u32>,
+    ) -> io::Result<String> {
+        self.handlers
+            .acp_read_text_file_handler
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "runtime-owned ACP read capability is unavailable",
+                )
+            })?
+            .read_text_file(request, path, line, limit)
+    }
+
+    pub fn write_text_file_to_acp_client(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        path: PathBuf,
+        content: String,
+    ) -> io::Result<()> {
+        self.handlers
+            .acp_write_text_file_handler
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "runtime-owned ACP write capability is unavailable",
+                )
+            })?
+            .write_text_file(request, path, content)
+    }
+
+    pub fn create_terminal_on_acp_client(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: Option<PathBuf>,
+        output_byte_limit: Option<u64>,
+    ) -> io::Result<RuntimeAcpTerminalHandle> {
+        let handler = self
+            .handlers
+            .acp_terminal_create_handler
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "runtime-owned ACP terminal create capability is unavailable",
+                )
+            })?
+            .clone();
+        let terminal_id =
+            handler.create_terminal(request, command, args, env, cwd, output_byte_limit)?;
+        Ok(RuntimeAcpTerminalHandle {
+            terminal_id,
+            request: request.clone(),
+            handler,
+            cleanup_started: false,
+        })
+    }
+
+    fn prepare_manual_compaction(
+        &self,
+        outcome: &crate::session::ManualCompactionOutcome,
+    ) -> io::Result<crate::session::ManualCompactionPersistenceIdentity> {
+        self.handlers
+            .manual_compaction_precommit
+            .as_ref()
+            .ok_or_else(|| io::Error::other("manual compaction precommit handler is unavailable"))?(
+            outcome,
+        )
+    }
+}
+
+struct RuntimeSurfaceReadTextFileHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+}
+
+struct RuntimeSurfaceWriteTextFileHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+}
+
+struct RuntimeSurfaceTerminalCreateHandler {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    fence: surface::SurfaceOperationFence,
+}
+
+pub struct RuntimeAcpTerminalHandle {
+    terminal_id: String,
+    request: deepanvil_core::tool_types::ToolRequest,
+    handler: Arc<RuntimeSurfaceTerminalCreateHandler>,
+    cleanup_started: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeAcpTerminalExitStatus {
+    exit_code: Option<u32>,
+    signal: Option<String>,
+}
+
+impl RuntimeAcpTerminalExitStatus {
+    pub fn exit_code(&self) -> Option<u32> {
+        self.exit_code
+    }
+
+    pub fn signal(&self) -> Option<&str> {
+        self.signal.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeAcpTerminalOutput {
+    output: String,
+    truncated: bool,
+    exit_status: Option<RuntimeAcpTerminalExitStatus>,
+}
+
+impl RuntimeAcpTerminalOutput {
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn exit_status(&self) -> Option<&RuntimeAcpTerminalExitStatus> {
+        self.exit_status.as_ref()
+    }
+}
+
+impl RuntimeAcpTerminalHandle {
+    pub fn terminal_id(&self) -> &str {
+        &self.terminal_id
+    }
+
+    pub fn close(mut self) -> io::Result<()> {
+        self.cleanup()
+    }
+
+    pub fn output(&self) -> io::Result<RuntimeAcpTerminalOutput> {
+        self.handler
+            .observe_terminal(
+                &self.request,
+                self.terminal_id.clone(),
+                surface::SurfaceCapabilityCallKind::TerminalOutput,
+            )
+            .and_then(|result| match result {
+                RuntimeAcpTerminalObservation::Output(output) => Ok(output),
+                RuntimeAcpTerminalObservation::Exit(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "runtime returned terminal exit for an output request",
+                )),
+            })
+    }
+
+    pub fn wait_for_exit(&self) -> io::Result<RuntimeAcpTerminalExitStatus> {
+        self.handler
+            .observe_terminal(
+                &self.request,
+                self.terminal_id.clone(),
+                surface::SurfaceCapabilityCallKind::TerminalWaitForExit,
+            )
+            .and_then(|result| match result {
+                RuntimeAcpTerminalObservation::Exit(status) => Ok(status),
+                RuntimeAcpTerminalObservation::Output(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "runtime returned terminal output for a wait request",
+                )),
+            })
+    }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        if self.cleanup_started {
+            return Ok(());
+        }
+        self.cleanup_started = true;
+        self.handler
+            .cleanup_terminal(&self.request, self.terminal_id.clone())
+    }
+}
+
+pub(crate) enum RuntimeAcpTerminalObservation {
+    Output(RuntimeAcpTerminalOutput),
+    Exit(RuntimeAcpTerminalExitStatus),
+}
+
+fn apply_runtime_actor_reply_effect(effect: RuntimeActorEffect) {
+    match effect {
+        RuntimeActorEffect::CommitCapability(_) => {
+            unreachable!("capability commit effects require the runtime actor")
+        }
+        RuntimeActorEffect::ReplyCapability(reply) => match reply {
+            CapabilityReply::ReadTextFile { reply, result } => {
+                let _ = reply.send(result);
+            }
+            CapabilityReply::WriteTextFile { reply, result } => {
+                let _ = reply.send(result);
+            }
+            CapabilityReply::TerminalCreate { reply, result } => {
+                let _ = reply.send(result);
+            }
+            CapabilityReply::TerminalObservation { reply, result } => {
+                let _ = reply.send(result);
+            }
+            CapabilityReply::TerminalCleanup { reply, result } => {
+                let _ = reply.send(result);
+            }
+        },
+        RuntimeActorEffect::ReplyOperation {
+            reply,
+            result,
+            nonblocking,
+        } => {
+            if nonblocking {
+                let _ = reply.try_send(result);
+            } else {
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+fn apply_optional_runtime_actor_reply_effect(effect: Option<RuntimeActorEffect>) {
+    if let Some(effect) = effect {
+        apply_runtime_actor_reply_effect(effect);
+    }
+}
+
+impl Drop for RuntimeAcpTerminalHandle {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+impl RuntimeSurfaceReadTextFileHandler {
+    fn read_text_file(
+        &self,
+        request: &deepanvil_core::tool_types::ToolRequest,
+        path: PathBuf,
+        line: Option<u32>,
+        limit: Option<u32>,
+    ) -> io::Result<String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(ThreadCommand::SurfaceRequestAcpReadTextFile {
+                fence: self.fence.clone(),
+                request: request.clone(),
+                path,
+                line,
+                limit,
+                reply: reply_tx,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "runtime capability mailbox is full",
+                ),
+                TrySendError::Closed(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "runtime capability actor is unavailable",
+                ),
+            })?;
+        reply_rx.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "runtime capability actor closed before read settlement",
+            )
