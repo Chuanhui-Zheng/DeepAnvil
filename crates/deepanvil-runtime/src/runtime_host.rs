@@ -7324,3 +7324,817 @@ impl surface::RuntimeSurfaceCommandDispatcher for ThreadSurfaceDispatcher {
         capability_revision: surface::CapabilityRevision,
     ) -> Result<(), surface::SurfaceClientCommandError> {
         self.dispatch_required(|reply| ThreadCommand::SurfaceAcpWriteTextFileWritten {
+            client,
+            call_id,
+            capability_revision,
+            reply,
+        })
+    }
+
+    fn settle_acp_write_text_file(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpWriteTextFileSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpWriteTextFileSettled {
+            client,
+            call_id,
+            capability_revision,
+            settlement,
+            reply,
+        })
+    }
+
+    fn permit_acp_terminal_create_delivery(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(
+            |reply| ThreadCommand::SurfacePermitAcpTerminalCreateDelivery {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            },
+        )
+    }
+
+    fn mark_acp_terminal_create_written(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpTerminalCreateWritten {
+            client,
+            call_id,
+            capability_revision,
+            reply,
+        })
+    }
+
+    fn settle_acp_terminal_create(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalCreateSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpTerminalCreateSettled {
+            client,
+            call_id,
+            capability_revision,
+            settlement,
+            reply,
+        })
+    }
+
+    fn claim_acp_terminal_observation_write(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(
+            |reply| ThreadCommand::SurfaceClaimAcpTerminalObservationWrite {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            },
+        )
+    }
+
+    fn mark_acp_terminal_observation_written(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(
+            |reply| ThreadCommand::SurfaceAcpTerminalObservationWritten {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            },
+        )
+    }
+
+    fn settle_acp_terminal_observation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalObservationSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(
+            |reply| ThreadCommand::SurfaceAcpTerminalObservationSettled {
+                client,
+                call_id,
+                capability_revision,
+                settlement,
+                reply,
+            },
+        )
+    }
+
+    fn mark_acp_terminal_cleanup_written(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpTerminalCleanupWritten {
+            client,
+            call_id,
+            capability_revision,
+            reply,
+        })
+    }
+
+    fn settle_acp_terminal_cleanup(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalCleanupSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpTerminalCleanupSettled {
+            client,
+            call_id,
+            capability_revision,
+            settlement,
+            reply,
+        })
+    }
+
+    fn detach(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request: surface::DetachRequest,
+    ) -> surface::DetachResult {
+        let request_id = request.request_id.clone();
+        let attachment_id = client.attachment_id().clone();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .command_tx
+            .try_send(ThreadCommand::SurfaceDetach {
+                client,
+                request,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return surface::DetachResult::StaleAttachment {
+                request_id,
+                attachment_id,
+            };
+        }
+        reply_rx
+            .recv()
+            .unwrap_or(surface::DetachResult::StaleAttachment {
+                request_id,
+                attachment_id,
+            })
+    }
+
+    fn reserve_operation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        intent: surface::OperationRequestIntent,
+    ) -> Result<
+        surface::MutationReply<surface::ReservedOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceReserveOperation {
+            client,
+            request_id,
+            intent,
+            reply,
+        })
+    }
+
+    fn admit_reserved(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+    ) -> Result<surface::MutationReply<surface::AdmissionOutput>, surface::SurfaceClientCommandError>
+    {
+        self.dispatch(|reply| ThreadCommand::SurfaceAdmitReserved {
+            client,
+            request_id,
+            operation_id,
+            admission_lease_id,
+            reply,
+        })
+    }
+
+    fn admit_reserved_with_output(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+        writer: Box<dyn HostedOperationWriter>,
+    ) -> Result<surface::MutationReply<surface::AdmissionOutput>, surface::SurfaceClientCommandError>
+    {
+        self.dispatch(|reply| ThreadCommand::SurfaceAdmitReservedWithOutput {
+            client,
+            request_id,
+            operation_id,
+            admission_lease_id,
+            writer,
+            reply,
+        })
+    }
+
+    fn cancel_operation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+    ) -> Result<
+        surface::MutationReply<surface::CancelOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceCancelOperation {
+            client,
+            request_id,
+            operation_id,
+            reply,
+        })
+    }
+
+    fn cancel_acp_prompt_binding(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        session_id: surface::NonEmptyText,
+        inbound_seq: surface::SequenceNumber,
+    ) -> Result<surface::CancelSessionCurrentResult, surface::SurfaceClientCommandError> {
+        self.dispatch(|reply| ThreadCommand::SurfaceCancelAcpPromptBinding {
+            client,
+            request_id,
+            session_id,
+            inbound_seq,
+            reply,
+        })
+    }
+
+    fn transfer_background(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        target: surface::BackgroundTarget,
+    ) -> Result<
+        surface::MutationReply<surface::TransferBackgroundOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceTransferBackground {
+            client,
+            request_id,
+            target,
+            reply,
+        })
+    }
+
+    fn pause_goal_operation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        goal_fence: surface::SurfaceGoalFence,
+    ) -> Result<surface::MutationReply<surface::PauseGoalOutput>, surface::SurfaceClientCommandError>
+    {
+        self.dispatch(|reply| ThreadCommand::SurfacePauseGoalOperation {
+            client,
+            request_id,
+            goal_fence,
+            reply,
+        })
+    }
+
+    fn resume_operation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        expected_last_generation: surface::SurfaceGenerationId,
+        resume_source: surface::ResumeSourceWitness,
+    ) -> Result<
+        surface::MutationReply<surface::ResumeOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceResumeOperation {
+            client,
+            request_id,
+            operation_id,
+            expected_last_generation,
+            resume_source,
+            reply,
+        })
+    }
+
+    fn wait_operation_terminal_with_cancel(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        caller_cancel: surface::OptionalProcessLocalCancel,
+    ) -> Result<surface::WaitOperationTerminalResult, surface::SurfaceClientCommandError> {
+        self.dispatch(|reply| ThreadCommand::SurfaceWaitOperationTerminal {
+            client,
+            request_id,
+            operation_id,
+            caller_cancel,
+            reply,
+        })
+    }
+
+    fn manual_compact(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_context_revision: surface::ContextRevision,
+    ) -> Result<
+        surface::MutationReply<surface::MaintenanceOperationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceManualCompact {
+            client,
+            request_id,
+            expected_context_revision,
+            reply,
+        })
+    }
+
+    fn update_settings(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_thread_revision: surface::SettingsRevision,
+        patch: surface::NonEmptyVec<surface::RuntimeSettingsPatch>,
+    ) -> Result<
+        surface::MutationReply<surface::SettingsMutationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceUpdateSettings {
+            client,
+            request_id,
+            expected_thread_revision,
+            patch,
+            reply,
+        })
+    }
+
+    fn update_session_metadata(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        precondition: surface::SessionMetadataPrecondition,
+        patch: surface::SessionMetadataPatch,
+    ) -> Result<surface::MutationReply<()>, surface::SurfaceClientCommandError> {
+        self.dispatch(|reply| ThreadCommand::SurfaceUpdateSessionMetadata {
+            client,
+            request_id,
+            precondition,
+            patch,
+            reply,
+        })
+    }
+
+    fn pinned_context_mutation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::PinnedContextAction,
+    ) -> Result<
+        surface::MutationReply<surface::PinnedContextMutationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfacePinnedContextMutation {
+            client,
+            request_id,
+            action,
+            reply,
+        })
+    }
+
+    fn goal_mutation(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::GoalMutationAction,
+    ) -> Result<
+        surface::MutationReply<surface::GoalMutationOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceGoalMutation {
+            client,
+            request_id,
+            action,
+            reply,
+        })
+    }
+
+    fn respond_interaction_by_id(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        answer: surface::SurfaceClientInteractionAnswer,
+    ) -> Result<
+        surface::MutationReply<surface::RespondInteractionOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceRespondInteractionById {
+            client,
+            request_id,
+            interaction_id,
+            answer,
+            reply,
+        })
+    }
+
+    fn respond_interaction_by_id_with_policy(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        answer: surface::SurfaceClientInteractionAnswer,
+        policy: surface::BrokerInteractionAnswerPolicy,
+    ) -> Result<
+        surface::MutationReply<surface::RespondInteractionOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(
+            |reply| ThreadCommand::SurfaceRespondInteractionByIdWithPolicy {
+                client,
+                request_id,
+                interaction_id,
+                answer,
+                policy,
+                reply,
+            },
+        )
+    }
+
+    fn retry_finalization(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        token: surface::RetryFinalizationToken,
+    ) -> Result<
+        surface::MutationReply<surface::OperationTerminalAtCursor>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceRetryFinalization {
+            client,
+            token,
+            reply,
+        })
+    }
+
+    fn workflow_control(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::WorkflowControlAction,
+    ) -> Result<
+        surface::MutationReply<surface::WorkflowControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceWorkflowControl {
+            client,
+            request_id,
+            action,
+            reply,
+        })
+    }
+
+    fn task_control(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::TaskControlAction,
+    ) -> Result<
+        surface::MutationReply<surface::TaskControlOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceTaskControl {
+            client,
+            request_id,
+            action,
+            reply,
+        })
+    }
+
+    fn read_task_transcript(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        task_id: surface::SurfaceTaskId,
+        expected_revision: surface::TaskRevision,
+    ) -> Result<
+        surface::SurfaceReadResult<surface::TaskTranscriptSnapshot>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceReadTaskTranscript {
+            client,
+            request_id,
+            task_id,
+            expected_revision,
+            reply,
+        })
+    }
+
+    fn mcp_server_control(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        _request_id: surface::SurfaceRequestId,
+        server: surface::NonEmptyText,
+        action: surface::SurfaceMcpServerAction,
+    ) -> Result<surface::SurfaceMcpServerStatus, surface::SurfaceClientCommandError> {
+        self.dispatch(|reply| ThreadCommand::SurfaceMcpServerControl {
+            client,
+            server,
+            action,
+            reply,
+        })
+    }
+
+    fn expand_mcp_prompt(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        _request_id: surface::SurfaceRequestId,
+        server: surface::NonEmptyText,
+        prompt: surface::NonEmptyText,
+        arguments: Vec<(String, String)>,
+    ) -> Result<
+        Result<surface::SurfaceMcpPromptExpansion, surface::DisplayText>,
+        surface::SurfaceClientCommandError,
+    > {
+        self.dispatch(|reply| ThreadCommand::SurfaceExpandMcpPrompt {
+            client,
+            server,
+            prompt,
+            arguments,
+            reply,
+        })
+    }
+}
+
+fn unavailable_surface_handle(
+    host_incarnation: surface::HostIncarnation,
+) -> surface::RuntimeSurfaceHandle {
+    let thread_id = surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes())
+        .expect("generated UUID is valid");
+    let authority = surface::SurfaceAttachAuthority::new(
+        host_incarnation.clone(),
+        thread_id.clone(),
+        surface::SurfaceAttachmentRole::Tui,
+        surface::NonEmptySet::try_new(BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]))
+            .expect("unavailable surface grant is non-empty"),
+        surface::NonEmptySet::try_new(BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]))
+            .expect("unavailable surface required grant is non-empty"),
+        BTreeSet::new(),
+    );
+    surface::RuntimeSurfaceHandle::new(host_incarnation, thread_id, authority)
+}
+
+fn settle_goal_surface_mutation_on_start<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, L>,
+    runtime: &GoalRuntimeHandle,
+    mutation: &GoalSurfaceMutationRecord,
+) -> Result<(), RuntimeHostError> {
+    let thread_id = coordinator.state().snapshot().thread.thread_id.clone();
+    let (goal_fence, receipt_digest, commit_id, scope, event) =
+        surface_goal_mutation_event(mutation, thread_id)?;
+    if !coordinator
+        .state()
+        .has_goal_store_receipt(&commit_id, &receipt_digest)
+    {
+        let mut events = vec![(scope, event)];
+        let operation = goal_surface_operation(mutation);
+        if let Some(operation) = operation {
+            events.push((
+                surface::SurfaceScope::Operation {
+                    operation_id: operation.operation_id.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Requested {
+                    operation: operation.clone(),
+                }),
+            ));
+        }
+        let batch =
+            runtime_surface_event_batch(coordinator.state().snapshot(), events, Some(commit_id));
+        let mut committed = false;
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            let result = if operation.is_some() {
+                coordinator.commit_actor_goal_batch(
+                    goal_fence.clone(),
+                    receipt_digest.clone(),
+                    &batch,
+                )
+            } else {
+                coordinator.commit_goal_batch(goal_fence.clone(), receipt_digest.clone(), &batch)
+            };
+            match result {
+                Ok(_) => {
+                    committed = true;
+                    break;
+                }
+                Err(surface::SurfaceCommitError::Ledger(error))
+                    if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS
+                        && matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) => {}
+                Err(error) => {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to recover durable Goal surface mutation: {error:?}"
+                        ),
+                    });
+                }
+            }
+        }
+        if !committed {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "durable Goal surface mutation did not recover after bounded retries"
+                    .to_string(),
+            });
+        }
+    }
+    let acknowledged = runtime
+        .acknowledge_surface_mutation(
+            &mutation.receipt.store_commit_id,
+            &mutation.receipt.receipt_digest,
+        )
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to settle recovered Goal surface outbox: {error}"),
+        })?;
+    if !acknowledged {
+        return Err(RuntimeHostError::ThreadStartFailed {
+            message: "recovered Goal surface outbox rejected its exact receipt".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn replace_interrupted_goal_continuation_on_start<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, L>,
+    runtime: &GoalRuntimeHandle,
+    pending: &[GoalSurfaceMutationRecord],
+) -> Result<BTreeSet<String>, RuntimeHostError> {
+    let interrupted = pending.iter().rev().find(|mutation| {
+        matches!(
+            mutation.mutation,
+            GoalSurfaceMutation::ContinuationStopped { .. }
+                | GoalSurfaceMutation::ContinuationAdmitted { .. }
+        ) && surface_goal_mutation_event(
+            mutation,
+            coordinator.state().snapshot().thread.thread_id.clone(),
+        )
+        .is_ok_and(|(_, receipt_digest, commit_id, _, _)| {
+            !coordinator
+                .state()
+                .has_goal_store_receipt(&commit_id, &receipt_digest)
+        })
+    });
+    let Some(interrupted) = interrupted else {
+        return Ok(BTreeSet::new());
+    };
+    let predecessor = match &interrupted.mutation {
+        GoalSurfaceMutation::ContinuationStopped { predecessor, .. }
+        | GoalSurfaceMutation::ContinuationAdmitted { predecessor, .. } => predecessor.as_ref(),
+        _ => unreachable!("interrupted mutation was filtered"),
+    };
+    let snapshot = coordinator.state().snapshot();
+    let goal = snapshot
+        .goal
+        .as_ref()
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "interrupted Goal continuation has no typed Goal snapshot".to_string(),
+        })?;
+    let run = goal
+        .current_run
+        .as_ref()
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "interrupted Goal continuation has no current typed run".to_string(),
+        })?;
+    if goal.goal_id.as_str() != predecessor.goal_id.as_str()
+        || run.goal_run_id.as_str() != predecessor.goal_run_id.as_str()
+        || run.operation_id != predecessor.operation_fence.operation_id
+    {
+        return Err(RuntimeHostError::ThreadStartFailed {
+            message: "interrupted Goal continuation disagrees with the typed run".to_string(),
+        });
+    }
+    let stale_run_settled = match &run.phase {
+        surface::SurfaceGoalRunPhase::InFlight { outer_turn }
+            if outer_turn.outer_turn_id == predecessor.goal_outer_turn_id =>
+        {
+            false
+        }
+        surface::SurfaceGoalRunPhase::Settled {
+            last_outer_turn: Some(outer_turn),
+        } if outer_turn.outer_turn_id == predecessor.goal_outer_turn_id => true,
+        _ => {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "interrupted Goal continuation cannot close a different outer turn"
+                    .to_string(),
+            });
+        }
+    };
+    let surface_previous_revision = u32::try_from(goal.goal_revision.get()).map_err(|_| {
+        RuntimeHostError::ThreadStartFailed {
+            message: "Goal revision exceeds durable store range".to_string(),
+        }
+    })?;
+    let recovery_message =
+        "recovered a committed Goal settlement whose continuation batch was interrupted";
+    let command_digest = *surface_sha256(
+        &serde_json::to_vec(&(
+            "replace_interrupted_goal_continuation",
+            &interrupted.receipt.store_commit_id,
+            &interrupted.receipt.receipt_digest,
+            surface_previous_revision,
+            stale_run_settled,
+        ))
+        .expect("Goal continuation recovery digest input is serializable"),
+    )
+    .as_bytes();
+    let recovery = runtime
+        .replace_continuation_with_recovery_for_surface(
+            ReplaceGoalContinuationForSurfaceInput {
+                interrupted: interrupted.clone(),
+                surface_previous_revision,
+                stale_run_settled,
+                recovery_message: recovery_message.to_string(),
+                recovered_at: chrono::Utc::now().timestamp(),
+            },
+            GoalSurfaceMutationContext {
+                store_commit_id: uuid::Uuid::now_v7().to_string(),
+                command_digest,
+                goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+            },
+        )
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!(
+                "failed to create a durable Goal continuation recovery receipt: {error}"
+            ),
+        })?;
+    settle_goal_surface_mutation_on_start(coordinator, runtime, &recovery)?;
+
+    let mut superseded = BTreeSet::new();
+    for mutation in pending {
+        let same_predecessor = match &mutation.mutation {
+            GoalSurfaceMutation::OuterTurnFinished { identity, .. }
+            | GoalSurfaceMutation::VerificationCompleted { identity, .. } => {
+                identity.as_ref() == predecessor
+            }
+            GoalSurfaceMutation::ContinuationStopped {
+                predecessor: candidate,
+                ..
+            }
+            | GoalSurfaceMutation::ContinuationAdmitted {
+                predecessor: candidate,
+                ..
+            } => candidate.as_ref() == predecessor,
+            _ => false,
+        };
+        if !same_predecessor {
+            continue;
+        }
+        superseded.insert(mutation.receipt.store_commit_id.clone());
+    }
+    Ok(superseded)
+}
+
+fn reconcile_goal_surface_outbox_on_start(
+    thread: &mut RuntimeThread,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    let Some(session_id) = thread.session().session_id().map(str::to_string) else {
+        return Ok(());
+    };
+    let store = GoalStore::load_default().map_err(|error| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to inspect Goal store for surface recovery: {error}"),
+    })?;
+    let has_pending = !store
+        .pending_surface_mutations(&session_id)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to inspect durable Goal surface outbox: {error}"),
+        })?
+        .is_empty();
+    let has_goal = store
+        .get_by_session(&session_id)
