@@ -4882,3 +4882,817 @@ impl RuntimeThreadHandle {
         session_id: &str,
         objective: String,
         at: i64,
+    ) -> Result<Option<deepanvil_core::goal_types::ThreadGoal>, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::EditGoal {
+            session_id: session_id.to_string(),
+            objective,
+            at,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub(crate) fn clear_goal(&self, session_id: &str) -> Result<(), RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ClearGoal {
+            session_id: session_id.to_string(),
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn mutate(&self, mutation: RuntimeThreadMutation) -> Result<(), RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::MutateIdle {
+            mutation,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Takes back the last message the person sent: what they typed of it,
+    /// or all of it, marked untyped, when they typed none of it.
+    pub fn backtrack_last_user(
+        &self,
+    ) -> Result<Option<deepanvil_core::conversation::RestoredPrompt>, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::BacktrackLastUser { reply: reply_tx })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Lists the rewindable user messages of this thread's effective
+    /// conversation together with their file-checkpoint statistics.
+    pub fn list_rewind_checkpoints(
+        &self,
+    ) -> Result<Vec<deepanvil_core::rewind::RewindCheckpointView>, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ListRewindCheckpoints { reply: reply_tx })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Restores files and/or the conversation to the submission boundary of
+    /// `target_message_id`. With `dry_run` only the plan is computed.
+    pub fn rewind_checkpoint(
+        &self,
+        target_message_id: &str,
+        mode: deepanvil_core::rewind::RewindMode,
+        dry_run: bool,
+    ) -> Result<deepanvil_core::rewind::RewindOutcome, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::RewindCheckpoint {
+            target_message_id: target_message_id.to_string(),
+            mode,
+            dry_run,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    #[cfg(test)]
+    fn surface_actor_probe_for_test(
+        &self,
+        operation_id: surface::SurfaceOperationId,
+    ) -> Result<SurfaceActorTestProbe, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SurfaceActorTestProbe {
+            operation_id,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")
+    }
+
+    #[cfg(test)]
+    fn suspend_surface_operation_for_test(
+        &self,
+        operation_id: surface::SurfaceOperationId,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SurfaceSuspendOperationForTest {
+            operation_id,
+            reply: reply_tx,
+        })
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        receive_reply(reply_rx, "runtime thread")
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+    }
+
+    #[cfg(test)]
+    fn respond_surface_interaction_for_test(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        selector: surface::InteractionSelector,
+        response: surface::BoundInteractionResponse,
+    ) -> Result<
+        surface::MutationReply<surface::RespondInteractionOutput>,
+        surface::SurfaceClientCommandError,
+    > {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SurfaceRespondInteraction {
+            client,
+            request_id,
+            selector,
+            response,
+            reply: reply_tx,
+        })
+        .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        receive_reply(reply_rx, "runtime thread")
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+    }
+
+    pub fn shutdown(&self) -> Result<(), RuntimeHostError> {
+        self.shutdown_with_timeout(Duration::from_secs(60))
+    }
+
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<(), RuntimeHostError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(RuntimeHostError::ThreadShutdownTimedOut {
+                    thread_id: self.thread_id.clone(),
+                });
+            }
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            send_thread_shutdown(
+                &self.command_tx,
+                ThreadCommand::ShutdownThread {
+                    reply: Some(reply_tx),
+                    reason: surface::SurfaceShutdownReason::ThreadClose,
+                },
+            )?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ack = reply_rx
+                .recv_timeout(remaining)
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => RuntimeHostError::ThreadShutdownTimedOut {
+                        thread_id: self.thread_id.clone(),
+                    },
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        RuntimeHostError::ResponseChannelClosed {
+                            owner: "runtime thread",
+                        }
+                    }
+                })?;
+            match ack {
+                ThreadShutdownAck::Complete => return Ok(()),
+                ThreadShutdownAck::Retry => {
+                    thread::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL);
+                }
+                ThreadShutdownAck::Failed(error) => return Err(error),
+            }
+        }
+    }
+
+    fn try_send(&self, command: ThreadCommand) -> Result<(), RuntimeHostError> {
+        match self.command_tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(RuntimeHostError::MailboxFull {
+                owner: "runtime thread",
+            }),
+            Err(TrySendError::Closed(_)) => Err(RuntimeHostError::ThreadUnavailable),
+        }
+    }
+}
+
+impl fmt::Debug for RuntimeThreadHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeThreadHandle")
+            .field("thread_id", &self.thread_id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct RuntimeHost {
+    command_tx: tokio_mpsc::Sender<HostCommand>,
+    supervisor: Option<thread::JoinHandle<()>>,
+    host_incarnation: surface::HostIncarnation,
+    agent_registry: Arc<crate::agent_registry::AgentRegistry>,
+}
+
+#[derive(Clone)]
+pub struct RuntimeHostHandle {
+    command_tx: tokio_mpsc::Sender<HostCommand>,
+    host_incarnation: surface::HostIncarnation,
+    agent_registry: Arc<crate::agent_registry::AgentRegistry>,
+}
+
+impl RuntimeHostHandle {
+    pub fn start_thread(
+        &self,
+        config: RunConfig,
+        title: impl Into<String>,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        self.start_thread_with_request(RuntimeThreadStartRequest::new(config, title))
+    }
+
+    pub fn start_thread_with_request(
+        &self,
+        request: RuntimeThreadStartRequest,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        start_thread_with_sender(&self.command_tx, request)
+    }
+
+    pub(crate) fn start_agent_thread(
+        &self,
+        parent_thread_id: &str,
+        root_thread_id: &str,
+        depth: u32,
+        agent_type: deepanvil_core::subagent_types::SubagentType,
+        agent_task_id: String,
+        agent_task_registry: TaskRegistry,
+        config: RunConfig,
+        title: impl Into<String>,
+        scheduled_run: Option<Arc<crate::schedules::run::ScheduledRunContext>>,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        let mut request = RuntimeThreadStartRequest::new(config, title).with_agent_parent(
+            parent_thread_id,
+            root_thread_id,
+            depth,
+            agent_type,
+            agent_task_id,
+            agent_task_registry,
+        );
+        request.scheduled_run = scheduled_run;
+        self.start_thread_with_request(request)
+    }
+
+    /// Subagents started under this host run on threads of this process
+    /// when they can, so an interactive client can follow their
+    /// conversations. They end with the process. A host that is not asked
+    /// keeps detaching them.
+    pub fn keep_subagents_in_process(&self) {
+        self.agent_registry.keep_subagents_in_process();
+    }
+
+    /// Whether this host was asked to keep its subagents in the process.
+    pub fn keeps_subagents_in_process(&self) -> bool {
+        self.agent_registry.keeps_subagents_in_process()
+    }
+
+    /// Asks every running subagent kept on a thread of this process to stop,
+    /// as an interrupted turn stops the children it started, and waits up to
+    /// `wait` for their ends to be reported. Returns how many were still
+    /// pending when it gave up. Only subagents on this
+    /// host's agent threads are asked, never a detached worker, a workflow or
+    /// a command; a host that was not asked to keep its subagents, or that
+    /// cannot say in time which threads it runs, asks none.
+    pub fn stop_kept_subagents(&self, wait: Duration) -> usize {
+        if !self.keeps_subagents_in_process() {
+            return 0;
+        }
+        let deadline = Instant::now() + wait;
+        let (reply, receive) = mpsc::sync_channel(1);
+        if self
+            .command_tx
+            .try_send(HostCommand::ListAgentThreads { reply })
+            .is_err()
+        {
+            return 0;
+        }
+        let Ok(agent_threads) =
+            receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        else {
+            return 0;
+        };
+        let mut asked = HashSet::new();
+        let mut stopping = Vec::new();
+        for agent in agent_threads {
+            let registry = agent.thread.task_registry();
+            let thread_id = agent.thread.thread_id();
+            // The task the thread was started for, and any later one bound
+            // to the same thread when the agent was continued.
+            let bound = registry
+                .list()
+                .into_iter()
+                .filter(|task| task.subagent_child_thread_id.as_deref() == Some(thread_id))
+                .map(|task| task.id);
+            for task_id in std::iter::once(agent.task_id.clone()).chain(bound) {
+                let Some(task) = registry.get(&task_id).filter(|task| {
+                    task.task_type == deepanvil_core::task_types::TaskType::Subagent
+                        && task.worker_pid.is_none()
+                }) else {
+                    continue;
+                };
+                // The registry's stop for a child in this process marks the
+                // task and cancels its turn without waiting for it.
+                if asked.insert(task_id.clone()) && registry.local_subagent_end_pending(&task_id) {
+                    if task.status.is_active() {
+                        let _ = registry.request_stop(&task_id);
+                    }
+                    stopping.push((registry.clone(), task_id));
+                }
+            }
+        }
+        loop {
+            let running = stopping
+                .iter()
+                .filter(|(registry, task_id)| registry.local_subagent_end_pending(task_id))
+                .count();
+            let now = Instant::now();
+            if running == 0 || now >= deadline {
+                return running;
+            }
+            thread::sleep(deadline.duration_since(now).min(Duration::from_millis(50)));
+        }
+    }
+
+    /// The registry this host's controllers share, so a test can build a
+    /// controller the way the host does.
+    #[cfg(test)]
+    pub(crate) fn agent_registry_for_test(&self) -> Arc<crate::agent_registry::AgentRegistry> {
+        Arc::clone(&self.agent_registry)
+    }
+
+    pub fn agent_registry_snapshot(
+        &self,
+        root_thread_id: &str,
+    ) -> deepanvil_core::agent_event::AgentRegistrySnapshot {
+        self.agent_registry.snapshot(root_thread_id)
+    }
+
+    pub fn resolve_live_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::ResolveLiveThread {
+                thread_id: thread_id.to_string(),
+                reply,
+            })
+            .map_err(|_| RuntimeHostError::HostUnavailable)?;
+        receive_reply(receive, "runtime host")?
+    }
+
+    pub(crate) fn resolve_live_thread_from_worker(
+        &self,
+        thread_id: String,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .blocking_send(HostCommand::ResolveLiveThread { thread_id, reply })
+            .map_err(|_| RuntimeHostError::HostUnavailable)?;
+        receive_reply(receive, "runtime host")?
+    }
+
+    /// Create a temporary child from the parent's live conversation snapshot.
+    /// The host owns the cutover snapshot and the child is never catalogued.
+    pub fn start_side_thread(
+        &self,
+        parent: &RuntimeThreadHandle,
+        config: RunConfig,
+        title: impl Into<String>,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        let snapshot = parent.snapshot()?;
+        let request = RuntimeThreadStartRequest::new(config, title).with_attached_side_context(
+            parent.thread_id().to_string(),
+            snapshot.conversation().clone(),
+        );
+        self.start_thread_with_request(request)
+    }
+
+    pub(crate) fn host_incarnation(&self) -> &surface::HostIncarnation {
+        &self.host_incarnation
+    }
+
+    pub(crate) fn jsonl_list_sessions(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        filters: ThreadListFilters,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        search_term: Option<&str>,
+    ) -> io::Result<StoredThreadSummaryPage> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::JsonlListSessions {
+                cursor: cursor.map(ToString::to_string),
+                limit,
+                filters,
+                sort_key,
+                sort_direction,
+                search_term: search_term.map(ToString::to_string),
+                reply,
+            })
+            .map_err(|_| io::Error::other("runtime host is unavailable"))?;
+        receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime host closed JSONL session list"))?
+    }
+
+    pub(crate) fn jsonl_search_sessions(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        include_archived: bool,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadSearchPage> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::JsonlSearchSessions {
+                query: query.to_string(),
+                cursor: cursor.map(ToString::to_string),
+                limit,
+                include_archived,
+                sort_key,
+                sort_direction,
+                reply,
+            })
+            .map_err(|_| io::Error::other("runtime host is unavailable"))?;
+        receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime host closed JSONL session search"))?
+    }
+
+    pub(crate) fn jsonl_read_session(
+        &self,
+        thread_id: &str,
+        include_messages: bool,
+        include_turns: bool,
+    ) -> io::Result<StoredThreadProjection> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::JsonlReadSession {
+                thread_id: thread_id.to_string(),
+                include_messages,
+                include_turns,
+                reply,
+            })
+            .map_err(|_| io::Error::other("runtime host is unavailable"))?;
+        receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime host closed JSONL session read"))?
+    }
+
+    pub(crate) fn jsonl_list_turns(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+    ) -> io::Result<StoredThreadTurnPage> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::JsonlListTurns {
+                thread_id: thread_id.to_string(),
+                cursor: cursor.map(ToString::to_string),
+                limit,
+                sort_direction,
+                items_view,
+                reply,
+            })
+            .map_err(|_| io::Error::other("runtime host is unavailable"))?;
+        receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime host closed JSONL turn list"))?
+    }
+
+    pub(crate) fn jsonl_list_items(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadItemPage> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::JsonlListItems {
+                thread_id: thread_id.to_string(),
+                turn_id: turn_id.map(ToString::to_string),
+                cursor: cursor.map(ToString::to_string),
+                limit,
+                sort_direction,
+                reply,
+            })
+            .map_err(|_| io::Error::other("runtime host is unavailable"))?;
+        receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime host closed JSONL item list"))?
+    }
+
+    pub(crate) fn jsonl_update_session_metadata(
+        &self,
+        thread_id: &str,
+        patch: ThreadMetadataPatch,
+    ) -> io::Result<()> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::JsonlUpdateSessionMetadata {
+                thread_id: thread_id.to_string(),
+                patch,
+                reply,
+            })
+            .map_err(|_| io::Error::other("runtime host is unavailable"))?;
+        receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime host closed JSONL metadata update"))?
+    }
+
+    pub(crate) fn control_jsonl_turn(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_thread_id: Option<surface::SurfaceThreadId>,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: surface::JsonlTurnControlAction,
+    ) -> Result<surface::JsonlTurnControlResult, surface::SurfaceClientCommandError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(HostCommand::ControlJsonlTurn {
+                client,
+                request_id,
+                expected_thread_id,
+                legacy_turn_id,
+                action,
+                reply: reply_tx,
+            })
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+    }
+}
+
+impl RuntimeHost {
+    #[cfg(feature = "test-utils")]
+    pub fn default_executor_for_test() -> Arc<dyn ThreadOperationExecutor> {
+        Arc::new(LegacyThreadOperationExecutor)
+    }
+
+    pub fn start() -> Result<Self, RuntimeHostError> {
+        Self::start_with_background_capacity(HOST_BACKGROUND_TASK_CAPACITY)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn start_with_subscriber_limit_for_test(limit: u64) -> Result<Self, RuntimeHostError> {
+        Self::start_inner(
+            Arc::new(LegacyThreadOperationExecutor),
+            HOST_BACKGROUND_TASK_CAPACITY,
+            surface::SurfaceHubConfig {
+                subscriber_event_limit: limit,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn start_with_background_capacity(
+        background_capacity: usize,
+    ) -> Result<Self, RuntimeHostError> {
+        Self::start_inner(
+            Arc::new(LegacyThreadOperationExecutor),
+            background_capacity,
+            surface::SurfaceHubConfig::default(),
+        )
+    }
+
+    pub fn start_with_executor(
+        executor: Arc<dyn ThreadOperationExecutor>,
+    ) -> Result<Self, RuntimeHostError> {
+        Self::start_inner(
+            executor,
+            HOST_BACKGROUND_TASK_CAPACITY,
+            surface::SurfaceHubConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn start_with_executor_and_surface_config(
+        executor: Arc<dyn ThreadOperationExecutor>,
+        surface_hub_config: surface::SurfaceHubConfig,
+    ) -> Result<Self, RuntimeHostError> {
+        Self::start_inner(executor, HOST_BACKGROUND_TASK_CAPACITY, surface_hub_config)
+    }
+
+    fn start_inner(
+        executor: Arc<dyn ThreadOperationExecutor>,
+        background_capacity: usize,
+        surface_hub_config: surface::SurfaceHubConfig,
+    ) -> Result<Self, RuntimeHostError> {
+        let host_incarnation =
+            surface::HostIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated host incarnation is v7");
+        let supervisor_host_incarnation = host_incarnation.clone();
+        let agent_registry =
+            crate::agent_registry::AgentRegistry::open_default().map_err(|error| {
+                RuntimeHostError::RuntimeStartFailed {
+                    message: format!("failed to open agent event journal: {error}"),
+                }
+            })?;
+        let supervisor_agent_registry = Arc::clone(&agent_registry);
+        let (command_tx, command_rx) = tokio_mpsc::channel(HOST_COMMAND_CAPACITY);
+        let supervisor_command_tx = command_tx.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        // Under test, a host started inside a `with_test_deepanvil_home` /
+        // `redirect_test_deepanvil_home` scope must keep resolving that private
+        // home on all of its threads (supervisor, tokio workers, blocking
+        // pool) for its whole lifetime. Capture the caller's override here
+        // and install it on every runtime thread; `DEEPANVIL_HOME` itself is
+        // never mutated.
+        #[cfg(test)]
+        let host_test_home = crate::history::current_test_deepanvil_home();
+        #[cfg(not(test))]
+        #[allow(unused_variables)]
+        let host_test_home: Option<std::path::PathBuf> = None;
+        let supervisor = thread::Builder::new()
+            .name("deepanvil-runtime-host".to_string())
+            .spawn(move || {
+                #[cfg(test)]
+                crate::history::set_host_deepanvil_home(host_test_home.clone());
+                let mut runtime_builder = Builder::new_multi_thread();
+                runtime_builder
+                    .enable_all()
+                    .thread_name("deepanvil-runtime-worker");
+                #[cfg(test)]
+                {
+                    let host_test_home = host_test_home.clone();
+                    runtime_builder.on_thread_start(move || {
+                        crate::history::set_host_deepanvil_home(host_test_home.clone());
+                    });
+                }
+                let runtime =
+                    runtime_builder
+                        .build()
+                        .map_err(|error| RuntimeHostError::RuntimeStartFailed {
+                            message: error.to_string(),
+                        });
+                match runtime {
+                    Ok(runtime) => {
+                        let _ = ready_tx.send(Ok(()));
+                        runtime.block_on(run_host_supervisor(
+                            command_rx,
+                            supervisor_command_tx,
+                            executor,
+                            background_capacity,
+                            surface_hub_config,
+                            supervisor_host_incarnation,
+                            supervisor_agent_registry,
+                        ));
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                }
+            })
+            .map_err(|error| RuntimeHostError::RuntimeStartFailed {
+                message: error.to_string(),
+            })?;
+
+        match receive_reply(ready_rx, "runtime host") {
+            Ok(Ok(())) => Ok(Self {
+                command_tx,
+                supervisor: Some(supervisor),
+                host_incarnation,
+                agent_registry,
+            }),
+            Ok(Err(error)) | Err(error) => {
+                let _ = supervisor.join();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn start_thread(
+        &self,
+        config: RunConfig,
+        title: impl Into<String>,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        self.start_thread_with_request(RuntimeThreadStartRequest::new(config, title))
+    }
+
+    pub fn start_thread_with_request(
+        &self,
+        request: RuntimeThreadStartRequest,
+    ) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+        start_thread_with_sender(&self.command_tx, request)
+    }
+
+    pub fn handle(&self) -> RuntimeHostHandle {
+        RuntimeHostHandle {
+            command_tx: self.command_tx.clone(),
+            host_incarnation: self.host_incarnation.clone(),
+            agent_registry: Arc::clone(&self.agent_registry),
+        }
+    }
+
+    pub fn shutdown(mut self) -> Result<(), RuntimeHostError> {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> Result<(), RuntimeHostError> {
+        let Some(supervisor) = self.supervisor.take() else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_result =
+            send_host_shutdown(&self.command_tx, HostCommand::Shutdown { reply: reply_tx });
+        let shutdown_result = match send_result {
+            Ok(()) => receive_reply(reply_rx, "runtime host").and_then(|result| result),
+            Err(error) => Err(error),
+        };
+        let join_result = supervisor
+            .join()
+            .map_err(|_| RuntimeHostError::SupervisorPanicked);
+        shutdown_result.and(join_result)
+    }
+}
+
+impl Drop for RuntimeHost {
+    fn drop(&mut self) {
+        let _ = self.shutdown_inner();
+    }
+}
+
+enum HostCommand {
+    StartThread {
+        request: Box<RuntimeThreadStartRequest>,
+        reply: SyncSender<Result<RuntimeThreadHandle, RuntimeHostError>>,
+    },
+    PreparedThreadStart {
+        prepared: Result<Box<PreparedStartedRuntimeThread>, RuntimeHostError>,
+        reply: SyncSender<Result<RuntimeThreadHandle, RuntimeHostError>>,
+    },
+    ResolveLiveThread {
+        thread_id: String,
+        reply: SyncSender<Result<RuntimeThreadHandle, RuntimeHostError>>,
+    },
+    /// The live threads started for a subagent's task.
+    ListAgentThreads {
+        reply: SyncSender<Vec<LiveAgentThread>>,
+    },
+    JsonlListSessions {
+        cursor: Option<String>,
+        limit: usize,
+        filters: ThreadListFilters,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        search_term: Option<String>,
+        reply: SyncSender<io::Result<StoredThreadSummaryPage>>,
+    },
+    JsonlSearchSessions {
+        query: String,
+        cursor: Option<String>,
+        limit: usize,
+        include_archived: bool,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        reply: SyncSender<io::Result<StoredThreadSearchPage>>,
+    },
+    JsonlReadSession {
+        thread_id: String,
+        include_messages: bool,
+        include_turns: bool,
+        reply: SyncSender<io::Result<StoredThreadProjection>>,
+    },
+    JsonlListTurns {
+        thread_id: String,
+        cursor: Option<String>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+        reply: SyncSender<io::Result<StoredThreadTurnPage>>,
+    },
+    JsonlListItems {
+        thread_id: String,
+        turn_id: Option<String>,
+        cursor: Option<String>,
+        limit: usize,
+        sort_direction: SortDirection,
+        reply: SyncSender<io::Result<StoredThreadItemPage>>,
+    },
+    JsonlUpdateSessionMetadata {
+        thread_id: String,
+        patch: ThreadMetadataPatch,
+        reply: SyncSender<io::Result<()>>,
+    },
+    ControlJsonlTurn {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_thread_id: Option<surface::SurfaceThreadId>,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: surface::JsonlTurnControlAction,
+        reply:
+            SyncSender<Result<surface::JsonlTurnControlResult, surface::SurfaceClientCommandError>>,
+    },
+    Shutdown {
+        reply: SyncSender<Result<(), RuntimeHostError>>,
+    },
+}
+
+type McpServerControlReply =
+    SyncSender<Result<surface::SurfaceMcpServerStatus, surface::SurfaceClientCommandError>>;
+
+type McpPromptExpansionReply = SyncSender<
+    Result<
+        Result<surface::SurfaceMcpPromptExpansion, surface::DisplayText>,
+        surface::SurfaceClientCommandError,
+    >,
+>;
+
+enum ToolResultImageSource {
