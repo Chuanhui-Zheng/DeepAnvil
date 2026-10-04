@@ -14644,3 +14644,816 @@ struct GoalSurfaceFinalizationWork {
 }
 
 struct PreparedGoalSurfaceFinalization {
+    runtime: GoalRuntimeHandle,
+    mutations: Vec<GoalSurfaceMutationRecord>,
+    events: Vec<(surface::SurfaceScope, surface::SurfaceEvent)>,
+    finished_fence: surface::SurfaceGoalFence,
+    finished_digest: surface::Sha256Digest,
+    verification_authority: Option<(surface::SurfaceGoalFence, surface::Sha256Digest)>,
+    decision_fence: surface::SurfaceGoalFence,
+    decision_digest: surface::Sha256Digest,
+}
+
+enum GoalSurfaceFinalizationWorkerResult {
+    Reconcile {
+        work: GoalSurfaceFinalizationWork,
+        worker: GoalSurfaceWorkerResult,
+    },
+    Prepared(PreparedGoalSurfaceFinalization),
+}
+
+struct GoalSurfaceContinuationWork {
+    control: ActiveGoalControl,
+    snapshot: surface::SurfaceSnapshot,
+    operation_id: surface::SurfaceOperationId,
+    surface_usage: surface::UsageTotals,
+    completed_turn: CompletedTurnOutcome,
+    active_workflow: bool,
+    last_model_response: Option<String>,
+    plan_snapshot: Option<String>,
+    previous_checkpoint: Option<String>,
+    config: RunConfig,
+    cancel: CancelToken,
+}
+
+struct PreparedGoalSurfaceContinuation {
+    runtime: GoalRuntimeHandle,
+    mutations: Vec<GoalSurfaceMutationRecord>,
+    continuation_events: Vec<(surface::SurfaceScope, surface::SurfaceEvent)>,
+    finished_fence: surface::SurfaceGoalFence,
+    finished_digest: surface::Sha256Digest,
+    verification_authority: Option<(surface::SurfaceGoalFence, surface::Sha256Digest)>,
+    decision_fence: surface::SurfaceGoalFence,
+    decision_digest: surface::Sha256Digest,
+    predecessor_fence: surface::SurfaceOperationFence,
+    successor: surface::SurfaceGoalGenerationIdentity,
+    continuation_prompt: GoalContinuationPrompt,
+    legacy_task_id: String,
+    started_commit_id: surface::SurfaceCommitId,
+    started_events: Vec<surface::OperationPatch>,
+    resolved_events: Vec<(surface::SurfaceScope, surface::SurfaceEvent)>,
+    loop_events: Vec<surface::OperationPatch>,
+}
+
+enum GoalSurfaceContinuationWorkerResult {
+    Reconcile {
+        work: GoalSurfaceContinuationWork,
+        worker: GoalSurfaceWorkerResult,
+    },
+    NoContinuation(Option<GoalVerifierOutput>),
+    Prepared(PreparedGoalSurfaceContinuation),
+}
+
+struct GoalRecoveryPendingResult {
+    control: ActiveGoalControl,
+    pending: Vec<GoalSurfaceMutationRecord>,
+}
+
+struct InterruptedGoalRecoveryWork {
+    control: ActiveGoalControl,
+    snapshot: surface::SurfaceSnapshot,
+    pending: Vec<GoalSurfaceMutationRecord>,
+    unapplied_store_commit_ids: BTreeSet<String>,
+}
+
+struct InterruptedGoalRecoveryResult {
+    control: ActiveGoalControl,
+    pending: Vec<GoalSurfaceMutationRecord>,
+    superseded: BTreeSet<String>,
+    replacement: Option<GoalSurfaceMutationRecord>,
+}
+
+struct GoalRunRecoveryWork {
+    control: ActiveGoalControl,
+    snapshot: surface::SurfaceSnapshot,
+    operation_id: surface::SurfaceOperationId,
+    message: String,
+}
+
+struct GoalRunRecoveryResult {
+    runtime: GoalRuntimeHandle,
+    mutation: Option<GoalSurfaceMutationRecord>,
+}
+
+struct LegacyGoalContinuationWork {
+    runtime: GoalRuntimeHandle,
+    session_id: String,
+    preflight: GoalContinuationPreflight,
+    trigger: GoalContinuationTrigger,
+    last_outer_status: Option<&'static str>,
+    last_end_reason: Option<&'static str>,
+    plan_snapshot: Option<String>,
+    previous_checkpoint: Option<String>,
+}
+
+struct LegacyGoalContinuationResult {
+    admission: GoalContinuationAdmission,
+    envelope: Option<GoalContinuationEnvelope>,
+    record: Option<deepanvil_core::goal_runtime::GoalRecord>,
+}
+
+struct RestoredGoalSurfaceBinding {
+    runtime: GoalRuntimeHandle,
+    session_id: String,
+    identity: surface::SurfaceGoalGenerationIdentity,
+    origin: deepanvil_core::goal_runtime::GoalTurnOrigin,
+    turn: crate::goal_actor::GoalTurnContext,
+}
+
+enum SurfaceResumeAttempt {
+    Completed(surface::MutationReply<surface::ResumeOperationOutput>),
+    GoalRestoreRequired {
+        runtime: GoalRuntimeHandle,
+        session_id: String,
+        identity: surface::SurfaceGoalGenerationIdentity,
+    },
+}
+
+#[derive(Clone)]
+struct PendingSurfaceAdmissionCommit {
+    fence: surface::SurfaceOperationFence,
+    batch: surface::SurfaceCommitBatch,
+    goal: Option<PendingSurfaceGoalAdmissionCommit>,
+    message: &'static str,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledSurfaceCommit for PendingSurfaceAdmissionCommit {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.fence.operation_id
+    }
+
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PendingSurfaceTransitionRetry {
+    ManualCompactionCompletion,
+    GoalCompletionRecovery,
+    ProviderTransfer(surface::SurfaceOperationId),
+    WorkflowCompletion(surface::SurfaceOperationId),
+    ProviderPreparation(surface::SurfaceOperationId),
+    ProviderCompletion(surface::SurfaceOperationId),
+    BackgroundApprovalResolution(surface::SurfaceOperationId),
+    BackgroundInteractionRoute(surface::SurfaceInteractionId),
+    TaskOwnership(surface::SurfaceOperationId),
+    BackgroundControl(surface::SurfaceOperationId),
+    AdmissionCommit(surface::SurfaceOperationId),
+    AdmissionRepair(surface::SurfaceOperationId),
+    AdmissionTerminal(surface::SurfaceOperationId),
+    PreparedTerminalization(surface::SurfaceOperationId),
+    PrivateResponse(surface::SurfaceInteractionId),
+    CapabilityTransition(surface::SurfaceCapabilityCallId),
+    Detach(surface::SurfaceAttachmentId),
+    CapabilityLoss(surface::SurfaceAttachmentId),
+}
+
+#[derive(Clone)]
+struct PendingSurfaceTaskOwnership {
+    operation_id: surface::SurfaceOperationId,
+    task_id: surface::SurfaceTaskId,
+    task_registry: TaskRegistry,
+    backgrounded: bool,
+    batch: surface::SurfaceCommitBatch,
+    retry_at: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct PendingBackgroundApprovalResolution {
+    fence: surface::SurfaceOperationFence,
+    task: surface::SurfaceTaskFence,
+    tool: surface::SurfaceToolRequest,
+    decision: surface::SurfaceAllowDeny,
+    pending_commit: Option<PendingBackgroundApprovalCommit>,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledBackgroundRetry for PendingBackgroundApprovalResolution {
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+#[derive(Clone)]
+enum PendingBackgroundApprovalCommit {
+    ProviderResume {
+        fence: surface::SurfaceBackgroundFence,
+        batch: surface::SurfaceCommitBatch,
+    },
+    Generation {
+        fence: surface::SurfaceOperationFence,
+        batch: surface::SurfaceCommitBatch,
+    },
+    ActorControl {
+        fence: surface::SurfaceBackgroundFence,
+        batch: surface::SurfaceCommitBatch,
+    },
+    Actor {
+        batch: surface::SurfaceCommitBatch,
+    },
+    Finalizer {
+        operation_id: surface::SurfaceOperationId,
+        finalize_intent_id: surface::SurfaceFinalizeIntentId,
+        terminal_commit_id: surface::SurfaceCommitId,
+        batch: surface::SurfaceCommitBatch,
+    },
+    ActorFinalizerTaskTerminal {
+        operation_id: surface::SurfaceOperationId,
+        finalize_intent_id: surface::SurfaceFinalizeIntentId,
+        batch: surface::SurfaceCommitBatch,
+    },
+}
+
+#[derive(Clone)]
+struct PendingSurfaceDetach {
+    client: surface::RuntimeSurfaceClientHandle,
+    transition: PreparedSurfaceAttachmentTransition,
+    receipt: surface::DetachRevocationReceipt,
+    retry_at: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct PendingSurfaceCapabilityLoss {
+    transition: PreparedSurfaceAttachmentTransition,
+    retry_at: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct PendingSurfaceBackgroundControl {
+    fence: surface::SurfaceBackgroundFence,
+    batch: surface::SurfaceCommitBatch,
+    task_id: surface::SurfaceTaskId,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledBackgroundRetry for PendingSurfaceBackgroundControl {
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+struct PendingTypedProviderTransfer {
+    active: ActiveOperation,
+    state: ThreadActorState,
+    writer: Box<dyn HostedOperationWriter>,
+    usage_delta: UsageTotals,
+    suspension: Box<RuntimeProviderSuspension>,
+    request: PendingSurfaceBackgroundTransfer,
+    fence: surface::SurfaceOperationFence,
+    background_fence: surface::SurfaceBackgroundFence,
+    task_id: String,
+    surface_task_id: surface::SurfaceTaskId,
+    surface_task: surface::SurfaceTask,
+    task_registry: TaskRegistry,
+    batch: surface::SurfaceCommitBatch,
+    retry_at: tokio::time::Instant,
+}
+
+#[derive(Clone)]
+struct PreparedSurfaceAttachmentTransition {
+    fence: surface::SurfaceOperationFence,
+    batch: surface::SurfaceCommitBatch,
+    commit_id: surface::SurfaceCommitId,
+    affected_route_epochs: Vec<(surface::SurfaceInteractionId, surface::ResponseRouteEpoch)>,
+    interactions: Vec<PreparedSurfaceDetachInteraction>,
+}
+
+#[derive(Clone)]
+struct PreparedSurfaceTerminalization {
+    fence: surface::SurfaceOperationFence,
+    cause: surface::TerminalizationCause,
+    batch: surface::SurfaceCommitBatch,
+    interaction_ids: Vec<surface::SurfaceInteractionId>,
+    capability_call_ids: Vec<surface::SurfaceCapabilityCallId>,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledSurfaceCommit for PreparedSurfaceTerminalization {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.fence.operation_id
+    }
+
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+#[derive(Clone)]
+struct PreparedSurfaceDetachInteraction {
+    interaction_id: surface::SurfaceInteractionId,
+    revision: surface::InteractionRevision,
+    route: surface::BrokerInteractionResponseRoute,
+    cancelled: bool,
+}
+
+struct ExactInteractionSelectorBinding {
+    expected_revision: surface::InteractionRevision,
+    response_token: surface::SurfaceResponseToken,
+    route_epoch: surface::ResponseRouteEpoch,
+    grant_token: surface::SurfaceResponseGrantToken,
+    operation_fence: surface::SurfaceOperationFence,
+}
+
+fn random_token_bytes() -> [u8; 32] {
+    let mut bytes = [0_u8; 32];
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes
+}
+
+pub(crate) fn surface_sha256(bytes: &[u8]) -> surface::Sha256Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    surface::Sha256Digest::new(hasher.finalize().into())
+}
+
+/// Fingerprint the complete execution authority, not only the tool catalog.
+/// Permission retry capsules carry this value so a settings/profile/root
+/// change cannot reuse a grant issued under an older capability policy.
+pub(crate) fn surface_capability_fingerprint(
+    settings: &surface::SurfaceRuntimeSettings,
+    tools: &[surface::SurfaceToolView],
+) -> surface::Sha256Digest {
+    surface_sha256(
+        &serde_json::to_vec(&("capability-kernel-v1", settings, tools))
+            .expect("surface capability authority is serializable"),
+    )
+}
+
+fn runtime_terminal_exit_status(
+    status: surface::SurfaceTerminalExitStatus,
+) -> RuntimeAcpTerminalExitStatus {
+    RuntimeAcpTerminalExitStatus {
+        exit_code: status.exit_code,
+        signal: status.signal.map(|signal| signal.as_str().to_string()),
+    }
+}
+
+fn surface_workflow_launch_fingerprint(
+    catalog_entry_id: &surface::SurfaceCatalogEntryId,
+    args: &serde_json::Value,
+) -> surface::Sha256Digest {
+    surface_sha256(
+        &serde_json::to_vec(&(
+            "standalone_workflow_launch_v1",
+            catalog_entry_id.as_str(),
+            args,
+        ))
+        .expect("workflow launch identity is serializable"),
+    )
+}
+
+fn surface_goal_finish_command_digest(input: &FinishGoalOuterTurnForSurfaceInput) -> [u8; 32] {
+    let continuation = input.continuation.as_ref().map(|continuation| {
+        (
+            continuation.reason,
+            continuation.successor.as_ref(),
+            continuation.provider_turn_id.as_str(),
+        )
+    });
+    *surface_sha256(
+        &serde_json::to_vec(&(
+            "goal_outer_turn_finished_v1",
+            input.session_id.as_str(),
+            input.expected_goal_id.as_str(),
+            input.expected_goal_revision,
+            input.identity.as_ref(),
+            input.status,
+            &input.usage,
+            (
+                input.progress.tool_count,
+                input.progress.model_response_count,
+                input.progress.gap_fingerprint.as_deref(),
+            ),
+            input.next_action,
+            &input.verification,
+            continuation,
+            &input.stop_reason,
+            &input.terminal,
+            input.pause_message.as_str(),
+        ))
+        .expect("Goal finish command digest input is serializable"),
+    )
+    .as_bytes()
+}
+
+fn surface_goal_state(
+    state: &deepanvil_core::goal_runtime::GoalState,
+) -> Result<surface::SurfaceGoalState, RuntimeHostError> {
+    use deepanvil_core::goal_runtime::GoalState;
+    Ok(match state {
+        GoalState::Active => surface::SurfaceGoalState::Active,
+        GoalState::Paused { reason, message } => surface::SurfaceGoalState::Paused {
+            reason: match reason {
+                deepanvil_core::goal_runtime::GoalPauseReason::User => {
+                    surface::SurfaceGoalPauseReason::User
+                }
+                deepanvil_core::goal_runtime::GoalPauseReason::NoProgress => {
+                    surface::SurfaceGoalPauseReason::NoProgress
+                }
+                deepanvil_core::goal_runtime::GoalPauseReason::Backoff => {
+                    surface::SurfaceGoalPauseReason::Backoff
+                }
+                deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure => {
+                    surface::SurfaceGoalPauseReason::Infrastructure
+                }
+                deepanvil_core::goal_runtime::GoalPauseReason::WaitingForWorkflow => {
+                    surface::SurfaceGoalPauseReason::WaitingForWorkflow
+                }
+                deepanvil_core::goal_runtime::GoalPauseReason::Recovery => {
+                    surface::SurfaceGoalPauseReason::Recovery
+                }
+                deepanvil_core::goal_runtime::GoalPauseReason::UsageLimit => {
+                    surface::SurfaceGoalPauseReason::UsageLimit
+                }
+            },
+            message: surface::DisplayText::new(message),
+        },
+        GoalState::Blocked { blocker } => surface::SurfaceGoalState::Blocked {
+            blocker: surface_goal_blocker(blocker)?,
+        },
+        GoalState::BudgetLimited => surface::SurfaceGoalState::BudgetLimited,
+        GoalState::Complete { evidence } => surface::SurfaceGoalState::Complete {
+            evidence: evidence
+                .iter()
+                .map(surface_goal_evidence)
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+    })
+}
+
+fn surface_goal_evidence(
+    evidence: &deepanvil_core::goal_runtime::EvidenceItem,
+) -> Result<surface::SurfaceEvidenceItem, RuntimeHostError> {
+    Ok(surface::SurfaceEvidenceItem {
+        kind: match evidence.kind {
+            deepanvil_core::goal_runtime::EvidenceKind::Test => surface::SurfaceEvidenceKind::Test,
+            deepanvil_core::goal_runtime::EvidenceKind::File => surface::SurfaceEvidenceKind::File,
+            deepanvil_core::goal_runtime::EvidenceKind::Command => surface::SurfaceEvidenceKind::Command,
+            deepanvil_core::goal_runtime::EvidenceKind::Observation => {
+                surface::SurfaceEvidenceKind::Observation
+            }
+            deepanvil_core::goal_runtime::EvidenceKind::External => {
+                surface::SurfaceEvidenceKind::External
+            }
+        },
+        summary: surface::NonEmptyText::try_new(evidence.summary.clone())
+            .map_err(surface_goal_value_error)?,
+        target: evidence.target.clone().map(surface::DisplayText::new),
+    })
+}
+
+fn surface_goal_intent(
+    intent: &deepanvil_core::goal_runtime::GoalUpdateIntent,
+) -> Result<surface::SurfaceGoalIntent, RuntimeHostError> {
+    let intent_id = surface::SurfaceGoalIntentId::try_new(intent.intent_id.to_string())
+        .map_err(surface_goal_value_error)?;
+    let reason =
+        surface::NonEmptyText::try_new(intent.reason.clone()).map_err(surface_goal_value_error)?;
+    let evidence = intent
+        .evidence
+        .iter()
+        .map(surface_goal_evidence)
+        .collect::<Result<Vec<_>, _>>()?;
+    match intent.requested_state {
+        deepanvil_core::goal_runtime::GoalRequestedState::Complete => {
+            Ok(surface::SurfaceGoalIntent::Complete {
+                intent_id,
+                reason,
+                evidence: surface::NonEmptyVec::try_new(evidence)
+                    .map_err(surface_goal_value_error)?,
+            })
+        }
+        deepanvil_core::goal_runtime::GoalRequestedState::Blocked => {
+            let blocker =
+                intent
+                    .blocker
+                    .as_ref()
+                    .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                        message: "blocked Goal intent lost its blocker".to_string(),
+                    })?;
+            Ok(surface::SurfaceGoalIntent::Blocked {
+                intent_id,
+                reason,
+                blocker: surface_goal_blocker(blocker)?,
+                evidence,
+            })
+        }
+    }
+}
+
+fn surface_goal_intent_ack(
+    ack: &deepanvil_core::goal_runtime::GoalUpdateAck,
+) -> Result<surface::SurfaceGoalIntentAck, RuntimeHostError> {
+    use deepanvil_core::goal_runtime::{GoalRejectCode, GoalUpdateAck};
+    Ok(match ack {
+        GoalUpdateAck::DeferredToTurnEnd {
+            intent_id,
+            pending_depth,
+        } => surface::SurfaceGoalIntentAck::DeferredToTurnEnd {
+            intent_id: surface::SurfaceGoalIntentId::try_new(intent_id.to_string())
+                .map_err(surface_goal_value_error)?,
+            pending_depth: *pending_depth,
+        },
+        GoalUpdateAck::AlreadyPending { intent_id } => {
+            surface::SurfaceGoalIntentAck::AlreadyPending {
+                intent_id: surface::SurfaceGoalIntentId::try_new(intent_id.to_string())
+                    .map_err(surface_goal_value_error)?,
+            }
+        }
+        GoalUpdateAck::Rejected { code, message } => surface::SurfaceGoalIntentAck::Rejected {
+            code: match code {
+                GoalRejectCode::Inactive | GoalRejectCode::NoActiveOuterTurn => {
+                    surface::GoalIntentRejectionCode::NoActiveOuterTurn
+                }
+                GoalRejectCode::TerminalIntentPending => {
+                    surface::GoalIntentRejectionCode::TerminalIntentPending
+                }
+                GoalRejectCode::MissingEvidence => {
+                    surface::GoalIntentRejectionCode::MissingEvidence
+                }
+                GoalRejectCode::MissingBlocker => surface::GoalIntentRejectionCode::MissingBlocker,
+                GoalRejectCode::StaleIdentity => surface::GoalIntentRejectionCode::StaleIdentity,
+            },
+            message: surface::DisplayText::new(message),
+        },
+        GoalUpdateAck::BlockedAgainstInactive { state } => {
+            surface::SurfaceGoalIntentAck::BlockedAgainstInactive {
+                state: surface_goal_state(state)?,
+            }
+        }
+    })
+}
+
+fn surface_goal_verification(
+    result: &deepanvil_core::goal_runtime::GoalVerificationResult,
+) -> Result<surface::SurfaceGoalVerification, RuntimeHostError> {
+    Ok(match result {
+        deepanvil_core::goal_runtime::GoalVerificationResult::Achieved { evidence } => {
+            surface::SurfaceGoalVerification::Achieved {
+                evidence: evidence
+                    .iter()
+                    .map(surface_goal_evidence)
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        deepanvil_core::goal_runtime::GoalVerificationResult::NotAchieved { gaps } => {
+            surface::SurfaceGoalVerification::NotAchieved {
+                gaps: gaps
+                    .iter()
+                    .map(|gap| {
+                        Ok(surface::SurfaceGoalGap {
+                            summary: surface::NonEmptyText::try_new(gap.summary.clone())
+                                .map_err(surface_goal_value_error)?,
+                            fingerprint: surface::NonEmptyText::try_new(gap.fingerprint.clone())
+                                .map_err(surface_goal_value_error)?,
+                            model_fixable: gap.model_fixable,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, RuntimeHostError>>()?,
+            }
+        }
+        deepanvil_core::goal_runtime::GoalVerificationResult::Blocked { blocker } => {
+            surface::SurfaceGoalVerification::Blocked {
+                blocker: surface_goal_blocker(blocker)?,
+            }
+        }
+        deepanvil_core::goal_runtime::GoalVerificationResult::Indeterminate { message } => {
+            surface::SurfaceGoalVerification::Indeterminate {
+                message: surface::DisplayText::new(message),
+            }
+        }
+    })
+}
+
+fn surface_goal_blocker(
+    blocker: &deepanvil_core::goal_runtime::BlockerSummary,
+) -> Result<surface::SurfaceBlocker, RuntimeHostError> {
+    Ok(surface::SurfaceBlocker {
+        kind: match blocker.kind {
+            deepanvil_core::goal_runtime::BlockerKind::UserDecision => {
+                surface::SurfaceBlockerKind::UserDecision
+            }
+            deepanvil_core::goal_runtime::BlockerKind::MissingAuthority => {
+                surface::SurfaceBlockerKind::MissingAuthority
+            }
+            deepanvil_core::goal_runtime::BlockerKind::ExternalState => {
+                surface::SurfaceBlockerKind::ExternalState
+            }
+            deepanvil_core::goal_runtime::BlockerKind::EnvironmentContradiction => {
+                surface::SurfaceBlockerKind::EnvironmentContradiction
+            }
+            deepanvil_core::goal_runtime::BlockerKind::UnverifiableRequirement => {
+                surface::SurfaceBlockerKind::UnverifiableRequirement
+            }
+        },
+        summary: surface::NonEmptyText::try_new(blocker.summary.clone())
+            .map_err(surface_goal_value_error)?,
+        fingerprint: surface::NonEmptyText::try_new(blocker.fingerprint.clone())
+            .map_err(surface_goal_value_error)?,
+        evidence: blocker
+            .evidence
+            .iter()
+            .map(surface_goal_evidence)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+fn surface_goal_value_error(error: surface::SurfaceValueError) -> RuntimeHostError {
+    RuntimeHostError::GoalControlFailed {
+        message: format!("invalid durable Goal projection: {error:?}"),
+    }
+}
+
+fn surface_goal_from_record(
+    record: &deepanvil_core::goal_runtime::GoalRecord,
+    receipt: &crate::goal_store::GoalSurfaceStoreReceipt,
+    thread_id: surface::SurfaceThreadId,
+    current_run: Option<surface::SurfaceGoalRun>,
+) -> Result<surface::SurfaceGoal, RuntimeHostError> {
+    if record.current_run.is_some() != current_run.is_some() {
+        return Err(RuntimeHostError::GoalControlFailed {
+            message: "durable Goal row and typed run binding disagree".to_string(),
+        });
+    }
+    Ok(surface::SurfaceGoal {
+        goal_id: surface::SurfaceGoalId::try_new(record.goal_id.to_string())
+            .map_err(surface_goal_value_error)?,
+        thread_id,
+        goal_revision: surface::GoalRevision::try_new(u64::from(receipt.goal_revision))
+            .map_err(surface_goal_value_error)?,
+        goal_owner_epoch: surface::GoalOwnerEpoch::try_new(receipt.goal_owner_epoch)
+            .map_err(surface_goal_value_error)?,
+        catalog_revision: surface::GoalCatalogRevision::try_new(u64::from(
+            receipt.catalog_revision,
+        ))
+        .map_err(surface_goal_value_error)?,
+        receipt_digest: surface::Sha256Digest::new(receipt.receipt_digest),
+        objective: surface::NonEmptyText::try_new(record.objective.clone())
+            .map_err(surface_goal_value_error)?,
+        objective_revision: surface::GoalObjectiveRevision::new(receipt.objective_revision),
+        state: surface_goal_state(&record.state)?,
+        token_budget: record.token_budget,
+        usage: surface::GoalUsage {
+            charged_input_tokens: record.usage.charged_input_tokens,
+            output_tokens: record.usage.output_tokens,
+            cache_tokens: record.usage.cache_tokens,
+            verifier_tokens: record.usage.verifier_tokens,
+            cost_micros: record.usage.cost_micros,
+            elapsed_seconds: record.usage.elapsed_seconds,
+        },
+        current_run,
+        last_transition: record
+            .last_transition
+            .as_ref()
+            .map(|transition| {
+                Ok(surface::SurfaceGoalTransition {
+                    previous: surface_goal_state(&transition.previous_state)?,
+                    next: surface_goal_state(&transition.next_state)?,
+                    reason_code: surface::NonEmptyText::try_new(transition.reason_code.clone())
+                        .map_err(surface_goal_value_error)?,
+                })
+            })
+            .transpose()?,
+    })
+}
+
+fn surface_preparing_goal_run(
+    record: &deepanvil_core::goal_runtime::GoalRecord,
+    goal_run_id: &deepanvil_core::goal_runtime::GoalRunId,
+    operation_id: &surface::SurfaceOperationId,
+    origin: deepanvil_core::goal_runtime::GoalTurnOrigin,
+) -> Result<surface::SurfaceGoalRun, RuntimeHostError> {
+    let stored_run =
+        record
+            .current_run
+            .as_ref()
+            .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                message: "durable Goal mutation is missing its preparing run".to_string(),
+            })?;
+    if &stored_run.goal_run_id != goal_run_id
+        || stored_run.origin != origin
+        || stored_run.in_flight
+        || stored_run.outer_turn_id.is_some()
+        || stored_run.continuation_count != 0
+    {
+        return Err(RuntimeHostError::GoalControlFailed {
+            message: "durable Goal mutation has an invalid preparing run".to_string(),
+        });
+    }
+    surface_goal_run_binding(goal_run_id, operation_id, origin)
+}
+
+fn surface_goal_run_binding(
+    goal_run_id: &deepanvil_core::goal_runtime::GoalRunId,
+    operation_id: &surface::SurfaceOperationId,
+    origin: deepanvil_core::goal_runtime::GoalTurnOrigin,
+) -> Result<surface::SurfaceGoalRun, RuntimeHostError> {
+    let run_origin = match origin {
+        deepanvil_core::goal_runtime::GoalTurnOrigin::User => surface::SurfaceGoalRunOrigin::User,
+        deepanvil_core::goal_runtime::GoalTurnOrigin::Resume => surface::SurfaceGoalRunOrigin::Resume,
+        deepanvil_core::goal_runtime::GoalTurnOrigin::WorkflowNotification => {
+            surface::SurfaceGoalRunOrigin::WorkflowNotification
+        }
+        deepanvil_core::goal_runtime::GoalTurnOrigin::Continuation => {
+            return Err(RuntimeHostError::GoalControlFailed {
+                message: "a continuation cannot start a new durable Goal run".to_string(),
+            });
+        }
+    };
+    Ok(surface::SurfaceGoalRun {
+        goal_run_id: surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+            .map_err(surface_goal_value_error)?,
+        run_origin,
+        operation_id: operation_id.clone(),
+        phase: surface::SurfaceGoalRunPhase::Preparing,
+    })
+}
+
+fn surface_in_flight_goal_run(
+    record: &deepanvil_core::goal_runtime::GoalRecord,
+    identity: &surface::SurfaceGoalGenerationIdentity,
+) -> Result<surface::SurfaceGoalRun, RuntimeHostError> {
+    let stored_run =
+        record
+            .current_run
+            .as_ref()
+            .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                message: "durable Goal outer-turn mutation is missing its run".to_string(),
+            })?;
+    if stored_run.goal_run_id.as_str() != identity.goal_run_id.as_str()
+        || !stored_run.in_flight
+        || stored_run.continuation_count != identity.outer_turn_count
+        || stored_run
+            .outer_turn_id
+            .as_ref()
+            .is_none_or(|outer_turn_id| {
+                outer_turn_id.as_str() != identity.goal_outer_turn_id.as_str()
+            })
+    {
+        return Err(RuntimeHostError::GoalControlFailed {
+            message: "durable Goal outer-turn row disagrees with its typed identity".to_string(),
+        });
+    }
+    let mut run = surface_goal_run_binding(
+        &stored_run.goal_run_id,
+        &identity.operation_fence.operation_id,
+        stored_run.origin,
+    )?;
+    let origin = match identity.outer_turn_origin {
+        surface::GoalOuterTurnOrigin::User => surface::SurfaceGoalOuterTurnReceiptOrigin::User,
+        surface::GoalOuterTurnOrigin::Resume => surface::SurfaceGoalOuterTurnReceiptOrigin::Resume,
+        surface::GoalOuterTurnOrigin::Continuation => {
+            surface::SurfaceGoalOuterTurnReceiptOrigin::Continuation
+        }
+        surface::GoalOuterTurnOrigin::WorkflowNotification => {
+            surface::SurfaceGoalOuterTurnReceiptOrigin::WorkflowNotification
+        }
+    };
+    run.phase = surface::SurfaceGoalRunPhase::InFlight {
+        outer_turn: surface::SurfaceGoalOuterTurnReceipt {
+            outer_turn_id: identity.goal_outer_turn_id.clone(),
+            origin,
+            outer_turn_count: identity.outer_turn_count,
+        },
+    };
+    Ok(run)
+}
+
+fn surface_settled_goal_run(
+    record: &deepanvil_core::goal_runtime::GoalRecord,
+    identity: &surface::SurfaceGoalGenerationIdentity,
+) -> Result<surface::SurfaceGoalRun, RuntimeHostError> {
+    let stored_run =
+        record
+            .current_run
+            .as_ref()
+            .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                message: "durable Goal settlement is missing its run".to_string(),
+            })?;
+    if stored_run.goal_run_id.as_str() != identity.goal_run_id.as_str()
+        || stored_run.in_flight
+        || stored_run.outer_turn_id.is_some()
+        || stored_run.continuation_count != identity.outer_turn_count
+    {
+        return Err(RuntimeHostError::GoalControlFailed {
+            message: "durable Goal settlement row disagrees with its typed identity".to_string(),
+        });
