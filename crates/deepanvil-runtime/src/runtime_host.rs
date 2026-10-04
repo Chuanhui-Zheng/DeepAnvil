@@ -15457,3 +15457,816 @@ fn surface_settled_goal_run(
         return Err(RuntimeHostError::GoalControlFailed {
             message: "durable Goal settlement row disagrees with its typed identity".to_string(),
         });
+    }
+    let mut run = surface_goal_run_binding(
+        &stored_run.goal_run_id,
+        &identity.operation_fence.operation_id,
+        stored_run.origin,
+    )?;
+    let origin = match identity.outer_turn_origin {
+        surface::GoalOuterTurnOrigin::User => surface::SurfaceGoalOuterTurnReceiptOrigin::User,
+        surface::GoalOuterTurnOrigin::Resume => surface::SurfaceGoalOuterTurnReceiptOrigin::Resume,
+        surface::GoalOuterTurnOrigin::Continuation => {
+            surface::SurfaceGoalOuterTurnReceiptOrigin::Continuation
+        }
+        surface::GoalOuterTurnOrigin::WorkflowNotification => {
+            surface::SurfaceGoalOuterTurnReceiptOrigin::WorkflowNotification
+        }
+    };
+    run.phase = surface::SurfaceGoalRunPhase::Settled {
+        last_outer_turn: Some(surface::SurfaceGoalOuterTurnReceipt {
+            outer_turn_id: identity.goal_outer_turn_id.clone(),
+            origin,
+            outer_turn_count: identity.outer_turn_count,
+        }),
+    };
+    Ok(run)
+}
+
+fn goal_surface_operation(
+    mutation: &GoalSurfaceMutationRecord,
+) -> Option<&surface::OperationRecord> {
+    match &mutation.mutation {
+        GoalSurfaceMutation::CreatedWithRun { operation, .. }
+        | GoalSurfaceMutation::RunStarted { operation, .. } => Some(operation),
+        GoalSurfaceMutation::Created
+        | GoalSurfaceMutation::Edited { .. }
+        | GoalSurfaceMutation::Removed { .. }
+        | GoalSurfaceMutation::OuterTurnStarted { .. }
+        | GoalSurfaceMutation::IntentRequested { .. }
+        | GoalSurfaceMutation::IntentAcknowledged { .. }
+        | GoalSurfaceMutation::OuterTurnFinished { .. }
+        | GoalSurfaceMutation::VerificationCompleted { .. }
+        | GoalSurfaceMutation::Paused { .. }
+        | GoalSurfaceMutation::PausedQuiescent { .. }
+        | GoalSurfaceMutation::ContinuationStopped { .. }
+        | GoalSurfaceMutation::ContinuationAdmitted { .. }
+        | GoalSurfaceMutation::Recovered { .. } => None,
+    }
+}
+
+fn surface_goal_mutation_event(
+    mutation: &GoalSurfaceMutationRecord,
+    thread_id: surface::SurfaceThreadId,
+) -> Result<
+    (
+        surface::SurfaceGoalFence,
+        surface::Sha256Digest,
+        surface::SurfaceCommitId,
+        surface::SurfaceScope,
+        surface::SurfaceEvent,
+    ),
+    RuntimeHostError,
+> {
+    let receipt = &mutation.receipt;
+    let goal_id = surface::SurfaceGoalId::try_new(receipt.goal_id.to_string())
+        .map_err(surface_goal_value_error)?;
+    let goal_revision = surface::GoalRevision::try_new(u64::from(receipt.goal_revision))
+        .map_err(surface_goal_value_error)?;
+    let goal_owner_epoch = surface::GoalOwnerEpoch::try_new(receipt.goal_owner_epoch)
+        .map_err(surface_goal_value_error)?;
+    let catalog_revision =
+        surface::GoalCatalogRevision::try_new(u64::from(receipt.catalog_revision))
+            .map_err(surface_goal_value_error)?;
+    let receipt_digest = surface::Sha256Digest::new(receipt.receipt_digest);
+    let raw_commit_id = uuid::Uuid::parse_str(&receipt.store_commit_id).map_err(|error| {
+        RuntimeHostError::GoalControlFailed {
+            message: format!("invalid durable Goal commit identity: {error}"),
+        }
+    })?;
+    let store_commit_id = surface::SurfaceCommitId::try_from_bytes(*raw_commit_id.as_bytes())
+        .map_err(surface_goal_value_error)?;
+    let (row_state, patch) = match (&receipt.row_state, &mutation.mutation) {
+        (GoalSurfaceRowState::Present(record), GoalSurfaceMutation::Created) => {
+            let goal = surface_goal_from_record(record, receipt, thread_id, None)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: goal.state.clone(),
+                    current_run: goal.current_run.clone(),
+                },
+                surface::GoalPatch::Created { goal },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::CreatedWithRun {
+                goal_run_id,
+                operation,
+                origin,
+            },
+        ) => {
+            let goal_run =
+                surface_preparing_goal_run(record, goal_run_id, &operation.operation_id, *origin)?;
+            let goal =
+                surface_goal_from_record(record, receipt, thread_id, Some(goal_run.clone()))?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: goal.state.clone(),
+                    current_run: Some(goal_run),
+                },
+                surface::GoalPatch::Created { goal },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::Edited { previous_revision },
+        ) => {
+            let goal = surface_goal_from_record(record, receipt, thread_id, None)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: goal.state.clone(),
+                    current_run: goal.current_run.clone(),
+                },
+                surface::GoalPatch::Edited {
+                    goal_id: goal_id.clone(),
+                    previous_revision: surface::GoalRevision::try_new(u64::from(
+                        *previous_revision,
+                    ))
+                    .map_err(surface_goal_value_error)?,
+                    goal,
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Removed,
+            GoalSurfaceMutation::Removed {
+                previous_revision,
+                tombstone_revision,
+            },
+        ) => {
+            let tombstone_revision = surface::GoalRevision::try_new(u64::from(*tombstone_revision))
+                .map_err(surface_goal_value_error)?;
+            (
+                surface::SurfaceGoalReceiptState::Removed { tombstone_revision },
+                surface::GoalPatch::Removed {
+                    goal_id: goal_id.clone(),
+                    previous_revision: surface::GoalRevision::try_new(u64::from(
+                        *previous_revision,
+                    ))
+                    .map_err(surface_goal_value_error)?,
+                    tombstone_revision,
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::RunStarted {
+                goal_run_id,
+                operation,
+                origin,
+                ..
+            },
+        ) => {
+            let goal_run =
+                surface_preparing_goal_run(record, goal_run_id, &operation.operation_id, *origin)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: Some(goal_run.clone()),
+                },
+                surface::GoalPatch::RunStarted {
+                    goal_id: goal_id.clone(),
+                    goal_run,
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::OuterTurnStarted { identity, .. },
+        ) => {
+            let goal_run = surface_in_flight_goal_run(record, identity)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: Some(goal_run),
+                },
+                surface::GoalPatch::OuterTurnStarted {
+                    identity: identity.as_ref().clone(),
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::IntentRequested {
+                identity, intent, ..
+            },
+        ) => (
+            surface::SurfaceGoalReceiptState::Present {
+                state: surface_goal_state(&record.state)?,
+                current_run: Some(surface_in_flight_goal_run(record, identity)?),
+            },
+            surface::GoalPatch::IntentRequested {
+                goal_id: goal_id.clone(),
+                outer_turn_id: identity.goal_outer_turn_id.clone(),
+                intent: surface_goal_intent(intent)?,
+            },
+        ),
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::IntentAcknowledged {
+                identity,
+                intent,
+                ack,
+                ..
+            },
+        ) => (
+            surface::SurfaceGoalReceiptState::Present {
+                state: surface_goal_state(&record.state)?,
+                current_run: Some(surface_in_flight_goal_run(record, identity)?),
+            },
+            surface::GoalPatch::IntentAcknowledged {
+                goal_id: goal_id.clone(),
+                outer_turn_id: identity.goal_outer_turn_id.clone(),
+                intent: surface_goal_intent(intent)?,
+                ack: surface_goal_intent_ack(ack)?,
+            },
+        ),
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::OuterTurnFinished {
+                identity,
+                status,
+                usage,
+                next_action,
+                ..
+            },
+        ) => {
+            let goal_run = surface_settled_goal_run(record, identity)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: Some(goal_run),
+                },
+                surface::GoalPatch::OuterTurnFinished {
+                    identity: identity.as_ref().clone(),
+                    status: *status,
+                    usage: usage.clone(),
+                    next_action: *next_action,
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::VerificationCompleted {
+                identity, result, ..
+            },
+        ) => {
+            let goal_run = surface_settled_goal_run(record, identity)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: Some(goal_run),
+                },
+                surface::GoalPatch::VerificationCompleted {
+                    identity: identity.as_ref().clone(),
+                    result: result.clone(),
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::Paused {
+                goal_run_id,
+                operation_id,
+                outer_turn_id,
+                ..
+            },
+        ) => {
+            let stored_run =
+                record
+                    .current_run
+                    .as_ref()
+                    .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                        message: "paused Goal receipt lost its current run".to_string(),
+                    })?;
+            if &stored_run.goal_run_id != goal_run_id
+                || stored_run.outer_turn_id.as_ref() != outer_turn_id.as_ref()
+            {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "paused Goal receipt disagrees with its run identity".to_string(),
+                });
+            }
+            let mut goal_run =
+                surface_goal_run_binding(goal_run_id, operation_id, stored_run.origin)?;
+            goal_run.phase = match outer_turn_id {
+                Some(outer_turn_id) => surface::SurfaceGoalRunPhase::InFlight {
+                    outer_turn: surface::SurfaceGoalOuterTurnReceipt {
+                        outer_turn_id: surface::SurfaceGoalOuterTurnId::try_new(
+                            outer_turn_id.to_string(),
+                        )
+                        .map_err(surface_goal_value_error)?,
+                        origin: match stored_run.origin {
+                            deepanvil_core::goal_runtime::GoalTurnOrigin::User => {
+                                surface::SurfaceGoalOuterTurnReceiptOrigin::User
+                            }
+                            deepanvil_core::goal_runtime::GoalTurnOrigin::Resume => {
+                                surface::SurfaceGoalOuterTurnReceiptOrigin::Resume
+                            }
+                            deepanvil_core::goal_runtime::GoalTurnOrigin::Continuation => {
+                                surface::SurfaceGoalOuterTurnReceiptOrigin::Continuation
+                            }
+                            deepanvil_core::goal_runtime::GoalTurnOrigin::WorkflowNotification => {
+                                surface::SurfaceGoalOuterTurnReceiptOrigin::WorkflowNotification
+                            }
+                        },
+                        outer_turn_count: stored_run.continuation_count,
+                    },
+                },
+                None => surface::SurfaceGoalRunPhase::Preparing,
+            };
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: Some(goal_run),
+                },
+                surface::GoalPatch::Paused {
+                    goal_id: goal_id.clone(),
+                    goal_run_id: Some(
+                        surface::SurfaceGoalRunId::try_new(goal_run_id.to_string())
+                            .map_err(surface_goal_value_error)?,
+                    ),
+                    outer_turn_id: outer_turn_id
+                        .as_ref()
+                        .map(|outer_turn_id| {
+                            surface::SurfaceGoalOuterTurnId::try_new(outer_turn_id.to_string())
+                                .map_err(surface_goal_value_error)
+                        })
+                        .transpose()?,
+                    state: surface_goal_state(&record.state)?,
+                },
+            )
+        }
+        (GoalSurfaceRowState::Present(record), GoalSurfaceMutation::PausedQuiescent { .. }) => {
+            if record.current_run.is_some() {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "quiescent paused Goal receipt retained a current run".to_string(),
+                });
+            }
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: None,
+                },
+                surface::GoalPatch::Paused {
+                    goal_id: goal_id.clone(),
+                    goal_run_id: None,
+                    outer_turn_id: None,
+                    state: surface_goal_state(&record.state)?,
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::ContinuationStopped {
+                predecessor,
+                decision,
+                ..
+            },
+        ) => {
+            if record.current_run.is_some() {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "stopped Goal continuation retained an open run".to_string(),
+                });
+            }
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: None,
+                },
+                surface::GoalPatch::ContinuationDecided {
+                    goal_id: goal_id.clone(),
+                    predecessor: predecessor.as_ref().clone(),
+                    decision: decision.as_ref().clone(),
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::ContinuationAdmitted {
+                predecessor,
+                decision,
+                ..
+            },
+        ) => {
+            let surface::GoalContinuationDecision::Admitted { successor, .. } = decision.as_ref()
+            else {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "admitted Goal continuation stored a stopped decision".to_string(),
+                });
+            };
+            let goal_run = surface_in_flight_goal_run(record, successor)?;
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: Some(goal_run),
+                },
+                surface::GoalPatch::ContinuationDecided {
+                    goal_id: goal_id.clone(),
+                    predecessor: predecessor.as_ref().clone(),
+                    decision: decision.as_ref().clone(),
+                },
+            )
+        }
+        (
+            GoalSurfaceRowState::Present(record),
+            GoalSurfaceMutation::Recovered {
+                stale_goal_run_id,
+                operation,
+                origin,
+                stale_identity,
+                stale_run_settled,
+                recovery_message,
+                ..
+            },
+        ) => {
+            if record.current_run.is_some() {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "recovered durable Goal still has an open run".to_string(),
+                });
+            }
+            let mut stale_run =
+                surface_goal_run_binding(stale_goal_run_id, &operation.operation_id, *origin)?;
+            if let Some(identity) = stale_identity {
+                let receipt_origin = match identity.outer_turn_origin {
+                    surface::GoalOuterTurnOrigin::User => {
+                        surface::SurfaceGoalOuterTurnReceiptOrigin::User
+                    }
+                    surface::GoalOuterTurnOrigin::Resume => {
+                        surface::SurfaceGoalOuterTurnReceiptOrigin::Resume
+                    }
+                    surface::GoalOuterTurnOrigin::Continuation => {
+                        surface::SurfaceGoalOuterTurnReceiptOrigin::Continuation
+                    }
+                    surface::GoalOuterTurnOrigin::WorkflowNotification => {
+                        surface::SurfaceGoalOuterTurnReceiptOrigin::WorkflowNotification
+                    }
+                };
+                let outer_turn = surface::SurfaceGoalOuterTurnReceipt {
+                    outer_turn_id: identity.goal_outer_turn_id.clone(),
+                    origin: receipt_origin,
+                    outer_turn_count: identity.outer_turn_count,
+                };
+                stale_run.phase = if *stale_run_settled {
+                    surface::SurfaceGoalRunPhase::Settled {
+                        last_outer_turn: Some(outer_turn),
+                    }
+                } else {
+                    surface::SurfaceGoalRunPhase::InFlight { outer_turn }
+                };
+            }
+            (
+                surface::SurfaceGoalReceiptState::Present {
+                    state: surface_goal_state(&record.state)?,
+                    current_run: None,
+                },
+                surface::GoalPatch::Recovered {
+                    goal_id: goal_id.clone(),
+                    stale_run: surface::SurfaceGoalClosedRunReceipt {
+                        run: stale_run,
+                        close_reason: surface::SurfaceGoalCloseReason::Recovery,
+                        store_commit_id: store_commit_id.clone(),
+                        receipt_digest: receipt_digest.clone(),
+                    },
+                    recovery_message: surface::DisplayText::new(recovery_message.clone()),
+                    discarded_continuation: surface::DiscardedContinuation::new(),
+                },
+            )
+        }
+        _ => {
+            return Err(RuntimeHostError::GoalControlFailed {
+                message: "durable Goal mutation and row state disagree".to_string(),
+            });
+        }
+    };
+    let envelope = surface::GoalPatchEnvelope {
+        receipt: surface::SurfaceGoalStoreReceipt {
+            goal_id: goal_id.clone(),
+            goal_revision,
+            objective_revision: surface::GoalObjectiveRevision::new(receipt.objective_revision),
+            catalog_revision,
+            goal_owner_epoch,
+            row_state,
+            store_commit_id: store_commit_id.clone(),
+            receipt_digest: receipt_digest.clone(),
+        },
+        patch,
+    };
+    let causative_generation = match &envelope.patch {
+        surface::GoalPatch::OuterTurnStarted { identity }
+        | surface::GoalPatch::OuterTurnFinished { identity, .. }
+        | surface::GoalPatch::VerificationCompleted { identity, .. } => {
+            Some(identity.operation_fence.clone())
+        }
+        surface::GoalPatch::ContinuationDecided { predecessor, .. } => {
+            Some(predecessor.operation_fence.clone())
+        }
+        _ => None,
+    };
+    Ok((
+        surface::SurfaceGoalFence {
+            goal_id: goal_id.clone(),
+            goal_revision,
+            goal_owner_epoch,
+        },
+        receipt_digest,
+        store_commit_id,
+        surface::SurfaceScope::Goal {
+            goal_id,
+            causative_generation,
+        },
+        surface::SurfaceEvent::Goal(envelope),
+    ))
+}
+
+pub(crate) fn runtime_surface_event_batch(
+    snapshot: &surface::SurfaceSnapshot,
+    events: Vec<(surface::SurfaceScope, surface::SurfaceEvent)>,
+    commit_id: Option<surface::SurfaceCommitId>,
+) -> surface::SurfaceCommitBatch {
+    let cursor_before = snapshot.cursor.clone();
+    let commit_id = commit_id.unwrap_or_else(|| {
+        surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .expect("generated UUID is v7")
+    });
+    let (commit_class, source_revision) = match cursor_before.source_revision {
+        surface::CursorSourceRevision::Recorded { durable_revision } => {
+            let durable_revision = surface::DurableRevision::try_new(
+                durable_revision
+                    .get()
+                    .checked_add(1)
+                    .expect("surface durable revision did not exhaust"),
+            )
+            .expect("surface durable revision did not exhaust");
+            (
+                surface::CommitClass::Recorded {
+                    thread_owner_epoch: snapshot.thread.owner_epoch,
+                    durable_revision,
+                    commit_id,
+                },
+                surface::CursorSourceRevision::Recorded { durable_revision },
+            )
+        }
+        surface::CursorSourceRevision::Ephemeral { live_revision } => {
+            let live_revision = surface::LiveRevision::try_new(
+                live_revision
+                    .get()
+                    .checked_add(1)
+                    .expect("surface live revision did not exhaust"),
+            )
+            .expect("surface live revision did not exhaust");
+            (
+                surface::CommitClass::Ephemeral {
+                    incarnation: cursor_before.incarnation.clone(),
+                    live_revision,
+                    commit_id,
+                },
+                surface::CursorSourceRevision::Ephemeral { live_revision },
+            )
+        }
+    };
+    let events = events
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (scope, event))| surface::SurfaceEventEnvelope {
+            ordinal: ordinal as u32,
+            event_id: surface::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            commit_class: commit_class.clone(),
+            scope,
+            event,
+        })
+        .collect::<Vec<_>>();
+    let event_count = events.len() as u32;
+    let mut batch = surface::SurfaceCommitBatch {
+        cursor_after: surface::SurfaceCursor {
+            next_seq: surface::SequenceNumber::new(
+                cursor_before.next_seq.get() + u64::from(event_count),
+            ),
+            source_revision,
+            ..cursor_before.clone()
+        },
+        cursor_before,
+        commit_class,
+        event_count,
+        batch_digest: surface::Sha256Digest::new([0; 32]),
+        events: surface::NonEmptyVec::try_new(events).expect("surface batch is non-empty"),
+    };
+    batch.batch_digest = surface::canonical_batch_digest(&batch);
+    batch
+}
+
+pub(crate) fn surface_tool_action(
+    action: deepanvil_core::approval_types::ActionKind,
+) -> surface::SurfaceToolAction {
+    match action {
+        deepanvil_core::approval_types::ActionKind::Read => surface::SurfaceToolAction::Read,
+        deepanvil_core::approval_types::ActionKind::Write => surface::SurfaceToolAction::Write,
+        deepanvil_core::approval_types::ActionKind::Network => surface::SurfaceToolAction::Network,
+        deepanvil_core::approval_types::ActionKind::Agent => surface::SurfaceToolAction::Agent,
+        deepanvil_core::approval_types::ActionKind::Shell => surface::SurfaceToolAction::Shell,
+        deepanvil_core::approval_types::ActionKind::Computer => surface::SurfaceToolAction::Computer,
+    }
+}
+
+fn surface_permission_paths(
+    paths: Option<Vec<std::path::PathBuf>>,
+) -> io::Result<Option<Vec<surface::SurfacePermissionPathLabel>>> {
+    paths
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(|path| {
+                    path.to_str()
+                        .map(|path| {
+                            surface::SurfacePermissionPathLabel(surface::DisplayText::new(path))
+                        })
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "permission path is not lossless UTF-8",
+                            )
+                        })
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+fn surface_permission_profile_from_runtime(
+    profile: crate::protocol::RequestPermissionProfile,
+) -> io::Result<surface::SurfacePermissionProfile> {
+    let profile = profile.normalize_file_system_entries();
+    let file_system = profile
+        .file_system
+        .map(|permissions| {
+            Ok::<surface::SurfaceFileSystemPermissionProfile, io::Error>(
+                surface::SurfaceFileSystemPermissionProfile {
+                    read: surface_permission_paths(permissions.read)?,
+                    write: surface_permission_paths(permissions.write)?,
+                },
+            )
+        })
+        .transpose()?;
+    let network = profile.network.map(|permissions| {
+        let mut domains = permissions.domains.into_iter().collect::<Vec<_>>();
+        domains.sort_by(|left, right| left.0.cmp(&right.0));
+        surface::SurfacePermissionNetworkProfile {
+            enabled: permissions.enabled,
+            domains: domains
+                .into_iter()
+                .map(|(domain, access)| {
+                    (
+                        surface::SurfacePermissionDomainPattern(surface::DisplayText::new(domain)),
+                        match access {
+                            deepanvil_core::config::PermissionProfileNetworkAccess::Allow => {
+                                surface::SurfaceAllowDeny::Allow
+                            }
+                            deepanvil_core::config::PermissionProfileNetworkAccess::Deny => {
+                                surface::SurfaceAllowDeny::Deny
+                            }
+                        },
+                    )
+                })
+                .collect(),
+        }
+    });
+    Ok(surface::SurfacePermissionProfile {
+        file_system,
+        network,
+    })
+}
+
+fn runtime_permission_profile_from_surface(
+    profile: &surface::SurfacePermissionProfile,
+) -> crate::protocol::RequestPermissionProfile {
+    let file_system = profile.file_system.as_ref().map(|permissions| {
+        crate::protocol::RequestFileSystemPermissions {
+            read: permissions.read.as_ref().map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| std::path::PathBuf::from(path.0.as_str()))
+                    .collect()
+            }),
+            write: permissions.write.as_ref().map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| std::path::PathBuf::from(path.0.as_str()))
+                    .collect()
+            }),
+            entries: None,
+        }
+    });
+    let network =
+        profile
+            .network
+            .as_ref()
+            .map(|permissions| crate::protocol::RequestNetworkPermissions {
+                enabled: permissions.enabled,
+                domains: permissions
+                    .domains
+                    .iter()
+                    .map(|(domain, access)| {
+                        (
+                            domain.0.as_str().to_string(),
+                            match access {
+                                surface::SurfaceAllowDeny::Allow => {
+                                    deepanvil_core::config::PermissionProfileNetworkAccess::Allow
+                                }
+                                surface::SurfaceAllowDeny::Deny => {
+                                    deepanvil_core::config::PermissionProfileNetworkAccess::Deny
+                                }
+                            },
+                        )
+                    })
+                    .collect(),
+            });
+    crate::protocol::RequestPermissionProfile {
+        file_system,
+        network,
+    }
+}
+
+fn surface_permission_retry_overlay_from_runtime(
+    overlay: &crate::runtime_permission::TurnPermissionOverlay,
+) -> io::Result<surface::PermissionRetryOverlay> {
+    let additional_working_directories = overlay
+        .additional_working_directories()
+        .iter()
+        .cloned()
+        .map(surface::CanonicalPath::try_new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "permission retry overlay contains a non-canonical working directory",
+            )
+        })?;
+    let metadata_writable_directories = overlay
+        .metadata_writable_directories()
+        .iter()
+        .cloned()
+        .map(surface::CanonicalPath::try_new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "permission retry overlay contains a non-canonical metadata directory",
+            )
+        })?;
+    let mut network_domain_permissions = overlay
+        .network_domain_permissions()
+        .iter()
+        .map(|(domain, access)| {
+            (
+                surface::SurfacePermissionDomainPattern(surface::DisplayText::new(domain.clone())),
+                match access {
+                    deepanvil_core::config::PermissionProfileNetworkAccess::Allow => {
+                        surface::SurfaceAllowDeny::Allow
+                    }
+                    deepanvil_core::config::PermissionProfileNetworkAccess::Deny => {
+                        surface::SurfaceAllowDeny::Deny
+                    }
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    network_domain_permissions.sort_by(|left, right| left.0.0.as_str().cmp(right.0.0.as_str()));
+    Ok(surface::PermissionRetryOverlay {
+        additional_working_directories,
+        metadata_writable_directories,
+        network_domain_permissions,
+        strict_auto_review: overlay.strict_auto_review(),
+    })
+}
+
+fn runtime_permission_overlay_from_surface(
+    overlay: &surface::PermissionRetryOverlay,
+) -> crate::runtime_permission::TurnPermissionOverlay {
+    let mut runtime = crate::runtime_permission::TurnPermissionOverlay::default();
+    let permissions = crate::protocol::RequestPermissionProfile {
+        file_system: Some(crate::protocol::RequestFileSystemPermissions {
+            read: None,
+            write: Some(
+                overlay
+                    .additional_working_directories
+                    .iter()
+                    .chain(overlay.metadata_writable_directories.iter())
+                    .map(|path| path.as_path().to_path_buf())
+                    .collect(),
+            ),
+            entries: None,
+        }),
+        network: Some(crate::protocol::RequestNetworkPermissions {
+            enabled: None,
+            domains: overlay
+                .network_domain_permissions
+                .iter()
+                .map(|(domain, access)| {
+                    (
+                        domain.0.as_str().to_string(),
+                        match access {
+                            surface::SurfaceAllowDeny::Allow => {
+                                deepanvil_core::config::PermissionProfileNetworkAccess::Allow
+                            }
+                            surface::SurfaceAllowDeny::Deny => {
+                                deepanvil_core::config::PermissionProfileNetworkAccess::Deny
