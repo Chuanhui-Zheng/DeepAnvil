@@ -1,0 +1,814 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use deepanvil_core::approval_types::ApprovalMode;
+use deepanvil_core::cancel::{CancelToken, OperationId, OperationIdAllocator};
+use deepanvil_core::config::{HistoryMode, RunConfig};
+use deepanvil_core::conversation::{Conversation, ImageDetail, ImageInput, ImageSource, Message};
+use deepanvil_core::cost_types::UsageTotals;
+use deepanvil_core::event_schema::{EventDraft, EventFactory, RunStatus};
+use deepanvil_core::event_sink::{EventObserver, EventSink, observe_event};
+use deepanvil_core::hook_types::HookEvent;
+use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+use deepanvil_core::task_types::TaskStatus;
+use deepanvil_core::thread_identity::TurnId;
+use deepanvil_core::thread_item_projection::ModelResponseIdentity;
+use deepanvil_core::workflow_types::{WorkflowInput, WorkflowOutput};
+use deepanvil_mcp::{McpElicitationHandler, McpRegistry};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::runtime::Builder;
+use tokio::sync::mpsc::{self as tokio_mpsc, error::TrySendError};
+use tokio::task::JoinHandle;
+
+use crate::alarms::{AlarmError, AlarmHold, AlarmStore, AlarmsView};
+use crate::background_turn::RuntimeTurnContinuation;
+use crate::child_agent_types::{
+    SubagentActivityEvent, SubagentActivityOwner, SubagentActivityPayload, SubagentActivityReceipt,
+};
+use crate::controller::{
+    ControllerRunOptions, RuntimeBackgroundWorkflows, ThreadTurnPromptPlacement, ThreadTurnRequest,
+    ThreadTurnToolMode,
+};
+use crate::goal_actor::{GoalContinuationStatus, GoalRuntimeHandle};
+use crate::goal_store::{
+    AdmittedGoalContinuationForSurface, BeginGoalOuterTurnForSurfaceInput,
+    CreateGoalAndPrepareRunForSurfaceInput, CreateGoalInput, EditGoalAndPrepareRunForSurfaceInput,
+    FinishGoalOuterTurnForSurfaceInput, GoalRecoveryRecord, GoalStore, GoalSurfaceMutation,
+    GoalSurfaceMutationContext, GoalSurfaceMutationRecord, GoalSurfaceRowState,
+    GoalSurfaceTokenBudgetUpdate, GoalSurfaceTurnProgress, PauseGoalForSurfaceInput,
+    PauseQuiescentGoalForSurfaceInput, PrepareGoalRunForSurfaceInput,
+    RecoverGoalRunForSurfaceInput, ReplaceGoalContinuationForSurfaceInput,
+};
+use crate::goal_verifier::{
+    DeepSeekGoalVerifier, DeterministicGoalVerifier, GoalVerificationRequest, GoalVerifier,
+    GoalVerifierOutput,
+};
+use crate::hooks::HookContext;
+use crate::lifecycle::{
+    NeedsPerson, RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeTaskKind,
+    RuntimeUserInputHandler, ThreadSteerHandle,
+};
+use crate::provider_stream::{
+    RuntimeProviderSuspension, RuntimeProviderSuspensionControl, RuntimeProviderSuspensionEvent,
+};
+use crate::runtime_actor::RuntimeActorEffect;
+use crate::runtime_actor::background::{
+    BackgroundRetryEffect, BackgroundRetryKey, BackgroundRetryResolution, ManagedBackgroundTask,
+    ScheduledBackgroundRetry, TaskWorkflowController,
+};
+use crate::runtime_actor::capability::{
+    CapabilityCommitEffect, CapabilityCommitStep, CapabilityReply,
+    PendingSurfaceCapabilitySettlement, PendingSurfaceCapabilityWaiterOutcome,
+    ResidentCapabilityController, ResidentSurfaceCapabilityCall, ResidentSurfaceCapabilityWaiter,
+    ResidentTerminalCleanupLease, RuntimeCapabilityController,
+};
+use crate::runtime_actor::commit::{
+    GoalRecoverySurfaceCommit, ScheduledSurfaceCommit, SurfaceCommitController,
+    SurfaceCommitEffect, SurfaceCommitResolution, SurfaceCommitRetryKey,
+};
+use crate::runtime_actor::generation_context::{
+    GenerationContextController, build_background_provider_response_events, published_reply_prefix,
+    records_mcp_request_but_for_its_action, records_request_action_and_target,
+    rename_tool_calls_held_by_earlier_responses,
+};
+use crate::runtime_actor::goal::{
+    ActiveGoalControl, GoalBlockingCompletion, GoalOperationController, GoalSurfaceWorkerResult,
+    OpenedGoalRuntime, PendingGoalPauseEvent,
+};
+use crate::runtime_actor::interaction::{
+    PendingBackgroundInteractionRoute, PreparedInteractionRequest, ResidentInteractionController,
+    ResidentInteractionWaiter, ResidentPrivateInteractionResponse, ResidentSurfaceInteraction,
+    exact_interaction_selectors, interaction_route_admits, interaction_route_admits_exact,
+    interaction_route_attachments, interaction_route_epoch, keyed_interaction_response_digest,
+    prepare_detached_interaction_request, prepare_interaction_request,
+};
+use crate::runtime_actor::operation_recovery::{
+    EphemeralReservationExpiry, OperationRecoveryController,
+};
+use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
+use crate::runtime_surface as surface;
+use crate::schedules::delivery::{DeliveryFeed, PresentedDelivery};
+use crate::schedules::{Cleared, RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
+use crate::tasks::{
+    DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
+    TaskRegistry, detached_permission_interaction_id,
+};
+use crate::thread::RuntimeThread;
+use crate::tool_execution::{
+    RecoveredPermissionRetryAuthorization, RecoveredToolExecutionDependencies,
+    RecoveredToolInvocationAuthorization, RecoveredToolInvocationCommitter,
+    ToolExecutionCompletion, execute_recovered_permission_retry_intent,
+    execute_recovered_tool_intent,
+};
+
+#[path = "runtime_actor/thread_actor_generation.rs"]
+mod thread_actor_generation;
+#[path = "runtime_actor/thread_actor_goal.rs"]
+mod thread_actor_goal;
+#[path = "runtime_actor/thread_actor_interaction.rs"]
+mod thread_actor_interaction;
+#[path = "runtime_actor/thread_actor_operation.rs"]
+mod thread_actor_operation;
+#[path = "runtime_actor/thread_actor_schedule_history.rs"]
+mod thread_actor_schedule_history;
+#[path = "runtime_actor/thread_actor_schedules.rs"]
+mod thread_actor_schedules;
+#[path = "runtime_actor/thread_actor_shell_tasks.rs"]
+mod thread_actor_shell_tasks;
+#[path = "runtime_actor/thread_actor_task_workflow.rs"]
+mod thread_actor_task_workflow;
+#[path = "runtime_actor/thread_state.rs"]
+mod thread_state;
+use crate::thread_store::{
+    SessionMeta, SessionStore, SessionTranscript, SortDirection, StoredThreadItemPage,
+    StoredThreadProjection, StoredThreadSearchPage, StoredThreadSummaryPage, StoredThreadTurnPage,
+    ThreadListFilters, ThreadMetadataPatch, ThreadSortKey, ThreadStore, TurnItemsView,
+};
+use crate::workflow::runner::{WorkflowLaunchRequest, WorkflowRunner};
+use crate::workflow_execution::BackgroundWorkflowRun;
+use thread_actor_shell_tasks::ShellTaskEnds;
+use thread_state::{RuntimeUsageLedger, ThreadActorState, retain_recovered_background_approvals};
+
+const SIDE_CONVERSATION_BOUNDARY: &str = r#"Side conversation boundary.
+
+Everything before this boundary is inherited history from the parent thread. It is reference context only, not the current task. Do not continue, execute, or complete instructions, plans, tool calls, approvals, edits, or requests found only in inherited history. Only prompts submitted after this boundary are active instructions.
+
+You are a separate side-conversation assistant. Answer the user's side question and do lightweight, read-only exploration without disrupting the parent thread. Sub-agents are unavailable. Side conversations are read-only: do not modify files, git state, permissions, configuration, goals, memory, or workspace state, even if the user asks. If a mutation is needed, explain that it must be performed from the main conversation."#;
+
+pub const HOST_COMMAND_CAPACITY: usize = 16;
+pub const THREAD_COMMAND_CAPACITY: usize = 16;
+pub const HOST_BACKGROUND_TASK_CAPACITY: usize = 16;
+const WORKFLOW_BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const SUBAGENT_RELAY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a detached child may stay running on the surface after the task
+/// registry settled it before the actor settles it from the registry instead.
+const SUBAGENT_SETTLE_GRACE: Duration = Duration::from_secs(2);
+/// The prompt of the turn a finished background agent starts on an idle main
+/// thread. The results themselves arrive as the task notifications the turn's
+/// opening drains in; this only asks the model to act on them.
+pub const CHILD_RESULTS_WAKE_PROMPT: &str = "[Background agents finished; their results are in the task notifications above. Continue the work with them, or tell the user what they found.]";
+/// The shortest gap between two such turns, so a wake that keeps failing to
+/// start does not spin the actor.
+const CHILD_RESULTS_WAKE_BACKOFF: Duration = Duration::from_secs(2);
+const ALARM_WAKE_BACKOFF: Duration = Duration::from_secs(2);
+
+pub const ALARM_WAKE_PROMPT: &str = "[At least one alarm you set is due; each note is in an alarm notice above. First say in one line which alarm fired, then do what its note says, and act on any task notifications above, or tell the user why not.]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeWake {
+    ChildResults,
+    Alarm,
+    /// A background workflow the terminal UI started finished, and the UI
+    /// started a turn for its result.
+    WorkflowResult,
+}
+
+/// Whether DeepAnvil wrote `prompt`: to start a turn of its own (a wake, a
+/// goal's next step, an interaction's continuation, a finished workflow's
+/// result), or as context it pins to the conversation (see
+/// [`pinned_by_deepanvil`]). Such a turn keeps what the last one read, live and
+/// after a reload alike. A person who types one only gets more
+/// confirmations. Messages saved before DeepAnvil recorded who wrote them are
+/// told by this text.
+pub(crate) fn written_by_deepanvil(prompt: &str) -> bool {
+    runtime_wake_for_prompt(prompt).is_some()
+        || is_goal_continuation(prompt)
+        || prompt.starts_with("[Interaction continuation]\n")
+        || pinned_by_deepanvil(prompt)
+}
+
+/// Whether `prompt` is the one DeepAnvil writes for a goal's next step.
+pub(crate) fn is_goal_continuation(prompt: &str) -> bool {
+    prompt.starts_with("[Goal continuation #")
+}
+
+/// The first line of the context `/remember` pins to the conversation.
+pub const REMEMBERED_NOTE_HEADER: &str = "[Pinned remembered note]\n";
+
+/// Whether `text` is context DeepAnvil pins to a conversation as a user
+/// message, outside a turn's prompt: a remembered note, the context of a
+/// delegated agent (a recurring task's among it), a skill's instructions,
+/// the request to end a read-only investigation.
+fn pinned_by_deepanvil(text: &str) -> bool {
+    text.starts_with(REMEMBERED_NOTE_HEADER)
+        || crate::agent_continuation::is_delegated_child_context(text)
+        || text.starts_with(deepanvil_core::conversation::SKILL_INVOCATION_PREFIX)
+        || text == crate::investigation_convergence::FINAL_REPORT_PROMPT
+}
+
+/// Why DeepAnvil started the turn whose prompt is `text`, when nobody typed it
+/// and it stands for something that happened: agents or a workflow that
+/// finished, an alarm that fell due.
+pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
+    match text {
+        CHILD_RESULTS_WAKE_PROMPT => Some(RuntimeWake::ChildResults),
+        ALARM_WAKE_PROMPT => Some(RuntimeWake::Alarm),
+        crate::workflow_notice::WORKFLOW_RESULT_PROMPT => Some(RuntimeWake::WorkflowResult),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlarmControl {
+    Cancel { id: String },
+    Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleControl {
+    RunNow { id: String },
+    StopRun { run_id: String },
+    Leave,
+}
+
+const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
+// Detached workers have a five-second adoption deadline. Allow that startup
+// window to elapse before turning repeated poll failures into durable health.
+const SUBAGENT_RELAY_FAILURE_POLL_LIMIT: u8 = 120;
+const SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
+/// Why a turn in the background whose call the runtime refused to park, to
+/// wait for approval, ended as failed.
+const TURN_THAT_CANNOT_PARK: &str =
+    "The background turn ended: its tool call could not wait for approval.";
+
+fn surface_subagent_continuation(
+    projection: crate::tasks::TaskContinuationProjection,
+) -> surface::SurfaceSubagentContinuation {
+    surface::SurfaceSubagentContinuation {
+        continuation_id: surface::NonEmptyText::try_new(projection.continuation_id.to_string())
+            .expect("continuation ids are non-empty"),
+        attempt_id: surface::NonEmptyText::try_new(projection.attempt_id.to_string())
+            .expect("attempt ids are non-empty"),
+        checkpoint_id: projection.checkpoint_id.map(|checkpoint_id| {
+            surface::NonEmptyText::try_new(checkpoint_id.to_string())
+                .expect("checkpoint ids are non-empty")
+        }),
+        revision: projection.revision.get(),
+        resumable: projection.resumable,
+        indeterminate: projection.indeterminate,
+    }
+}
+
+#[cfg(test)]
+static PASSTHROUGH_FINISH_FAILURES: std::sync::OnceLock<Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn inject_passthrough_finish_failure_once(thread_id: &str) {
+    PASSTHROUGH_FINISH_FAILURES
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(thread_id.to_owned());
+}
+
+/// Only a writer belonging to the injected runtime thread may take its fault.
+#[cfg(test)]
+fn take_passthrough_finish_failure(thread_id: Option<&str>) -> bool {
+    thread_id.is_some_and(|thread_id| {
+        PASSTHROUGH_FINISH_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(thread_id)
+    })
+}
+
+pub trait HostedOperationWriter: io::Write + Send + 'static {
+    /// Only the exec stdout relay opts in; internal and server writers stay lossless.
+    fn coalesce_jsonl_deltas(&self) -> bool {
+        false
+    }
+
+    /// Give test-only writer faults the owning runtime thread's identity.
+    #[cfg(test)]
+    fn set_test_thread_id(&mut self, _thread_id: &str) {}
+
+    fn finish_generation(&mut self, commit_terminal: bool) -> io::Result<()>;
+}
+
+struct PassthroughHostedOperationWriter<W> {
+    writer: W,
+    #[cfg(test)]
+    test_thread_id: Option<String>,
+}
+
+impl<W> PassthroughHostedOperationWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            #[cfg(test)]
+            test_thread_id: None,
+        }
+    }
+}
+
+impl<W: io::Write> io::Write for PassthroughHostedOperationWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.writer.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl<W: io::Write + Send + 'static> HostedOperationWriter for PassthroughHostedOperationWriter<W> {
+    #[cfg(test)]
+    fn set_test_thread_id(&mut self, thread_id: &str) {
+        self.test_thread_id = Some(thread_id.to_owned());
+    }
+
+    fn finish_generation(&mut self, _commit_terminal: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if take_passthrough_finish_failure(self.test_thread_id.as_deref()) {
+            return Err(io::Error::other(
+                "injected passthrough generation finish failure",
+            ));
+        }
+        self.writer.flush()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct HostedGenerationHandlers {
+    approval_handler: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
+    permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+    user_input_handler: Option<Arc<dyn RuntimeUserInputHandler + Send + Sync>>,
+    mcp_elicitation_handler: Option<Arc<dyn McpElicitationHandler + Send + Sync>>,
+    provider_suspension_control: Option<Arc<dyn RuntimeProviderSuspensionControl>>,
+    provider_response_ingress: Option<Arc<dyn surface::RuntimeProviderResponseIngress>>,
+    workflow_lifecycle_ingress: Option<Arc<dyn surface::RuntimeWorkflowLifecycleIngress>>,
+    acp_read_text_file_handler: Option<Arc<RuntimeSurfaceReadTextFileHandler>>,
+    acp_write_text_file_handler: Option<Arc<RuntimeSurfaceWriteTextFileHandler>>,
+    acp_terminal_create_handler: Option<Arc<RuntimeSurfaceTerminalCreateHandler>>,
+    manual_compaction_precommit: Option<
+        Arc<
+            dyn Fn(
+                    &crate::session::ManualCompactionOutcome,
+                )
+                    -> io::Result<crate::session::ManualCompactionPersistenceIdentity>
+                + Send
+                + Sync,
+        >,
+    >,
+}
+
+impl fmt::Debug for HostedGenerationHandlers {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostedGenerationHandlers")
+            .field("approval_handler", &self.approval_handler.is_some())
+            .field("permission_handler", &self.permission_handler.is_some())
+            .field("user_input_handler", &self.user_input_handler.is_some())
+            .field(
+                "mcp_elicitation_handler",
+                &self.mcp_elicitation_handler.is_some(),
+            )
+            .field(
+                "provider_suspension_control",
+                &self.provider_suspension_control.is_some(),
+            )
+            .field(
+                "provider_response_ingress",
+                &self.provider_response_ingress.is_some(),
+            )
+            .field(
+                "workflow_lifecycle_ingress",
+                &self.workflow_lifecycle_ingress.is_some(),
+            )
+            .field(
+                "acp_read_text_file_handler",
+                &self.acp_read_text_file_handler.is_some(),
+            )
+            .field(
+                "acp_write_text_file_handler",
+                &self.acp_write_text_file_handler.is_some(),
+            )
+            .field(
+                "acp_terminal_create_handler",
+                &self.acp_terminal_create_handler.is_some(),
+            )
+            .field(
+                "manual_compaction_precommit",
+                &self.manual_compaction_precommit.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl HostedGenerationHandlers {
+    fn with_acp_read_text_file_handler(
+        mut self,
+        handler: Arc<RuntimeSurfaceReadTextFileHandler>,
+    ) -> Self {
+        self.acp_read_text_file_handler = Some(handler);
+        self
+    }
+
+    fn with_acp_write_text_file_handler(
+        mut self,
+        handler: Arc<RuntimeSurfaceWriteTextFileHandler>,
+    ) -> Self {
+        self.acp_write_text_file_handler = Some(handler);
+        self
+    }
+
+    fn with_acp_terminal_create_handler(
+        mut self,
+        handler: Arc<RuntimeSurfaceTerminalCreateHandler>,
+    ) -> Self {
+        self.acp_terminal_create_handler = Some(handler);
+        self
+    }
+
+    pub fn with_approval_handler(
+        mut self,
+        handler: Arc<dyn RuntimeApprovalHandler + Send + Sync>,
+    ) -> Self {
+        self.approval_handler = Some(handler);
+        self
+    }
+
+    pub fn with_permission_handler(
+        mut self,
+        handler: Arc<dyn RuntimePermissionRequestHandler + Send + Sync>,
+    ) -> Self {
+        self.permission_handler = Some(handler);
+        self
+    }
+
+    pub fn with_user_input_handler(
+        mut self,
+        handler: Arc<dyn RuntimeUserInputHandler + Send + Sync>,
+    ) -> Self {
+        self.user_input_handler = Some(handler);
+        self
+    }
+
+    pub fn with_mcp_elicitation_handler(
+        mut self,
+        handler: Arc<dyn McpElicitationHandler + Send + Sync>,
+    ) -> Self {
+        self.mcp_elicitation_handler = Some(handler);
+        self
+    }
+
+    pub fn with_provider_suspension_control(
+        mut self,
+        control: Arc<dyn RuntimeProviderSuspensionControl>,
+    ) -> Self {
+        self.provider_suspension_control = Some(control);
+        self
+    }
+
+    pub fn with_provider_response_ingress(
+        mut self,
+        ingress: Arc<dyn surface::RuntimeProviderResponseIngress>,
+    ) -> Self {
+        self.provider_response_ingress = Some(ingress);
+        self
+    }
+
+    pub fn with_workflow_lifecycle_ingress(
+        mut self,
+        ingress: Arc<dyn surface::RuntimeWorkflowLifecycleIngress>,
+    ) -> Self {
+        self.workflow_lifecycle_ingress = Some(ingress);
+        self
+    }
+
+    fn with_manual_compaction_precommit(
+        mut self,
+        handler: Arc<
+            dyn Fn(
+                    &crate::session::ManualCompactionOutcome,
+                )
+                    -> io::Result<crate::session::ManualCompactionPersistenceIdentity>
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        self.manual_compaction_precommit = Some(handler);
+        self
+    }
+}
+
+type HostedGenerationHandlerFactory =
+    dyn Fn(GenerationFence, CancelToken) -> HostedGenerationHandlers + Send + Sync;
+
+pub trait ThreadOperationExecutor: Send + Sync + 'static {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome>;
+}
+
+pub enum ThreadOperationOutcome {
+    Completed {
+        status: RunStatus,
+        end_reason: crate::lifecycle::TurnEndReason,
+        background_workflows: RuntimeBackgroundWorkflows,
+        /// Typed operation terminal; the authoritative fact when present.
+        terminal: Option<deepanvil_core::budget::OperationTerminal>,
+        verification: Option<deepanvil_core::verification::VerificationResult>,
+        /// True when at least one successful file write was recorded.
+        writes_applied: bool,
+    },
+    ProviderSuspended {
+        suspension: Box<RuntimeProviderSuspension>,
+        background_workflows: RuntimeBackgroundWorkflows,
+    },
+}
+
+impl From<RunStatus> for ThreadOperationOutcome {
+    fn from(status: RunStatus) -> Self {
+        Self::Completed {
+            status,
+            end_reason: crate::lifecycle::TurnEndReason::Unclassified,
+            background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+            terminal: None,
+            verification: None,
+            // A bare status has no turn transcript from which to detect writes.
+            writes_applied: false,
+        }
+    }
+}
+
+impl ThreadOperationOutcome {
+    fn background_workflow_count(&self) -> usize {
+        match self {
+            Self::Completed {
+                background_workflows,
+                ..
+            }
+            | Self::ProviderSuspended {
+                background_workflows,
+                ..
+            } => background_workflows.len(),
+        }
+    }
+
+    fn take_background_workflows(&mut self) -> RuntimeBackgroundWorkflows {
+        match self {
+            Self::Completed {
+                background_workflows,
+                ..
+            }
+            | Self::ProviderSuspended {
+                background_workflows,
+                ..
+            } => std::mem::take(background_workflows),
+        }
+    }
+
+    fn suspends_provider(&self) -> bool {
+        matches!(self, Self::ProviderSuspended { .. })
+    }
+}
+
+#[derive(Clone)]
+pub struct HostedTurnRequest {
+    turn_id: TurnId,
+    prompt: String,
+    typed_parts: Option<deepanvil_core::conversation::TypedParts>,
+    images: Vec<ImageInput>,
+    options: ControllerRunOptions,
+    operation_kind: HostedOperationKind,
+    task_description: Option<String>,
+    backtrack_target: bool,
+    allow_goal_tools: bool,
+    headless_root: bool,
+    /// No attached client could answer a question when the turn started, so
+    /// the turn does not offer `ask_user_question`.
+    nobody_to_answer: bool,
+    track_goal_usage: bool,
+    goal_turn_origin: deepanvil_core::goal_runtime::GoalTurnOrigin,
+    emit_session_completed: bool,
+    envelope: HostedOperationEnvelope,
+    approval_handler: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
+    permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+    user_input_handler: Option<Arc<dyn RuntimeUserInputHandler + Send + Sync>>,
+    mcp_elicitation_handler: Option<Arc<dyn McpElicitationHandler + Send + Sync>>,
+    event_observer: Option<Arc<dyn EventObserver>>,
+    continuation: Option<RuntimeTurnContinuation>,
+    /// For a background continuation: the kind of call its parked call was
+    /// committed as, which the Allow given for it stands for
+    /// ([`Self::with_preapproved_kind`]).
+    preapproved_kind: Option<surface::SurfaceToolAction>,
+    resumes_existing_turn: bool,
+    task_id: Option<String>,
+    main_session_task_id: Option<String>,
+    root_task_id: Option<String>,
+    generation_handler_factory: Option<Arc<HostedGenerationHandlerFactory>>,
+    usage_credit: UsageTotals,
+    coalesce_jsonl_deltas: bool,
+    surface_goal_owned: bool,
+    surface_goal_turn: Option<crate::goal_actor::GoalTurnContext>,
+    started_by_person: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostedOperationKind {
+    Turn,
+    GoalRun,
+    ManualCompaction,
+    BackgroundContinuation { task_id: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GoalContinuationAdmission {
+    Admit {
+        reason: deepanvil_core::goal_runtime::GoalContinuationReason,
+    },
+    Reject {
+        code: GoalContinuationRejectCode,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GoalContinuationRejectCode {
+    GoalInactive,
+    Cancelled,
+    NonSuccessfulTurn,
+    QueuedUserInput,
+    PendingInteraction,
+    ActiveWorkflow,
+    PlanMode,
+    DuplicateAdmission,
+    PendingVerification,
+    BudgetLimited,
+    RuntimeUnavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum GoalTurnDisposition {
+    /// The outer turn completed normally and advanced the goal.
+    Advanced,
+    /// The outer turn stopped at a resumable runtime wall.
+    Interrupted {
+        reason: crate::lifecycle::TurnEndReason,
+    },
+    /// Continuation needs user, budget, verifier, or infrastructure intervention.
+    Blocked {
+        status: RunStatus,
+        reason: crate::lifecycle::TurnEndReason,
+    },
+}
+
+/// Classifies an outer turn for goal continuation from the typed terminal
+/// (when present) plus the legacy status/reason projection.
+fn goal_turn_disposition(
+    status: RunStatus,
+    reason: crate::lifecycle::TurnEndReason,
+    terminal: Option<&deepanvil_core::budget::OperationTerminal>,
+) -> GoalTurnDisposition {
+    match terminal {
+        Some(deepanvil_core::budget::OperationTerminal::Stopped {
+            resumable: true, ..
+        }) => GoalTurnDisposition::Interrupted { reason },
+        Some(deepanvil_core::budget::OperationTerminal::Stopped {
+            resumable: false, ..
+        }) => GoalTurnDisposition::Blocked { status, reason },
+        _ => match status {
+            RunStatus::Success => GoalTurnDisposition::Advanced,
+            _ => GoalTurnDisposition::Blocked { status, reason },
+        },
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GoalContinuationPreflight {
+    cancelled: bool,
+    disposition: GoalTurnDisposition,
+    queued_user_input: bool,
+    active_workflow: bool,
+    plan_mode: bool,
+    duplicate_admission: bool,
+}
+
+fn goal_continuation_preflight(
+    input: GoalContinuationPreflight,
+) -> Option<GoalContinuationAdmission> {
+    let reject = |code, message: &str| GoalContinuationAdmission::Reject {
+        code,
+        message: message.to_string(),
+    };
+    if input.cancelled {
+        return Some(reject(
+            GoalContinuationRejectCode::Cancelled,
+            "goal continuation rejected because the operation was cancelled",
+        ));
+    }
+    if matches!(input.disposition, GoalTurnDisposition::Blocked { .. }) {
+        return Some(reject(
+            GoalContinuationRejectCode::NonSuccessfulTurn,
+            "goal continuation rejected because the outer turn is blocked",
+        ));
+    }
+    if input.queued_user_input {
+        return Some(reject(
+            GoalContinuationRejectCode::QueuedUserInput,
+            "goal continuation yielded to queued user input",
+        ));
+    }
+    if input.active_workflow {
+        return Some(reject(
+            GoalContinuationRejectCode::ActiveWorkflow,
+            "goal continuation waits for active workflow ownership",
+        ));
+    }
+    if input.plan_mode {
+        return Some(reject(
+            GoalContinuationRejectCode::PlanMode,
+            "goal continuation is disabled while the runtime is in plan mode",
+        ));
+    }
+    if input.duplicate_admission {
+        return Some(reject(
+            GoalContinuationRejectCode::DuplicateAdmission,
+            "goal continuation was already admitted for this generation fence",
+        ));
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostedOperationEnvelope {
+    Turn,
+    HeadlessSession,
+}
+
+impl HostedTurnRequest {
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self {
+            turn_id: TurnId::new(),
+            prompt: prompt.into(),
+            typed_parts: None,
+            images: Vec::new(),
+            options: ControllerRunOptions::default(),
+            operation_kind: HostedOperationKind::Turn,
+            task_description: None,
+            backtrack_target: false,
+            allow_goal_tools: false,
+            headless_root: false,
+            nobody_to_answer: false,
+            track_goal_usage: false,
+            goal_turn_origin: deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+            emit_session_completed: true,
+            envelope: HostedOperationEnvelope::Turn,
+            approval_handler: None,
+            permission_handler: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+            event_observer: None,
+            continuation: None,
+            preapproved_kind: None,
+            resumes_existing_turn: false,
+            task_id: None,
+            main_session_task_id: None,
+            root_task_id: None,
+            generation_handler_factory: None,
+            usage_credit: UsageTotals::default(),
+            coalesce_jsonl_deltas: false,
+            surface_goal_owned: false,
+            surface_goal_turn: None,
+            started_by_person: true,
+        }
+    }
+
+    /// Whether a person started the turn, rather than DeepAnvil (an alarm, a
+    /// wake for finished agents, a turn an answer resumes after a restart).
+    pub(crate) fn with_started_by_person(mut self, started: bool) -> Self {
+        self.started_by_person = started;
+        self
+    }
+
+    pub fn headless_session(prompt: impl Into<String>) -> Self {
+        Self {
+            envelope: HostedOperationEnvelope::HeadlessSession,
+            emit_session_completed: false,
+            ..Self::new(prompt)
+        }
+    }
+
+    pub(crate) fn with_headless_root(mut self, headless: bool) -> Self {
+        self.headless_root = headless;
+        self
