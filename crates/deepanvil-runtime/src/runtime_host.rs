@@ -18709,3 +18709,816 @@ fn read_goal_recovery_pending_worker(
     let pending = control
         .runtime
         .pending_surface_mutations(&control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    Ok(GoalRecoveryPendingResult { control, pending })
+}
+
+fn prepare_interrupted_goal_recovery_worker(
+    work: InterruptedGoalRecoveryWork,
+) -> Result<InterruptedGoalRecoveryResult, RuntimeHostError> {
+    let InterruptedGoalRecoveryWork {
+        control,
+        snapshot,
+        pending,
+        unapplied_store_commit_ids,
+    } = work;
+    let interrupted = pending.iter().rev().find(|mutation| {
+        unapplied_store_commit_ids.contains(&mutation.receipt.store_commit_id)
+            && matches!(
+                mutation.mutation,
+                GoalSurfaceMutation::ContinuationStopped { .. }
+                    | GoalSurfaceMutation::ContinuationAdmitted { .. }
+            )
+    });
+    let Some(interrupted) = interrupted else {
+        return Ok(InterruptedGoalRecoveryResult {
+            control,
+            pending,
+            superseded: BTreeSet::new(),
+            replacement: None,
+        });
+    };
+    let predecessor = match &interrupted.mutation {
+        GoalSurfaceMutation::ContinuationStopped { predecessor, .. }
+        | GoalSurfaceMutation::ContinuationAdmitted { predecessor, .. } => {
+            predecessor.as_ref().clone()
+        }
+        _ => unreachable!("interrupted mutation was filtered"),
+    };
+    let goal = snapshot
+        .goal
+        .as_ref()
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "interrupted Goal continuation has no typed Goal snapshot".to_string(),
+        })?;
+    let run = goal
+        .current_run
+        .as_ref()
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "interrupted Goal continuation has no current typed run".to_string(),
+        })?;
+    if goal.goal_id.as_str() != predecessor.goal_id.as_str()
+        || run.goal_run_id.as_str() != predecessor.goal_run_id.as_str()
+        || run.operation_id != predecessor.operation_fence.operation_id
+    {
+        return Err(RuntimeHostError::ThreadStartFailed {
+            message: "interrupted Goal continuation disagrees with the typed run".to_string(),
+        });
+    }
+    let stale_run_settled = match &run.phase {
+        surface::SurfaceGoalRunPhase::InFlight { outer_turn }
+            if outer_turn.outer_turn_id == predecessor.goal_outer_turn_id =>
+        {
+            false
+        }
+        surface::SurfaceGoalRunPhase::Settled {
+            last_outer_turn: Some(outer_turn),
+        } if outer_turn.outer_turn_id == predecessor.goal_outer_turn_id => true,
+        _ => {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "interrupted Goal continuation cannot close a different outer turn"
+                    .to_string(),
+            });
+        }
+    };
+    let surface_previous_revision = u32::try_from(goal.goal_revision.get()).map_err(|_| {
+        RuntimeHostError::ThreadStartFailed {
+            message: "Goal revision exceeds durable store range".to_string(),
+        }
+    })?;
+    let command_digest = *surface_sha256(
+        &serde_json::to_vec(&(
+            "replace_interrupted_goal_continuation",
+            &interrupted.receipt.store_commit_id,
+            &interrupted.receipt.receipt_digest,
+            surface_previous_revision,
+            stale_run_settled,
+        ))
+        .expect("Goal continuation recovery digest input is serializable"),
+    )
+    .as_bytes();
+    let replacement = control
+        .runtime
+        .replace_continuation_with_recovery_for_surface(
+            ReplaceGoalContinuationForSurfaceInput {
+                interrupted: interrupted.clone(),
+                surface_previous_revision,
+                stale_run_settled,
+                recovery_message:
+                    "recovered a committed Goal settlement whose continuation batch was interrupted"
+                        .to_string(),
+                recovered_at: chrono::Utc::now().timestamp(),
+            },
+            GoalSurfaceMutationContext {
+                store_commit_id: uuid::Uuid::now_v7().to_string(),
+                command_digest,
+                goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+            },
+        )
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!(
+                "failed to create a durable Goal continuation recovery receipt: {error}"
+            ),
+        })?;
+    let mut superseded = BTreeSet::new();
+    for mutation in &pending {
+        let same_predecessor = match &mutation.mutation {
+            GoalSurfaceMutation::OuterTurnFinished { identity, .. }
+            | GoalSurfaceMutation::VerificationCompleted { identity, .. } => {
+                identity.as_ref() == &predecessor
+            }
+            GoalSurfaceMutation::ContinuationStopped {
+                predecessor: candidate,
+                ..
+            }
+            | GoalSurfaceMutation::ContinuationAdmitted {
+                predecessor: candidate,
+                ..
+            } => candidate.as_ref() == &predecessor,
+            _ => false,
+        };
+        if same_predecessor {
+            superseded.insert(mutation.receipt.store_commit_id.clone());
+        }
+    }
+    Ok(InterruptedGoalRecoveryResult {
+        control,
+        pending,
+        superseded,
+        replacement: Some(replacement),
+    })
+}
+
+fn prepare_goal_run_recovery_worker(
+    work: GoalRunRecoveryWork,
+) -> Result<GoalRunRecoveryResult, RuntimeHostError> {
+    let GoalRunRecoveryWork {
+        control,
+        snapshot,
+        operation_id,
+        message,
+    } = work;
+    let stored = control.runtime.read(&control.session_id).map_err(|error| {
+        RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        }
+    })?;
+    let Some(stored) = stored else {
+        return Ok(GoalRunRecoveryResult {
+            runtime: control.runtime,
+            mutation: None,
+        });
+    };
+    let Some(run) = stored.current_run.as_ref() else {
+        return Ok(GoalRunRecoveryResult {
+            runtime: control.runtime,
+            mutation: None,
+        });
+    };
+    let goal = snapshot
+        .goal
+        .as_ref()
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "typed Goal recovery lacks its projected Goal".to_string(),
+        })?;
+    let operation = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "typed Goal recovery lacks its bound operation".to_string(),
+        })?;
+    let stale_identity = operation
+        .generations
+        .iter()
+        .rev()
+        .filter_map(|generation| generation.goal_identity.clone())
+        .find(|identity| {
+            identity.goal_id.as_str() == stored.goal_id.as_str()
+                && identity.goal_run_id.as_str() == run.goal_run_id.as_str()
+                && identity.operation_fence.operation_id == operation_id
+                && run.outer_turn_id.as_ref().is_some_and(|outer_turn_id| {
+                    outer_turn_id.as_str() == identity.goal_outer_turn_id.as_str()
+                })
+        });
+    let command_digest = *surface_sha256(
+        &serde_json::to_vec(&(
+            "recover_interrupted_goal_completion",
+            &control.session_id,
+            &stored.goal_id,
+            &run.goal_run_id,
+            &stale_identity,
+            &message,
+        ))
+        .expect("Goal completion recovery digest input is serializable"),
+    )
+    .as_bytes();
+    let mutation = control
+        .runtime
+        .recover_run_for_surface(
+            RecoverGoalRunForSurfaceInput {
+                session_id: control.session_id,
+                expected_goal_id: stored.goal_id,
+                expected_goal_revision: u32::try_from(goal.goal_revision.get()).map_err(|_| {
+                    RuntimeHostError::GoalControlFailed {
+                        message: "Goal revision exceeds durable store range".to_string(),
+                    }
+                })?,
+                stale_identity: stale_identity.map(Box::new),
+                recovery_message:
+                    "recovered a Goal completion whose durable surface finalization was interrupted"
+                        .to_string(),
+                recovered_at: chrono::Utc::now().timestamp(),
+            },
+            GoalSurfaceMutationContext {
+                store_commit_id: uuid::Uuid::now_v7().to_string(),
+                command_digest,
+                goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+            },
+        )
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    Ok(GoalRunRecoveryResult {
+        runtime: control.runtime,
+        mutation: Some(mutation),
+    })
+}
+
+fn prepare_legacy_goal_continuation_worker(
+    work: LegacyGoalContinuationWork,
+) -> Result<LegacyGoalContinuationResult, RuntimeHostError> {
+    if let Some(admission) = goal_continuation_preflight(work.preflight) {
+        let record = work.runtime.read(&work.session_id).map_err(|error| {
+            RuntimeHostError::GoalControlFailed {
+                message: error.to_string(),
+            }
+        })?;
+        return Ok(LegacyGoalContinuationResult {
+            admission,
+            envelope: None,
+            record,
+        });
+    }
+    let snapshot = match work.runtime.continuation_state(&work.session_id) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            return Ok(LegacyGoalContinuationResult {
+                admission: GoalContinuationAdmission::Reject {
+                    code: GoalContinuationRejectCode::GoalInactive,
+                    message: "goal continuation rejected because no goal exists".to_string(),
+                },
+                envelope: None,
+                record: None,
+            });
+        }
+        Err(error) => {
+            return Ok(LegacyGoalContinuationResult {
+                admission: GoalContinuationAdmission::Reject {
+                    code: GoalContinuationRejectCode::RuntimeUnavailable,
+                    message: error.to_string(),
+                },
+                envelope: None,
+                record: None,
+            });
+        }
+    };
+    let record = snapshot.record;
+    let (admission, envelope) = match snapshot.status {
+        GoalContinuationStatus::Ready => {
+            let last_gap_fingerprint = work
+                .runtime
+                .recent_gap_fingerprint(&work.session_id)
+                .ok()
+                .flatten();
+            let trigger = if matches!(work.trigger, GoalContinuationTrigger::BudgetStop) {
+                GoalContinuationTrigger::BudgetStop
+            } else if last_gap_fingerprint.is_some() {
+                GoalContinuationTrigger::GapFeedback
+            } else {
+                GoalContinuationTrigger::Progress
+            };
+            let admit_reason = match trigger {
+                GoalContinuationTrigger::GapFeedback => {
+                    deepanvil_core::goal_runtime::GoalContinuationReason::GapFeedback
+                }
+                GoalContinuationTrigger::BudgetStop | GoalContinuationTrigger::Progress => {
+                    deepanvil_core::goal_runtime::GoalContinuationReason::Progress
+                }
+            };
+            (
+                GoalContinuationAdmission::Admit {
+                    reason: admit_reason,
+                },
+                Some(GoalContinuationEnvelope {
+                    objective: record.objective.clone(),
+                    continuation: 0,
+                    trigger,
+                    tokens_used: record.usage.charged_tokens(),
+                    token_budget: record.token_budget,
+                    last_gap_fingerprint,
+                    last_outer_status: work.last_outer_status,
+                    last_end_reason: work.last_end_reason,
+                    plan_snapshot: work.plan_snapshot,
+                    previous_checkpoint: work.previous_checkpoint,
+                }),
+            )
+        }
+        GoalContinuationStatus::PendingVerification => (
+            GoalContinuationAdmission::Reject {
+                code: GoalContinuationRejectCode::PendingVerification,
+                message: "goal continuation waits for terminal verification".to_string(),
+            },
+            None,
+        ),
+        GoalContinuationStatus::OuterTurnInFlight => (
+            GoalContinuationAdmission::Reject {
+                code: GoalContinuationRejectCode::RuntimeUnavailable,
+                message: "goal continuation rejected because an outer turn is still in flight"
+                    .to_string(),
+            },
+            None,
+        ),
+        GoalContinuationStatus::Inactive => {
+            let code = if matches!(
+                record.state,
+                deepanvil_core::goal_runtime::GoalState::BudgetLimited
+            ) {
+                GoalContinuationRejectCode::BudgetLimited
+            } else {
+                GoalContinuationRejectCode::GoalInactive
+            };
+            (
+                GoalContinuationAdmission::Reject {
+                    code,
+                    message: format!(
+                        "goal continuation rejected while state is {:?}",
+                        record.state
+                    ),
+                },
+                None,
+            )
+        }
+    };
+    Ok(LegacyGoalContinuationResult {
+        admission,
+        envelope,
+        record: Some(record),
+    })
+}
+
+fn settle_lost_goal_turn_worker(
+    runtime: GoalRuntimeHandle,
+    turn: crate::goal_actor::GoalTurnContext,
+    message: String,
+) -> Result<(), RuntimeHostError> {
+    let still_in_flight = runtime
+        .read(&turn.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?
+        .and_then(|record| record.current_run)
+        .is_some_and(|run| {
+            run.in_flight
+                && run
+                    .outer_turn_id
+                    .is_some_and(|outer| outer.as_str() == turn.outer_turn_id.as_str())
+        });
+    if !still_in_flight {
+        return Ok(());
+    }
+    runtime
+        .finish_outer_turn_with_progress(
+            &turn.session_id,
+            deepanvil_core::goal_runtime::GoalTurnStatus::Failed,
+            crate::lifecycle::TurnEndReason::Unclassified,
+            None,
+            deepanvil_core::goal_runtime::GoalUsage::default(),
+            0,
+            0,
+            false,
+            Some(crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string()),
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: format!("lost Goal generation could not be settled: {error}"),
+        })?;
+    let _ = runtime.pause(
+        &turn.session_id,
+        deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure,
+        message,
+        chrono::Utc::now().timestamp(),
+    );
+    Ok(())
+}
+
+fn restore_goal_surface_binding_worker(
+    runtime: GoalRuntimeHandle,
+    session_id: String,
+    identity: surface::SurfaceGoalGenerationIdentity,
+) -> Result<RestoredGoalSurfaceBinding, RuntimeHostError> {
+    let turn = runtime
+        .restore_outer_turn_for_surface(&session_id, identity.clone())
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    Ok(RestoredGoalSurfaceBinding {
+        runtime,
+        session_id,
+        identity,
+        origin: turn.origin,
+        turn,
+    })
+}
+
+struct RuntimeOwnedRecoveredToolCommitter<'a> {
+    actor: &'a mut ThreadActor,
+}
+
+impl RecoveredToolInvocationCommitter for RuntimeOwnedRecoveredToolCommitter<'_> {
+    type HistoricalCommitAuthority = surface::HistoricalToolResultCommitAuthority;
+
+    fn commit_tool_invocation_started(
+        &mut self,
+        fence: &surface::SurfaceOperationFence,
+        intent: &surface::ToolInvocationIntent,
+    ) -> io::Result<Self::HistoricalCommitAuthority> {
+        let receipt = self
+            .actor
+            .resident_surface
+            .coordinator
+            .commit_tool_invocation_started(fence.clone(), intent.invocation_id().clone())
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "failed to commit recovered tool invocation start: {error:?}"
+                ))
+            })?;
+        self.actor
+            .resident_surface
+            .coordinator
+            .issue_historical_tool_result_commit_authority(
+                fence.clone(),
+                intent.invocation_id().clone(),
+                receipt.revision(),
+            )
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "failed to issue recovered historical tool authority: {error:?}"
+                ))
+            })
+    }
+
+    fn commit_historical_tool_result(
+        &mut self,
+        authority: &Self::HistoricalCommitAuthority,
+        result: &deepanvil_core::tool_types::ToolResult,
+    ) -> io::Result<()> {
+        self.actor
+            .commit_recovery_authorized_historical_tool_result(authority, result)
+    }
+}
+
+/// What one step of draining the prompt queue did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuedPromptDrain {
+    /// A message went back to the person: the next one may try.
+    GaveBack,
+    /// A message started, or none may start now.
+    Done,
+}
+
+impl ThreadActor {
+    fn new(
+        thread: RuntimeThread,
+        config: RunConfig,
+        mut handle: RuntimeThreadHandle,
+        executor: Arc<dyn ThreadOperationExecutor>,
+        background_capacity: usize,
+        resident_surface: Option<ResidentSurfaceState>,
+        ephemeral_reservation_timeout: Duration,
+        #[cfg(test)] ephemeral_close_commit_failures: usize,
+    ) -> Self {
+        let prompt_queue_path = thread.session().surface_commit_path();
+        handle.thread_extensions = Some(Arc::downgrade(&thread.thread_extensions_handle()));
+        if handle.parent_thread_id.is_none() {
+            thread
+                .thread_extensions()
+                .insert(crate::workflow_notice::WorkflowResultNotices::default());
+        }
+        if config.alarms.interactive && handle.parent_thread_id.is_none() {
+            let store = AlarmStore::restore(prompt_queue_path.as_deref());
+            thread.thread_extensions().insert(Arc::clone(&store));
+            handle.alarms = Some(store);
+            let task_dir = handle
+                .session_id()
+                .and_then(|session| crate::tasks::scheduled_task_dir(session, "s1"))
+                .and_then(|path| path.parent().map(|parent| parent.to_path_buf()));
+            let store = ScheduleStore::restore(prompt_queue_path.as_deref(), task_dir);
+            store.settle_interrupted_on_restore(&chrono::Local);
+            if let Err(error) = store.recompute_at_rules(&chrono::Local)
+                && error != ScheduleError::ReadOnly
+            {
+                eprintln!("deepanvil: failed to recompute restored schedules: {error}");
+            }
+            thread.thread_extensions().insert(Arc::clone(&store));
+            handle.schedules = Some(store);
+            thread
+                .thread_extensions()
+                .insert(ScheduleRunNow(handle.command_tx.clone()));
+            if let Some(surface) = &resident_surface {
+                thread.thread_extensions().insert(surface.hub.clone());
+            }
+            let feed = Arc::new(DeliveryFeed::default());
+            thread.thread_extensions().insert(Arc::clone(&feed));
+            handle.delivery_feed = Some(feed);
+        }
+        let prompt_queue_snapshot = prompt_queue_path
+            .as_deref()
+            .map(crate::thread_store::read_prompt_queue_snapshot)
+            .transpose()
+            .unwrap_or_else(|error| {
+                eprintln!("deepanvil: failed to restore prompt queue: {error}");
+                None
+            })
+            .unwrap_or_default();
+        let accepted_turn = match prompt_queue_snapshot.dispatch.as_ref() {
+            Some(crate::prompt_queue::QueueDispatchFence::Prepared {
+                client_user_message_id,
+                ..
+            }) => thread
+                .session()
+                .conversation_records()
+                .is_some_and(|records| {
+                    let turn_id = client_user_message_id.turn_id();
+                    records
+                        .iter()
+                        .any(|record| record.turn_id.as_ref() == Some(&turn_id))
+                }),
+            Some(crate::prompt_queue::QueueDispatchFence::Accepted { .. }) => true,
+            None => false,
+        };
+        let mut prompt_queue =
+            crate::prompt_queue::PromptQueueState::from_snapshot(prompt_queue_snapshot);
+        if let Some(recovered) = prompt_queue.restore_for_actor(accepted_turn)
+            && let Some(path) = prompt_queue_path.as_deref()
+            && let Err(error) = crate::thread_store::write_prompt_queue_snapshot(path, &recovered)
+        {
+            eprintln!("deepanvil: failed to persist recovered prompt queue: {error}");
+        }
+        // The thread's terminal services leave how commands that outlived
+        // their calls ended here, for the actor to show on the typed surface.
+        // A thread without one has nowhere to show them, and gets no sink.
+        let (shell_task_end_sink, shell_task_end_inbox) =
+            crate::terminal_service::ShellTaskEndSink::channel();
+        if resident_surface.is_some() {
+            thread.thread_extensions().insert(shell_task_end_sink);
+        }
+        let agent_controller = thread
+            .thread_extensions()
+            .get::<crate::agent_controller::AgentController>();
+        let (state, usage_ledger) = ThreadActorState::new(thread);
+        let mut background_controller = ResidentBackgroundController::new(background_capacity);
+        retain_recovered_background_approvals(
+            &mut background_controller,
+            resident_surface.as_ref(),
+        );
+        Self {
+            state: Some(state),
+            config,
+            handle,
+            executor,
+            operation_ids: OperationIdAllocator::new(),
+            active: None,
+            background_controller,
+            deferred_provider_replies: VecDeque::new(),
+            goal_controller: GoalOperationController::new(GOAL_COMPLETION_CAPACITY),
+            usage_ledger,
+            resident_surface: ResidentSurfaceSlot(resident_surface),
+            generation_context_controller: GenerationContextController::new(),
+            operation_recovery: OperationRecoveryController::new(),
+            ephemeral_reservation_timeout,
+            #[cfg(test)]
+            ephemeral_close_commit_failures,
+            prompt_queue,
+            prompt_queue_path,
+            task_prompt_queue: None,
+            subagent_activity_dedupe: VecDeque::new(),
+            subagent_relay_failure_counts: HashMap::new(),
+            last_child_results_wake: None,
+            last_child_results_wake_owed: Vec::new(),
+            last_alarm_wake: None,
+            last_alarm_wake_due: Vec::new(),
+            schedule_runs: thread_actor_schedules::ScheduleRuns::new(),
+            recap_cancellations: HashMap::new(),
+            recap_workers: HashMap::new(),
+            recap_inflight_keys: HashMap::new(),
+            shell_task_ends: ShellTaskEnds::new(shell_task_end_inbox),
+            agent_controller,
+        }
+    }
+
+    fn persist_prompt_queue(
+        &self,
+        snapshot: &crate::prompt_queue::PromptQueueSnapshot,
+    ) -> Result<(), crate::prompt_queue::PromptQueueMutationError> {
+        let Some(path) = self.prompt_queue_path.as_deref() else {
+            return Ok(());
+        };
+        // Messages given back are for the clients of this actor only.
+        let unreturned;
+        let snapshot = if snapshot.returned.is_empty() {
+            snapshot
+        } else {
+            unreturned = crate::prompt_queue::PromptQueueSnapshot {
+                returned: Vec::new(),
+                ..snapshot.clone()
+            };
+            &unreturned
+        };
+        crate::thread_store::write_prompt_queue_snapshot(path, snapshot).map_err(|error| {
+            crate::prompt_queue::PromptQueueMutationError::PersistenceFailed {
+                message: error.to_string(),
+            }
+        })
+    }
+
+    fn apply_prompt_queue_action(
+        &mut self,
+        action: crate::prompt_queue::PromptQueueAction,
+    ) -> Result<
+        crate::prompt_queue::PromptQueueSnapshot,
+        crate::prompt_queue::PromptQueueMutationError,
+    > {
+        let before = self.prompt_queue.clone();
+        let result = self
+            .prompt_queue
+            .apply(action, chrono::Utc::now().timestamp_millis())?;
+        if result != before.snapshot()
+            && let Err(error) = self.persist_prompt_queue(&result)
+        {
+            self.prompt_queue = before;
+            return Err(error);
+        }
+        if result != before.snapshot() {
+            self.handle
+                .prompt_queue_updates
+                .send_replace(result.clone());
+        }
+        Ok(result)
+    }
+
+    fn pause_prompt_queue_for_boundary(&mut self) {
+        let snapshot = self.prompt_queue.snapshot();
+        if snapshot.paused {
+            return;
+        }
+        let _ = self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Pause {
+            expected_revision: snapshot.revision,
+        });
+    }
+
+    /// An interrupt pauses the queue as a new revision even when it is paused
+    /// already, so that a start sent before the interrupt is stale. The TUI
+    /// restarts a paused queue with the user's next message, and that start
+    /// lands once the message's turn has ended: it would undo the pause of an
+    /// interrupt during that very turn, and finished agents would then wake
+    /// the thread the user had just stopped.
+    fn pause_prompt_queue_for_interrupt(&mut self) {
+        let _ = self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Pause {
+            expected_revision: self.prompt_queue.snapshot().revision,
+        });
+        if let Some(store) = self.handle.alarms.as_ref()
+            && self.prompt_queue.snapshot().paused
+        {
+            store.set_hold(Some(AlarmHold::Interrupted));
+        }
+    }
+
+    /// Steer input the finished operation accepted but never showed the
+    /// model, because its turn failed or was stopped first. (A turn that ends
+    /// on its own refuses input it can no longer answer.) It goes to the
+    /// front of the prompt queue, in the order it was sent, so the next turn
+    /// answers it instead of the operation dropping it.
+    fn requeue_unapplied_steer_inputs(&mut self, active: &ActiveOperation) {
+        if let Some(gate) = self.task_prompt_queue.as_mut() {
+            gate.unapplied_steers.extend(active.steer_handle.drain());
+            return;
+        }
+        // A steer is text a person typed, with no mention bound: the TUI
+        // queues anything else with its record instead of steering it.
+        for text in active.steer_handle.drain().into_iter().rev() {
+            let Ok(added) =
+                self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Add {
+                    input: crate::prompt_queue::PromptQueueInput {
+                        text,
+                        mention_bindings: crate::mentions::MentionBindings::default(),
+                        images: Vec::new(),
+                    },
+                })
+            else {
+                continue;
+            };
+            let mut ordered_ids = added
+                .items
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>();
+            let Some(requeued) = ordered_ids.pop() else {
+                continue;
+            };
+            ordered_ids.insert(0, requeued);
+            // A rejected reorder leaves the input queued last rather than lost.
+            let _ =
+                self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Reorder {
+                    expected_revision: added.revision,
+                    ordered_ids,
+                });
+        }
+    }
+
+    fn complete_prompt_queue_dispatch(&mut self, operation_id: OperationId) {
+        let expected = format!("{operation_id:?}");
+        let matches_operation = matches!(
+            self.prompt_queue.snapshot().dispatch.as_ref(),
+            Some(crate::prompt_queue::QueueDispatchFence::Accepted {
+                operation_id,
+                ..
+            }) if operation_id == &expected
+        );
+        if !matches_operation {
+            return;
+        }
+        let Some(completed) = self.prompt_queue.consume_accepted() else {
+            return;
+        };
+        if self.persist_prompt_queue(&completed).is_ok() {
+            self.handle.prompt_queue_updates.send_replace(completed);
+        }
+    }
+
+    fn reconcile_prompt_queue_dispatch(&mut self) -> bool {
+        let snapshot = self.prompt_queue.snapshot();
+        let Some(dispatch) = snapshot.dispatch.as_ref() else {
+            return true;
+        };
+        let accepted_turn = match dispatch {
+            crate::prompt_queue::QueueDispatchFence::Accepted { .. } => true,
+            crate::prompt_queue::QueueDispatchFence::Prepared {
+                client_user_message_id,
+                ..
+            } => self
+                .state
+                .as_ref()
+                .and_then(|state| state.thread.session().conversation_records())
+                .is_some_and(|records| {
+                    let turn_id = client_user_message_id.turn_id();
+                    records
+                        .iter()
+                        .any(|record| record.turn_id.as_ref() == Some(&turn_id))
+                }),
+        };
+        let Some(reconciled) = self.prompt_queue.recover_dispatch(accepted_turn) else {
+            return false;
+        };
+        if self.persist_prompt_queue(&reconciled).is_err() {
+            return false;
+        }
+        self.handle
+            .prompt_queue_updates
+            .send_replace(reconciled.clone());
+        if !accepted_turn {
+            self.pause_prompt_queue_for_boundary();
+            return false;
+        }
+        true
+    }
+
+    /// A foreground surface operation, or an interaction still waiting on the
+    /// user: either way the thread must not start work of its own.
+    fn surface_holds_the_thread(&self) -> bool {
+        self.resident_surface.0.as_ref().is_some_and(|resident| {
+            let snapshot = resident.coordinator.state().snapshot();
+            snapshot.foreground_operation.is_some()
+                || snapshot.interactions.iter().any(|interaction| {
+                    matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+                })
+        })
+    }
+
+    fn can_wake_idle_thread(&self) -> bool {
+        self.handle.parent_thread_id.is_none()
+            && self.active.is_none()
+            && !self.goal_controller.is_blocking()
+            && self
+                .handle
+                .prompt_queue_dispatch_ready
+                .load(Ordering::Acquire)
+            && self
+                .handle
