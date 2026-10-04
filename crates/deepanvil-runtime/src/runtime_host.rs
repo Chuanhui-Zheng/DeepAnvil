@@ -6510,3 +6510,817 @@ fn prepare_and_start_runtime_thread(
     let PreparedRuntimeThreadStart {
         request,
         surface_owner,
+    } = request.prepare()?;
+    let actor_title = request.title.clone();
+    let parent_thread_id = request.parent_thread_id.clone();
+    let agent_root_thread_id = request.agent_root_thread_id.clone();
+    let agent_depth = request.agent_depth;
+    let agent_type = request.agent_type.clone();
+    let agent_task_id = request.agent_task_id.clone();
+    let agent_task_registry = request.agent_task_registry.clone();
+    let actor_config = request.config.clone();
+    let mcp_registry_owned = request.mcp_registry.is_none();
+    let scheduled_run = request.scheduled_run.clone();
+    let defer_resume_writes = surface_owner.is_some()
+        && matches!(
+            actor_config.history_mode,
+            HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
+        );
+    let thread = request.start(defer_resume_writes).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
+            message: error.to_string(),
+        }
+    })?;
+    if let Some(run) = scheduled_run {
+        thread.thread_extensions().insert(run);
+    }
+    // Surface recovery runs on the host supervisor. Wait on this preparation
+    // worker only when a durable response needs the asynchronously loaded MCP
+    // catalog, so unrelated host commands stay responsive.
+    let tasks = thread.session().task_registry();
+    if tasks.list().iter().any(|task| {
+        tasks
+            .typed_provider_outcome(&task.id)
+            .and_then(|outcome| outcome.response)
+            .is_some_and(|response| {
+                response.response.steps.iter().any(|step| {
+                    matches!(step, deepanvil_core::provider_types::ProviderStep::ToolCall(request)
+                    if matches!(request.name, deepanvil_core::tool_types::ToolName::Mcp(_)))
+                })
+            })
+    }) {
+        thread.session().mcp_registry().wait_for_startup(&|| false);
+    }
+    Ok(PreparedStartedRuntimeThread {
+        thread,
+        mcp_registry_owned,
+        actor_config,
+        actor_title,
+        parent_thread_id,
+        agent_root_thread_id,
+        agent_depth,
+        agent_type,
+        agent_task_id,
+        agent_task_registry,
+        surface_owner,
+        ephemeral_reservation_timeout,
+        #[cfg(test)]
+        ephemeral_close_commit_failures,
+    })
+}
+
+fn dispatch_host_store<T>(
+    operation: &'static str,
+    reply: SyncSender<io::Result<T>>,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) where
+    T: Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| io::Error::other(format!("{operation} worker failed: {error}")))
+            .and_then(|result| result);
+        let _ = reply.send(result);
+    });
+}
+
+async fn run_host_supervisor(
+    mut command_rx: tokio_mpsc::Receiver<HostCommand>,
+    command_tx: tokio_mpsc::Sender<HostCommand>,
+    executor: Arc<dyn ThreadOperationExecutor>,
+    background_capacity: usize,
+    surface_hub_config: surface::SurfaceHubConfig,
+    host_incarnation: surface::HostIncarnation,
+    agent_registry: Arc<crate::agent_registry::AgentRegistry>,
+) {
+    let mut actors = HashMap::<String, ThreadActorEntry>::new();
+    let (actor_exit_tx, mut actor_exit_rx) = tokio_mpsc::unbounded_channel::<String>();
+    loop {
+        let command = tokio::select! {
+            biased;
+            exited = actor_exit_rx.recv() => {
+                if let Some(thread_id) = exited
+                    && let Some(actor) = actors.remove(&thread_id)
+                    && let Err(error) = actor.join.await
+                {
+                    eprintln!("deepanvil: runtime actor {thread_id} panicked during reap: {error}");
+                }
+                continue;
+            }
+            command = command_rx.recv() => command,
+        };
+        let Some(command) = command else {
+            break;
+        };
+        match command {
+            HostCommand::ResolveLiveThread { thread_id, reply } => {
+                let result = actors
+                    .get(&thread_id)
+                    .map(|actor| actor.handle.clone())
+                    .ok_or(RuntimeHostError::ThreadUnavailable);
+                let _ = reply.send(result);
+            }
+            HostCommand::ListAgentThreads { reply } => {
+                let agent_threads = actors
+                    .values()
+                    .filter_map(|actor| {
+                        actor.agent_task_id.as_ref().map(|task_id| LiveAgentThread {
+                            thread: actor.handle.clone(),
+                            task_id: task_id.clone(),
+                        })
+                    })
+                    .collect();
+                let _ = reply.send(agent_threads);
+            }
+            HostCommand::StartThread { request, reply } => {
+                let completion_tx = command_tx.clone();
+                tokio::spawn(async move {
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        prepare_and_start_runtime_thread(*request)
+                    })
+                    .await
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: error.to_string(),
+                    })
+                    .and_then(|prepared| prepared)
+                    .map(Box::new);
+                    if let Err(error) = completion_tx
+                        .send(HostCommand::PreparedThreadStart { prepared, reply })
+                        .await
+                    {
+                        if let HostCommand::PreparedThreadStart { reply, .. } = error.0 {
+                            let _ = reply.send(Err(RuntimeHostError::HostUnavailable));
+                        }
+                    }
+                });
+            }
+            HostCommand::PreparedThreadStart { prepared, reply } => {
+                let PreparedStartedRuntimeThread {
+                    mut thread,
+                    mcp_registry_owned,
+                    mut actor_config,
+                    actor_title,
+                    parent_thread_id,
+                    agent_root_thread_id,
+                    agent_depth,
+                    agent_type,
+                    agent_task_id,
+                    agent_task_registry,
+                    surface_owner,
+                    ephemeral_reservation_timeout,
+                    #[cfg(test)]
+                    ephemeral_close_commit_failures,
+                } = match prepared {
+                    Ok(prepared) => *prepared,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                if surface_owner
+                    .as_ref()
+                    .is_some_and(|owner| actors.contains_key(&owner.thread_id))
+                {
+                    let thread_id = &surface_owner.as_ref().unwrap().thread_id;
+                    let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!("duplicate runtime thread id: {thread_id}"),
+                    }));
+                    continue;
+                }
+                let thread_id = thread.thread_id().to_string();
+                let session_id = thread.session().session_id().map(str::to_string);
+                if let Some(registry) = agent_task_registry {
+                    thread.session_mut().set_task_registry(registry);
+                }
+                let task_registry = thread.session().task_registry().clone();
+                let mcp_registry = thread.session().mcp_registry().clone();
+                if actors.contains_key(&thread_id) {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!("duplicate runtime thread id: {thread_id}"),
+                    }));
+                    continue;
+                }
+                let (thread_command_tx, actor_rx) = tokio_mpsc::channel(THREAD_COMMAND_CAPACITY);
+                let (prompt_queue_updates, _) = tokio::sync::watch::channel(
+                    crate::prompt_queue::PromptQueueSnapshot::default(),
+                );
+                let (capability_change_tx, capability_change_rx) = tokio_mpsc::channel(1);
+                // Each change to the session's MCP servers wakes the actor,
+                // which publishes the catalog as the registry then stands, so
+                // one pending wake covers any number of changes.
+                let (mcp_change_tx, mcp_change_rx) = tokio_mpsc::channel(1);
+                let mcp_subscription = mcp_registry.subscribe(Arc::new(move |_: &McpRegistry| {
+                    let _ = mcp_change_tx.try_send(());
+                }));
+                let (surface_handle, resident_surface) = if let Some(surface_owner) = surface_owner
+                {
+                    match bootstrap_runtime_surface(
+                        &mut thread,
+                        &actor_config,
+                        &actor_title,
+                        host_incarnation.clone(),
+                        thread_command_tx.clone(),
+                        capability_change_tx.clone(),
+                        surface_owner,
+                        surface_hub_config,
+                    ) {
+                        Ok((handle, resident)) => (handle, Some(resident)),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    }
+                } else {
+                    (unavailable_surface_handle(host_incarnation.clone()), None)
+                };
+                let mut resident_surface = resident_surface;
+                let startup_approval_mode = actor_config.startup_approval_mode.take();
+                if let Some(resident) = resident_surface.as_mut() {
+                    if let Err(error) = hydrate_run_config_from_surface_settings(
+                        &mut actor_config,
+                        &resident.coordinator.state().snapshot().settings.effective,
+                    ) {
+                        let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                            message: format!("failed to restore runtime settings: {error:?}"),
+                        }));
+                        continue;
+                    }
+                    if let Some(mode) = startup_approval_mode {
+                        if let Err(error) = apply_startup_approval_mode(
+                            &mut resident.coordinator,
+                            &mut actor_config,
+                            mode,
+                        ) {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                        if resident.coordinator.state().snapshot().thread.persistence
+                            == surface::ThreadPersistence::RecordedCatalogued
+                        {
+                            if let Err(error) = persist_surface_settings_metadata(
+                                &thread_id,
+                                &resident.coordinator.state().snapshot().settings.effective,
+                            ) {
+                                let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                                    message: format!(
+                                        "failed to save startup approval settings: {error}"
+                                    ),
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                    // A recovered context keeps the ceiling its ledger recorded.
+                    if let Err(error) =
+                        refresh_recovered_context_limit(&mut resident.coordinator, &actor_config)
+                    {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                }
+                // The MCP servers' warnings come once their startup ends:
+                // `RuntimeThreadHandle::on_mcp_startup_warnings`.
+                let startup_warnings = Arc::new(
+                    crate::shell_readiness::ShellReadiness::run_startup_warnings(&actor_config),
+                );
+                let mcp_startup = crate::mcp_startup::McpStartupWarnings::watch(
+                    &mcp_registry,
+                    actor_config.external_tools.len(),
+                );
+                thread.thread_extensions().insert(Arc::clone(&mcp_startup));
+                let handle = RuntimeThreadHandle {
+                    thread_extensions: None,
+                    alarms: None,
+                    schedules: None,
+                    delivery_feed: None,
+                    thread_id: thread_id.clone(),
+                    session_id,
+                    parent_thread_id,
+                    startup_warnings,
+                    task_registry,
+                    mcp_registry,
+                    mcp_registry_owned: Arc::new(AtomicBool::new(mcp_registry_owned)),
+                    mcp_startup,
+                    command_tx: thread_command_tx.clone(),
+                    surface: surface_handle,
+                    prompt_queue_updates,
+                    prompt_queue_observer: Arc::new(Mutex::new(None)),
+                    prompt_queue_interaction_handlers: Arc::new(Mutex::new(
+                        PromptQueueInteractionHandlers::default(),
+                    )),
+                    prompt_queue_dispatch_ready: Arc::new(AtomicBool::new(false)),
+                    prompt_queue_surface_attached: Arc::new(AtomicBool::new(false)),
+                };
+                let root_thread_id = agent_root_thread_id.unwrap_or_else(|| thread_id.clone());
+                thread.thread_extensions().insert(
+                    crate::agent_controller::AgentController::new_with_registry(
+                        RuntimeHostHandle {
+                            command_tx: command_tx.clone(),
+                            host_incarnation: host_incarnation.clone(),
+                            agent_registry: Arc::clone(&agent_registry),
+                        },
+                        Arc::clone(&agent_registry),
+                        root_thread_id,
+                        thread_id.clone(),
+                        agent_depth,
+                    ),
+                );
+                let entry_agent_task_id = agent_type.as_ref().and(agent_task_id.clone());
+                if let Some(subagent_type) = agent_type {
+                    thread
+                        .thread_extensions()
+                        .insert(crate::agent_controller::AgentThreadPolicy {
+                            subagent_type,
+                            depth: agent_depth,
+                            task_id: agent_task_id,
+                            continued_task: Arc::new(Mutex::new(None)),
+                            task_gated: false,
+                        });
+                }
+                let actor_handle = handle.clone();
+                let actor_executor = Arc::clone(&executor);
+                let actor_exit = ThreadActorExitNotifier {
+                    thread_id: thread_id.clone(),
+                    exit_tx: actor_exit_tx.clone(),
+                };
+                let mcp_servers = ThreadMcpServers {
+                    registry: handle.mcp_registry.clone(),
+                    owned: Arc::clone(&handle.mcp_registry_owned),
+                };
+                let mut actor = ThreadActor::new(
+                    thread,
+                    actor_config,
+                    actor_handle,
+                    actor_executor,
+                    background_capacity,
+                    resident_surface,
+                    ephemeral_reservation_timeout,
+                    #[cfg(test)]
+                    ephemeral_close_commit_failures,
+                );
+                let handle = actor.handle.clone();
+                actor.settle_stranded_kept_subagents(&handle.task_registry);
+                let join = tokio::spawn(async move {
+                    let _actor_exit = actor_exit;
+                    // The actor hears of MCP changes until it ends.
+                    let _mcp_subscription = mcp_subscription;
+                    // Once it ends, the MCP servers the thread owns stop,
+                    // before the host hears that it has ended.
+                    let _mcp_servers = mcp_servers;
+                    actor
+                        .run(actor_rx, capability_change_rx, mcp_change_rx)
+                        .await;
+                });
+                actors.insert(
+                    thread_id,
+                    ThreadActorEntry {
+                        handle: handle.clone(),
+                        command_tx: thread_command_tx,
+                        join,
+                        agent_task_id: entry_agent_task_id,
+                    },
+                );
+                let _ = reply.send(Ok(handle));
+            }
+            HostCommand::JsonlListSessions {
+                cursor,
+                limit,
+                filters,
+                sort_key,
+                sort_direction,
+                search_term,
+                reply,
+            } => {
+                dispatch_host_store("list sessions", reply, move || {
+                    SessionStore::new().list_threads(
+                        cursor.as_deref(),
+                        limit,
+                        filters,
+                        sort_key,
+                        sort_direction,
+                        search_term.as_deref(),
+                    )
+                });
+            }
+            HostCommand::JsonlSearchSessions {
+                query,
+                cursor,
+                limit,
+                include_archived,
+                sort_key,
+                sort_direction,
+                reply,
+            } => {
+                dispatch_host_store("search sessions", reply, move || {
+                    SessionStore::new().search_threads(
+                        &query,
+                        cursor.as_deref(),
+                        limit,
+                        include_archived,
+                        sort_key,
+                        sort_direction,
+                    )
+                });
+            }
+            HostCommand::JsonlReadSession {
+                thread_id,
+                include_messages,
+                include_turns,
+                reply,
+            } => {
+                dispatch_host_store("read session", reply, move || {
+                    SessionStore::new().read_thread(&thread_id, include_messages, include_turns)
+                });
+            }
+            HostCommand::JsonlListTurns {
+                thread_id,
+                cursor,
+                limit,
+                sort_direction,
+                items_view,
+                reply,
+            } => {
+                dispatch_host_store("list session turns", reply, move || {
+                    SessionStore::new().list_thread_turns(
+                        &thread_id,
+                        cursor.as_deref(),
+                        limit,
+                        sort_direction,
+                        items_view,
+                    )
+                });
+            }
+            HostCommand::JsonlListItems {
+                thread_id,
+                turn_id,
+                cursor,
+                limit,
+                sort_direction,
+                reply,
+            } => {
+                dispatch_host_store("list session items", reply, move || {
+                    SessionStore::new().list_thread_items(
+                        &thread_id,
+                        turn_id.as_deref(),
+                        cursor.as_deref(),
+                        limit,
+                        sort_direction,
+                    )
+                });
+            }
+            HostCommand::JsonlUpdateSessionMetadata {
+                thread_id,
+                patch,
+                reply,
+            } => {
+                dispatch_host_store("update session metadata", reply, move || {
+                    SessionStore::new()
+                        .update_thread_metadata(&thread_id, patch)
+                        .map(|_| ())
+                });
+            }
+            HostCommand::ControlJsonlTurn {
+                client,
+                request_id,
+                expected_thread_id,
+                legacy_turn_id,
+                action,
+                reply,
+            } => {
+                let selected_thread_id = expected_thread_id
+                    .as_ref()
+                    .unwrap_or_else(|| client.thread_id());
+                let selected_thread_id =
+                    uuid::Uuid::from_bytes(*selected_thread_id.as_bytes()).to_string();
+                let Some(actor) = actors.get(&selected_thread_id) else {
+                    let _ = reply.send(Ok(jsonl_idle_turn_control(
+                        request_id,
+                        legacy_turn_id,
+                        &action,
+                    )));
+                    continue;
+                };
+                let command = ThreadCommand::SurfaceControlJsonlTurn {
+                    client,
+                    request_id,
+                    legacy_turn_id,
+                    action,
+                    reply,
+                };
+                if actor.command_tx.try_send(command).is_err() {
+                    // The command owns the reply sender, so a failed send closes
+                    // the caller's receive side as RuntimeUnavailable.
+                }
+            }
+            HostCommand::Shutdown { reply } => {
+                let mut shutdown_actors = actors
+                    .keys()
+                    .cloned()
+                    .map(|thread_id| HostShutdownActor {
+                        thread_id,
+                        state: HostShutdownActorState::NeedsDispatch,
+                    })
+                    .collect::<Vec<_>>();
+                shutdown_actors.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
+                let mut actor_error = None;
+                while shutdown_actors
+                    .iter()
+                    .any(|actor| !matches!(actor.state, HostShutdownActorState::Settled))
+                {
+                    for shutdown_actor in &mut shutdown_actors {
+                        if !matches!(shutdown_actor.state, HostShutdownActorState::NeedsDispatch) {
+                            continue;
+                        }
+                        let actor = actors
+                            .get(&shutdown_actor.thread_id)
+                            .expect("selected runtime actor remains registered");
+                        if actor.join.is_finished() {
+                            shutdown_actor.state = HostShutdownActorState::Settled;
+                            continue;
+                        }
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        match actor.command_tx.try_send(ThreadCommand::ShutdownThread {
+                            reply: Some(reply_tx),
+                            reason: surface::SurfaceShutdownReason::HostShutdown,
+                        }) {
+                            Ok(()) => {
+                                shutdown_actor.state = HostShutdownActorState::Awaiting(reply_rx);
+                            }
+                            Err(TrySendError::Full(_)) => {}
+                            Err(TrySendError::Closed(_)) => {
+                                shutdown_actor.state = HostShutdownActorState::Settled;
+                            }
+                        }
+                    }
+                    for shutdown_actor in &mut shutdown_actors {
+                        let HostShutdownActorState::Awaiting(reply_rx) = &shutdown_actor.state
+                        else {
+                            continue;
+                        };
+                        let actor = actors
+                            .get(&shutdown_actor.thread_id)
+                            .expect("selected runtime actor remains registered");
+                        let transition = match reply_rx.try_recv() {
+                            Ok(ThreadShutdownAck::Complete) => {
+                                Some((HostShutdownActorState::Settled, None))
+                            }
+                            Ok(ThreadShutdownAck::Retry) => {
+                                Some((HostShutdownActorState::NeedsDispatch, None))
+                            }
+                            // A concurrent thread close drains our accepted
+                            // duplicate request after closing its mailbox. The
+                            // final join below still waits for actor cleanup
+                            // and reports a real actor panic.
+                            Ok(ThreadShutdownAck::Failed(RuntimeHostError::ThreadUnavailable))
+                                if actor.command_tx.is_closed() =>
+                            {
+                                Some((HostShutdownActorState::Settled, None))
+                            }
+                            Ok(ThreadShutdownAck::Failed(error)) => {
+                                Some((HostShutdownActorState::Settled, Some(error)))
+                            }
+                            Err(mpsc::TryRecvError::Empty) => None,
+                            // The actor can finish after accepting an idempotent
+                            // second shutdown but before consuming its reply
+                            // sender. Re-enter dispatch so the next pass observes
+                            // the closed mailbox or finished join handle; the
+                            // final join still reports a real actor panic.
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                Some((HostShutdownActorState::NeedsDispatch, None))
+                            }
+                        };
+                        if let Some((state, error)) = transition {
+                            shutdown_actor.state = state;
+                            if actor_error.is_none() {
+                                actor_error = error;
+                            }
+                        }
+                    }
+                    if shutdown_actors
+                        .iter()
+                        .any(|actor| !matches!(actor.state, HostShutdownActorState::Settled))
+                    {
+                        tokio::time::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL).await;
+                    }
+                }
+                for (thread_id, actor) in actors.drain() {
+                    if let Err(error) = actor.join.await {
+                        if actor_error.is_none() {
+                            actor_error = Some(RuntimeHostError::ThreadActorPanicked {
+                                thread_id,
+                                message: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                let _ = reply.send(actor_error.map_or(Ok(()), Err));
+                break;
+            }
+        }
+    }
+}
+
+fn start_thread_with_sender(
+    command_tx: &tokio_mpsc::Sender<HostCommand>,
+    request: RuntimeThreadStartRequest,
+) -> Result<RuntimeThreadHandle, RuntimeHostError> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    match command_tx.try_send(HostCommand::StartThread {
+        request: Box::new(request),
+        reply: reply_tx,
+    }) {
+        Ok(()) => receive_reply(reply_rx, "runtime host")?,
+        Err(TrySendError::Full(_)) => Err(RuntimeHostError::MailboxFull {
+            owner: "runtime host",
+        }),
+        Err(TrySendError::Closed(_)) => Err(RuntimeHostError::HostUnavailable),
+    }
+}
+
+struct HostSurfaceClock {
+    id: surface::HostMonotonicClockId,
+    wall_ms: i64,
+}
+
+impl HostSurfaceClock {
+    fn now() -> Self {
+        let wall_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        Self {
+            id: surface::HostMonotonicClockId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            wall_ms,
+        }
+    }
+}
+
+impl surface::InjectedRuntimeClock for HostSurfaceClock {
+    fn clock_id(&self) -> surface::HostMonotonicClockId {
+        self.id.clone()
+    }
+
+    fn monotonic_tick(&self) -> u64 {
+        0
+    }
+
+    fn wall_clock_ms(&self) -> i64 {
+        self.wall_ms
+    }
+}
+
+struct ThreadSurfaceDispatcher {
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    capability_change_tx: tokio_mpsc::Sender<()>,
+}
+
+/// Delivers one thread command with backpressure: a FULL mailbox waits (the
+/// live thread always drains, so the wait is bounded by the thread's own
+/// progress), while a CLOSED mailbox fails immediately — a dead thread must
+/// never masquerade as a busy one, and a busy thread must never masquerade
+/// as a dead one. `dispatch` and `dispatch_required` share this so the TUI
+/// and JSONL surface never observe a spurious `RuntimeUnavailable` under
+/// load.
+fn send_thread_command_retrying_full(
+    command_tx: &tokio_mpsc::Sender<ThreadCommand>,
+    mut command: ThreadCommand,
+) -> Result<(), TrySendError<ThreadCommand>> {
+    loop {
+        match command_tx.try_send(command) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(returned)) => {
+                command = returned;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(closed @ TrySendError::Closed(_)) => return Err(closed),
+        }
+    }
+}
+
+impl ThreadSurfaceDispatcher {
+    fn dispatch<T>(
+        &self,
+        make_command: impl FnOnce(
+            SyncSender<Result<T, surface::SurfaceClientCommandError>>,
+        ) -> ThreadCommand,
+    ) -> Result<T, surface::SurfaceClientCommandError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(&self.command_tx, make_command(reply_tx))
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+    }
+
+    fn dispatch_required<T>(
+        &self,
+        make_command: impl FnOnce(
+            SyncSender<Result<T, surface::SurfaceClientCommandError>>,
+        ) -> ThreadCommand,
+    ) -> Result<T, surface::SurfaceClientCommandError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(&self.command_tx, make_command(reply_tx))
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?;
+        reply_rx
+            .recv()
+            .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?
+    }
+}
+
+impl surface::RuntimeSurfaceCommandDispatcher for ThreadSurfaceDispatcher {
+    fn notify_interaction_capability_changed(&self) {
+        let _ = self.capability_change_tx.try_send(());
+    }
+
+    fn prompt_queue(
+        &self,
+        _client: surface::RuntimeSurfaceClientHandle,
+        action: crate::prompt_queue::PromptQueueAction,
+    ) -> Result<
+        crate::prompt_queue::PromptQueueSnapshot,
+        crate::prompt_queue::PromptQueueMutationError,
+    > {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        send_thread_command_retrying_full(
+            &self.command_tx,
+            ThreadCommand::PromptQueue {
+                action,
+                reply: reply_tx,
+            },
+        )
+        .map_err(|_| crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable)?;
+        reply_rx
+            .recv()
+            .map_err(|_| crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable)?
+    }
+
+    fn claim_acp_read_text_file_write(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceClaimAcpReadTextFileWrite {
+            client,
+            call_id,
+            capability_revision,
+            reply,
+        })
+    }
+
+    fn mark_acp_read_text_file_written(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpReadTextFileWritten {
+            client,
+            call_id,
+            capability_revision,
+            reply,
+        })
+    }
+
+    fn settle_acp_read_text_file(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpReadTextFileSettlement,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpReadTextFileSettled {
+            client,
+            call_id,
+            capability_revision,
+            settlement,
+            reply,
+        })
+    }
+
+    fn permit_acp_write_text_file_delivery(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(
+            |reply| ThreadCommand::SurfacePermitAcpWriteTextFileDelivery {
+                client,
+                call_id,
+                capability_revision,
+                reply,
+            },
+        )
+    }
+
+    fn mark_acp_write_text_file_written(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        self.dispatch_required(|reply| ThreadCommand::SurfaceAcpWriteTextFileWritten {
