@@ -22774,3 +22774,816 @@ impl ThreadActor {
                 }
                 if request.operation_kind() == &HostedOperationKind::GoalRun {
                     request.task_description = None;
+                    request.task_id = None;
+                    request.main_session_task_id = None;
+                }
+                if state
+                    .thread
+                    .thread_extensions()
+                    .get::<crate::agent_controller::AgentThreadPolicy>()
+                    .is_some()
+                {
+                    // The delegated task is the canonical execution identity.
+                    // A hosted child must not create a second main-session task
+                    // or publish an early terminal independently of its owner.
+                    request.task_description = None;
+                    request.main_session_task_id = None;
+                }
+                if request.allows_goal_tools() && state.thread.session().session_id().is_none() {
+                    self.state = Some(state);
+                    let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                        message: "goal tools require a persistent session before turn execution"
+                            .to_string(),
+                    }));
+                    return;
+                }
+                let goal_control = if request.operation_kind() == &HostedOperationKind::GoalRun {
+                    let Some(session_id) = state.thread.session().session_id().map(str::to_string)
+                    else {
+                        self.state = Some(state);
+                        let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                            message: "goal run requires a persistent session".to_string(),
+                        }));
+                        return;
+                    };
+                    let runtime = match state.thread.initialized_goal_runtime_handle() {
+                        Some(runtime) => runtime,
+                        None => {
+                            self.state = Some(state);
+                            let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                                message: "Goal runtime was not initialized before turn admission"
+                                    .to_string(),
+                            }));
+                            return;
+                        }
+                    };
+                    Some(ActiveGoalControl {
+                        session_id,
+                        runtime,
+                    })
+                } else {
+                    None
+                };
+                if let Err(error) = request.prepare_background_continuation(
+                    state.thread.session().task_registry(),
+                    &mut config,
+                ) {
+                    self.state = Some(state);
+                    let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed { message: error }));
+                    return;
+                }
+                if let Err(error) =
+                    request.prepare_main_session_task(state.thread.session().task_registry())
+                {
+                    self.state = Some(state);
+                    let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!("failed to prepare main-session task: {error}"),
+                    }));
+                    return;
+                }
+                if let Some(task_id) = request.task_id.as_deref() {
+                    state
+                        .thread
+                        .lifecycle_mut()
+                        .start_task_with_id(RuntimeTaskKind::Agent, task_id);
+                }
+                let runtime_task_id = state
+                    .thread
+                    .lifecycle()
+                    .active_task()
+                    .map(|task| task.id().to_string());
+                let main_session_task_id = request.main_session_task_id.clone();
+                let task_registry = state.thread.session().task_registry().clone();
+                let root_task_id = main_session_task_id
+                    .clone()
+                    .unwrap_or_else(|| format!("session-root-{}", task_registry.session_id()));
+                request.root_task_id = Some(root_task_id.clone());
+                let steer_handle = ThreadSteerHandle::default();
+                let execution_policy = RuntimeExecutionPolicyHandle::new(config.clone(), 0);
+                if request.is_backtrack_target() {
+                    self.reset_alarm_wakes();
+                }
+                let goal_turn = request.surface_goal_turn.take();
+                let generation = self.spawn_generation(
+                    state,
+                    &request,
+                    goal_turn.clone(),
+                    writer,
+                    GenerationContext::new(
+                        initial_generation,
+                        steer_handle.clone(),
+                        request.resumes_existing_turn,
+                        HostedGenerationHandlers::default(),
+                        config.clone(),
+                        execution_policy.clone(),
+                    ),
+                );
+                assert!(
+                    self.goal_controller
+                        .bind_active(operation_id, goal_control, goal_turn),
+                    "idle thread actor cannot replace another goal operation binding"
+                );
+                self.active = Some(ActiveOperation {
+                    operation_id,
+                    runtime_task_id,
+                    main_session_task_id,
+                    task_registry,
+                    root_task_id,
+                    completion: completion.clone(),
+                    request,
+                    config,
+                    execution_policy,
+                    steer_handle,
+                    pending_goal_pause_replies: Vec::new(),
+                    pending_goal_interrupt_replies: Vec::new(),
+                    resume_queued: false,
+                    goal_admitted_generation: None,
+                    generation,
+                    surface_operation: None,
+                    surface_manual_compaction_before_messages: None,
+                    surface_manual_compaction_prepared: None,
+                    surface_terminalization: None,
+                    surface_execution_failure: None,
+                    surface_execution_failure_diagnostic: None,
+                    surface_background_control: None,
+                    mailbox_closed_under_generation: false,
+                });
+                let _ = reply.send(Ok(OperationHandle {
+                    operation_id,
+                    initial_generation,
+                    thread: self.handle.clone(),
+                    completion,
+                }));
+            }
+            ThreadCommand::StartDelegatedTurnOnSurface {
+                prompt,
+                typed,
+                started,
+                writer,
+                reply,
+            } => {
+                let result =
+                    self.start_delegated_turn_on_surface(&prompt, typed.as_ref(), started, writer);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::LaunchWorkflow { request, reply } => {
+                let result = self.launch_hosted_workflow(*request);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::InterruptOperation {
+                operation_id,
+                reply,
+            } => {
+                let _ = reply.send(Ok(InterruptOperationResult::Idle {
+                    requested_operation_id: operation_id,
+                }));
+            }
+            ThreadCommand::InterruptActive { reply, .. } => {
+                let _ = reply.send(Ok(None));
+            }
+            ThreadCommand::PauseGoalRun {
+                operation_id,
+                reply,
+            } => {
+                let _ = reply.send(Ok(PauseGoalRunResult::Idle {
+                    requested_operation_id: operation_id,
+                }));
+            }
+            ThreadCommand::ResumeOperation {
+                operation_id,
+                reply,
+            } => {
+                let _ = reply.send(Ok(ResumeOperationResult::Idle {
+                    requested_operation_id: operation_id,
+                }));
+            }
+            ThreadCommand::SteerOperation {
+                operation_id,
+                reply,
+                ..
+            } => {
+                let _ = reply.send(Ok(SteerOperationResult::Rejected {
+                    requested_operation_id: operation_id,
+                    active: None,
+                }));
+            }
+            ThreadCommand::AdmitGeneration { generation, reply } => {
+                let _ = reply.send(Ok(GenerationAdmissionResult::Rejected {
+                    requested: generation,
+                    active: None,
+                }));
+            }
+            ThreadCommand::ReadState { reply } => {
+                let state = if self.state.is_some() {
+                    RuntimeThreadState::Idle
+                } else {
+                    RuntimeThreadState::Unavailable
+                };
+                let _ = reply.send(Ok(state));
+            }
+            ThreadCommand::ReadSnapshot { reply } => {
+                let result = self
+                    .state
+                    .as_ref()
+                    .map(|state| {
+                        RuntimeThreadSnapshot::from_thread(
+                            &state.thread,
+                            self.usage_ledger.totals(),
+                        )
+                    })
+                    .ok_or(RuntimeHostError::ThreadUnavailable);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::ReadToolResultImages {
+                tool_call_id,
+                reply,
+            } => {
+                let result = self
+                    .state
+                    .as_ref()
+                    .map(|state| {
+                        let images = state
+                            .thread
+                            .session()
+                            .conversation()
+                            .messages
+                            .iter()
+                            .find_map(|message| match message {
+                                Message::Tool {
+                                    tool_call_id: id,
+                                    images,
+                                    ..
+                                } if id == &tool_call_id && !images.is_empty() => {
+                                    Some(images.clone())
+                                }
+                                _ => None,
+                            });
+                        images.map(ToolResultImageSource::Live).unwrap_or_else(|| {
+                            ToolResultImageSource::History(self.prompt_queue_path.clone())
+                        })
+                    })
+                    .ok_or(RuntimeHostError::ThreadUnavailable);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::ForkEvents { reply } => {
+                let result = self
+                    .state
+                    .as_ref()
+                    .map(|state| state.events.fork())
+                    .ok_or(RuntimeHostError::ThreadUnavailable);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::GoalRuntime { reply } => {
+                let initialized = self
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.thread.initialized_goal_runtime_handle());
+                if let Some(runtime) = initialized {
+                    let _ = reply.send(Ok(runtime));
+                } else if self.state.is_none() {
+                    let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
+                } else if self.goal_controller.is_blocking() {
+                    self.goal_controller
+                        .defer(ThreadCommand::GoalRuntime { reply });
+                } else {
+                    self.open_goal_runtime_off_actor(reply);
+                }
+            }
+            ThreadCommand::SetGoal {
+                session_id,
+                objective,
+                at,
+                reply,
+            } => {
+                self.dispatch_goal_surface_command(ThreadCommand::SetGoal {
+                    session_id,
+                    objective,
+                    at,
+                    reply,
+                });
+            }
+            #[cfg(test)]
+            ThreadCommand::SetGoalForTest {
+                session_id,
+                objective,
+                at,
+                started,
+                reply,
+            } => {
+                let _ = started.send(());
+                self.dispatch_goal_surface_command(ThreadCommand::SetGoal {
+                    session_id,
+                    objective,
+                    at,
+                    reply,
+                });
+            }
+            ThreadCommand::EditGoal {
+                session_id,
+                objective,
+                at,
+                reply,
+            } => {
+                self.dispatch_goal_surface_command(ThreadCommand::EditGoal {
+                    session_id,
+                    objective,
+                    at,
+                    reply,
+                });
+            }
+            ThreadCommand::ClearGoal { session_id, reply } => {
+                self.dispatch_goal_surface_command(ThreadCommand::ClearGoal { session_id, reply });
+            }
+            ThreadCommand::MutateIdle { mutation, reply } => {
+                let result = self
+                    .state
+                    .as_mut()
+                    .ok_or(RuntimeHostError::ThreadUnavailable)
+                    .map(|state| mutation.apply(&mut state.thread));
+                let _ = reply.send(result);
+            }
+            ThreadCommand::BacktrackLastUser { reply } => {
+                let config = &self.config;
+                let result = self
+                    .keep_background_turns(
+                        crate::rewind_background::RewindTarget::LastSentByPerson,
+                        deepanvil_core::rewind::RewindMode::Conversation,
+                    )
+                    .and_then(|()| {
+                        self.state
+                            .as_mut()
+                            .ok_or(RuntimeHostError::ThreadUnavailable)
+                    })
+                    .and_then(|state| {
+                        state
+                            .thread
+                            .session_mut()
+                            .take_back_last_message(config)
+                            .map_err(|error| RuntimeHostError::RewindFailed {
+                                message: error.to_string(),
+                            })
+                    });
+                if let Ok(Some(_)) = &result {
+                    self.cut_rewound_surface_items();
+                }
+                let _ = reply.send(result);
+            }
+            ThreadCommand::ListRewindCheckpoints { reply } => {
+                let result = self
+                    .state
+                    .as_mut()
+                    .ok_or(RuntimeHostError::ThreadUnavailable)
+                    .and_then(|state| {
+                        state
+                            .thread
+                            .session_mut()
+                            .rewind_checkpoints()
+                            .map_err(|error| RuntimeHostError::RewindFailed {
+                                message: error.to_string(),
+                            })
+                    });
+                let _ = reply.send(result);
+            }
+            ThreadCommand::RewindCheckpoint {
+                target_message_id,
+                mode,
+                dry_run,
+                reply,
+            } => {
+                let config = &self.config;
+                let started_at = Instant::now();
+                let result = self
+                    .keep_background_turns(
+                        crate::rewind_background::RewindTarget::Message(&target_message_id),
+                        mode,
+                    )
+                    .and_then(|()| {
+                        self.state
+                            .as_mut()
+                            .ok_or(RuntimeHostError::ThreadUnavailable)
+                    })
+                    .and_then(|state| {
+                        state
+                            .thread
+                            .session_mut()
+                            .rewind_to_checkpoint(config, &target_message_id, mode, dry_run)
+                            .map_err(|error| RuntimeHostError::RewindFailed {
+                                message: error.to_string(),
+                            })
+                    });
+                // Only an applied rewind is a run fact worth the event: a dry
+                // run plans without truncating the conversation or touching
+                // the workspace, so it stays silent. The event is a live
+                // stream event journaled for audit (never a semantic
+                // conversation event); publish it through the attached
+                // surface's observer and/or the recorded session journal.
+                // Reuse the thread actor's event factory so the sequence stays
+                // contiguous with the turn events around it.
+                let event = if let Ok(outcome) = &result
+                    && !outcome.report.dry_run
+                    && let Some(state) = self.state.as_mut()
+                {
+                    let session_id = state.thread.session().session_id().map(ToString::to_string);
+                    let duration_ms =
+                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Some(state.events.session_rewind(
+                        session_id.as_deref(),
+                        &outcome.report,
+                        duration_ms,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(event) = event {
+                    self.cut_rewound_surface_items();
+                    self.publish_idle_stream_event(event);
+                }
+                let _ = reply.send(result);
+            }
+            ThreadCommand::ShutdownThread { .. } => unreachable!("shutdown handled by actor loop"),
+        }
+    }
+
+    fn handle_running_command(&mut self, command: ThreadCommand, active: &mut ActiveOperation) {
+        if matches!(
+            &command,
+            ThreadCommand::SurfaceRequestToolApproval { fence, .. }
+                | ThreadCommand::SurfaceRequestPermission { fence, .. }
+                | ThreadCommand::SurfaceRequestUserInput { fence, .. }
+                | ThreadCommand::SurfaceRequestMcpElicitation { fence, .. }
+                if active.surface_operation.as_ref() == Some(fence)
+        ) && self.interrupt_if_follow_gapped(active)
+        {
+            Self::reject_thread_command_unavailable(command);
+            return;
+        }
+        let permitted_during_manual_precommit = matches!(
+            &command,
+            ThreadCommand::SurfaceWaitOperationTerminal { .. }
+                | ThreadCommand::SurfaceControlJsonlTurn { .. }
+                | ThreadCommand::SurfaceManualCompact { .. }
+                | ThreadCommand::ReadState { .. }
+                | ThreadCommand::SurfaceReadTaskTranscript { .. }
+        );
+        #[cfg(test)]
+        let permitted_during_manual_precommit = permitted_during_manual_precommit
+            || matches!(&command, ThreadCommand::SurfaceActorTestProbe { .. });
+        if active.surface_manual_compaction_prepared.is_some() && !permitted_during_manual_precommit
+        {
+            Self::reject_thread_command_unavailable(command);
+            return;
+        }
+        let generation = active.generation.context.fence();
+        match command {
+            ThreadCommand::RequestRecap { request, reply } => {
+                self.start_recap_worker(request, reply);
+            }
+            ThreadCommand::CancelRecap { request_id, reply } => {
+                self.cancel_recap_worker(request_id);
+                let _ = reply.send(Ok(()));
+            }
+            ThreadCommand::RegisterTaskPromptQueue { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::ScheduleRunNow { id, reply } => {
+                let _ = reply.send(self.apply_schedule_run_now(&id));
+            }
+            ThreadCommand::ScheduleControl { action, reply } => {
+                let _ = reply.send(self.apply_schedule_control(action));
+            }
+            ThreadCommand::ClearScheduleHistory { id, reply } => {
+                self.dispatch_clear_schedule_history(&id, reply);
+            }
+            ThreadCommand::AlarmControl { action, reply } => {
+                let _ = reply.send(self.apply_alarm_control(action));
+            }
+            ThreadCommand::PromptQueue { action, reply } => {
+                let adds_words =
+                    matches!(action, crate::prompt_queue::PromptQueueAction::Add { .. });
+                let result = self.apply_prompt_queue_action(action);
+                if adds_words && result.is_ok() {
+                    self.reset_alarm_wakes();
+                }
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceDetach {
+                client,
+                request,
+                reply,
+            } => {
+                let result = self.detach_surface_attachment(Some(active), &client, request);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceReserveOperation { reply, .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            }
+            ThreadCommand::SurfaceAdmitReserved { reply, .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            }
+            ThreadCommand::SurfaceAdmitReservedWithOutput { reply, .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            }
+            ThreadCommand::SurfaceCancelOperation {
+                client,
+                request_id,
+                operation_id,
+                reply,
+            } => {
+                let result = if self.admits_surface_client(
+                    &client,
+                    surface::SurfaceCapability::ControlBoundOperation,
+                ) {
+                    let is_background = self
+                        .resident_surface
+                        .coordinator
+                        .state()
+                        .snapshot()
+                        .background_operations
+                        .iter()
+                        .any(|operation| operation.operation_id == operation_id);
+                    if is_background {
+                        self.cancel_surface_idle(&client, request_id, operation_id)
+                    } else {
+                        self.pause_prompt_queue_for_interrupt();
+                        self.cancel_surface_running(active, &client, request_id, operation_id)
+                    }
+                } else {
+                    Err(surface::SurfaceClientCommandError::Unauthorized)
+                };
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceCancelAcpPromptBinding {
+                client,
+                request_id,
+                session_id,
+                inbound_seq,
+                reply,
+            } => {
+                let result = if self.admits_surface_client(
+                    &client,
+                    surface::SurfaceCapability::ControlBoundOperation,
+                ) {
+                    match self.resolve_surface_acp_prompt_operation(
+                        &client,
+                        &session_id,
+                        inbound_seq,
+                    ) {
+                        Ok(Some(operation_id)) => {
+                            let mutation = if active
+                                .surface_operation
+                                .as_ref()
+                                .is_some_and(|fence| fence.operation_id == operation_id)
+                            {
+                                self.cancel_surface_running(
+                                    active,
+                                    &client,
+                                    request_id,
+                                    operation_id,
+                                )
+                            } else {
+                                self.cancel_surface_idle(&client, request_id, operation_id)
+                            };
+                            mutation.map(|mutation| surface::CancelSessionCurrentResult::Resolved {
+                                mutation,
+                            })
+                        }
+                        Ok(None) => Ok(surface::CancelSessionCurrentResult::NoCurrentOperation {
+                            request_id,
+                            thread_id: self
+                                .resident_surface
+                                .coordinator
+                                .state()
+                                .snapshot()
+                                .thread
+                                .thread_id
+                                .clone(),
+                        }),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Err(surface::SurfaceClientCommandError::Unauthorized)
+                };
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceTransferBackground {
+                client,
+                request_id,
+                target,
+                reply,
+            } => {
+                let can_control = self.admits_surface_client(
+                    &client,
+                    surface::SurfaceCapability::ControlBoundOperation,
+                );
+                if can_control {
+                    match self.rebackground_surface_provider(&client, request_id.clone(), &target) {
+                        Ok(Some(result)) => {
+                            let _ = reply.send(Ok(result));
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    }
+                }
+                let Some(control) = active.surface_background_control.clone() else {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                    return;
+                };
+                let fence = active.surface_operation.clone().filter(|fence| {
+                    can_control
+                        && !control.has_pending_transfer()
+                        && !active.request.surface_goal_owned
+                        && self.background_controller.has_capacity(1)
+                        && matches!(
+                            &target,
+                            surface::BackgroundTarget::ActiveGeneration {
+                                fence: requested,
+                            } if requested == fence
+                        )
+                        && self.bind_surface_operation_controller(&client, &fence.operation_id)
+                });
+                let Some(fence) = fence else {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+                    return;
+                };
+                control.request(PendingSurfaceBackgroundTransfer {
+                    request_id,
+                    fence,
+                    client,
+                    reply,
+                });
+            }
+            ThreadCommand::SurfacePauseGoalOperation {
+                client,
+                request_id,
+                goal_fence,
+                reply,
+            } => {
+                if self.admits_surface_client(&client, surface::SurfaceCapability::ManageGoal)
+                    && self.admits_surface_client(
+                        &client,
+                        surface::SurfaceCapability::ControlBoundOperation,
+                    )
+                {
+                    self.dispatch_pause_goal_surface_running(
+                        active, client, request_id, goal_fence, reply,
+                    );
+                } else {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::Unauthorized));
+                }
+            }
+            ThreadCommand::SurfaceResumeOperation { reply, .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            }
+            ThreadCommand::SurfaceWaitOperationTerminal {
+                client,
+                request_id,
+                operation_id,
+                caller_cancel,
+                reply,
+            } => {
+                if self.admits_surface_client(&client, surface::SurfaceCapability::ReadSnapshot) {
+                    self.wait_surface_operation(request_id, operation_id, caller_cancel, reply);
+                } else {
+                    let _ = reply.send(Err(surface::SurfaceClientCommandError::Unauthorized));
+                }
+            }
+            ThreadCommand::SurfaceControlJsonlTurn {
+                client,
+                request_id,
+                legacy_turn_id,
+                action,
+                reply,
+            } => {
+                let result = self.control_jsonl_turn_running(
+                    active,
+                    &client,
+                    request_id,
+                    legacy_turn_id,
+                    action,
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceManualCompact {
+                client,
+                request_id,
+                reply,
+                ..
+            } => {
+                let result = if self
+                    .admits_surface_client(&client, surface::SurfaceCapability::SubmitOperation)
+                {
+                    self.replay_manual_compaction_request(&client, request_id)
+                        .and_then(|replay| {
+                            replay.ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                        })
+                } else {
+                    Err(surface::SurfaceClientCommandError::Unauthorized)
+                };
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfacePrepareManualCompaction {
+                fence,
+                outcome,
+                reply,
+            } => {
+                let result = (|| {
+                    if active.surface_operation.as_ref() != Some(&fence)
+                        || active.surface_manual_compaction_prepared.is_some()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "manual compaction precommit fence is stale",
+                        ));
+                    }
+                    let before_messages = active
+                        .surface_manual_compaction_before_messages
+                        .ok_or_else(|| {
+                            io::Error::other("manual compaction before-count is missing")
+                        })?;
+                    if outcome.before.messages.len() as u64 != before_messages
+                        || outcome.after.messages.len() as u64 > before_messages
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "manual compaction must not increase the canonical message count",
+                        ));
+                    }
+                    let batch = self
+                        .prepare_manual_compaction_completed_batch(
+                            active,
+                            outcome.after.messages.len() as u64,
+                            Some(&outcome),
+                        )
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    if !matches!(
+                        surface::reduce_batch(
+                            surface::SurfaceReduceMode::Live,
+                            self.resident_surface.coordinator.state(),
+                            &batch,
+                        ),
+                        surface::SurfaceReduceResult::Applied { .. }
+                    ) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "manual compaction surface batch failed precommit validation",
+                        ));
+                    }
+                    active.surface_manual_compaction_prepared = Some(batch);
+                    Ok(crate::session::ManualCompactionPersistenceIdentity {
+                        operation_id: fence.operation_id,
+                        snapshot_id: uuid::Uuid::now_v7().to_string(),
+                    })
+                })();
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceUpdateSettings {
+                client,
+                request_id,
+                expected_thread_revision,
+                patch,
+                reply,
+            } => {
+                let result = self.update_surface_settings(
+                    &client,
+                    request_id,
+                    expected_thread_revision,
+                    patch,
+                    Some(active),
+                );
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfaceUpdateSessionMetadata {
+                client,
+                request_id,
+                precondition,
+                patch,
+                reply,
+            } => {
+                let result =
+                    self.update_surface_session_metadata(&client, request_id, precondition, patch);
+                let _ = reply.send(result);
+            }
+            ThreadCommand::SurfacePinnedContextMutation { reply, .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            }
+            ThreadCommand::SurfaceGoalMutation { reply, .. } => {
+                let _ = reply.send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            }
+            ThreadCommand::SurfaceWorkflowControl {
+                client,
+                request_id,
+                action,
+                reply,
+            } => {
+                let result = if matches!(action, surface::WorkflowControlAction::Launch { .. }) {
+                    if self
+                        .admits_surface_client(&client, surface::SurfaceCapability::ManageWorkflow)
+                    {
+                        self.control_surface_workflow(&client, request_id, action, true)
+                    } else {
