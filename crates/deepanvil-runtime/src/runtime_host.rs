@@ -13831,3 +13831,816 @@ pub fn hydrate_run_config_from_surface_settings(
             &mut restored,
             &surface::RuntimeSettingsPatch::SetCwd {
                 cwd: settings.cwd.clone(),
+            },
+        )?;
+    }
+    apply_runtime_settings_patch(
+        config,
+        &mut restored,
+        &surface::RuntimeSettingsPatch::SetWorkspaceRoots {
+            roots: settings.workspace_roots.clone(),
+        },
+    )?;
+    apply_runtime_settings_patch(
+        config,
+        &mut restored,
+        &surface::RuntimeSettingsPatch::SetActivePermissionProfile {
+            profile: if full_access {
+                None
+            } else {
+                settings.active_permission_profile.clone()
+            },
+        },
+    )?;
+    apply_runtime_settings_patch(
+        config,
+        &mut restored,
+        &surface::RuntimeSettingsPatch::ReplacePermissionRules {
+            rules: settings.permission_rules.ordered_rules.clone(),
+        },
+    )?;
+    apply_runtime_settings_patch(
+        config,
+        &mut restored,
+        &surface::RuntimeSettingsPatch::ReplaceAdditionalWorkingDirectories {
+            directories: settings.additional_working_directories.clone(),
+        },
+    )?;
+    Ok(())
+}
+
+fn persist_surface_settings_metadata(
+    thread_id: &str,
+    settings: &surface::SurfaceRuntimeSettings,
+) -> io::Result<()> {
+    let network_domain_permissions = settings
+        .network_permissions
+        .domains
+        .iter()
+        .map(|permission| {
+            (
+                permission.domain.as_str().to_string(),
+                match permission.access {
+                    surface::SurfaceNetworkDomainAccess::Allow => {
+                        deepanvil_core::config::PermissionProfileNetworkAccess::Allow
+                    }
+                    surface::SurfaceNetworkDomainAccess::Deny => {
+                        deepanvil_core::config::PermissionProfileNetworkAccess::Deny
+                    }
+                },
+            )
+        })
+        .collect();
+    SessionStore::new()
+        .update_thread_metadata(
+            thread_id,
+            ThreadMetadataPatch {
+                title: None,
+                active_permission_profile: settings.active_permission_profile.as_ref().map(
+                    |profile| deepanvil_core::config::ActivePermissionProfile {
+                        id: profile.id.as_str().to_string(),
+                        extends: profile
+                            .extends
+                            .as_ref()
+                            .map(|value| value.as_str().to_string()),
+                    },
+                ),
+                clear_active_permission_profile: settings.active_permission_profile.is_none(),
+                approval_mode: Some(match settings.approval_mode {
+                    surface::SurfaceApprovalMode::Suggest => ApprovalMode::Suggest,
+                    surface::SurfaceApprovalMode::AutoEdit => ApprovalMode::AutoEdit,
+                    surface::SurfaceApprovalMode::FullAuto => ApprovalMode::FullAuto,
+                    surface::SurfaceApprovalMode::Plan => ApprovalMode::Plan,
+                }),
+                runtime_workspace_roots: Some(
+                    settings
+                        .workspace_roots
+                        .iter()
+                        .map(|root| root.as_path().to_path_buf())
+                        .collect(),
+                ),
+                permission_rules: Some(deepanvil_core::approval_rules::PermissionRules {
+                    rules: settings
+                        .permission_rules
+                        .ordered_rules
+                        .iter()
+                        .map(|rule| deepanvil_core::approval_rules::PermissionRule {
+                            tool: rule.tool.as_str().to_string(),
+                            pattern: rule
+                                .pattern
+                                .as_ref()
+                                .map(|pattern| pattern.as_str().to_string()),
+                            decision: match rule.decision {
+                                surface::SurfacePermissionDecision::Allow => {
+                                    deepanvil_core::approval_types::Decision::Allow
+                                }
+                                surface::SurfacePermissionDecision::Prompt => {
+                                    deepanvil_core::approval_types::Decision::Prompt
+                                }
+                                surface::SurfacePermissionDecision::Deny => {
+                                    deepanvil_core::approval_types::Decision::Deny
+                                }
+                            },
+                        })
+                        .collect(),
+                }),
+                additional_working_directories: Some(
+                    settings
+                        .additional_working_directories
+                        .iter()
+                        .map(|directory| deepanvil_core::config::AdditionalWorkingDirectory {
+                            path: directory.path.as_path().to_path_buf(),
+                            source: directory.source.as_str().to_string(),
+                        })
+                        .collect(),
+                ),
+                metadata_writable_directories: None,
+                network_domain_permissions: Some(network_domain_permissions),
+            },
+        )
+        .map(|_| ())
+}
+
+fn recovered_surface_terminals(
+    coordinator: &surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<
+    HashMap<surface::SurfaceOperationId, surface::OperationTerminalAtCursor>,
+    surface::SurfaceLedgerError,
+> {
+    let mut terminals = HashMap::new();
+    let recovered = coordinator.ledger().replay_batches()?;
+    for entry in recovered {
+        let (committed, batch) = entry?;
+        if !committed {
+            continue;
+        }
+        for envelope in batch.events.as_slice() {
+            let surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal { record }) =
+                &envelope.event
+            else {
+                continue;
+            };
+            terminals.insert(
+                record.operation_id.clone(),
+                surface::OperationTerminalAtCursor {
+                    operation_id: record.operation_id.clone(),
+                    terminal: record.terminal.clone(),
+                    completion_proof: record.completion_proof.clone(),
+                    cursor: batch.cursor_after.clone(),
+                    commit_class: batch.commit_class.clone(),
+                    batch_digest: batch.batch_digest.clone(),
+                },
+            );
+        }
+    }
+    Ok(terminals)
+}
+
+/// What a piece of a prompt's text, from one input block, is.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PromptPiece {
+    /// The text of a `Text` block: typed, where the request's record says
+    /// so, or all of it without one.
+    Text,
+    /// The label of an image the person attached.
+    Image,
+    /// A file an ACP client embedded: never typed.
+    Embedded,
+}
+
+/// A prompt's text from its pieces, in order, and what of it a person typed:
+/// `None` when they typed all of it. Pieces join with a line break, and
+/// empty pieces are left out. `record` is the request's: the byte ranges of
+/// the joined text that were typed, which only the text pieces can be; one
+/// that does not fit the text says nothing was. An image's label counts as
+/// typed beside typed text, and not in a prompt none of whose text was.
+fn join_prompt_pieces<'a>(
+    pieces: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, PromptPiece)>,
+    record: Option<&deepanvil_core::conversation::TypedParts>,
+) -> (String, Option<deepanvil_core::conversation::TypedParts>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for (piece, kind) in pieces {
+        if piece.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let start = text.len();
+        text.push_str(&piece);
+        spans.push((start..text.len(), kind));
+    }
+    let record = record.map(|record| {
+        record
+            .parts(&text)
+            .map(|_| record.ranges().collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    let mut typed = Vec::new();
+    let mut whole = true;
+    let mut text_typed = false;
+    for (span, kind) in spans {
+        match (kind, &record) {
+            (PromptPiece::Image, _) => typed.push(span),
+            (PromptPiece::Text, None) => {
+                typed.push(span);
+                text_typed = true;
+            }
+            (PromptPiece::Text, Some(record)) => {
+                let before = typed.len();
+                typed.extend(
+                    record
+                        .iter()
+                        .map(|range| range.start.max(span.start)..range.end.min(span.end))
+                        .filter(|range| range.start < range.end),
+                );
+                text_typed |= typed.len() > before;
+                whole &= typed[before..] == [span];
+            }
+            (PromptPiece::Embedded, _) => whole = false,
+        }
+    }
+    // A prompt the person typed none of the text of, such as an MCP
+    // prompt with an image, they typed nothing of: the labels are DeepAnvil's.
+    if !whole && !text_typed {
+        typed.clear();
+    }
+    (
+        text,
+        (!whole).then(|| deepanvil_core::conversation::TypedParts::new(typed)),
+    )
+}
+
+/// A request's text and what of it a person typed, when not all of it.
+fn surface_request_prompt(
+    request: &surface::SurfaceInputRequest,
+) -> (String, Option<deepanvil_core::conversation::TypedParts>) {
+    let mut image_number = 0usize;
+    join_prompt_pieces(
+        request.blocks.as_slice().iter().filter_map(|block| {
+            Some(match block {
+                surface::SurfaceInputRequestBlock::Text { text } => {
+                    (text.as_str().into(), PromptPiece::Text)
+                }
+                surface::SurfaceInputRequestBlock::EmbeddedText { text, .. } => {
+                    (text.as_str().into(), PromptPiece::Embedded)
+                }
+                surface::SurfaceInputRequestBlock::Image { .. } => {
+                    image_number += 1;
+                    (
+                        format!("[Image #{image_number}]").into(),
+                        PromptPiece::Image,
+                    )
+                }
+                surface::SurfaceInputRequestBlock::Binding { .. }
+                | surface::SurfaceInputRequestBlock::ResourceLink { .. } => return None,
+            })
+        }),
+        request.typed.as_ref(),
+    )
+}
+
+fn surface_request_text(request: &surface::SurfaceInputRequest) -> String {
+    surface_request_prompt(request).0
+}
+
+/// What of a resolved input's canonical text a person typed, when not all
+/// of it.
+pub(crate) fn surface_input_typed_parts(
+    input: &surface::SurfaceInput,
+) -> Option<deepanvil_core::conversation::TypedParts> {
+    input.typed.clone()
+}
+
+fn surface_request_images(request: &surface::SurfaceInputRequest) -> Option<Vec<ImageInput>> {
+    const MAX_IMAGES: usize = 600;
+    const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+    let mut images = Vec::new();
+    let mut inline_bytes = 0usize;
+    for block in request.blocks.as_slice() {
+        let surface::SurfaceInputRequestBlock::Image { source, detail } = block else {
+            continue;
+        };
+        if images.len() >= MAX_IMAGES {
+            return None;
+        }
+        let (image, image_inline_bytes) = surface_image_input(source, *detail)?;
+        inline_bytes = inline_bytes.checked_add(image_inline_bytes)?;
+        if inline_bytes > MAX_INLINE_IMAGE_BYTES {
+            return None;
+        }
+        images.push(image);
+    }
+    Some(images)
+}
+
+fn surface_image_input(
+    source: &surface::SurfaceImageSource,
+    detail: surface::SurfaceImageDetail,
+) -> Option<(ImageInput, usize)> {
+    let (source, inline_bytes) = match source {
+        surface::SurfaceImageSource::Base64 {
+            media_type,
+            data,
+            digest,
+        } => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data.as_bytes())
+                .ok()?;
+            if bytes.len() > 5 * 1024 * 1024 || surface_sha256(&bytes) != *digest {
+                return None;
+            }
+            (
+                ImageSource::Base64 {
+                    media_type: media_type.as_str().to_string(),
+                    data: data.clone(),
+                },
+                bytes.len(),
+            )
+        }
+        surface::SurfaceImageSource::Url { url } => {
+            if url.as_str().len() > 8_192
+                || (!url.as_str().starts_with("https://") && !url.as_str().starts_with("http://"))
+            {
+                return None;
+            }
+            (
+                ImageSource::Url {
+                    url: url.as_str().to_string(),
+                },
+                0,
+            )
+        }
+        surface::SurfaceImageSource::File { file_id } => (
+            ImageSource::File {
+                file_id: file_id.as_str().to_string(),
+            },
+            0,
+        ),
+    };
+    Some((
+        ImageInput {
+            source,
+            detail: match detail {
+                surface::SurfaceImageDetail::Low => ImageDetail::Low,
+                surface::SurfaceImageDetail::High => ImageDetail::High,
+                surface::SurfaceImageDetail::Original => ImageDetail::Original,
+                surface::SurfaceImageDetail::Auto => ImageDetail::Auto,
+            },
+        },
+        inline_bytes,
+    ))
+}
+
+fn jsonl_turn_control_wire_action(
+    action: &surface::JsonlTurnControlAction,
+) -> surface::JsonlTurnControlWireAction {
+    match action {
+        surface::JsonlTurnControlAction::Interrupt => {
+            surface::JsonlTurnControlWireAction::Interrupt
+        }
+        surface::JsonlTurnControlAction::Resume => surface::JsonlTurnControlWireAction::Resume,
+        surface::JsonlTurnControlAction::Steer { .. } => surface::JsonlTurnControlWireAction::Steer,
+    }
+}
+
+fn jsonl_turn_control_legacy_input(
+    action: &surface::JsonlTurnControlAction,
+) -> Option<surface::DisplayText> {
+    match action {
+        surface::JsonlTurnControlAction::Steer { input } => {
+            Some(surface::DisplayText::new(surface_request_text(input)))
+        }
+        surface::JsonlTurnControlAction::Interrupt | surface::JsonlTurnControlAction::Resume => {
+            None
+        }
+    }
+}
+
+fn jsonl_idle_turn_control(
+    request_id: surface::SurfaceRequestId,
+    legacy_turn_id: surface::LegacyTurnId,
+    action: &surface::JsonlTurnControlAction,
+) -> surface::JsonlTurnControlResult {
+    surface::JsonlTurnControlResult::Idle {
+        request_id,
+        echo: surface::JsonlIdleTurnControlWireEcho {
+            legacy_turn_id,
+            action: jsonl_turn_control_wire_action(action),
+            status: surface::JsonlIdleTurnControlStatus::Idle,
+            legacy_input: jsonl_turn_control_legacy_input(action),
+        },
+    }
+}
+
+fn resolve_surface_input(request: &surface::SurfaceInputRequest) -> Option<surface::SurfaceInput> {
+    let blocks = request
+        .blocks
+        .as_slice()
+        .iter()
+        .map(|block| match block {
+            surface::SurfaceInputRequestBlock::Text { text } => {
+                Some(surface::SurfaceInputBlock::Text { text: text.clone() })
+            }
+            surface::SurfaceInputRequestBlock::Binding {
+                binding:
+                    surface::SurfaceInputBindingRequest::ExactCatalog {
+                        kind,
+                        identity,
+                        observed_catalog_revision,
+                        observed_settings_revision,
+                        label,
+                    },
+            } => Some(surface::SurfaceInputBlock::Binding {
+                binding: surface::SurfaceInputBinding {
+                    kind: *kind,
+                    identity: identity.clone(),
+                    observed_catalog_revision: *observed_catalog_revision,
+                    observed_settings_revision: *observed_settings_revision,
+                    label: label.clone(),
+                },
+            }),
+            surface::SurfaceInputRequestBlock::Binding {
+                binding: surface::SurfaceInputBindingRequest::LegacyJsonlMention { .. },
+            } => None,
+            surface::SurfaceInputRequestBlock::ResourceLink {
+                uri,
+                name,
+                description,
+                mime,
+            } => Some(surface::SurfaceInputBlock::ResourceLink {
+                uri: uri.clone(),
+                name: name.clone(),
+                description: description.clone(),
+                mime: mime.clone(),
+            }),
+            surface::SurfaceInputRequestBlock::EmbeddedText {
+                uri,
+                mime,
+                text,
+                digest,
+            } => Some(surface::SurfaceInputBlock::EmbeddedText {
+                uri: uri.clone(),
+                mime: mime.clone(),
+                text: text.clone(),
+                digest: digest.clone(),
+            }),
+            surface::SurfaceInputRequestBlock::Image { source, detail } => {
+                Some(surface::SurfaceInputBlock::Image {
+                    source: source.clone(),
+                    detail: *detail,
+                })
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    surface_request_images(request)?;
+    let (canonical_text, typed) = surface_request_prompt(request);
+    Some(surface::SurfaceInput {
+        blocks: surface::NonEmptyVec::try_new(blocks).ok()?,
+        canonical_text: surface::DisplayText::new(canonical_text),
+        typed,
+        bindings_digest: surface_sha256(
+            &serde_json::to_vec(request).expect("surface input request is serializable"),
+        ),
+    })
+}
+
+fn surface_input_for_persisted_presentation(
+    input: &surface::SurfaceInput,
+) -> surface::SurfaceInput {
+    let canonical_text = surface_input_presentation_text(input);
+    surface::SurfaceInput {
+        blocks: surface::NonEmptyVec::try_new(vec![surface::SurfaceInputBlock::Text {
+            text: canonical_text.clone(),
+        }])
+        .expect("persisted presentation input remains non-empty"),
+        canonical_text,
+        typed: None,
+        bindings_digest: input.bindings_digest.clone(),
+    }
+}
+
+/// What people see of a prompt: the text the model read, without the lines
+/// that mark text as read from outside.
+fn surface_input_presentation_text(input: &surface::SurfaceInput) -> surface::DisplayText {
+    surface_persisted_display_text(&deepanvil_core::external_content::unmark(
+        input.canonical_text.as_str(),
+    ))
+}
+
+pub(crate) fn surface_persisted_display_text(text: &str) -> surface::DisplayText {
+    surface::DisplayText::new(crate::thread_store::redact_sensitive_text(text))
+}
+
+fn surface_safe_diagnostic(text: &str, fallback: &'static str) -> surface::SafeDiagnosticText {
+    surface::SafeDiagnosticText::try_new(crate::thread_store::redact_sensitive_text(text))
+        .unwrap_or_else(|_| {
+            surface::SafeDiagnosticText::try_new(fallback).expect("fixed diagnostic is bounded")
+        })
+}
+
+const GOAL_COMPLETION_CAPACITY: usize = 8;
+
+type GoalBlockingSettlement = Box<dyn FnOnce(&mut ThreadActor) + Send + 'static>;
+type ThreadGoalBlockingCompletion = GoalBlockingCompletion<GoalBlockingSettlement>;
+type PendingGoalPauseSettlement = Result<Option<PendingGoalPauseEvent>, RuntimeHostError>;
+
+#[derive(Clone, Copy)]
+enum GoalBlockingCompletionKind {
+    SurfaceMutation,
+    PauseResume,
+    PreviewCommit,
+    FinishVerify,
+    Recovery,
+}
+
+impl GoalBlockingCompletionKind {
+    fn completion(self, settlement: GoalBlockingSettlement) -> ThreadGoalBlockingCompletion {
+        match self {
+            Self::SurfaceMutation => GoalBlockingCompletion::SurfaceMutation { settlement },
+            Self::PauseResume => GoalBlockingCompletion::PauseResume { settlement },
+            Self::PreviewCommit => GoalBlockingCompletion::PreviewCommit { settlement },
+            Self::FinishVerify => GoalBlockingCompletion::FinishVerify { settlement },
+            Self::Recovery => GoalBlockingCompletion::Recovery { settlement },
+        }
+    }
+}
+
+struct ThreadActor {
+    state: Option<ThreadActorState>,
+    config: RunConfig,
+    handle: RuntimeThreadHandle,
+    executor: Arc<dyn ThreadOperationExecutor>,
+    operation_ids: OperationIdAllocator,
+    active: Option<ActiveOperation>,
+    background_controller: ResidentBackgroundController,
+    deferred_provider_replies: VecDeque<PendingBackgroundReply>,
+    goal_controller: GoalOperationController<
+        ThreadCommand,
+        PendingSurfaceGoalCompletionRecovery,
+        ThreadGoalBlockingCompletion,
+        ActiveGoalControl,
+        PendingGoalPauseSettlement,
+    >,
+    usage_ledger: RuntimeUsageLedger,
+    resident_surface: ResidentSurfaceSlot,
+    generation_context_controller: GenerationContextController,
+    operation_recovery: OperationRecoveryController<
+        PendingManualCompactionCompletion,
+        PendingTypedProviderTransfer,
+    >,
+    ephemeral_reservation_timeout: Duration,
+    #[cfg(test)]
+    ephemeral_close_commit_failures: usize,
+    prompt_queue: crate::prompt_queue::PromptQueueState,
+    prompt_queue_path: Option<PathBuf>,
+    task_prompt_queue: Option<TaskPromptQueue>,
+    /// Bounded process-local idempotency cache for activity commands whose
+    /// reply may be lost after the surface commit was durably applied.
+    subagent_activity_dedupe: VecDeque<(surface::SurfaceCommitId, surface::Sha256Digest)>,
+    /// Consecutive relay drain failures keyed by durable task attempt.
+    subagent_relay_failure_counts: HashMap<String, (String, u8)>,
+    /// When the thread last started a turn for finished background agents.
+    last_child_results_wake: Option<Instant>,
+    /// The results that wake was for, so it is not repeated for them.
+    last_child_results_wake_owed: Vec<String>,
+    last_alarm_wake: Option<Instant>,
+    last_alarm_wake_due: Vec<String>,
+    schedule_runs: thread_actor_schedules::ScheduleRuns,
+    recap_cancellations: HashMap<crate::recap::RecapRequestId, CancelToken>,
+    recap_workers: HashMap<crate::recap::RecapRequestId, thread::JoinHandle<()>>,
+    recap_inflight_keys: HashMap<String, crate::recap::RecapRequestId>,
+    /// How commands that outlived their calls ended, for the typed surface.
+    shell_task_ends: ShellTaskEnds,
+    /// The thread's agent controller. A running turn holds the thread, so it
+    /// is kept here for a person's stop to ask whether this host keeps its
+    /// children on threads of this process.
+    agent_controller: Option<Arc<crate::agent_controller::AgentController>>,
+}
+
+pub(crate) struct TaskQueueClosed {
+    pub(crate) last_operation: Option<OperationId>,
+    pub(crate) reply: Option<String>,
+    pub(crate) usage: UsageTotals,
+    pub(crate) reason: crate::prompt_queue::QueueCloseReason,
+    pub(crate) failure: Option<(RunStatus, Option<String>)>,
+}
+
+struct TaskPromptQueue {
+    close: SyncSender<TaskQueueClosed>,
+    cancel: CancelToken,
+    turn: DelegatedTurnStart,
+    last_operation: Option<OperationId>,
+    reply: Option<String>,
+    usage: UsageTotals,
+    unapplied_steers: Vec<String>,
+}
+
+struct ResidentSurfaceSlot(Option<ResidentSurfaceState>);
+
+impl std::ops::Deref for ResidentSurfaceSlot {
+    type Target = ResidentSurfaceState;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("typed surface state is present after client admission")
+    }
+}
+
+impl std::ops::DerefMut for ResidentSurfaceSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("typed surface state is present after client admission")
+    }
+}
+
+type ResidentBackgroundController = TaskWorkflowController<
+    HostBackgroundTask,
+    TypedWorkflowBackground,
+    TypedProviderBackground,
+    PendingTypedWorkflowCompletion,
+    PendingTypedProviderPreparation,
+    PendingTypedProviderCompletion,
+    PendingBackgroundApprovalResolution,
+    PendingSurfaceBackgroundControl,
+    PendingSurfaceTaskOwnership,
+>;
+
+type ResidentCommitController = SurfaceCommitController<
+    PreparedSurfaceTerminalization,
+    PendingSurfaceAdmissionCommit,
+    PendingSurfaceAdmissionRepair,
+    PendingSurfaceAdmissionTerminal,
+    PendingSurfaceTerminalCommit,
+>;
+
+type RuntimeInteractionController = ResidentInteractionController<
+    ColdRecoveryToolApprovalOwner,
+    ColdRecoveryPermissionOwner,
+    ContinuationTurnCheckpointOwner,
+    PendingSurfaceDetach,
+    PendingSurfaceCapabilityLoss,
+>;
+
+struct ResidentSurfaceState {
+    coordinator: surface::RuntimeCommitCoordinator<'static, surface::RuntimeSurfaceCommitLedger>,
+    hub: surface::SurfaceHub,
+    capability: ResidentCapabilityController,
+    interactions: RuntimeInteractionController,
+    commit: ResidentCommitController,
+}
+
+#[derive(Clone)]
+struct PendingSurfaceAdmissionRepair {
+    fence: surface::SurfaceOperationFence,
+    batch: surface::SurfaceCommitBatch,
+    original_request_id: surface::SurfaceRequestId,
+    finalize_intent_id: surface::SurfaceFinalizeIntentId,
+    terminal_commit_id: surface::SurfaceCommitId,
+    terminal: surface::OperationTerminal,
+    legacy_completion: Option<OperationCompletion>,
+    legacy_terminal: Option<OperationTerminal>,
+    goal_recovery_owned: bool,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledSurfaceCommit for PendingSurfaceAdmissionRepair {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.fence.operation_id
+    }
+
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+impl GoalRecoverySurfaceCommit for PendingSurfaceAdmissionRepair {
+    fn owns_goal_recovery(&self) -> bool {
+        self.goal_recovery_owned
+    }
+}
+
+#[derive(Clone)]
+struct PendingSurfaceGoalAdmissionCommit {
+    runtime: GoalRuntimeHandle,
+    mutation: GoalSurfaceMutationRecord,
+    goal_fence: surface::SurfaceGoalFence,
+    receipt_digest: surface::Sha256Digest,
+}
+
+struct PreparedSurfaceAdmission {
+    request_id: surface::SurfaceRequestId,
+    operation_id: surface::SurfaceOperationId,
+    output_writer: Option<Box<dyn HostedOperationWriter>>,
+    operation: surface::OperationRecord,
+    snapshot: surface::SurfaceSnapshot,
+    request_digest: Option<surface::Sha256Digest>,
+    live_capsule_incarnation: Option<surface::SurfaceIncarnation>,
+    resolved_input: surface::SurfaceInput,
+    backtrack_target: bool,
+    input_pinned: bool,
+    logical_turn_id: TurnId,
+    fence: surface::SurfaceOperationFence,
+    input_item_id: surface::SurfaceItemId,
+    presentation: surface::SurfaceInputPresentation,
+    correlation_id: surface::SurfaceInputCorrelationId,
+    admitted_input: surface::AdmittedInput,
+    generation: surface::GenerationRecord,
+    goal_identity: Option<surface::SurfaceGoalGenerationIdentity>,
+    runtime_started: Option<RuntimeStartedTurn>,
+}
+
+/// What a turn the thread starts on its own (the next queued message, a wake
+/// for finished agents) carries that a turn a client admits does not. It is
+/// recorded on the surface like any other, so the conversation holds it when
+/// it is read back. A TUI follow gets its events and interactions through
+/// the surface; other callers retain their own observer and handlers.
+#[derive(Clone)]
+struct RuntimeStartedTurn {
+    /// The turn's id, when whoever queued the message already named it.
+    turn_id: Option<TurnId>,
+    observer: Option<Arc<dyn EventObserver>>,
+    surface_observers: Option<mpsc::Sender<QueueSurfaceFollow>>,
+    interaction_handlers: PromptQueueInteractionHandlers,
+    /// A delegated child turn carries its root's headless flag, which the
+    /// raw start took from `HostedTurnRequest::with_headless_root`.
+    headless_root: bool,
+    unattended: bool,
+    /// False for a turn DeepAnvil starts on its own: a wake, a delegated turn.
+    started_by_person: bool,
+}
+
+impl RuntimeStartedTurn {
+    fn apply_on_surface(mut self, request: HostedTurnRequest) -> HostedTurnRequest {
+        if self.answered_by_surface() {
+            self.observer = None;
+            self.interaction_handlers = PromptQueueInteractionHandlers::default();
+        }
+        self.apply(request)
+    }
+
+    fn answered_by_surface(&self) -> bool {
+        self.surface_observers.is_some() && !self.unattended
+    }
+
+    fn apply(self, mut request: HostedTurnRequest) -> HostedTurnRequest {
+        if let Some(turn_id) = self.turn_id {
+            request = request.with_turn_id(turn_id);
+        }
+        if !self.started_by_person {
+            request = request.with_started_by_person(false);
+        }
+        if self.headless_root {
+            request = request.with_headless_root(true);
+        }
+        if let Some(observer) = self.observer {
+            request = request.with_event_observer(observer);
+        }
+        if let Some(handler) = self.interaction_handlers.approval {
+            request = request.with_approval_handler(handler);
+        }
+        if let Some(handler) = self.interaction_handlers.permission {
+            request = request.with_permission_handler(handler);
+        }
+        if let Some(handler) = self.interaction_handlers.user_input {
+            request = request.with_user_input_handler(handler);
+        }
+        if let Some(handler) = self.interaction_handlers.mcp_elicitation {
+            request = request.with_mcp_elicitation_handler(handler);
+        }
+        request
+    }
+}
+
+struct PreparedGoalAdmissionWork {
+    runtime: GoalRuntimeHandle,
+    input: BeginGoalOuterTurnForSurfaceInput,
+    context: GoalSurfaceMutationContext,
+}
+
+struct GoalSurfaceFinalizationWork {
+    control: ActiveGoalControl,
+    identity: surface::SurfaceGoalGenerationIdentity,
+    goal_revision: u64,
+    terminalization: Option<surface::TerminalizationCause>,
+    terminal: surface::OperationTerminal,
+    surface_usage: surface::UsageTotals,
+    completed_turn: Option<CompletedTurnOutcome>,
+    goal_verification: Option<GoalVerifierOutput>,
+    active_workflow: bool,
+    last_model_response: Option<String>,
+    config: RunConfig,
+    cancel: CancelToken,
+    thread_id: surface::SurfaceThreadId,
+    owner_epoch: surface::ThreadOwnerEpoch,
+}
+
+struct PreparedGoalSurfaceFinalization {
