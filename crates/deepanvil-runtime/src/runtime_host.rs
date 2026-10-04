@@ -3254,3 +3254,817 @@ impl RuntimeThreadSnapshot {
 
     pub fn conversation(&self) -> &Conversation {
         &self.conversation
+    }
+
+    pub(crate) fn conversation_records(
+        &self,
+    ) -> Option<&[crate::thread_store::StoredConversationRecord]> {
+        self.conversation_records.as_deref()
+    }
+
+    pub fn usage_totals(&self) -> UsageTotals {
+        self.usage_totals
+    }
+
+    pub fn completion_error(&self) -> Option<&str> {
+        self.completion_error.as_deref()
+    }
+
+    pub fn has_active_workflows(&self) -> bool {
+        self.has_active_workflows
+    }
+
+    pub fn active_task_id(&self) -> Option<&str> {
+        self.active_task_id.as_deref()
+    }
+}
+
+fn surface_history_messages(
+    messages: &[Message],
+) -> Result<Vec<crate::runtime_surface::SurfaceHistoryMessage>, RuntimeHostError> {
+    messages
+        .iter()
+        .map(|message| match message {
+            Message::System { content, .. } => {
+                Ok(crate::runtime_surface::SurfaceHistoryMessage::System {
+                    role: crate::runtime_surface::SurfaceHistorySystemRole::System,
+                    content: crate::runtime_surface::DisplayText::new(
+                        deepanvil_core::external_content::unmark(content).into_owned(),
+                    ),
+                })
+            }
+            Message::User { content, .. } => {
+                Ok(crate::runtime_surface::SurfaceHistoryMessage::User {
+                    role: crate::runtime_surface::SurfaceHistoryUserRole::User,
+                    content: crate::runtime_surface::DisplayText::new(
+                        deepanvil_core::external_content::unmark(content).into_owned(),
+                    ),
+                })
+            }
+            Message::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                ..
+            } => Ok(crate::runtime_surface::SurfaceHistoryMessage::Assistant {
+                role: crate::runtime_surface::SurfaceHistoryAssistantRole::Assistant,
+                content: content
+                    .as_ref()
+                    .map(|value| crate::runtime_surface::DisplayText::new(value.clone())),
+                reasoning_content: reasoning_content
+                    .as_ref()
+                    .map(|value| crate::runtime_surface::DisplayText::new(value.clone())),
+                tool_calls: tool_calls
+                    .iter()
+                    .map(|tool_call| {
+                        crate::runtime_surface::SurfaceDataValue::Object(vec![
+                            crate::runtime_surface::SurfaceDataProperty {
+                                name: crate::runtime_surface::DisplayText::new("id"),
+                                value: Box::new(crate::runtime_surface::SurfaceDataValue::String(
+                                    crate::runtime_surface::DisplayText::new(tool_call.id.clone()),
+                                )),
+                            },
+                            crate::runtime_surface::SurfaceDataProperty {
+                                name: crate::runtime_surface::DisplayText::new("name"),
+                                value: Box::new(crate::runtime_surface::SurfaceDataValue::String(
+                                    crate::runtime_surface::DisplayText::new(
+                                        tool_call.function_name.clone(),
+                                    ),
+                                )),
+                            },
+                            crate::runtime_surface::SurfaceDataProperty {
+                                name: crate::runtime_surface::DisplayText::new("arguments"),
+                                value: Box::new(crate::runtime_surface::SurfaceDataValue::String(
+                                    crate::runtime_surface::DisplayText::new(
+                                        tool_call.arguments.clone(),
+                                    ),
+                                )),
+                            },
+                        ])
+                    })
+                    .collect(),
+            }),
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                let id = crate::runtime_surface::SurfaceHistoryId::try_new(tool_call_id.clone())
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: format!("invalid persisted tool call id: {error:?}"),
+                    })?;
+                // The model reads external text marked as data; people see it as it came.
+                Ok(crate::runtime_surface::SurfaceHistoryMessage::Tool {
+                    role: crate::runtime_surface::SurfaceHistoryToolRole::Tool,
+                    tool_call_id: id,
+                    content: crate::runtime_surface::DisplayText::new(
+                        deepanvil_core::external_content::unmark(content).into_owned(),
+                    ),
+                })
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OperationOutcome {
+    Completed(RunStatus),
+    /// Typed budget/safety stop; the exit code comes from the terminal.
+    Stopped(deepanvil_core::budget::OperationTerminal),
+    Backgrounded {
+        task_id: String,
+    },
+    ExecutionFailed {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    Panicked {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CompletedTurnOutcome {
+    status: RunStatus,
+    end_reason: crate::lifecycle::TurnEndReason,
+    /// Typed operation terminal; the authoritative fact when present (budget
+    /// stops carry `OperationTerminal::Stopped`).
+    terminal: Option<deepanvil_core::budget::OperationTerminal>,
+    verification: Option<deepanvil_core::verification::VerificationResult>,
+}
+
+impl CompletedTurnOutcome {
+    fn goal_status(&self) -> deepanvil_core::goal_runtime::GoalTurnStatus {
+        // The typed terminal is the fact: a budget stop maps to
+        // GoalTurnStatus::BudgetExhausted regardless of the projected status.
+        if matches!(
+            self.terminal,
+            Some(deepanvil_core::budget::OperationTerminal::Stopped { .. })
+        ) {
+            return deepanvil_core::goal_runtime::GoalTurnStatus::BudgetExhausted;
+        }
+        match self.status {
+            RunStatus::Success => deepanvil_core::goal_runtime::GoalTurnStatus::Success,
+            RunStatus::Cancelled => deepanvil_core::goal_runtime::GoalTurnStatus::Cancelled,
+            RunStatus::ApprovalRequired => {
+                deepanvil_core::goal_runtime::GoalTurnStatus::ApprovalRequired
+            }
+            RunStatus::Failed | RunStatus::VerificationFailed | RunStatus::Blocked { .. } => {
+                deepanvil_core::goal_runtime::GoalTurnStatus::Failed
+            }
+        }
+    }
+
+    fn permits_goal_continuation(&self) -> bool {
+        matches!(
+            goal_turn_disposition(self.status.clone(), self.end_reason, self.terminal.as_ref()),
+            GoalTurnDisposition::Advanced | GoalTurnDisposition::Interrupted { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationTerminal {
+    operation_id: OperationId,
+    outcome: OperationOutcome,
+}
+
+impl OperationTerminal {
+    pub fn operation_id(&self) -> OperationId {
+        self.operation_id
+    }
+
+    pub fn outcome(&self) -> &OperationOutcome {
+        &self.outcome
+    }
+}
+
+#[derive(Clone)]
+pub struct OperationCompletion {
+    state: Arc<OperationCompletionState>,
+}
+
+struct OperationCompletionState {
+    terminal: Mutex<Option<OperationTerminal>>,
+    completed: Condvar,
+}
+
+impl OperationCompletion {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(OperationCompletionState {
+                terminal: Mutex::new(None),
+                completed: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn try_terminal(&self) -> Option<OperationTerminal> {
+        self.lock_terminal().clone()
+    }
+
+    pub fn wait(&self) -> OperationTerminal {
+        let mut terminal = self.lock_terminal();
+        loop {
+            if let Some(terminal) = terminal.clone() {
+                return terminal;
+            }
+            terminal = self
+                .state
+                .completed
+                .wait(terminal)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<OperationTerminal> {
+        let terminal = self.lock_terminal();
+        if terminal.is_some() {
+            return terminal.clone();
+        }
+        let (terminal, _) = self
+            .state
+            .completed
+            .wait_timeout_while(terminal, timeout, |terminal| terminal.is_none())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        terminal.clone()
+    }
+
+    fn complete(&self, terminal: OperationTerminal) -> bool {
+        let mut current = self.lock_terminal();
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(terminal);
+        self.state.completed.notify_all();
+        true
+    }
+
+    fn lock_terminal(&self) -> MutexGuard<'_, Option<OperationTerminal>> {
+        self.state
+            .terminal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub struct OperationHandle {
+    operation_id: OperationId,
+    initial_generation: GenerationFence,
+    thread: RuntimeThreadHandle,
+    completion: OperationCompletion,
+}
+
+impl OperationHandle {
+    pub fn id(&self) -> OperationId {
+        self.operation_id
+    }
+
+    pub fn initial_generation(&self) -> GenerationFence {
+        self.initial_generation
+    }
+
+    pub fn thread_id(&self) -> &str {
+        self.thread.thread_id()
+    }
+
+    pub fn completion(&self) -> OperationCompletion {
+        self.completion.clone()
+    }
+
+    pub fn interrupt(&self) -> Result<InterruptOperationResult, RuntimeHostError> {
+        self.thread.interrupt_operation(self.operation_id)
+    }
+
+    pub fn pause_goal(&self) -> Result<PauseGoalRunResult, RuntimeHostError> {
+        self.thread.pause_goal_run(self.operation_id)
+    }
+
+    pub fn resume(&self) -> Result<ResumeOperationResult, RuntimeHostError> {
+        self.thread.resume_operation(self.operation_id)
+    }
+
+    pub fn steer(
+        &self,
+        input: impl Into<String>,
+    ) -> Result<SteerOperationResult, RuntimeHostError> {
+        self.thread.steer_operation(self.operation_id, input)
+    }
+
+    pub fn admit_generation(
+        &self,
+        generation: GenerationFence,
+    ) -> Result<GenerationAdmissionResult, RuntimeHostError> {
+        self.thread.admit_generation(generation)
+    }
+
+    pub fn wait(&self) -> OperationTerminal {
+        self.completion.wait()
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<OperationTerminal> {
+        self.completion.wait_timeout(timeout)
+    }
+}
+
+impl fmt::Debug for OperationHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OperationHandle")
+            .field("thread_id", &self.thread_id())
+            .field("operation_id", &self.operation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct RuntimeThreadHandle {
+    alarms: Option<Arc<AlarmStore>>,
+    /// The thread's extensions, so background commands can be read without
+    /// going through the actor. Set when the actor starts. Weak, so a handle
+    /// never keeps the thread's commands running after the thread ends.
+    thread_extensions: Option<std::sync::Weak<crate::extension::ExtensionData>>,
+    schedules: Option<Arc<ScheduleStore>>,
+    delivery_feed: Option<Arc<DeliveryFeed>>,
+    thread_id: String,
+    session_id: Option<String>,
+    parent_thread_id: Option<String>,
+    startup_warnings: Arc<Vec<String>>,
+    task_registry: TaskRegistry,
+    mcp_registry: McpRegistry,
+    /// Whether the thread owns `mcp_registry`, and so closes it when its
+    /// actor ends: one it started itself, or one handed over to it with
+    /// [`Self::adopt_mcp_registry`], but not one only lent to it.
+    mcp_registry_owned: Arc<AtomicBool>,
+    /// What the MCP servers left to report when their startup ended.
+    mcp_startup: Arc<crate::mcp_startup::McpStartupWarnings>,
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    surface: surface::RuntimeSurfaceHandle,
+    prompt_queue_updates: tokio::sync::watch::Sender<crate::prompt_queue::PromptQueueSnapshot>,
+    prompt_queue_observer: Arc<Mutex<Option<QueueObservers>>>,
+    prompt_queue_interaction_handlers: Arc<Mutex<PromptQueueInteractionHandlers>>,
+    prompt_queue_dispatch_ready: Arc<AtomicBool>,
+    /// Whether an interactive surface shows this thread now: set with the
+    /// surface's event observer, cleared when the surface moves elsewhere.
+    prompt_queue_surface_attached: Arc<AtomicBool>,
+}
+
+pub(crate) struct ScheduleRunNow(tokio_mpsc::Sender<ThreadCommand>);
+
+impl ScheduleRunNow {
+    pub(crate) fn run(&self, id: &str) -> Result<RunNowOutcome, ScheduleError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.0
+            .try_send(ThreadCommand::ScheduleRunNow {
+                id: id.to_owned(),
+                reply,
+            })
+            .map_err(|_| ScheduleError::NotAttached)?;
+        result.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+}
+
+pub struct QueueSurfaceFollow {
+    pub wake: Option<RuntimeWake>,
+    pub operation: surface::SurfaceOperationId,
+    pub client: surface::RuntimeSurfaceClientHandle,
+    pub terminal_failure: mpsc::Receiver<surface::WaitOperationTerminalResult>,
+    pub baseline: surface::SnapshotAtCursor,
+    pub subscription: surface::SurfaceSubscriptionReceiver,
+}
+
+#[derive(Clone)]
+struct QueueObservers {
+    raw: Arc<dyn EventObserver>,
+    surface: Option<mpsc::Sender<QueueSurfaceFollow>>,
+}
+
+/// Interaction handlers used when the durable prompt queue starts a legacy
+/// hosted turn. The runtime owns the queue and only borrows these handlers for
+/// the lifetime of the dispatched turn.
+#[derive(Clone, Default)]
+pub struct PromptQueueInteractionHandlers {
+    pub approval: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
+    pub permission: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+    pub user_input: Option<Arc<dyn RuntimeUserInputHandler + Send + Sync>>,
+    pub mcp_elicitation: Option<Arc<dyn McpElicitationHandler + Send + Sync>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct HeadlessInteractionCheckpoint {
+    pub interaction: surface::SurfaceInteractionView,
+    pub selector: surface::InteractionSelector,
+}
+
+pub struct HeadlessSurfaceSession {
+    thread: RuntimeThreadHandle,
+    client: surface::RuntimeSurfaceClientHandle,
+    subscription: surface::SurfaceSubscriptionReceiver,
+    pending_interactions: VecDeque<surface::SurfaceInteractionId>,
+    delivered_interactions: HashSet<surface::SurfaceInteractionId>,
+    baseline: Arc<surface::SurfaceSnapshot>,
+}
+
+pub struct HeadlessOperationHandle {
+    operation_id: surface::SurfaceOperationId,
+    terminal_rx: mpsc::Receiver<
+        Result<surface::WaitOperationTerminalResult, surface::SurfaceClientCommandError>,
+    >,
+}
+
+impl HeadlessOperationHandle {
+    pub fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.operation_id
+    }
+
+    pub fn try_terminal(&self) -> io::Result<Option<surface::OperationTerminalAtCursor>> {
+        match self.terminal_rx.try_recv() {
+            Ok(Ok(surface::WaitOperationTerminalResult::Terminal { value })) => Ok(Some(value)),
+            Ok(Ok(_)) => Err(io::Error::other(
+                "headless operation terminal requires runtime repair",
+            )),
+            Ok(Err(error)) => Err(io::Error::other(format!(
+                "headless operation terminal wait failed: {error:?}"
+            ))),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "headless operation terminal wait closed",
+            )),
+        }
+    }
+}
+
+impl HeadlessSurfaceSession {
+    pub fn prompt_queue(
+        &self,
+        action: crate::prompt_queue::PromptQueueAction,
+    ) -> Result<
+        crate::prompt_queue::PromptQueueSnapshot,
+        crate::prompt_queue::PromptQueueMutationError,
+    > {
+        self.thread.prompt_queue(action)
+    }
+
+    pub fn subscribe_prompt_queue(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::prompt_queue::PromptQueueSnapshot> {
+        self.thread.subscribe_prompt_queue()
+    }
+
+    /// Start a headless user turn through the typed runtime surface. The
+    /// operation identity, input, generation, output writer and terminal are
+    /// committed by the broker-owned surface path before execution.
+    pub fn start_turn<W>(&self, prompt: &str, writer: W) -> io::Result<HeadlessOperationHandle>
+    where
+        W: io::Write + Send + 'static,
+    {
+        self.start_turn_with_output(prompt, PassthroughHostedOperationWriter::new(writer))
+    }
+
+    pub(crate) fn start_turn_with_output<W>(
+        &self,
+        prompt: &str,
+        writer: W,
+    ) -> io::Result<HeadlessOperationHandle>
+    where
+        W: HostedOperationWriter,
+    {
+        let intent = surface::OperationRequestIntent {
+            correlation: surface::OperationIngressCorrelation::Headless,
+            kind: surface::OperationKind::UserTurn,
+            input: Some(surface::SurfaceInputRequest {
+                blocks: surface::NonEmptyVec::try_new(vec![
+                    surface::SurfaceInputRequestBlock::Text {
+                        text: surface::DisplayText::new(prompt),
+                    },
+                ])
+                .expect("headless prompt has one input block"),
+                typed: None,
+            }),
+            replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
+            settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
+                expected_settings_revision: self.baseline.settings.thread_revision,
+                expected_policy_epoch: self.baseline.settings.effective.policy_epoch,
+            },
+        };
+        let reserved = committed_headless_value(
+            self.client
+                .reserve_operation(surface::SurfaceRequestId::new(), intent)
+                .map_err(headless_surface_error)?,
+            "reserve",
+        )?;
+        let admission = committed_headless_value(
+            self.client
+                .admit_reserved_with_output(
+                    surface::SurfaceRequestId::new(),
+                    reserved.operation_id.clone(),
+                    reserved.lease.lease_id,
+                    writer,
+                )
+                .map_err(headless_surface_error)?,
+            "admit",
+        )?;
+        let operation_id = match admission {
+            surface::AdmissionOutput::Admitted { operation_id, .. } => operation_id,
+            surface::AdmissionOutput::Queued { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "headless operation was queued instead of admitted",
+                ));
+            }
+        };
+        let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
+        let client = self.client.clone();
+        let wait_operation_id = operation_id.clone();
+        thread::spawn(move || {
+            let result =
+                client.wait_operation_terminal(surface::SurfaceRequestId::new(), wait_operation_id);
+            let _ = terminal_tx.send(result);
+        });
+        Ok(HeadlessOperationHandle {
+            operation_id,
+            terminal_rx,
+        })
+    }
+
+    /// Project the next broker-owned interaction routed to this Headless
+    /// attachment. The returned selector contains the exact current private
+    /// token, route epoch, grant and operation fence.
+    pub fn try_next_interaction(&mut self) -> io::Result<Option<HeadlessInteractionCheckpoint>> {
+        self.collect_interaction_events();
+        while let Some(interaction_id) = self.pending_interactions.pop_front() {
+            if self.delivered_interactions.contains(&interaction_id) {
+                continue;
+            }
+            let checkpoint = self
+                .thread
+                .project_headless_interaction(self.client.clone(), interaction_id.clone())?;
+            if let Some(checkpoint) = checkpoint {
+                self.delivered_interactions.insert(interaction_id);
+                return Ok(Some(checkpoint));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Submit one typed answer only if the callback's exact selector is still
+    /// current, then let respond_interaction_by_id perform the broker's full
+    /// token/route/grant/fence/type validation and durable settlement.
+    pub fn respond_interaction(
+        &self,
+        checkpoint: &HeadlessInteractionCheckpoint,
+        answer: surface::SurfaceClientInteractionAnswer,
+    ) -> io::Result<()> {
+        let current = self
+            .thread
+            .project_headless_interaction(
+                self.client.clone(),
+                checkpoint.interaction.interaction_id.clone(),
+            )?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "interaction is not pending"))?;
+        if current.selector != checkpoint.selector {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "headless interaction selector is stale",
+            ));
+        }
+        match self.client.respond_interaction_by_id(
+            surface::SurfaceRequestId::new(),
+            checkpoint.interaction.interaction_id.clone(),
+            answer,
+        ) {
+            Ok(surface::MutationReply::Committed { .. })
+            | Ok(surface::MutationReply::Deferred { .. }) => Ok(()),
+            Ok(surface::MutationReply::Uncommitted { .. }) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "runtime rejected headless interaction response",
+            )),
+            Err(error) => Err(headless_surface_error(error)),
+        }
+    }
+
+    fn collect_interaction_events(&mut self) {
+        while let Some(item) = self.subscription.try_recv() {
+            if let surface::SurfaceSubscriptionItem::Batch { batch } = item {
+                for envelope in batch.events.as_slice() {
+                    match &envelope.event {
+                        surface::SurfaceEvent::Interaction(
+                            surface::InteractionPatch::Requested { interaction },
+                        ) => self
+                            .pending_interactions
+                            .push_back(interaction.interaction_id.clone()),
+                        surface::SurfaceEvent::Interaction(
+                            surface::InteractionPatch::RouteChanged { interaction_id, .. },
+                        ) => self.pending_interactions.push_back(interaction_id.clone()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn committed_headless_value<T>(reply: surface::MutationReply<T>, action: &str) -> io::Result<T> {
+    match reply {
+        surface::MutationReply::Committed { value, .. } => Ok(value),
+        surface::MutationReply::Deferred { .. } => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("headless operation {action} was deferred"),
+        )),
+        surface::MutationReply::Uncommitted { .. } => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("headless operation {action} was rejected"),
+        )),
+    }
+}
+
+fn headless_surface_error(error: surface::SurfaceClientCommandError) -> io::Error {
+    io::Error::other(format!(
+        "headless runtime surface command failed: {error:?}"
+    ))
+}
+
+fn headless_interaction_capabilities() -> BTreeSet<surface::SurfaceInteractionKind> {
+    BTreeSet::from([
+        surface::SurfaceInteractionKind::ToolApproval,
+        surface::SurfaceInteractionKind::PermissionRequest,
+        surface::SurfaceInteractionKind::UserInput,
+        surface::SurfaceInteractionKind::McpElicitation,
+    ])
+}
+
+/// What a delegating controller hands the child's thread to start its turn
+/// on the child's surface: the delegated prompt and what the raw start took
+/// from `HostedTurnRequest`.
+pub(crate) struct DelegatedTurnStart {
+    pub(crate) prompt: String,
+    /// What of `prompt` a person typed, when not all of it.
+    pub(crate) typed: Option<deepanvil_core::conversation::TypedParts>,
+    pub(crate) headless_root: bool,
+    pub(crate) observer: Arc<dyn EventObserver>,
+    pub(crate) approval: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
+    pub(crate) permission: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
+}
+
+/// Under test, a delegated prompt that is exactly this is refused by the
+/// child's surface, so the raw start a refusal falls back to can be seen.
+#[cfg(test)]
+pub(crate) const REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST: &str =
+    "test_refuse_delegated_surface_turn";
+
+impl RuntimeThreadHandle {
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub fn parent_thread_id(&self) -> Option<&str> {
+        self.parent_thread_id.as_deref()
+    }
+
+    pub fn is_available(&self) -> bool {
+        !self.command_tx.is_closed()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        match self.state() {
+            Ok(RuntimeThreadState::Running { .. })
+            | Err(RuntimeHostError::OperationActive { .. }) => true,
+            Ok(RuntimeThreadState::Idle | RuntimeThreadState::Unavailable) | Err(_) => false,
+        }
+    }
+
+    /// Observes the turns this thread starts on its own; an interactive
+    /// surface calls it when it shows the thread.
+    pub fn set_prompt_queue_event_observer(&self, observer: Arc<dyn EventObserver>) {
+        self.set_queue_observers(QueueObservers {
+            raw: observer,
+            surface: None,
+        });
+    }
+
+    pub fn set_prompt_queue_surface_observer(
+        &self,
+        legacy: Arc<dyn EventObserver>,
+        follows: mpsc::Sender<QueueSurfaceFollow>,
+    ) {
+        self.set_queue_observers(QueueObservers {
+            raw: legacy,
+            surface: Some(follows),
+        });
+    }
+
+    fn set_queue_observers(&self, observers: QueueObservers) {
+        *self
+            .prompt_queue_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observers);
+        self.prompt_queue_surface_attached
+            .store(true, Ordering::Release);
+    }
+
+    /// The surface moved to another thread (a side conversation, a child's
+    /// conversation): this one must not start a turn of its own to wake for
+    /// finished agents until a surface shows it again, since nobody would
+    /// see that turn and its approvals would appear in the other view.
+    pub fn detach_prompt_queue_surface(&self) {
+        self.prompt_queue_surface_attached
+            .store(false, Ordering::Release);
+    }
+
+    pub fn set_prompt_queue_interaction_handlers(&self, handlers: PromptQueueInteractionHandlers) {
+        *self
+            .prompt_queue_interaction_handlers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handlers;
+    }
+
+    /// Warnings known when the thread started. Those of its MCP servers
+    /// come once their startup ends: [`Self::on_mcp_startup_warnings`].
+    pub fn startup_warnings(&self) -> &[String] {
+        self.startup_warnings.as_slice()
+    }
+
+    /// Calls `report` once none of the session's MCP servers is still making
+    /// its first connection, at once if none is, with the warnings their
+    /// startup leaves: the registry's errors, worded as the startup warnings
+    /// put them when the thread start waited for the servers, among them the
+    /// error of each server that failed to start or needs a login. The error
+    /// of a server that failed to start is prefixed with its name when it
+    /// does not name it.
+    /// They are taken once, when startup ends, and each call reports those:
+    /// a later change, such as a reconnect, shows in the MCP catalog
+    /// instead. `report` is called only once. The registry is held only
+    /// weakly meanwhile, so the wait keeps no server running.
+    pub fn on_mcp_startup_warnings(&self, report: impl FnOnce(Vec<String>) + Send + 'static) {
+        self.mcp_startup.on_ended(&self.mcp_registry, report);
+    }
+
+    /// Reports current startup warnings and future changes to the omitted tool list.
+    pub fn on_mcp_warnings(&self, report: impl Fn(Vec<String>) + Send + Sync + 'static) {
+        let report = Arc::new(report);
+        let runtime_report = Arc::clone(&report);
+        self.mcp_startup
+            .on_tool_limit(move |warnings| runtime_report(warnings));
+        self.on_mcp_startup_warnings(move |warnings| report(warnings));
+    }
+
+    /// Waits until none of the session's MCP servers is still making its
+    /// first connection, and returns the warnings their startup leaves, as
+    /// [`Self::on_mcp_startup_warnings`] reports them. Returns `None` as soon
+    /// as `should_cancel` says to stop waiting.
+    pub fn wait_for_mcp_startup_warnings(
+        &self,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Option<Vec<String>> {
+        self.mcp_registry
+            .wait_for_startup(should_cancel)
+            .then(|| self.mcp_startup.after_startup(&self.mcp_registry))
+    }
+
+    pub fn task_registry(&self) -> TaskRegistry {
+        self.task_registry.clone()
+    }
+
+    pub fn mcp_registry(&self) -> McpRegistry {
+        self.mcp_registry.clone()
+    }
+
+    /// Hands the MCP registry lent to the thread
+    /// ([`RuntimeThreadStartRequest::with_mcp_registry`]) over to it: the
+    /// thread closes it when it ends, as it does one it started itself.
+    pub fn adopt_mcp_registry(&self) {
+        self.mcp_registry_owned.store(true, Ordering::Release);
+    }
+
+    pub fn surface(&self) -> surface::RuntimeSurfaceHandle {
+        self.surface.clone()
+    }
+
+    /// Build an actor-backed child activity ingress for a resumed or freshly
+    /// launched detached subagent. The returned sender carries the private
+    /// operation fence and is acknowledged only after the actor commits the
+    /// event to the surface ledger.
+    pub(crate) fn subagent_activity_ingress_for(
+        &self,
+        fence: surface::SurfaceOperationFence,
+    ) -> Arc<dyn surface::RuntimeSubagentActivityIngress> {
+        Arc::new(RuntimeSurfaceSubagentActivityIngress {
+            command_tx: self.command_tx.clone(),
+            fence,
+            seen: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        })
+    }
+
+    fn headless_surface(&self) -> Option<surface::RuntimeSurfaceHandle> {
+        let authority = surface::SurfaceAttachAuthority::new(
+            self.surface.host_incarnation().clone(),
+            self.surface.thread_id().clone(),
+            surface::SurfaceAttachmentRole::Headless,
+            surface::NonEmptySet::try_new(BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
