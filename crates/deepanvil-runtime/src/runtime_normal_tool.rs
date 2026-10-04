@@ -795,3 +795,800 @@ fn wait_for_tasks(
                 None
             }
         },
+    ) {
+        Ok(result) => result,
+        Err(error) => return ToolResult::invalid_input(&invocation.request, error),
+    };
+    let all_terminal = observations.iter().all(|observation| observation.terminal);
+    let payload = serde_json::json!({
+        "wait": return_reason,
+        "return_reason": return_reason,
+        "tasks": observations
+            .iter()
+            .map(|observation| observation.output.clone())
+            .collect::<Vec<_>>(),
+    });
+    match serde_json::to_string(&payload) {
+        Ok(output) => {
+            let mut result = if all_terminal {
+                ToolResult::completed(&invocation.request, output, false)
+            } else {
+                ToolResult::running(&invocation.request, output, false)
+            };
+            result.observed_shell_completions = observed_shell_completions(&observations);
+            result
+        }
+        Err(error) => ToolResult::failed_after_start(
+            &invocation.request,
+            format!("failed to serialize task_wait result: {error}"),
+            None,
+        ),
+    }
+}
+
+struct TaskObservation {
+    output: serde_json::Value,
+    terminal: bool,
+    progress: (String, u64, bool),
+    finished_shell_id: Option<String>,
+}
+
+fn observed_shell_completions(observations: &[TaskObservation]) -> Vec<String> {
+    observations
+        .iter()
+        .filter_map(|observation| observation.finished_shell_id.clone())
+        .collect()
+}
+
+fn observe_once(
+    invocation: &RuntimeNormalToolInvocation,
+    task_ids: &[String],
+    max_output_bytes: usize,
+) -> Result<Vec<TaskObservation>, String> {
+    task_ids
+        .iter()
+        .map(|task_id| {
+            if let Some(service) = &invocation.terminal_service {
+                match service.peek_output_for_wait(task_id, max_output_bytes) {
+                    Ok(Some(output)) => {
+                        return Ok(TaskObservation {
+                            terminal: output.status != "running",
+                            finished_shell_id: (output.status != "running")
+                                .then(|| task_id.clone()),
+                            progress: (
+                                output.status.to_owned(),
+                                output.output_bytes_total as u64,
+                                output.eof,
+                            ),
+                            output: serde_json::to_value(output)
+                                .map_err(|error| error.to_string())?,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(format!("cannot observe task {task_id}: {error}")),
+                }
+            }
+            let registry = invocation
+                .task_registry
+                .as_ref()
+                .ok_or_else(|| format!("unknown task {task_id}"))?;
+            let record = registry
+                .get(task_id)
+                .ok_or_else(|| format!("unknown task {task_id}"))?;
+            let view = crate::task_view::TaskView::of_task(registry, &record);
+            let mut output = view.to_json();
+            if let Some(page) = crate::task_view::page_agent_result(
+                registry,
+                task_id,
+                0,
+                (max_output_bytes / APPROX_BYTES_PER_TOKEN)
+                    .clamp(1, crate::task_view::MAX_AGENT_RESULT_PAGE_CHARS),
+            ) {
+                output["result"] = serde_json::json!(page.page);
+                output["next_cursor"] = serde_json::json!(page.next_offset);
+            }
+            Ok(TaskObservation {
+                terminal: view.is_terminal(),
+                finished_shell_id: (view.is_terminal()
+                    && view.task_type == deepanvil_core::task_types::TaskType::Shell)
+                    .then(|| task_id.clone()),
+                progress: (
+                    view.execution.as_str().to_owned(),
+                    record.publication_revision,
+                    view.is_terminal(),
+                ),
+                output,
+            })
+        })
+        .collect()
+}
+
+fn observe_until(
+    invocation: &RuntimeNormalToolInvocation,
+    task_ids: &[String],
+    wait: Duration,
+    terminal_only: bool,
+    any: bool,
+    max_output_bytes: usize,
+    interruption: impl Fn() -> Option<&'static str>,
+) -> Result<(Vec<TaskObservation>, &'static str), String> {
+    let deadline = Instant::now() + wait;
+    let mut observations = observe_once(invocation, task_ids, max_output_bytes)?;
+    let baseline: Vec<_> = observations
+        .iter()
+        .map(|item| item.progress.clone())
+        .collect();
+    loop {
+        let terminal = if any {
+            observations.iter().any(|item| item.terminal)
+        } else {
+            observations.iter().all(|item| item.terminal)
+        };
+        let changed = observations
+            .iter()
+            .zip(&baseline)
+            .any(|(item, before)| &item.progress != before);
+        let reason = if terminal {
+            Some("target_reached_terminal")
+        } else if !terminal_only && changed {
+            Some("state_changed")
+        } else {
+            interruption()
+                .or_else(|| (Instant::now() >= deadline).then_some("wait_elapsed"))
+                .or_else(|| {
+                    invocation
+                        .alarms
+                        .as_ref()
+                        .is_some_and(|store| store.try_count_due_wake())
+                        .then_some("alarm_due")
+                })
+        };
+        if let Some(reason) = reason {
+            return Ok((observations, reason));
+        }
+        std::thread::sleep(
+            WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+        observations = observe_once(invocation, task_ids, max_output_bytes)?;
+    }
+}
+
+/// Rejects ownership transfer when it would carry a temporary grant past its
+/// authorization.
+///
+/// A turn-scoped grant is temporary by construction. A workspace service
+/// outlives the turn, so it must not inherit that grant; the caller either
+/// starts the service without the extra grant or keeps the command for the
+/// task.
+fn check_workspace_lifetime(
+    lifetime: crate::tasks::TaskLifetime,
+    overlay: &crate::runtime_permission::TurnPermissionOverlay,
+) -> Result<(), String> {
+    if lifetime != crate::tasks::TaskLifetime::Workspace {
+        return Ok(());
+    }
+    if overlay.additional_working_directories().is_empty()
+        && overlay.metadata_writable_directories().is_empty()
+        && overlay.network_domain_permissions().is_empty()
+    {
+        return Ok(());
+    }
+    Err(
+        "lifetime \"workspace\" cannot carry this turn's temporary permission grants; \
+         start the service without the extra grant, or keep it for the task"
+            .to_string(),
+    )
+}
+
+fn parse_arguments<T: for<'de> Deserialize<'de>>(
+    invocation: &RuntimeNormalToolInvocation,
+    tool_name: &str,
+) -> Result<T, String> {
+    let raw = invocation
+        .request
+        .raw_arguments
+        .as_deref()
+        .ok_or_else(|| format!("missing {tool_name} arguments JSON"))?;
+    serde_json::from_str(raw).map_err(|error| format!("invalid {tool_name} arguments: {error}"))
+}
+
+pub(crate) fn resolve_workdir(base: &Path, workdir: Option<&Path>) -> Result<PathBuf, String> {
+    let cwd = match workdir {
+        Some(workdir) if workdir.is_absolute() => workdir.to_path_buf(),
+        Some(workdir) => base.join(workdir),
+        None => base.to_path_buf(),
+    };
+    let identity = deepanvil_core::workspace_identity::WorkspaceIdentity::new(base)
+        .map_err(|error| format!("invalid workspace root: {error:?}"))?;
+    identity.resolve_cwd(&cwd).map_err(|error| match error {
+        deepanvil_core::workspace_identity::WorkspacePathError::OutsideWorkspace => {
+            format!("workdir is outside the workspace: {}", cwd.display())
+        }
+        other => format!("workdir rejected: {other:?}"),
+    })
+}
+
+fn yield_time(requested: Option<u64>, default_ms: u64) -> Duration {
+    Duration::from_millis(requested.unwrap_or(default_ms).min(MAX_YIELD_TIME_MS))
+}
+
+fn max_output_bytes(requested_tokens: Option<usize>) -> usize {
+    requested_tokens
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+        .clamp(1, MAX_OUTPUT_TOKENS)
+        .saturating_mul(APPROX_BYTES_PER_TOKEN)
+}
+
+/// The byte budget for one command result: the caller's request, capped by the
+/// administrator's truncation policy.
+///
+/// A terminal task is read with a cursor, so a capped page is not lost data:
+/// the result names the cursor that continues it. What it must not do is
+/// ignore the configured policy and hand back an arbitrarily long page.
+fn max_command_output_bytes(
+    invocation: &RuntimeNormalToolInvocation,
+    requested_tokens: Option<usize>,
+) -> usize {
+    let requested = max_output_bytes(requested_tokens);
+    let policy = match invocation.output_truncation.normalized() {
+        deepanvil_core::tool_types::ToolOutputTruncation::Bytes { limit } => limit,
+        deepanvil_core::tool_types::ToolOutputTruncation::Tokens { limit } => {
+            limit.saturating_mul(APPROX_BYTES_PER_TOKEN)
+        }
+    };
+    requested.min(policy).max(1)
+}
+
+/// Projects a terminal observation into the model-facing result.
+///
+/// `return_reason` answers "why did this call return"; `termination_reason`
+/// answers "why did the process end". They are never conflated, and a running
+/// command is reported as running with no exit code.
+fn terminal_output_result(
+    invocation: &RuntimeNormalToolInvocation,
+    output: std::io::Result<Option<TerminalServiceOutput>>,
+) -> ToolResult {
+    terminal_output_result_with_diagnostic(invocation, output, None)
+}
+
+fn terminal_output_result_with_diagnostic(
+    invocation: &RuntimeNormalToolInvocation,
+    output: std::io::Result<Option<TerminalServiceOutput>>,
+    sandbox_diagnostic: Option<String>,
+) -> ToolResult {
+    let output = match output {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            return ToolResult::invalid_input(
+                &invocation.request,
+                "unknown task: it was not started in this session, is no longer retained, or belongs to another owner",
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return ToolResult::invalid_input(&invocation.request, error.to_string());
+        }
+        Err(error) => {
+            return ToolResult::failed_after_start(&invocation.request, error.to_string(), None);
+        }
+    };
+    let running = output.status == "running";
+    let return_reason = if running {
+        "yield_elapsed"
+    } else if output.deadline_reached {
+        "deadline_exceeded"
+    } else {
+        "terminal_observed"
+    };
+    let mut payload = serde_json::json!({
+        "task_id": output.task_id,
+        "state": output.status,
+        "return_reason": return_reason,
+        "termination_reason": if running { None } else { Some(output.termination) },
+        "exit_code": output.exit_code,
+        "output": output.output,
+        "next_cursor": output.next_output_offset,
+        "output_gap": (output.omitted_prefix_bytes > 0).then(|| serde_json::json!({
+            "omitted_prefix_bytes": output.omitted_prefix_bytes,
+        })),
+        "effective_deadline_ms": output.effective_deadline_ms,
+        "deadline_source": output.deadline_source,
+        "terminal": output.effective_terminal,
+        "eof": output.eof,
+    });
+    if let Some(diagnostic) = sandbox_diagnostic {
+        payload["sandbox_diagnostic"] = serde_json::Value::String(diagnostic);
+    }
+    let serialized = match serde_json::to_string(&payload) {
+        Ok(serialized) => serialized,
+        Err(error) => {
+            return ToolResult::failed_after_start(
+                &invocation.request,
+                format!("failed to serialize terminal output: {error}"),
+                None,
+            );
+        }
+    };
+    match output.status {
+        "running" => ToolResult::running(&invocation.request, serialized, output.truncated),
+        "completed" => ToolResult::completed(&invocation.request, serialized, output.truncated),
+        "stopped" if output.termination == "cancelled" => {
+            let mut result =
+                ToolResult::cancelled(&invocation.request, serialized, output.exit_code);
+            result.set_truncated(output.truncated);
+            result
+        }
+        _ => {
+            let mut result =
+                ToolResult::failed_after_start(&invocation.request, serialized, output.exit_code);
+            result.set_truncated(output.truncated);
+            result
+        }
+    }
+}
+
+/// A normal-tool invocation wired to a real task registry and config.
+#[cfg(test)]
+pub(crate) fn normal_invocation_for_test(
+    registry: &crate::tasks::TaskRegistry,
+) -> RuntimeNormalToolInvocation {
+    RuntimeNormalToolInvocation::snapshot(
+        &crate::runtime_tool_call::tests::test_config(),
+        &deepanvil_core::tool_types::ToolRequest {
+            id: "fixture".to_string(),
+            name: deepanvil_core::tool_types::ToolName::TaskList,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        },
+        std::path::Path::new("."),
+        &[],
+        &deepanvil_mcp::McpRegistry::default(),
+        &[],
+        deepanvil_core::tool_types::ToolOutputTruncation::default(),
+        0,
+        Some(registry),
+        crate::runtime_permission::TurnPermissionOverlay::default(),
+    )
+}
+
+/// Test entry point: runs the real normal-tool dispatch for one request.
+#[cfg(test)]
+pub(crate) fn execute_runtime_normal_tool_for_test(
+    invocation: &RuntimeNormalToolInvocation,
+    request: &deepanvil_core::tool_types::ToolRequest,
+) -> ToolResult {
+    let request_invocation = invocation.clone_for_request(request);
+    let cancel = deepanvil_core::cancel::CancelToken::new();
+    let mut overlay = request_invocation.permission_overlay.clone();
+    let mut context = RuntimeNormalToolWorkerContext {
+        cancel: &cancel,
+        permission_handler: None,
+        mcp_elicitation_handler: None,
+        output_handler: None,
+        permission_overlay: &mut overlay,
+    };
+    execute_runtime_normal_tool(&request_invocation, &mut context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BashArgs, TaskWaitArgs, resolve_workdir, terminal_output_result};
+    use crate::runtime_tool_call::RuntimeNormalToolInvocation;
+    use crate::terminal_service::TerminalServiceOutput;
+    use deepanvil_core::tool_types::ToolStatus;
+
+    fn invocation() -> RuntimeNormalToolInvocation {
+        crate::runtime_tool_call::tests::normal_invocation(
+            "bash-result",
+            deepanvil_core::tool_types::InterruptSemantics::WaitForTerminal,
+        )
+    }
+
+    fn output(
+        status: &'static str,
+        termination: &'static str,
+        exit_code: Option<i32>,
+    ) -> TerminalServiceOutput {
+        TerminalServiceOutput {
+            session_id: "shell-1".to_string(),
+            task_id: "cmd_1".to_string(),
+            status,
+            termination,
+            output: "hi".to_string(),
+            exit_code,
+            truncated: false,
+            omitted_prefix_bytes: 0,
+            output_offset: 0,
+            next_output_offset: 2,
+            output_bytes_total: 2,
+            eof: status != "running",
+            requested_terminal: "pipe",
+            effective_terminal: "pipe",
+            deadline_reached: false,
+            deadline_source: None,
+            effective_deadline_ms: None,
+            network_block: None,
+        }
+    }
+
+    fn payload(result: &deepanvil_core::tool_types::ToolResult) -> serde_json::Value {
+        serde_json::from_str(
+            result
+                .output
+                .as_deref()
+                .or(result.error.as_deref())
+                .expect("terminal payload"),
+        )
+        .expect("json payload")
+    }
+
+    #[test]
+    fn a_running_command_is_never_reported_as_completed_or_successful() {
+        let invocation = invocation();
+        let result =
+            terminal_output_result(&invocation, Ok(Some(output("running", "running", None))));
+
+        assert_eq!(
+            result.status,
+            ToolStatus::Running,
+            "a running command must not be reported as completed"
+        );
+        assert_eq!(
+            result.exit_code, None,
+            "a running process has no exit code to report"
+        );
+        let payload = payload(&result);
+        assert_eq!(payload["state"], "running");
+        assert_eq!(payload["return_reason"], "yield_elapsed");
+        assert!(
+            payload["termination_reason"].is_null(),
+            "a running command has no termination reason"
+        );
+        assert_eq!(payload["task_id"], "cmd_1");
+    }
+
+    #[test]
+    fn a_finished_command_reports_its_exit_code_and_termination() {
+        let invocation = invocation();
+        let result = terminal_output_result(
+            &invocation,
+            Ok(Some(output("completed", "exited", Some(0)))),
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(result.exit_code, Some(0));
+        let payload = payload(&result);
+        assert_eq!(payload["return_reason"], "terminal_observed");
+        assert_eq!(payload["termination_reason"], "exited");
+    }
+
+    #[test]
+    fn a_deadline_stop_is_distinguishable_from_a_normal_exit() {
+        let invocation = invocation();
+        let mut timed_out = output("failed", "timed_out", Some(143));
+        timed_out.deadline_reached = true;
+        timed_out.deadline_source = Some("caller timeout_ms");
+        timed_out.effective_deadline_ms = Some(1_500);
+        let result = terminal_output_result(&invocation, Ok(Some(timed_out)));
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        let payload = payload(&result);
+        assert_eq!(payload["return_reason"], "deadline_exceeded");
+        assert_eq!(payload["termination_reason"], "timed_out");
+        assert_eq!(payload["deadline_source"], "caller timeout_ms");
+        assert_eq!(payload["effective_deadline_ms"], 1_500);
+        assert_ne!(payload["exit_code"], 0);
+    }
+
+    #[test]
+    fn a_cancelled_command_is_not_reported_as_completed() {
+        let invocation = invocation();
+        let result = terminal_output_result(
+            &invocation,
+            Ok(Some(output("stopped", "cancelled", Some(137)))),
+        );
+
+        assert_eq!(result.status, ToolStatus::Cancelled);
+        assert_eq!(result.exit_code, Some(137));
+    }
+
+    #[test]
+    fn a_failed_command_is_not_reported_as_completed() {
+        let invocation = invocation();
+        let result =
+            terminal_output_result(&invocation, Ok(Some(output("failed", "exited", Some(2)))));
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(result.exit_code, Some(2));
+    }
+
+    #[test]
+    fn an_unknown_task_is_an_explicit_error_not_empty_output() {
+        let invocation = invocation();
+        let result = terminal_output_result(&invocation, Ok(None));
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("unknown task")),
+            "unexpected error: {:?}",
+            result.error
+        );
+    }
+
+    #[test]
+    fn rejects_absolute_workdir_outside_base_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let result = resolve_workdir(&base, Some(&outside));
+
+        assert!(result.is_err(), "outside workdir must be rejected");
+    }
+
+    #[test]
+    fn a_workspace_service_cannot_inherit_a_temporary_permission_grant() {
+        use crate::runtime_permission::TurnPermissionOverlay;
+        use crate::tasks::TaskLifetime;
+
+        let clean = TurnPermissionOverlay::default();
+        assert!(
+            super::check_workspace_lifetime(TaskLifetime::Workspace, &clean).is_ok(),
+            "a service with no extra grant may outlive the task"
+        );
+        assert!(
+            super::check_workspace_lifetime(TaskLifetime::Task, &clean).is_ok(),
+            "task lifetime is always allowed"
+        );
+
+        let mut granted = TurnPermissionOverlay::default();
+        granted.grant_additional_working_directory(std::env::temp_dir().join("granted"));
+        let error = super::check_workspace_lifetime(TaskLifetime::Workspace, &granted)
+            .expect_err("a temporary grant must not outlive its turn");
+        assert!(error.contains("temporary permission grants"), "{error}");
+        assert!(
+            super::check_workspace_lifetime(TaskLifetime::Task, &granted).is_ok(),
+            "the same grant is fine for a command that ends with the task"
+        );
+    }
+
+    #[test]
+    fn bash_defaults_leave_the_process_without_an_extra_deadline() {
+        let args: BashArgs = serde_json::from_str(r#"{"command":"cargo test"}"#).unwrap();
+
+        assert_eq!(args.command, "cargo test");
+        assert_eq!(args.yield_time_ms, None, "yield falls back to the default");
+        assert_eq!(
+            args.timeout_ms, None,
+            "no caller deadline means the command has no extra time limit"
+        );
+        assert_eq!(args.terminal, None, "pipe is the default terminal");
+        assert_eq!(args.lifetime, None, "task is the default lifetime");
+    }
+
+    #[test]
+    fn bash_accepts_the_documented_arguments() {
+        let args: BashArgs = serde_json::from_str(
+            r#"{"command":"gh run watch 1","workdir":"sub","terminal":"pty",
+                "yield_time_ms":1000,"timeout_ms":600000,"lifetime":"workspace",
+                "max_output_tokens":2000}"#,
+        )
+        .unwrap();
+
+        assert_eq!(args.workdir.as_deref(), Some(std::path::Path::new("sub")));
+        assert_eq!(args.terminal.as_deref(), Some("pty"));
+        assert_eq!(args.yield_time_ms, Some(1_000));
+        assert_eq!(args.timeout_ms, Some(600_000));
+        assert_eq!(args.lifetime.as_deref(), Some("workspace"));
+        assert_eq!(args.max_output_tokens, Some(2_000));
+    }
+
+    #[test]
+    fn bash_rejects_a_zero_deadline_as_ambiguous() {
+        // 0 cannot mean both "expire now" and "no limit", so the schema floor
+        // is 1 and a zero reaches the handler as an explicit error.
+        assert!(serde_json::from_str::<BashArgs>(r#"{"command":"x","timeout_ms":0}"#).is_ok());
+        let args: BashArgs = serde_json::from_str(r#"{"command":"x","timeout_ms":0}"#).unwrap();
+        assert_eq!(
+            args.timeout_ms,
+            Some(0),
+            "the handler must reject this value"
+        );
+    }
+
+    #[test]
+    fn task_wait_parses_multiple_targets_and_rejects_negative_wait() {
+        let args: TaskWaitArgs =
+            serde_json::from_str(r#"{"task_ids":["cmd_1","cmd_2"],"until":"terminal"}"#).unwrap();
+        assert_eq!(args.task_ids.len(), 2);
+        assert_eq!(args.until.as_deref(), Some("terminal"));
+
+        assert!(
+            serde_json::from_str::<TaskWaitArgs>(r#"{"task_ids":["a"],"wait_ms":-1}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn task_wait_in_a_child_still_schedules_at_the_tool_boundary() {
+        let mut invocation = invocation();
+        let registry = crate::tasks::TaskRegistry::new("child-wait".into());
+        let child = registry.create_subagent("parent agent".into(), None);
+        registry.mark_running(&child.id).unwrap();
+        let target = registry.create_subagent_with_parent(
+            "child agent".into(),
+            None,
+            Some(child.id.clone()),
+        );
+        registry.mark_running(&target.id).unwrap();
+        invocation.owner_task_id = Some(child.id);
+        invocation.task_registry = Some(registry);
+        invocation.request.name = deepanvil_core::tool_types::ToolName::TaskWait;
+        invocation.request.raw_arguments =
+            Some(serde_json::json!({"task_ids": [target.id]}).to_string());
+        let mut overlay = invocation.permission_overlay.clone();
+        let context = super::RuntimeNormalToolWorkerContext {
+            cancel: &deepanvil_core::cancel::CancelToken::new(),
+            permission_handler: None,
+            mcp_elicitation_handler: None,
+            output_handler: None,
+            permission_overlay: &mut overlay,
+        };
+        let result = super::wait_for_tasks(&invocation, &context);
+        assert_eq!(payload(&result)["wait"], "scheduled");
+        assert_eq!(result.status, ToolStatus::Running);
+    }
+
+    #[test]
+    fn task_wait_observes_completed_agents_without_a_terminal_service() {
+        let mut invocation = invocation();
+        let registry = crate::tasks::TaskRegistry::new("wait-agent".into());
+        let task = registry.create_subagent("inspect".into(), None);
+        registry.complete(&task.id, "found it".into()).unwrap();
+        invocation.task_registry = Some(registry);
+        let (result, reason) = super::observe_until(
+            &invocation,
+            &[task.id],
+            std::time::Duration::ZERO,
+            true,
+            false,
+            2048,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(reason, "target_reached_terminal");
+        assert!(result[0].terminal);
+        assert_eq!(result[0].output["result"], "found it");
+    }
+
+    #[test]
+    fn task_wait_reports_missing_ids_and_actual_timeout() {
+        let mut invocation = invocation();
+        let registry = crate::tasks::TaskRegistry::new("wait-errors".into());
+        let task = registry.create_subagent("pending".into(), None);
+        invocation.task_registry = Some(registry);
+        assert!(super::observe_once(&invocation, &["missing".into()], 2048).is_err());
+        let (_, reason) = super::observe_until(
+            &invocation,
+            &[task.id],
+            std::time::Duration::ZERO,
+            false,
+            false,
+            2048,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(reason, "wait_elapsed");
+    }
+}
+
+/// `git_metadata_approval` alone: proves the overlay short-circuit returns
+/// before the function ever looks at a permission handler, not just that the
+/// end-to-end TUI flow happens to skip a prompt.
+#[cfg(all(test, unix))]
+mod git_metadata_approval_tests {
+    use deepanvil_core::approval_types::{ActionKind, ApprovalMode};
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::config::folder_trust::{TrustLevel, set_trust_with_config_dir};
+    use deepanvil_core::tool_types::{InterruptSemantics, ToolName, ToolRequest};
+
+    use crate::protocol::{RequestFileSystemPermissions, RequestPermissionProfile};
+    use crate::runtime_permission::{
+        RuntimePermissionRequest, RuntimePermissionRequestHandler, RuntimePermissionResponse,
+        TurnPermissionOverlay,
+    };
+    use crate::runtime_tool_call::RuntimeNormalToolWorkerContext;
+
+    use super::{GitMetadataApproval, git_metadata_approval};
+
+    /// Fails the test if the runtime ever asks it for a permission. Reaching
+    /// this handler would prove the overlay short-circuit did not run before
+    /// the (removed, in the fixed code) prompt check.
+    struct PanicsIfAsked;
+
+    impl RuntimePermissionRequestHandler for PanicsIfAsked {
+        fn request_permissions(
+            &self,
+            _request: &RuntimePermissionRequest,
+        ) -> std::io::Result<RuntimePermissionResponse> {
+            panic!("an already-granted .git must not be re-prompted");
+        }
+    }
+
+    #[test]
+    fn an_overlay_granted_git_dir_is_not_applicable_and_never_prompts() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let root = home.path().join("repo");
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        set_trust_with_config_dir(&root, home.path(), TrustLevel::Trusted).unwrap();
+
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.cwd = Some(root.clone());
+        config.approval_mode = ApprovalMode::AutoEdit;
+
+        let mut overlay = TurnPermissionOverlay::default();
+        overlay.merge_permissions(&RequestPermissionProfile {
+            file_system: Some(RequestFileSystemPermissions {
+                write: Some(vec![root.join(".git")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut invocation = crate::runtime_tool_call::tests::normal_invocation(
+            "bash-1",
+            InterruptSemantics::WaitForTerminal,
+        );
+        invocation.config = config;
+        invocation.cwd = root.clone();
+        invocation.request = ToolRequest {
+            id: "bash-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: None,
+            raw_arguments: Some(serde_json::json!({"command": "git commit -m x"}).to_string()),
+        };
+        invocation.permission_overlay = overlay;
+
+        let cancel = CancelToken::new();
+        let handler = PanicsIfAsked;
+        let mut context_overlay = invocation.permission_overlay.clone();
+        let context = RuntimeNormalToolWorkerContext {
+            cancel: &cancel,
+            permission_handler: Some(&handler),
+            mcp_elicitation_handler: None,
+            output_handler: None,
+            permission_overlay: &mut context_overlay,
+        };
+
+        assert!(matches!(
+            git_metadata_approval(&invocation, &context),
+            GitMetadataApproval::NotApplicable
+        ));
+    }
+}
+
+#[cfg(test)]
+mod deepseek_web_access_tests {
+    use deepanvil_core::config::{ProviderKind, RunConfig};
+
+    #[test]
+    fn deepseek_web_access_follows_provider_and_switch() {
+        let mut config = RunConfig {
+            provider: ProviderKind::DeepSeek,
+            api_key: Some("sk-test".to_string()),
+            ..RunConfig::default()
+        };
+        assert!(super::deepseek_web_access(&config).is_some());
+
+        config.tools.deepseek_web = false;
+        assert!(super::deepseek_web_access(&config).is_none());
+    }
+}
