@@ -4068,3 +4068,817 @@ impl RuntimeThreadHandle {
             surface::NonEmptySet::try_new(BTreeSet::from([
                 surface::SurfaceCapability::ReadSnapshot,
                 surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::RespondGrantedInteraction,
+            ]))
+            .expect("Headless surface grant is non-empty"),
+            surface::NonEmptySet::try_new(BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+            ]))
+            .expect("Headless surface required grant is non-empty"),
+            headless_interaction_capabilities(),
+        );
+        self.surface.with_authority(authority)
+    }
+
+    /// Attach a distinct Headless surface. Interactive capability is granted
+    /// only when a typed handler is configured; otherwise interactions remain
+    /// unavailable and the existing fail-closed/ApprovalRequired behavior wins.
+    pub fn attach_headless_surface(&self, interactive: bool) -> io::Result<HeadlessSurfaceSession> {
+        let surface = self.headless_surface().ok_or_else(|| match self.session_id() {
+            Some(id) if uuid::Uuid::parse_str(id).is_err() => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot resume session {id:?} because its ID is not a UUID. Use `{} exec --fork <session-id>` with that ID to continue a copy of the conversation.",
+                    deepanvil_core::brand::launched_command_name(),
+                ),
+            ),
+            Some(id) => io::Error::other(format!(
+                "could not attach the headless runtime surface for session {id:?}"
+            )),
+            None => io::Error::other("could not attach the headless runtime surface for this run"),
+        })?;
+        let mut requested_capabilities = BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+        ]);
+        let interaction_capabilities = if interactive {
+            requested_capabilities.insert(surface::SurfaceCapability::RespondGrantedInteraction);
+            headless_interaction_capabilities()
+        } else {
+            BTreeSet::new()
+        };
+        let attachment = match surface.attach_fresh(surface::FreshAttachRequest {
+            request_id: surface::SurfaceRequestId::new(),
+            role: surface::SurfaceAttachmentRole::Headless,
+            requested_capabilities,
+            interaction_capabilities,
+        }) {
+            surface::AttachResult::FreshAttached { attachment } => attachment,
+            _ => return Err(io::Error::other("headless runtime surface attach failed")),
+        };
+        let mut pending_interactions = VecDeque::new();
+        if interactive {
+            pending_interactions.extend(
+                attachment
+                    .baseline
+                    .snapshot
+                    .interactions
+                    .iter()
+                    .filter(|interaction| {
+                        matches!(
+                            interaction.lifecycle,
+                            surface::SurfaceInteractionLifecycle::Requested
+                        ) && matches!(
+                            interaction.kind,
+                            surface::SurfaceInteractionKind::ToolApproval
+                                | surface::SurfaceInteractionKind::PermissionRequest
+                                | surface::SurfaceInteractionKind::UserInput
+                                | surface::SurfaceInteractionKind::McpElicitation
+                        )
+                    })
+                    .map(|interaction| interaction.interaction_id.clone()),
+            );
+        }
+        let subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .ok_or_else(|| io::Error::other("headless surface subscription claim failed"))?;
+        Ok(HeadlessSurfaceSession {
+            thread: self.clone(),
+            client: attachment.client,
+            subscription,
+            pending_interactions,
+            delivered_interactions: HashSet::new(),
+            baseline: attachment.baseline.snapshot.clone(),
+        })
+    }
+
+    fn project_headless_interaction(
+        &self,
+        client: surface::RuntimeSurfaceClientHandle,
+        interaction_id: surface::SurfaceInteractionId,
+    ) -> io::Result<Option<HeadlessInteractionCheckpoint>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SurfaceProjectHeadlessInteraction {
+            client,
+            interaction_id,
+            reply: reply_tx,
+        })
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        receive_reply(reply_rx, "runtime thread")
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .map_err(headless_surface_error)
+    }
+
+    pub(crate) fn acp_surface_for_connection(
+        &self,
+        connection_id: surface::SurfaceConnectionId,
+    ) -> Option<surface::RuntimeSurfaceHandle> {
+        let connection_id = Some(connection_id);
+        let authority = surface::SurfaceAttachAuthority::new(
+            self.surface.host_incarnation().clone(),
+            self.surface.thread_id().clone(),
+            surface::SurfaceAttachmentRole::Acp,
+            surface::NonEmptySet::try_new(BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageThreadSettings,
+                surface::SurfaceCapability::RespondGrantedInteraction,
+                surface::SurfaceCapability::RepairThread,
+            ]))
+            .expect("ACP surface grant is non-empty"),
+            surface::NonEmptySet::try_new(BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+            ]))
+            .expect("ACP surface required grant is non-empty"),
+            BTreeSet::from([
+                surface::SurfaceInteractionKind::ToolApproval,
+                surface::SurfaceInteractionKind::PermissionRequest,
+                surface::SurfaceInteractionKind::UserInput,
+                surface::SurfaceInteractionKind::McpElicitation,
+            ]),
+        );
+        let authority = authority
+            .with_connection_id(connection_id.expect("ACP connection identity is required"));
+        self.surface.with_authority(authority)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn jsonl_surface(&self) -> Option<surface::RuntimeSurfaceHandle> {
+        self.jsonl_surface_with_connection(None)
+    }
+
+    pub(crate) fn jsonl_surface_for_connection(
+        &self,
+        connection_id: surface::SurfaceConnectionId,
+    ) -> Option<surface::RuntimeSurfaceHandle> {
+        self.jsonl_surface_with_connection(Some(connection_id))
+    }
+
+    fn jsonl_surface_with_connection(
+        &self,
+        connection_id: Option<surface::SurfaceConnectionId>,
+    ) -> Option<surface::RuntimeSurfaceHandle> {
+        let authority = surface::SurfaceAttachAuthority::new(
+            self.surface.host_incarnation().clone(),
+            self.surface.thread_id().clone(),
+            surface::SurfaceAttachmentRole::Jsonl,
+            surface::NonEmptySet::try_new(BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageThreadSettings,
+                surface::SurfaceCapability::RespondGrantedInteraction,
+                surface::SurfaceCapability::RepairThread,
+            ]))
+            .expect("JSONL surface grant is non-empty"),
+            surface::NonEmptySet::try_new(BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+            ]))
+            .expect("JSONL surface required grant is non-empty"),
+            BTreeSet::from([
+                surface::SurfaceInteractionKind::ToolApproval,
+                surface::SurfaceInteractionKind::PermissionRequest,
+                surface::SurfaceInteractionKind::UserInput,
+                surface::SurfaceInteractionKind::McpElicitation,
+            ]),
+        );
+        let authority = match connection_id {
+            Some(connection_id) => authority.with_connection_id(connection_id),
+            None => authority,
+        };
+        self.surface.with_authority(authority)
+    }
+
+    pub fn start_turn<W>(
+        &self,
+        request: HostedTurnRequest,
+        writer: W,
+    ) -> Result<OperationHandle, RuntimeHostError>
+    where
+        W: io::Write + Send + 'static,
+    {
+        self.start_turn_inner(
+            request,
+            Box::new(PassthroughHostedOperationWriter::new(writer)),
+            None,
+        )
+    }
+
+    pub fn start_turn_with_config<W>(
+        &self,
+        request: HostedTurnRequest,
+        writer: W,
+        config: RunConfig,
+    ) -> Result<OperationHandle, RuntimeHostError>
+    where
+        W: io::Write + Send + 'static,
+    {
+        self.start_turn_inner(
+            request,
+            Box::new(PassthroughHostedOperationWriter::new(writer)),
+            Some(config),
+        )
+    }
+
+    pub fn start_turn_with_output<W>(
+        &self,
+        request: HostedTurnRequest,
+        writer: W,
+    ) -> Result<OperationHandle, RuntimeHostError>
+    where
+        W: HostedOperationWriter,
+    {
+        self.start_turn_inner(request, Box::new(writer), None)
+    }
+
+    pub(crate) fn register_task_prompt_queue(
+        &self,
+        close: SyncSender<TaskQueueClosed>,
+        cancel: CancelToken,
+        turn: DelegatedTurnStart,
+    ) -> Result<(), RuntimeHostError> {
+        let (reply, registered) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::RegisterTaskPromptQueue {
+            close,
+            cancel,
+            turn: Box::new(turn),
+            reply,
+        })?;
+        receive_reply(registered, "task prompt queue registration")?
+    }
+
+    /// Starts a delegated child turn through the child's surface, so the
+    /// turn is part of the conversation a view reads.
+    pub(crate) fn start_delegated_turn_on_surface<W>(
+        &self,
+        request: DelegatedTurnStart,
+        writer: W,
+    ) -> Result<OperationHandle, RuntimeHostError>
+    where
+        W: HostedOperationWriter,
+    {
+        let started = RuntimeStartedTurn {
+            turn_id: None,
+            observer: Some(request.observer),
+            surface_observers: None,
+            interaction_handlers: PromptQueueInteractionHandlers {
+                approval: request.approval,
+                permission: request.permission,
+                user_input: None,
+                mcp_elicitation: None,
+            },
+            headless_root: request.headless_root,
+            unattended: false,
+            started_by_person: false,
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::StartDelegatedTurnOnSurface {
+            prompt: request.prompt,
+            typed: request.typed,
+            started,
+            writer: Box::new(writer),
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn start_turn_with_config_and_output<W>(
+        &self,
+        request: HostedTurnRequest,
+        writer: W,
+        config: RunConfig,
+    ) -> Result<OperationHandle, RuntimeHostError>
+    where
+        W: HostedOperationWriter,
+    {
+        self.start_turn_inner(request, Box::new(writer), Some(config))
+    }
+
+    fn start_turn_inner(
+        &self,
+        request: HostedTurnRequest,
+        writer: Box<dyn HostedOperationWriter>,
+        config: Option<RunConfig>,
+    ) -> Result<OperationHandle, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::StartTurn {
+            request: Box::new(request),
+            writer,
+            config: config.map(Box::new),
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn launch_workflow(
+        &self,
+        request: HostedWorkflowRequest,
+    ) -> Result<HostedWorkflowLaunch, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::LaunchWorkflow {
+            request: Box::new(request),
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn interrupt_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<InterruptOperationResult, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::InterruptOperation {
+            operation_id,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Interrupt whichever legacy hosted operation is currently active.
+    ///
+    /// The typed surface path carries its own operation identity, while a
+    /// durable prompt-queue dispatch is intentionally not exposed as a TUI
+    /// surface operation. This command gives the queue owner the same bounded
+    /// cancellation path without guessing the private active operation id.
+    pub fn interrupt_active(&self) -> Result<(), RuntimeHostError> {
+        self.interrupt_active_with_completion().map(|_| ())
+    }
+
+    /// Interrupt the current generation and return its completion, or `None` if idle.
+    /// Waiting for that generation to settle is the caller's choice.
+    pub fn interrupt_active_with_completion(
+        &self,
+    ) -> Result<Option<OperationCompletion>, RuntimeHostError> {
+        self.interrupt_current(None)
+    }
+
+    pub fn interrupt_followed_operation(
+        &self,
+        operation: surface::SurfaceOperationId,
+    ) -> Result<Option<OperationCompletion>, RuntimeHostError> {
+        self.interrupt_current(Some(operation))
+    }
+
+    fn interrupt_current(
+        &self,
+        expected_follow: Option<surface::SurfaceOperationId>,
+    ) -> Result<Option<OperationCompletion>, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::InterruptActive {
+            expected_follow,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn pause_goal_run(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<PauseGoalRunResult, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::PauseGoalRun {
+            operation_id,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn resume_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<ResumeOperationResult, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ResumeOperation {
+            operation_id,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn steer_operation(
+        &self,
+        operation_id: OperationId,
+        input: impl Into<String>,
+    ) -> Result<SteerOperationResult, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SteerOperation {
+            operation_id,
+            input: input.into(),
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn admit_generation(
+        &self,
+        generation: GenerationFence,
+    ) -> Result<GenerationAdmissionResult, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::AdmitGeneration {
+            generation,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn state(&self) -> Result<RuntimeThreadState, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ReadState { reply: reply_tx })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub fn snapshot(&self) -> Result<RuntimeThreadSnapshot, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ReadSnapshot { reply: reply_tx })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Hands the thread a background workflow's result. The next turn's
+    /// opening, or the running turn's next boundary, delivers it as a
+    /// notice, marked when the workflow's agents read outside content.
+    /// False when the thread takes no such results: it is a child thread,
+    /// or it has ended.
+    pub fn deliver_workflow_result(
+        &self,
+        notice: crate::workflow_notice::WorkflowResultNotice,
+    ) -> bool {
+        use crate::workflow_notice::WorkflowResultNotices;
+        let Some(notices) = self
+            .thread_extensions
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|extensions| extensions.get::<WorkflowResultNotices>())
+        else {
+            return false;
+        };
+        notices.push(notice);
+        true
+    }
+
+    /// The thread's terminal service, if a command has started one and the
+    /// thread is still running. Reading never starts one.
+    fn terminal_service(&self) -> Option<Arc<crate::terminal_service::TerminalService>> {
+        self.thread_extensions
+            .as_ref()?
+            .upgrade()?
+            .get::<crate::terminal_service::TerminalService>()
+    }
+
+    /// The commands that outlived their `bash` call, running or ended, while
+    /// the thread keeps them.
+    pub fn terminal_tasks(
+        &self,
+    ) -> Result<Vec<crate::terminal_view::TerminalTaskView>, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(Vec::new());
+        };
+        service
+            .background_tasks()
+            .map(|tasks| tasks.into_iter().map(Into::into).collect())
+            .map_err(terminal_read_failed)
+    }
+
+    /// One page of a background command's output at `offset`. `None` when the
+    /// command is unknown or its output is no longer kept.
+    pub fn read_terminal_output(
+        &self,
+        task_id: &str,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<crate::terminal_view::TerminalOutputPage>, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(None);
+        };
+        service
+            .read_page(task_id, offset, max_bytes)
+            .map(|page| page.map(Into::into))
+            .map_err(terminal_read_failed)
+    }
+
+    /// Stops a running background command. `false` when it had already ended
+    /// or is unknown.
+    pub fn stop_terminal_task(&self, task_id: &str) -> Result<bool, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(false);
+        };
+        match service.stop_for_user(task_id) {
+            Ok(stopped) => Ok(stopped),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(RuntimeHostError::TerminalStopFailed {
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// The images of tool call `tool_call_id`: from the live conversation when it still
+    /// holds them, otherwise from the session history; empty when there are none.
+    pub fn tool_result_images(
+        &self,
+        tool_call_id: &str,
+    ) -> Result<Vec<ImageInput>, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ReadToolResultImages {
+            tool_call_id: tool_call_id.to_string(),
+            reply: reply_tx,
+        })?;
+        match receive_reply(reply_rx, "runtime thread")?? {
+            ToolResultImageSource::Live(images) => Ok(images),
+            ToolResultImageSource::History(Some(path)) => {
+                crate::thread_store::read_tool_message_images(&path, tool_call_id).map_err(
+                    |error| RuntimeHostError::ToolResultImagesReadFailed {
+                        message: error.to_string(),
+                    },
+                )
+            }
+            ToolResultImageSource::History(None) => Ok(Vec::new()),
+        }
+    }
+
+    /// An event producer on the thread's own sequence, as its turns publish
+    /// on: what it publishes goes on with the session's sequence and into
+    /// its history. Only an idle thread has one to share.
+    pub fn fork_events(&self) -> Result<EventFactory, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ForkEvents { reply: reply_tx })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Request a read-only display recap. The provider call runs in a worker
+    /// owned by the runtime actor and never mutates the surface ledger.
+    pub fn request_recap(
+        &self,
+        request: crate::recap::RecapRequest,
+    ) -> Result<crate::recap::RecapResult, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::RequestRecap {
+            request,
+            reply: reply_tx,
+        })?;
+        Ok(receive_reply(reply_rx, "runtime recap")?)
+    }
+
+    pub fn cancel_recap(
+        &self,
+        request_id: crate::recap::RecapRequestId,
+    ) -> Result<(), RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::CancelRecap {
+            request_id,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime recap cancellation")?
+    }
+
+    /// Read or mutate the runtime-owned prompt queue. Mutations are serialized
+    /// by the thread actor and return the authoritative post-commit snapshot.
+    pub fn prompt_queue(
+        &self,
+        action: crate::prompt_queue::PromptQueueAction,
+    ) -> Result<
+        crate::prompt_queue::PromptQueueSnapshot,
+        crate::prompt_queue::PromptQueueMutationError,
+    > {
+        self.prompt_queue_dispatch_ready
+            .store(true, Ordering::Release);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::PromptQueue {
+            action,
+            reply: reply_tx,
+        })
+        .map_err(|_| crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable)?;
+        reply_rx.recv().unwrap_or(Err(
+            crate::prompt_queue::PromptQueueMutationError::RuntimeUnavailable,
+        ))
+    }
+
+    pub fn alarms(&self) -> Option<Arc<AlarmStore>> {
+        self.alarms.clone()
+    }
+
+    pub fn subscribe_alarms(&self) -> Option<tokio::sync::watch::Receiver<AlarmsView>> {
+        self.alarms.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn alarm_control(&self, action: AlarmControl) -> Result<AlarmsView, AlarmError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::AlarmControl { action, reply })
+            .map_err(|_| AlarmError::RuntimeUnavailable)?;
+        result.recv().unwrap_or(Err(AlarmError::RuntimeUnavailable))
+    }
+
+    pub fn schedules(&self) -> Option<Arc<ScheduleStore>> {
+        self.schedules.clone()
+    }
+
+    pub fn subscribe_schedules(&self) -> Option<tokio::sync::watch::Receiver<SchedulesView>> {
+        self.schedules.as_ref().map(|store| store.subscribe())
+    }
+
+    pub fn subscribe_deliveries(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Arc<[PresentedDelivery]>>> {
+        self.delivery_feed.as_ref().map(|feed| feed.subscribe())
+    }
+
+    pub fn schedule_control(
+        &self,
+        action: ScheduleControl,
+    ) -> Result<SchedulesView, ScheduleError> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ScheduleControl { action, reply })
+            .map_err(|_| ScheduleError::NotAttached)?;
+        result.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+
+    pub fn schedule_run_now(&self, id: &str) -> Result<RunNowOutcome, ScheduleError> {
+        ScheduleRunNow(self.command_tx.clone()).run(id)
+    }
+
+    pub fn clear_schedule_history(&self, id: &str) -> Result<Cleared, ScheduleError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ClearScheduleHistory {
+            id: id.to_owned(),
+            reply,
+        })
+        .map_err(|_| ScheduleError::NotAttached)?;
+        receive.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+
+    /// Subscribe to authoritative queue revisions. Receivers can always read
+    /// the latest full snapshot, so missed wakeups do not lose state.
+    pub fn subscribe_prompt_queue(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::prompt_queue::PromptQueueSnapshot> {
+        self.prompt_queue_updates.subscribe()
+    }
+
+    pub(crate) fn jsonl_read_live_projection(
+        &self,
+        include_messages: bool,
+        include_turns: bool,
+    ) -> Result<StoredThreadProjection, RuntimeHostError> {
+        let snapshot = self.snapshot()?;
+        let mut projection = SessionStore::new()
+            .read_thread(self.thread_id(), false, false)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to read live thread metadata: {error}"),
+            })?;
+        projection.message_count = snapshot.messages().len();
+        projection.messages = if include_messages {
+            snapshot
+                .messages()
+                .iter()
+                .map(crate::thread_store::message_to_thread_json)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        projection.turns = if include_turns {
+            if let Some(records) = snapshot.conversation_records() {
+                crate::thread_store::conversation_records_to_thread_turns(
+                    self.thread_id(),
+                    records,
+                    usize::MAX,
+                    TurnItemsView::Full,
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to project live thread turns: {error}"),
+                })?
+            } else {
+                crate::thread_store::messages_to_thread_turns(
+                    self.thread_id(),
+                    snapshot.messages(),
+                    usize::MAX,
+                    TurnItemsView::Full,
+                )
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(projection)
+    }
+
+    pub(crate) fn jsonl_list_live_turns(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+    ) -> Result<StoredThreadTurnPage, RuntimeHostError> {
+        let snapshot = self.snapshot()?;
+        let turns = if let Some(records) = snapshot.conversation_records() {
+            crate::thread_store::conversation_records_to_thread_turns(
+                self.thread_id(),
+                records,
+                usize::MAX,
+                items_view,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to project live thread turns: {error}"),
+            })?
+        } else {
+            crate::thread_store::messages_to_thread_turns(
+                self.thread_id(),
+                snapshot.messages(),
+                usize::MAX,
+                items_view,
+            )
+        };
+        Ok(crate::thread_store::page_thread_turns(
+            turns,
+            cursor,
+            limit,
+            sort_direction,
+        ))
+    }
+
+    pub(crate) fn jsonl_list_live_items(
+        &self,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+    ) -> Result<StoredThreadItemPage, RuntimeHostError> {
+        let snapshot = self.snapshot()?;
+        let items = if let Some(records) = snapshot.conversation_records() {
+            crate::thread_store::conversation_records_to_thread_items(
+                self.thread_id(),
+                records,
+                turn_id,
+                usize::MAX,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to project live thread items: {error}"),
+            })?
+        } else {
+            crate::thread_store::messages_to_thread_items(
+                self.thread_id(),
+                snapshot.messages(),
+                turn_id,
+                usize::MAX,
+            )
+        };
+        Ok(crate::thread_store::page_thread_items(
+            items,
+            cursor,
+            limit,
+            sort_direction,
+        ))
+    }
+
+    pub fn read_surface_history(
+        &self,
+    ) -> Result<Vec<crate::runtime_surface::SurfaceHistoryMessage>, RuntimeHostError> {
+        let snapshot = self.snapshot()?;
+        surface_history_messages(snapshot.messages())
+    }
+
+    pub fn goal_runtime(&self) -> Result<GoalRuntimeHandle, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::GoalRuntime { reply: reply_tx })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub(crate) fn set_goal(
+        &self,
+        session_id: &str,
+        objective: String,
+        at: i64,
+    ) -> Result<deepanvil_core::goal_types::ThreadGoal, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SetGoal {
+            session_id: session_id.to_string(),
+            objective,
+            at,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    #[cfg(test)]
+    fn set_goal_with_started(
+        &self,
+        session_id: &str,
+        objective: String,
+        at: i64,
+        started: SyncSender<()>,
+    ) -> Result<deepanvil_core::goal_types::ThreadGoal, RuntimeHostError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::SetGoalForTest {
+            session_id: session_id.to_string(),
+            objective,
+            at,
+            started,
+            reply: reply_tx,
+        })?;
+        receive_reply(reply_rx, "runtime thread")?
+    }
+
+    pub(crate) fn edit_goal(
+        &self,
+        session_id: &str,
+        objective: String,
+        at: i64,
