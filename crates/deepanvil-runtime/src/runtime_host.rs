@@ -24400,3 +24400,816 @@ impl ThreadActor {
             ThreadCommand::SteerOperation {
                 operation_id,
                 input,
+                reply,
+            } => {
+                let accepts = operation_id == active.operation_id
+                    && !active.generation.join.is_finished()
+                    && !active.generation.cancel.is_cancelled()
+                    && !self.task_queue_stop_requested()
+                    && !active.resume_queued;
+                let result = if accepts && active.steer_handle.push(input) {
+                    self.reset_alarm_wakes();
+                    SteerOperationResult::Accepted { generation }
+                } else {
+                    SteerOperationResult::Rejected {
+                        requested_operation_id: operation_id,
+                        active: Some(generation),
+                    }
+                };
+                let _ = reply.send(Ok(result));
+            }
+            ThreadCommand::AdmitGeneration {
+                generation: requested,
+                reply,
+            } => {
+                let accepts = requested == generation
+                    && !active.generation.join.is_finished()
+                    && !active.generation.cancel.is_cancelled()
+                    && !active.resume_queued;
+                let result = if accepts {
+                    GenerationAdmissionResult::Accepted { generation }
+                } else {
+                    GenerationAdmissionResult::Rejected {
+                        requested,
+                        active: Some(generation),
+                    }
+                };
+                let _ = reply.send(Ok(result));
+            }
+            ThreadCommand::ReadState { reply } => {
+                let phase = if active.resume_queued {
+                    GenerationPhase::ResumeQueued
+                } else if active.generation.cancel.is_cancelled() {
+                    GenerationPhase::Interrupted
+                } else {
+                    GenerationPhase::Running
+                };
+                let _ = reply.send(Ok(RuntimeThreadState::Running { generation, phase }));
+            }
+            ThreadCommand::ReadSnapshot { reply } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::ReadToolResultImages {
+                tool_call_id,
+                reply,
+            } => {
+                let source = active
+                    .generation
+                    .tool_images
+                    .for_call(&tool_call_id)
+                    .map(ToolResultImageSource::Live)
+                    .unwrap_or_else(|| {
+                        ToolResultImageSource::History(self.prompt_queue_path.clone())
+                    });
+                let _ = reply.send(Ok(source));
+            }
+            ThreadCommand::ForkEvents { reply } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::GoalRuntime { reply } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::SetGoal { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            #[cfg(test)]
+            ThreadCommand::SetGoalForTest { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::EditGoal { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::ClearGoal { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::MutateIdle { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::BacktrackLastUser { reply } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::ListRewindCheckpoints { reply } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::RewindCheckpoint { reply, .. } => {
+                let _ = reply.send(Err(RuntimeHostError::OperationActive {
+                    operation_id: active.operation_id,
+                }));
+            }
+            ThreadCommand::ShutdownThread { .. } => unreachable!("shutdown handled by actor loop"),
+        }
+    }
+
+    fn pause_active_goal(
+        &mut self,
+        active: &mut ActiveOperation,
+        message: &str,
+    ) -> Result<(), RuntimeHostError> {
+        if active.request.surface_goal_owned {
+            return Ok(());
+        }
+        if let Some(settlement) = self
+            .goal_controller
+            .pending_pause_settlement(active.operation_id)
+        {
+            return settlement.as_ref().map(|_| ()).map_err(Clone::clone);
+        }
+        self.dispatch_goal_pause(active.operation_id, message)
+    }
+
+    fn publish_pending_goal_pause_event(
+        &mut self,
+        state: &mut ThreadActorState,
+        active: &mut ActiveOperation,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(settlement) = self
+            .goal_controller
+            .take_pause_settlement(active.operation_id)
+        else {
+            return Ok(());
+        };
+        let Some(event) = settlement? else {
+            return Ok(());
+        };
+        Self::publish_goal_pause_event(state, active, &event);
+        Ok(())
+    }
+
+    fn publish_goal_pause_event(
+        state: &mut ThreadActorState,
+        active: &ActiveOperation,
+        event: &PendingGoalPauseEvent,
+    ) {
+        let observer = active.request.event_observer();
+        observe_runtime_event(
+            observer.as_deref(),
+            state.events.goal_transitioned(
+                &event.goal_id,
+                &event.previous_state,
+                &event.next_state,
+                &event.reason_code,
+            ),
+        );
+        observe_runtime_event(
+            observer.as_deref(),
+            state.events.goal_paused(
+                &event.goal_id,
+                event.goal_run_id.as_ref(),
+                event.outer_turn_id.as_ref(),
+                event.reason,
+                &event.message,
+            ),
+        );
+    }
+
+    fn publish_goal_recovery_records(
+        state: &mut ThreadActorState,
+        recoveries: Vec<GoalRecoveryRecord>,
+        observer: Option<&dyn EventObserver>,
+    ) {
+        for recovery in recoveries {
+            observe_runtime_event(
+                observer,
+                state.events.goal_recovered(
+                    &recovery.goal_id,
+                    &recovery.stale_goal_run_id,
+                    recovery.outer_turn_id.as_ref(),
+                    &recovery.recovered_state,
+                ),
+            );
+        }
+    }
+
+    fn request_goal_pause(
+        &mut self,
+        active: &mut ActiveOperation,
+        operation_id: OperationId,
+    ) -> Result<PauseGoalRunResult, RuntimeHostError> {
+        let generation = active.generation.context.fence();
+        if operation_id != active.operation_id {
+            return Ok(PauseGoalRunResult::Stale {
+                requested_operation_id: operation_id,
+                active: generation,
+            });
+        }
+        if !self.goal_controller.has_active_control(active.operation_id) {
+            return Ok(PauseGoalRunResult::NotGoalRun { generation });
+        }
+        let already_requested = active.generation.cancel.is_cancelled();
+        self.pause_active_goal(active, "paused by user")?;
+        Ok(if already_requested {
+            PauseGoalRunResult::AlreadyRequested { generation }
+        } else {
+            PauseGoalRunResult::Requested { generation }
+        })
+    }
+
+    fn request_goal_pause_with_reply(
+        &mut self,
+        active: &mut ActiveOperation,
+        operation_id: OperationId,
+        reply: SyncSender<Result<PauseGoalRunResult, RuntimeHostError>>,
+    ) {
+        match self.request_goal_pause(active, operation_id) {
+            Ok(result @ PauseGoalRunResult::Requested { .. })
+            | Ok(result @ PauseGoalRunResult::AlreadyRequested { .. }) => {
+                active.pending_goal_pause_replies.push((reply, result));
+            }
+            result => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn settle_goal_pause_replies(active: &mut ActiveOperation, error: Option<&RuntimeHostError>) {
+        for (reply, result) in active.pending_goal_pause_replies.drain(..) {
+            let result = error.cloned().map_or_else(|| Ok(result), Err);
+            let _ = reply.send(result);
+        }
+        Self::settle_goal_interrupt_replies(active, error);
+    }
+
+    fn settle_goal_interrupt_replies(
+        active: &mut ActiveOperation,
+        error: Option<&RuntimeHostError>,
+    ) {
+        for (reply, result) in active.pending_goal_interrupt_replies.drain(..) {
+            let result = error.cloned().map_or_else(|| Ok(result), Err);
+            let _ = reply.send(result);
+        }
+    }
+
+    fn spawn_generation(
+        &self,
+        mut state: ThreadActorState,
+        request: &HostedTurnRequest,
+        goal_turn: Option<crate::goal_actor::GoalTurnContext>,
+        mut writer: Box<dyn HostedOperationWriter>,
+        mut context: GenerationContext,
+    ) -> ActiveGeneration {
+        #[cfg(test)]
+        writer.set_test_thread_id(self.handle.thread_id());
+        let tool_images = state
+            .thread
+            .session_mut()
+            .conversation_mut()
+            .retained_tool_images();
+        let executor = Arc::clone(&self.executor);
+        let mut task_request = request.clone();
+        task_request.surface_goal_turn = goal_turn;
+        task_request.coalesce_jsonl_deltas = writer.coalesce_jsonl_deltas();
+        let cancel = CancelToken::new();
+        if let Some(factory) = request.generation_handler_factory.as_ref() {
+            context.handlers = factory(context.fence(), cancel.clone());
+        }
+        // These completions carry the model items from this generation on
+        // both paths, even if the live conversation is compacted mid-turn.
+        let reply = self
+            .task_prompt_queue
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(None)));
+        if let Some(reply) = reply.clone() {
+            use deepanvil_core::event_schema::{EventEnvelope, EventType};
+            let observer = task_request.event_observer();
+            task_request =
+                task_request.with_event_observer(Arc::new(move |event: &EventEnvelope| {
+                    if event.event_type == EventType::ModelResponseCompleted
+                        && let Some(text) = event.payload["assistant_content"].as_str()
+                    {
+                        *reply.lock().unwrap_or_else(|error| error.into_inner()) =
+                            Some(text.to_owned());
+                    }
+                    if let Some(observer) = &observer {
+                        observer.observe(event)?;
+                    }
+                    Ok(())
+                }));
+        }
+        let task_context = context.clone();
+        let task_cancel = cancel.clone();
+        let usage_credit = if context.fence().generation_id().as_u64() == 0 {
+            request.usage_credit
+        } else {
+            UsageTotals::default()
+        };
+        let join = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let usage_before = state.thread.session().aggregate_usage_totals();
+            if reply.is_some() {
+                state
+                    .thread
+                    .session_mut()
+                    .cost_tracker_mut()
+                    .start_generation_usage();
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                run_hosted_operation(
+                    executor.as_ref(),
+                    &mut state.thread,
+                    &mut state.events,
+                    &task_request,
+                    &task_context,
+                    writer.as_mut(),
+                    &task_cancel,
+                )
+            }));
+            let outcome = match outcome {
+                Ok(Ok(outcome)) => GenerationTaskOutcome::Executed(outcome),
+                Ok(Err(error)) => GenerationTaskOutcome::ExecutionFailed {
+                    kind: error.kind(),
+                    message: error.to_string(),
+                },
+                Err(payload) => GenerationTaskOutcome::Panicked {
+                    message: panic_message(payload),
+                },
+            };
+            let usage = state
+                .thread
+                .session_mut()
+                .cost_tracker_mut()
+                .take_generation_usage()
+                .unwrap_or_else(|| {
+                    usage_totals_delta(
+                        usage_before,
+                        state.thread.session().aggregate_usage_totals(),
+                    )
+                });
+            let usage_delta = subtract_usage_totals(usage, usage_credit);
+            OperationTaskResult {
+                state,
+                writer,
+                outcome,
+                usage_delta,
+                reply: reply.and_then(|reply| {
+                    reply
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                }),
+            }
+        });
+        ActiveGeneration {
+            context,
+            user_interrupted: false,
+            tool_images,
+            cancel,
+            join,
+        }
+    }
+
+    fn interrupt_if_follow_gapped(&mut self, active: &mut ActiveOperation) -> bool {
+        let Some(follow) = self.operation_recovery.followed.as_ref().filter(|follow| {
+            active
+                .surface_operation
+                .as_ref()
+                .is_some_and(|fence| fence.operation_id == follow.operation)
+                && follow.gapped.load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        let operation = follow.operation.clone();
+        if let Err(error) = self.interrupt_current_generation(active, Some(&operation), true) {
+            eprintln!("deepanvil: cannot interrupt gapped follow: {error}");
+        }
+        true
+    }
+
+    fn interrupt_current_generation(
+        &mut self,
+        active: &mut ActiveOperation,
+        expected_follow: Option<&surface::SurfaceOperationId>,
+        pause_queue: bool,
+    ) -> Result<Option<OperationCompletion>, RuntimeHostError> {
+        let followed = active.surface_operation.clone().filter(|fence| {
+            self.operation_recovery
+                .followed
+                .as_ref()
+                .is_some_and(|follow| follow.operation == fence.operation_id)
+        });
+        if expected_follow.is_some_and(|expected| {
+            followed
+                .as_ref()
+                .is_none_or(|fence| &fence.operation_id != expected)
+        }) {
+            return Ok(None);
+        }
+        if pause_queue {
+            self.pause_prompt_queue_for_interrupt();
+        }
+        if let Some(fence) = followed.filter(|fence| {
+            expected_follow.is_some()
+                || self
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .interactions
+                    .iter()
+                    .any(|request| {
+                        request.fence == *fence
+                            && request.lifecycle == surface::SurfaceInteractionLifecycle::Requested
+                    })
+        }) {
+            if active.surface_terminalization.is_none() {
+                self.commit_surface_terminalization_batch(
+                    active,
+                    &fence,
+                    surface::TerminalizationCause::UserCancel,
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to commit typed user interrupt: {error:?}"),
+                })?;
+            }
+        } else {
+            Self::cancel_active_task_tree(active);
+        }
+        active.generation.user_interrupted = true;
+        Ok(Some(active.completion.clone()))
+    }
+
+    fn cancel_active_task_tree(active: &ActiveOperation) {
+        active.generation.cancel.cancel();
+        let root_task_id = active.root_task_id.clone();
+        if let Err(error) = active.task_registry.signal_stop_tree(&root_task_id) {
+            eprintln!("deepanvil: failed to signal foreground task tree cancellation: {error}");
+            return;
+        }
+        let task_registry = active.task_registry.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = task_registry.request_stop_tree(&root_task_id) {
+                eprintln!("deepanvil: failed to stop foreground task tree: {error}");
+            }
+        });
+    }
+
+    fn finish_surface_background_transfer(
+        &mut self,
+        active: ActiveOperation,
+        result: Result<OperationTaskResult, tokio::task::JoinError>,
+        allow_resume: bool,
+    ) -> Result<(), RuntimeHostError> {
+        let pending = active
+            .surface_background_control
+            .as_ref()
+            .and_then(|control| control.take_transfer())
+            .expect("background transfer is pending");
+        let provider_suspended = matches!(
+            &result,
+            Ok(result)
+                if matches!(
+                    result.outcome,
+                    GenerationTaskOutcome::Executed(
+                        ThreadOperationOutcome::ProviderSuspended { .. }
+                    )
+                )
+        );
+        if !provider_suspended {
+            let _ = pending
+                .reply
+                .send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return self.finish_generation(active, result, allow_resume);
+        }
+
+        let mut result = result.expect("provider-suspended result was matched");
+        let GenerationTaskOutcome::Executed(ThreadOperationOutcome::ProviderSuspended {
+            mut suspension,
+            ..
+        }) = result.outcome
+        else {
+            unreachable!("provider-suspended result was matched");
+        };
+        let fence = active.surface_operation.clone().ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "typed background transfer lost its generation fence".to_string(),
+            }
+        })?;
+        if !self.bind_surface_operation_controller(&pending.client, &fence.operation_id) {
+            let mut suspension = suspension;
+            cancel_and_join_provider_suspension(&mut suspension);
+            result.outcome = GenerationTaskOutcome::ExecutionFailed {
+                kind: io::ErrorKind::PermissionDenied,
+                message: "typed background transfer lost its controller".to_string(),
+            };
+            let _ = pending
+                .reply
+                .send(Err(surface::SurfaceClientCommandError::Unauthorized));
+            return self.finish_generation(active, Ok(result), false);
+        }
+        suspension.delivered = published_reply_prefix(
+            self.resident_surface.coordinator.state().snapshot(),
+            &fence,
+            suspension.identity(),
+            &suspension.delivered.content,
+        );
+        let task_id = active.main_session_task_id.clone().ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "typed background transfer lacks a main-session task".to_string(),
+            }
+        })?;
+        let task_registry = result.state.thread.session().task_registry().clone();
+        let task_record =
+            task_registry
+                .get(&task_id)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "typed background transfer task disappeared".to_string(),
+                })?;
+        let surface_task_id = surface::SurfaceTaskId::try_new(task_id.clone()).map_err(|_| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "typed background transfer task id is invalid".to_string(),
+            }
+        })?;
+        if let Err(error) = task_registry.mark_backgrounded(&task_id) {
+            let mut suspension = suspension;
+            cancel_and_join_provider_suspension(&mut suspension);
+            result.outcome = GenerationTaskOutcome::ExecutionFailed {
+                kind: io::ErrorKind::Other,
+                message: error,
+            };
+            let _ = pending
+                .reply
+                .send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+            return self.finish_generation(active, Ok(result), false);
+        }
+
+        let owner_seed = uuid::Uuid::now_v7();
+        let background_fence = surface::SurfaceBackgroundFence {
+            operation_fence: fence.clone(),
+            background_owner_token: surface::SurfaceBackgroundOwnerToken::new(
+                *surface_sha256(owner_seed.as_bytes()).as_bytes(),
+            ),
+        };
+        let task = surface::SurfaceTask {
+            task_id: surface_task_id.clone(),
+            revision: surface::TaskRevision::try_new(1).expect("one is valid"),
+            task_type: surface::SurfaceTaskType::MainSession,
+            status: surface::SurfaceTaskStatus::Running,
+            backgrounded: true,
+            description: surface::DisplayText::new(task_record.description),
+            created_at: surface::UnixMillis::new(task_record.created_at_ms),
+            started_at: task_record.started_at_ms.map(surface::UnixMillis::new),
+            completed_at: None,
+            parent_operation: Some(fence.operation_id.clone()),
+            parent_task_id: None,
+            background_fence: Some(background_fence.clone()),
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: task_record.retry_count,
+            output_truncated: task_record.output_truncated,
+        };
+        let transfer_batch = self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(
+                        surface::OperationPatch::GenerationTransferred {
+                            fence: fence.clone(),
+                            background_fence: background_fence.clone(),
+                            task_id: Some(surface_task_id.clone()),
+                        },
+                    ),
+                ),
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                        expected_revision: None,
+                        task: task.clone(),
+                    }),
+                ),
+            ],
+            None,
+        );
+        let pending_transfer = PendingTypedProviderTransfer {
+            active,
+            state: result.state,
+            writer: result.writer,
+            usage_delta: result.usage_delta,
+            suspension,
+            request: pending,
+            fence,
+            background_fence,
+            task_id,
+            surface_task_id,
+            surface_task: task,
+            task_registry,
+            batch: transfer_batch,
+            retry_at: tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+        };
+        match self
+            .resident_surface
+            .coordinator
+            .commit_actor_batch(&pending_transfer.batch)
+        {
+            Ok(_) => self.complete_typed_provider_transfer(pending_transfer),
+            Err(error) if self.resident_surface.coordinator.has_incomplete_batch() => {
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "typed provider background transfer retry is pending: {error:?}"
+                ));
+                debug_assert!(self.operation_recovery.pending_provider_transfer.is_none());
+                self.operation_recovery.pending_provider_transfer = Some(pending_transfer);
+                Ok(())
+            }
+            Err(error) => self.fail_uncommitted_typed_provider_transfer(
+                pending_transfer,
+                format!("typed background transfer was not durably committed: {error:?}"),
+            ),
+        }
+    }
+
+    fn complete_typed_provider_transfer(
+        &mut self,
+        mut pending: PendingTypedProviderTransfer,
+    ) -> Result<(), RuntimeHostError> {
+        if let Err(error) = pending.writer.finish_generation(true) {
+            eprintln!(
+                "deepanvil: typed background transfer writer failed after durable handoff: {error}"
+            );
+        }
+        self.usage_ledger.add(pending.usage_delta);
+        let history_writer = pending.state.thread.session_mut().writer_mut().cloned();
+        self.spawn_provider_background_task(
+            &pending.active,
+            &mut pending.state,
+            pending.suspension,
+            Some(TypedProviderBackground {
+                fence: pending.background_fence.clone(),
+                task_id: pending.surface_task_id,
+                task_registry: pending.task_registry.clone(),
+                history_writer,
+                external_tools: pending.active.config.external_tools.clone(),
+                apply_patch: pending.active.config.tools.apply_patch,
+                alarms: pending.active.config.alarms,
+                outcome: Arc::new(Mutex::new(None)),
+            }),
+        )
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!(
+                "durably committed typed background transfer could not launch: {error}"
+            ),
+        })?;
+        self.state = Some(pending.state);
+        self.goal_controller
+            .clear_active(pending.active.operation_id);
+        let completed = pending.active.completion.complete(OperationTerminal {
+            operation_id: pending.active.operation_id,
+            outcome: OperationOutcome::Backgrounded {
+                task_id: pending.task_id,
+            },
+        });
+        debug_assert!(completed);
+        let reply = Self::committed_surface_mutation(
+            pending.request.request_id,
+            pending.fence.operation_id,
+            &pending.batch,
+            surface::TransferBackgroundOutput::HandedOff {
+                background_fence: pending.background_fence,
+                handoff_cursor: pending.batch.cursor_after.clone(),
+                waiter: surface::OperationWaiterHandle::new(),
+            },
+        );
+        let _ = pending.request.reply.send(Ok(reply));
+        if !self.background_controller.has_pending_completion() {
+            self.operation_recovery.terminal_blocked = None;
+        }
+        Ok(())
+    }
+
+    fn fail_uncommitted_typed_provider_transfer(
+        &mut self,
+        pending: PendingTypedProviderTransfer,
+        message: String,
+    ) -> Result<(), RuntimeHostError> {
+        let PendingTypedProviderTransfer {
+            active,
+            state,
+            writer,
+            usage_delta,
+            mut suspension,
+            request,
+            task_id,
+            task_registry,
+            ..
+        } = pending;
+        let _ = task_registry.mark_foregrounded(&task_id);
+        cancel_and_join_provider_suspension(&mut suspension);
+        let _ = request
+            .reply
+            .send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        self.finish_generation(
+            active,
+            Ok(OperationTaskResult {
+                state,
+                writer,
+                outcome: GenerationTaskOutcome::ExecutionFailed {
+                    kind: io::ErrorKind::Other,
+                    message,
+                },
+                usage_delta,
+                reply: None,
+            }),
+            false,
+        )
+    }
+
+    fn rebase_typed_provider_transfer_batch(
+        &self,
+        pending: &PendingTypedProviderTransfer,
+    ) -> surface::SurfaceCommitBatch {
+        self.surface_event_batch_with_commit_id(
+            vec![
+                (
+                    surface::SurfaceScope::Generation {
+                        fence: pending.fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(
+                        surface::OperationPatch::GenerationTransferred {
+                            fence: pending.fence.clone(),
+                            background_fence: pending.background_fence.clone(),
+                            task_id: Some(pending.surface_task_id.clone()),
+                        },
+                    ),
+                ),
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                        expected_revision: None,
+                        task: pending.surface_task.clone(),
+                    }),
+                ),
+            ],
+            None,
+        )
+    }
+
+    fn retry_typed_provider_transfer(&mut self, operation_id: &surface::SurfaceOperationId) {
+        let Some(mut pending) = self.operation_recovery.pending_provider_transfer.take() else {
+            return;
+        };
+        if &pending.fence.operation_id != operation_id {
+            self.operation_recovery.pending_provider_transfer = Some(pending);
+            return;
+        }
+        if self.resident_surface.coordinator.has_incomplete_batch()
+            && !self
+                .resident_surface
+                .coordinator
+                .incomplete_batch_is(&pending.batch)
+        {
+            pending.retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+            self.operation_recovery.pending_provider_transfer = Some(pending);
+            return;
+        }
+        if !self.resident_surface.coordinator.has_incomplete_batch() {
+            pending.batch = self.rebase_typed_provider_transfer_batch(&pending);
+        }
+        match self
+            .resident_surface
+            .coordinator
+            .commit_actor_batch(&pending.batch)
+        {
+            Ok(_) => {
+                if let Err(error) = self.complete_typed_provider_transfer(pending) {
+                    self.operation_recovery.terminal_blocked = Some(error.to_string());
+                }
+            }
+            Err(error) if self.resident_surface.coordinator.has_incomplete_batch() => {
+                pending.retry_at =
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+                self.operation_recovery.pending_provider_transfer = Some(pending);
+                self.operation_recovery.terminal_blocked = Some(format!(
+                    "typed provider background transfer retry is pending: {error:?}"
+                ));
+            }
+            Err(error) => {
+                if let Err(error) = self.fail_uncommitted_typed_provider_transfer(
+                    pending,
+                    format!("typed background transfer retry failed: {error:?}"),
+                ) {
+                    self.operation_recovery.terminal_blocked = Some(error.to_string());
+                }
+            }
