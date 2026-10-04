@@ -11392,3 +11392,816 @@ fn recovered_continuation_resolutions_from_batches(
                                 cursor: batch.cursor_after.clone(),
                                 family: surface::SurfaceFactFamily::Interaction,
                                 event_id: envelope.event_id.clone(),
+                                commit_class: batch.commit_class.clone(),
+                            },
+                            projected_cursor: batch.cursor_after.clone(),
+                        },
+                    );
+                }
+                surface::SurfaceEvent::Interaction(
+                    surface::InteractionPatch::ContinuationDispatchStarted {
+                        interaction_id,
+                        receipt_id,
+                        dispatch_id,
+                        operation_id,
+                        turn_id,
+                        ..
+                    },
+                ) => {
+                    if let Some(resolution) = recovered.get_mut(interaction_id)
+                        && resolution.receipt.receipt_id == *receipt_id
+                    {
+                        resolution.dispatch_state = RecoveredContinuationDispatchState::Started {
+                            dispatch_id: dispatch_id.clone(),
+                            operation_id: operation_id.clone(),
+                            turn_id: turn_id.clone(),
+                        };
+                    }
+                }
+                surface::SurfaceEvent::Interaction(
+                    surface::InteractionPatch::ContinuationDispatchConsumed {
+                        interaction_id,
+                        receipt_id,
+                        dispatch_id,
+                        operation_id,
+                        turn_id,
+                        ..
+                    },
+                ) => {
+                    if let Some(resolution) = recovered.get_mut(interaction_id)
+                        && resolution.receipt.receipt_id == *receipt_id
+                    {
+                        resolution.dispatch_state = RecoveredContinuationDispatchState::Consumed {
+                            dispatch_id: dispatch_id.clone(),
+                            operation_id: operation_id.clone(),
+                            turn_id: turn_id.clone(),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(recovered)
+}
+
+fn continuation_resolution_requires_dispatch(
+    receipt: &surface::SurfaceInteractionResolutionReceipt,
+) -> bool {
+    matches!(
+        receipt.safe_projection,
+        surface::SurfaceInteractionSafeProjection::UserInput { answered: true }
+            | surface::SurfaceInteractionSafeProjection::McpElicitation { accepted: true }
+    )
+}
+
+impl ContinuationTurnCheckpointOwner {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.historical_fence.operation_id
+    }
+
+    fn continuation_operation_identity(
+        &self,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+    ) -> Result<surface::DurableInteractionContinuationOperationIdentity, io::Error> {
+        surface::DurableInteractionContinuationOperationIdentity::try_new(
+            &self.interaction_id,
+            receipt,
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: the durable resolution receipt and exact private winning
+    ///   answer for this recovered UserInput/MCP checkpoint.
+    /// - Output: the versioned private answer fact that must be committed in
+    ///   the same batch as the public resolution, or `None` for cancel/decline.
+    /// - Errors: rejects stale fingerprints, mismatched answer kinds, or an
+    ///   injection type that does not match the durable intent.
+    /// - State changes: none; rendering neither wakes a waiter nor starts a
+    ///   turn and contains no process-local continuation state.
+    fn durable_answer(
+        &self,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+        answer: &surface::SurfaceClientInteractionAnswer,
+    ) -> io::Result<Option<surface::DurableInteractionContinuationAnswer>> {
+        self.capsule
+            .validate_for_execution_context(&self.thread_config_fingerprint)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+        surface::DurableInteractionContinuationAnswer::try_new(&self.capsule, receipt, answer)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    fn render_pinned_user_continuation(
+        &self,
+        receipt: &surface::SurfaceInteractionResolutionReceipt,
+        answer: &surface::DurableInteractionContinuationAnswer,
+    ) -> io::Result<String> {
+        answer
+            .validate(&self.capsule, receipt)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+        if answer.injection().context_kind()
+            != surface::ContinuationTurnContextKind::PinnedUserTaskNotification
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cold-recovery continuation injection kind is unsupported",
+            ));
+        }
+        let interaction_id = uuid::Uuid::from_bytes(*self.interaction_id.as_bytes());
+        let operation_id = uuid::Uuid::from_bytes(*self.historical_fence.operation_id.as_bytes());
+        let receipt_id = uuid::Uuid::from_bytes(*receipt.receipt_id.as_bytes());
+        let response_id = uuid::Uuid::from_bytes(*receipt.response_id.as_bytes());
+        Ok(format!(
+            "{}\ninteraction_id: {interaction_id}\nrequest_identity: {}\noperation_id: {operation_id}\ngeneration_id: {}\nresolution_receipt_id: {receipt_id}\nresponse_id: {response_id}\nanswer:\n{answer_text}",
+            answer.injection().template().as_str(),
+            answer.request_identity().as_str(),
+            self.historical_fence.generation_id.get(),
+            answer_text = answer.answer_text(&self.capsule),
+        ))
+    }
+}
+
+impl ColdRecoveryPermissionOwner {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.historical_fence.operation_id
+    }
+}
+
+impl ColdRecoveryToolApprovalOwner {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.historical_fence.operation_id
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: the cold owner that re-parked one restartable ToolApproval,
+    ///   its durable allow receipt, the current thread-owned execution
+    ///   dependencies, and output/event adapters.
+    /// - Output: delegates the exact persisted BeforeInvocation intent to the
+    ///   recovered tool dispatcher, which commits InvocationStarted before
+    ///   dispatch and commits the observed result to the historical fence.
+    /// - Errors: rejects a different owner epoch, interaction identity,
+    ///   fingerprint, intent kind, or non-allow receipt before dispatch.
+    /// - State changes and external calls: never creates a live original
+    ///   operation or waiter; all tool side effects remain behind the durable
+    ///   InvocationStarted boundary owned by the historical committer.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    fn dispatch_after_approval<W: io::Write>(
+        &self,
+        actor: &mut ThreadActor,
+        config: &RunConfig,
+        events: &mut EventFactory,
+        sink: &mut EventSink<W>,
+        approval_receipt: &surface::SurfaceInteractionResolutionReceipt,
+        dependencies: RecoveredToolExecutionDependencies<'_>,
+        subagent_child_executor: crate::agent_child::ChildAgentExecutor<io::Sink>,
+        workflow_child_executor: crate::agent_child::ChildAgentExecutor<
+            crate::workflow::runner::SharedEventBuffer,
+        >,
+    ) -> io::Result<ToolExecutionCompletion> {
+        let snapshot = actor.resident_surface.coordinator.state().snapshot();
+        if snapshot.thread.owner_epoch != self.cold_owner_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cold-recovery ToolApproval owner epoch is stale",
+            ));
+        }
+        let Some(interaction) = snapshot
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == self.interaction_id)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "cold-recovery ToolApproval interaction is missing",
+            ));
+        };
+        if interaction.fence != self.historical_fence
+            || !matches!(
+                approval_receipt.safe_projection,
+                surface::SurfaceInteractionSafeProjection::ToolApproval { allowed: true }
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cold-recovery ToolApproval resolution is not authorized",
+            ));
+        }
+        let intent = match self
+            .capsule
+            .restart_intent(&self.thread_config_fingerprint)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?
+        {
+            surface::DurableInteractionContinuationIntent::ToolInvocation(intent) => intent,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cold-recovery owner contains a non-tool intent",
+                ));
+            }
+        };
+        actor.dispatch_recovered_tool_intent(
+            config,
+            events,
+            sink,
+            intent,
+            &self.historical_fence,
+            self.capsule
+                .execution_context_fingerprint()
+                .expect("restartable capsule has a fingerprint"),
+            &self.thread_config_fingerprint,
+            approval_receipt,
+            dependencies,
+            subagent_child_executor,
+            workflow_child_executor,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColdRecoveryCheckpointFailure {
+    Missing,
+    Executing,
+    Unsafe,
+    Unsupported,
+    StaleContext,
+}
+
+impl ColdRecoveryCheckpointFailure {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Missing => 1,
+            Self::Unsupported => 2,
+            Self::StaleContext => 3,
+            Self::Unsafe => 4,
+            Self::Executing => 5,
+        }
+    }
+
+    fn diagnostic(self) -> surface::SafeDiagnosticText {
+        let reason = match self {
+            Self::Missing => "Missing",
+            Self::Executing => "Executing",
+            Self::Unsafe => "Unsafe",
+            Self::Unsupported => "Unsupported",
+            Self::StaleContext => "StaleContext",
+        };
+        surface::SafeDiagnosticText::try_new(format!(
+            "cold recovery rejected durable interaction checkpoint: {reason}"
+        ))
+        .expect("fixed cold-recovery diagnostic is bounded")
+    }
+
+    fn failure_class(self) -> surface::GenerationExecutionFailureClass {
+        match self {
+            Self::Executing | Self::Unsafe => {
+                surface::GenerationExecutionFailureClass::ExternalEffectAmbiguous
+            }
+            Self::Missing | Self::Unsupported | Self::StaleContext => {
+                surface::GenerationExecutionFailureClass::RuntimeInvariant
+            }
+        }
+    }
+}
+
+fn merge_cold_recovery_checkpoint_failure(
+    failures: &mut HashMap<surface::SurfaceOperationId, ColdRecoveryCheckpointFailure>,
+    operation_id: surface::SurfaceOperationId,
+    failure: ColdRecoveryCheckpointFailure,
+) {
+    failures
+        .entry(operation_id)
+        .and_modify(|current| {
+            if failure.priority() > current.priority() {
+                *current = failure;
+            }
+        })
+        .or_insert(failure);
+}
+
+fn encoded_restartable_capsule(
+    interaction: &surface::SurfaceInteractionView,
+) -> Result<&[u8], ColdRecoveryCheckpointFailure> {
+    match (&interaction.kind, &interaction.recovery_disposition) {
+        (
+            surface::SurfaceInteractionKind::ToolApproval,
+            surface::InteractionUnavailableDisposition::RestartableToolApproval { capsule },
+        )
+        | (
+            surface::SurfaceInteractionKind::PermissionRequest,
+            surface::InteractionUnavailableDisposition::RestartablePermissionRequest { capsule },
+        )
+        | (
+            surface::SurfaceInteractionKind::UserInput,
+            surface::InteractionUnavailableDisposition::RestartableUserInput { capsule },
+        )
+        | (
+            surface::SurfaceInteractionKind::McpElicitation,
+            surface::InteractionUnavailableDisposition::RestartableMcpElicitation { capsule },
+        ) => Ok(capsule),
+        (
+            surface::SurfaceInteractionKind::PermissionRequest,
+            surface::InteractionUnavailableDisposition::FailOperation,
+        ) => Err(ColdRecoveryCheckpointFailure::Unsafe),
+        (
+            surface::SurfaceInteractionKind::ToolApproval
+            | surface::SurfaceInteractionKind::UserInput
+            | surface::SurfaceInteractionKind::McpElicitation,
+            surface::InteractionUnavailableDisposition::FailOperation,
+        ) => Err(ColdRecoveryCheckpointFailure::Missing),
+        (
+            surface::SurfaceInteractionKind::ToolApproval
+            | surface::SurfaceInteractionKind::PermissionRequest
+            | surface::SurfaceInteractionKind::UserInput
+            | surface::SurfaceInteractionKind::McpElicitation,
+            surface::InteractionUnavailableDisposition::RestartableToolApproval { .. }
+            | surface::InteractionUnavailableDisposition::RestartablePermissionRequest { .. }
+            | surface::InteractionUnavailableDisposition::RestartableUserInput { .. }
+            | surface::InteractionUnavailableDisposition::RestartableMcpElicitation { .. },
+        ) => Err(ColdRecoveryCheckpointFailure::Unsupported),
+        _ => Err(ColdRecoveryCheckpointFailure::Unsupported),
+    }
+}
+
+fn preflight_encoded_restartable_capsule(
+    encoded: &[u8],
+) -> Result<(), ColdRecoveryCheckpointFailure> {
+    if encoded.is_empty() {
+        return Err(ColdRecoveryCheckpointFailure::Missing);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(encoded).map_err(|_| ColdRecoveryCheckpointFailure::Unsupported)?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ColdRecoveryCheckpointFailure::Missing)?;
+    if !matches!(version, 1 | 2 | 3) {
+        return Err(ColdRecoveryCheckpointFailure::Unsupported);
+    }
+    if version == 1 {
+        return Ok(());
+    }
+    let disposition = value
+        .get("disposition")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ColdRecoveryCheckpointFailure::Missing)?;
+    match disposition {
+        "Restartable" => {
+            if value.get("intent").is_none_or(serde_json::Value::is_null) {
+                Err(ColdRecoveryCheckpointFailure::Missing)
+            } else {
+                Ok(())
+            }
+        }
+        "Executing" => Err(ColdRecoveryCheckpointFailure::Executing),
+        "Unsafe" => Err(ColdRecoveryCheckpointFailure::Unsafe),
+        "Unsupported" => Err(ColdRecoveryCheckpointFailure::Unsupported),
+        _ => Err(ColdRecoveryCheckpointFailure::Unsupported),
+    }
+}
+
+fn cold_recovery_failure_from_capsule_error(
+    error: surface::DurableInteractionContinuationCapsuleError,
+) -> ColdRecoveryCheckpointFailure {
+    match error {
+        surface::DurableInteractionContinuationCapsuleError::MissingPermissionRetryContext
+        | surface::DurableInteractionContinuationCapsuleError::MissingDisposition
+        | surface::DurableInteractionContinuationCapsuleError::MissingExecutionContextFingerprint {
+            ..
+        }
+        | surface::DurableInteractionContinuationCapsuleError::MissingRestartableIntent {
+            ..
+        } => ColdRecoveryCheckpointFailure::Missing,
+        surface::DurableInteractionContinuationCapsuleError::UnsupportedVersion { .. }
+        | surface::DurableInteractionContinuationCapsuleError::UnsupportedInteractionKind { .. }
+        | surface::DurableInteractionContinuationCapsuleError::IntentKindMismatch { .. }
+        | surface::DurableInteractionContinuationCapsuleError::InvalidEncoding => {
+            ColdRecoveryCheckpointFailure::Unsupported
+        }
+        surface::DurableInteractionContinuationCapsuleError::ExecutionContextFingerprintMismatch
+        | surface::DurableInteractionContinuationCapsuleError::AuthorityFenceMismatch { .. }
+        | surface::DurableInteractionContinuationCapsuleError::InvocationIdMismatch { .. }
+        | surface::DurableInteractionContinuationCapsuleError::RequestIntentMismatch { .. } => {
+            ColdRecoveryCheckpointFailure::StaleContext
+        }
+        surface::DurableInteractionContinuationCapsuleError::UnexpectedExecutionContextFingerprint {
+            ..
+        }
+        | surface::DurableInteractionContinuationCapsuleError::UnexpectedIntentForDisposition {
+            ..
+        } => ColdRecoveryCheckpointFailure::Unsafe,
+        surface::DurableInteractionContinuationCapsuleError::NonRestartableDisposition {
+            disposition,
+        } => match disposition {
+            surface::DurableInteractionContinuationDisposition::Restartable => {
+                ColdRecoveryCheckpointFailure::Missing
+            }
+            surface::DurableInteractionContinuationDisposition::Executing => {
+                ColdRecoveryCheckpointFailure::Executing
+            }
+            surface::DurableInteractionContinuationDisposition::Unsafe => {
+                ColdRecoveryCheckpointFailure::Unsafe
+            }
+            surface::DurableInteractionContinuationDisposition::Unsupported => {
+                ColdRecoveryCheckpointFailure::Unsupported
+            }
+        },
+    }
+}
+
+/// Function intent contract:
+///
+/// - Input: one persisted ToolApproval, PermissionRequest, UserInput, or MCP
+///   interaction plus the recovered thread execution-context fingerprint.
+/// - Output: the exact restartable capsule only when version, kind, identity,
+///   fence, request, intent, disposition, and fingerprint all still agree.
+/// - Errors: classifies every invalid checkpoint as Missing, Executing,
+///   Unsafe, Unsupported, or StaleContext without exposing private answers.
+/// - State changes and external calls: none; classification is read-only and
+///   cannot rotate a route, create a waiter, resume a call stack, or dispatch
+///   a side effect.
+fn classify_restartable_cold_recovery_capsule(
+    interaction: &surface::SurfaceInteractionView,
+    observed_fingerprint: &surface::Sha256Digest,
+) -> Result<surface::DurableInteractionContinuationCapsule, ColdRecoveryCheckpointFailure> {
+    let encoded = encoded_restartable_capsule(interaction)?;
+    preflight_encoded_restartable_capsule(encoded)?;
+    let capsule = surface::DurableInteractionContinuationCapsule::decode(encoded)
+        .map_err(cold_recovery_failure_from_capsule_error)?;
+    match capsule.disposition() {
+        surface::DurableInteractionContinuationDisposition::Restartable => {}
+        surface::DurableInteractionContinuationDisposition::Executing => {
+            return Err(ColdRecoveryCheckpointFailure::Executing);
+        }
+        surface::DurableInteractionContinuationDisposition::Unsafe => {
+            return Err(ColdRecoveryCheckpointFailure::Unsafe);
+        }
+        surface::DurableInteractionContinuationDisposition::Unsupported => {
+            return Err(ColdRecoveryCheckpointFailure::Unsupported);
+        }
+    }
+    if capsule.kind() != interaction.kind {
+        return Err(ColdRecoveryCheckpointFailure::Unsupported);
+    }
+    if capsule.interaction_id() != &interaction.interaction_id
+        || capsule.fence() != &interaction.fence
+        || capsule.request().to_surface_request() != interaction.request
+    {
+        return Err(ColdRecoveryCheckpointFailure::StaleContext);
+    }
+    capsule
+        .validate_for_execution_context(observed_fingerprint)
+        .map_err(cold_recovery_failure_from_capsule_error)?;
+    Ok(capsule)
+}
+
+fn tool_checkpoint_projection_failure(
+    disposition: surface::ToolInvocationRecoveryDisposition,
+) -> Option<ColdRecoveryCheckpointFailure> {
+    match disposition {
+        surface::ToolInvocationRecoveryDisposition::RestartableBeforeInvocation => None,
+        surface::ToolInvocationRecoveryDisposition::FailClosedStarted
+        | surface::ToolInvocationRecoveryDisposition::FailClosedExecuting => {
+            Some(ColdRecoveryCheckpointFailure::Executing)
+        }
+        surface::ToolInvocationRecoveryDisposition::FailClosedUnsafe => {
+            Some(ColdRecoveryCheckpointFailure::Unsafe)
+        }
+    }
+}
+
+fn permission_checkpoint_projection_failure(
+    disposition: surface::PermissionRetryRecoveryDisposition,
+) -> Option<ColdRecoveryCheckpointFailure> {
+    match disposition {
+        surface::PermissionRetryRecoveryDisposition::RestartablePreSideEffect => None,
+        surface::PermissionRetryRecoveryDisposition::FailClosedExecuting => {
+            Some(ColdRecoveryCheckpointFailure::Executing)
+        }
+        surface::PermissionRetryRecoveryDisposition::FailClosedUnsafe => {
+            Some(ColdRecoveryCheckpointFailure::Unsafe)
+        }
+    }
+}
+
+/// Freeze the thread-owned execution configuration used to decide whether a
+/// persisted ToolApproval intent may be dispatched after a cold restart. The
+/// digest deliberately records only execution-affecting values and API-key
+/// presence, never credential contents.
+fn cold_recovery_thread_config_fingerprint(
+    config: &RunConfig,
+    snapshot: &surface::SurfaceSnapshot,
+) -> surface::Sha256Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"deepanvil-cold-recovery-tool-approval-owner-v1\0");
+    hasher.update(
+        serde_json::to_vec(&snapshot.settings.effective)
+            .expect("surface runtime settings are serializable"),
+    );
+    macro_rules! hash_debug_part {
+        ($value:expr) => {{
+            hasher.update(format!("{:?}", $value).as_bytes());
+            hasher.update([0]);
+        }};
+    }
+    hash_debug_part!(config.app_version);
+    hash_debug_part!(config.provider);
+    hash_debug_part!(config.model_runtime);
+    hash_debug_part!(config.mcp_servers);
+    hash_debug_part!(config.hooks);
+    hash_debug_part!(config.external_tools);
+    hash_debug_part!(config.permission_profiles);
+    hash_debug_part!(config.permission_rules);
+    hash_debug_part!(config.additional_working_directories);
+    hash_debug_part!(config.budget);
+    hash_debug_part!(config.subagents);
+    hash_debug_part!(config.tools);
+    hash_debug_part!(config.workflows);
+    hash_debug_part!(config.auto_memory);
+    hash_debug_part!(config.api_key.is_some());
+    hash_debug_part!(config.base_url);
+    surface::Sha256Digest::new(hasher.finalize().into())
+}
+
+/// New ToolApproval checkpoints also attest that recording verified the
+/// actor can restore the approved tool definition and that it is not MCP.
+/// Older approvals lack that proof (v2 admitted MCP and absent definitions)
+/// and must fail closed even with an unchanged app version
+/// and actor config. Keep this epoch separate from permission/continuation
+/// fingerprints so only old ToolApproval checkpoints become stale.
+fn cold_recovery_tool_approval_config_fingerprint(
+    config: &RunConfig,
+    snapshot: &surface::SurfaceSnapshot,
+) -> surface::Sha256Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"deepanvil-cold-recovery-tool-approval-definition-v3\0");
+    hasher.update(cold_recovery_thread_config_fingerprint(config, snapshot).as_bytes());
+    surface::Sha256Digest::new(hasher.finalize().into())
+}
+
+/// Rebuild only restartable ToolApproval owners. Every malformed, stale,
+/// started, non-tool, or fingerprint-mismatched capsule is intentionally left
+/// for the existing fail-closed recovery path.
+fn recover_cold_tool_approval_owners_on_start(
+    config: &RunConfig,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<
+    (
+        HashMap<surface::SurfaceInteractionId, ColdRecoveryToolApprovalOwner>,
+        HashMap<surface::SurfaceInteractionId, ResidentSurfaceInteraction>,
+        HashMap<surface::SurfaceOperationId, ColdRecoveryCheckpointFailure>,
+    ),
+    RuntimeHostError,
+> {
+    let observed_fingerprint =
+        cold_recovery_tool_approval_config_fingerprint(config, coordinator.state().snapshot());
+    let cold_owner_epoch = coordinator.state().snapshot().thread.owner_epoch;
+    let candidates = coordinator
+        .state()
+        .snapshot()
+        .interactions
+        .iter()
+        .filter(|interaction| {
+            interaction.kind == surface::SurfaceInteractionKind::ToolApproval
+                && matches!(
+                    interaction.lifecycle,
+                    surface::SurfaceInteractionLifecycle::Requested
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut owners = HashMap::new();
+    let mut interactions = HashMap::new();
+    let mut failures = HashMap::new();
+    for interaction in candidates {
+        let capsule =
+            match classify_restartable_cold_recovery_capsule(&interaction, &observed_fingerprint) {
+                Ok(capsule) => capsule,
+                Err(failure) => {
+                    merge_cold_recovery_checkpoint_failure(
+                        &mut failures,
+                        interaction.fence.operation_id.clone(),
+                        failure,
+                    );
+                    continue;
+                }
+            };
+        if let Some(failure) = tool_checkpoint_projection_failure(
+            coordinator
+                .state()
+                .snapshot()
+                .tool_invocation_recovery_disposition(&capsule),
+        ) {
+            merge_cold_recovery_checkpoint_failure(
+                &mut failures,
+                interaction.fence.operation_id.clone(),
+                failure,
+            );
+            continue;
+        }
+        let current_epoch = match interaction.route {
+            surface::SurfaceInteractionRoute::Unassigned { epoch }
+            | surface::SurfaceInteractionRoute::Exclusive { epoch, .. }
+            | surface::SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => epoch,
+        };
+        let next_epoch =
+            surface::ResponseRouteEpoch::try_new(current_epoch.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "cold-recovery ToolApproval route epoch exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "cold-recovery ToolApproval route epoch is invalid".to_string(),
+            })?;
+        let next_revision = surface::InteractionRevision::try_new(
+            interaction.revision.get().checked_add(1).ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "cold-recovery ToolApproval revision exhausted".to_string(),
+                }
+            })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "cold-recovery ToolApproval revision is invalid".to_string(),
+        })?;
+        let snapshot = coordinator.state().snapshot().clone();
+        let batch = runtime_surface_event_batch(
+            &snapshot,
+            vec![(
+                surface::SurfaceScope::Generation {
+                    fence: interaction.fence.clone(),
+                },
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                    interaction_id: interaction.interaction_id.clone(),
+                    expected_revision: interaction.revision,
+                    next_revision,
+                    route: surface::SurfaceInteractionRoute::Unassigned { epoch: next_epoch },
+                }),
+            )],
+            None,
+        );
+        coordinator
+            .commit_generation_batch(interaction.fence.clone(), &batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to re-park cold-recovery ToolApproval interaction: {error:?}"
+                ),
+            })?;
+        let owner = ColdRecoveryToolApprovalOwner {
+            interaction_id: interaction.interaction_id.clone(),
+            historical_fence: interaction.fence.clone(),
+            cold_owner_epoch,
+            thread_config_fingerprint: observed_fingerprint.clone(),
+            capsule,
+        };
+        let record = surface::BrokerInteractionRequestRecord {
+            thread_id: interaction.fence.thread_id.clone(),
+            interaction_id: interaction.interaction_id.clone(),
+            fence: interaction.fence,
+            kind: interaction.kind,
+            request: interaction.request,
+            response_token: surface::SurfaceResponseToken::new(random_token_bytes()),
+            answer_policy: surface::BrokerInteractionAnswerPolicy::NativeStrict,
+            recovery_disposition: interaction.recovery_disposition,
+        };
+        interactions.insert(
+            owner.interaction_id.clone(),
+            ResidentSurfaceInteraction {
+                record,
+                route: surface::BrokerInteractionResponseRoute::Unassigned { epoch: next_epoch },
+                revision: next_revision,
+                waiter: None,
+                private_response: None,
+                pending_background_route: None,
+                winning_receipt: None,
+                resolution_ack: None,
+                projected_cursor: None,
+                cancelled: None,
+            },
+        );
+        owners.insert(owner.interaction_id.clone(), owner);
+    }
+    Ok((owners, interactions, failures))
+}
+
+/// Rebuild only permission checkpoints that prove the bound tool remained at
+/// the durable pre-side-effect boundary. Unknown, malformed, already-started,
+/// or fingerprint-mismatched requests remain on the normal fail-closed path.
+fn recover_cold_permission_owners_on_start(
+    config: &RunConfig,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<
+    (
+        HashMap<surface::SurfaceInteractionId, ColdRecoveryPermissionOwner>,
+        HashMap<surface::SurfaceInteractionId, ResidentSurfaceInteraction>,
+        HashMap<surface::SurfaceOperationId, ColdRecoveryCheckpointFailure>,
+    ),
+    RuntimeHostError,
+> {
+    let observed_fingerprint =
+        cold_recovery_thread_config_fingerprint(config, coordinator.state().snapshot());
+    let cold_owner_epoch = coordinator.state().snapshot().thread.owner_epoch;
+    let candidates = coordinator
+        .state()
+        .snapshot()
+        .interactions
+        .iter()
+        .filter(|interaction| {
+            interaction.kind == surface::SurfaceInteractionKind::PermissionRequest
+                && matches!(
+                    interaction.lifecycle,
+                    surface::SurfaceInteractionLifecycle::Requested
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut owners = HashMap::new();
+    let mut interactions = HashMap::new();
+    let mut failures = HashMap::new();
+    for interaction in candidates {
+        let capsule =
+            match classify_restartable_cold_recovery_capsule(&interaction, &observed_fingerprint) {
+                Ok(capsule) => capsule,
+                Err(failure) => {
+                    merge_cold_recovery_checkpoint_failure(
+                        &mut failures,
+                        interaction.fence.operation_id.clone(),
+                        failure,
+                    );
+                    continue;
+                }
+            };
+        if let Some(failure) = permission_checkpoint_projection_failure(
+            coordinator
+                .state()
+                .snapshot()
+                .permission_retry_recovery_disposition(&capsule),
+        ) {
+            merge_cold_recovery_checkpoint_failure(
+                &mut failures,
+                interaction.fence.operation_id.clone(),
+                failure,
+            );
+            continue;
+        }
+        let current_epoch = match interaction.route {
+            surface::SurfaceInteractionRoute::Unassigned { epoch }
+            | surface::SurfaceInteractionRoute::Exclusive { epoch, .. }
+            | surface::SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => epoch,
+        };
+        let next_epoch =
+            surface::ResponseRouteEpoch::try_new(current_epoch.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "cold-recovery PermissionRequest route epoch exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "cold-recovery PermissionRequest route epoch is invalid".to_string(),
+            })?;
+        let next_revision = surface::InteractionRevision::try_new(
+            interaction.revision.get().checked_add(1).ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "cold-recovery PermissionRequest revision exhausted".to_string(),
+                }
+            })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "cold-recovery PermissionRequest revision is invalid".to_string(),
+        })?;
+        let snapshot = coordinator.state().snapshot().clone();
+        let batch = runtime_surface_event_batch(
+            &snapshot,
+            vec![(
+                surface::SurfaceScope::Generation {
+                    fence: interaction.fence.clone(),
+                },
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::RouteChanged {
+                    interaction_id: interaction.interaction_id.clone(),
+                    expected_revision: interaction.revision,
+                    next_revision,
+                    route: surface::SurfaceInteractionRoute::Unassigned { epoch: next_epoch },
+                }),
+            )],
+            None,
+        );
+        coordinator
+            .commit_generation_batch(interaction.fence.clone(), &batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to re-park cold-recovery PermissionRequest interaction: {error:?}"
+                ),
+            })?;
+        let owner = ColdRecoveryPermissionOwner {
+            interaction_id: interaction.interaction_id.clone(),
+            historical_fence: interaction.fence.clone(),
+            cold_owner_epoch,
+            thread_config_fingerprint: observed_fingerprint.clone(),
+            capsule,
+        };
+        let record = surface::BrokerInteractionRequestRecord {
+            thread_id: interaction.fence.thread_id.clone(),
+            interaction_id: interaction.interaction_id.clone(),
+            fence: interaction.fence,
+            kind: interaction.kind,
+            request: interaction.request,
