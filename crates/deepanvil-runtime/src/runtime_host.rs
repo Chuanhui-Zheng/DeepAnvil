@@ -8138,3 +8138,817 @@ fn reconcile_goal_surface_outbox_on_start(
         .is_empty();
     let has_goal = store
         .get_by_session(&session_id)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to inspect durable Goal for surface recovery: {error}"),
+        })?
+        .is_some();
+    if !has_pending && !has_goal {
+        return Ok(());
+    }
+    drop(store);
+    let runtime =
+        thread
+            .goal_runtime_handle()
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to open Goal runtime for surface recovery: {error}"),
+            })?;
+    let pending = runtime
+        .pending_surface_mutations(&session_id)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to read durable Goal surface outbox: {error}"),
+        })?;
+    let superseded =
+        replace_interrupted_goal_continuation_on_start(coordinator, &runtime, &pending)?;
+    for mutation in pending {
+        if superseded.contains(&mutation.receipt.store_commit_id) {
+            continue;
+        }
+        settle_goal_surface_mutation_on_start(coordinator, &runtime, &mutation)?;
+    }
+    let stored =
+        runtime
+            .read(&session_id)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to inspect durable Goal during surface recovery: {error}"),
+            })?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let surface_goal = coordinator.state().snapshot().goal.clone();
+    match surface_goal {
+        None => {
+            let owner_epoch = coordinator.state().snapshot().thread.owner_epoch.get();
+            let command_digest = *surface_sha256(
+                &serde_json::to_vec(&("adopt_goal", &session_id, &stored))
+                    .expect("Goal adoption digest input is serializable"),
+            )
+            .as_bytes();
+            let mutation = runtime
+                .adopt_for_surface(
+                    &session_id,
+                    GoalSurfaceMutationContext {
+                        store_commit_id: uuid::Uuid::now_v7().to_string(),
+                        command_digest,
+                        goal_owner_epoch: owner_epoch,
+                    },
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to adopt legacy Goal into typed surface: {error}"),
+                })?;
+            settle_goal_surface_mutation_on_start(coordinator, &runtime, &mutation)?;
+        }
+        Some(goal) => {
+            if stored.goal_id.as_str() != goal.goal_id.as_str() {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: "Goal store identity disagrees with recovered typed surface"
+                        .to_string(),
+                });
+            }
+            if let (Some(stored_run), Some(surface_run)) =
+                (stored.current_run.as_ref(), goal.current_run.as_ref())
+            {
+                if stored_run.goal_run_id.as_str() != surface_run.goal_run_id.as_str() {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: "Goal store run identity disagrees with recovered typed surface"
+                            .to_string(),
+                    });
+                }
+                let operation_terminal = coordinator
+                    .state()
+                    .snapshot()
+                    .operation_history
+                    .iter()
+                    .any(|operation| {
+                        operation.operation_id == surface_run.operation_id
+                            && operation.terminal.is_some()
+                    });
+                if operation_terminal {
+                    let stale_identity = match &surface_run.phase {
+                        surface::SurfaceGoalRunPhase::Preparing => None,
+                        surface::SurfaceGoalRunPhase::InFlight { .. } => Some(
+                            coordinator
+                                .state()
+                                .snapshot()
+                                .operation_history
+                                .iter()
+                                .find(|operation| {
+                                    operation.operation_id == surface_run.operation_id
+                                })
+                                .and_then(|operation| {
+                                    operation
+                                        .generations
+                                        .iter()
+                                        .rev()
+                                        .find_map(|generation| generation.goal_identity.clone())
+                                })
+                                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                                    message: "in-flight Goal recovery lacks its exact generation identity"
+                                        .to_string(),
+                                })?,
+                        ),
+                        surface::SurfaceGoalRunPhase::Settled { .. } => {
+                            return Err(RuntimeHostError::ThreadStartFailed {
+                                message:
+                                    "terminal operation cannot recover an already-settled Goal run"
+                                        .to_string(),
+                            });
+                        }
+                    };
+                    let expected_goal_revision =
+                        u32::try_from(goal.goal_revision.get()).map_err(|_| {
+                            RuntimeHostError::ThreadStartFailed {
+                                message: "Goal revision exceeds durable store range".to_string(),
+                            }
+                        })?;
+                    let recovery_message =
+                        "recovered a Goal run whose runtime operation ended during restart"
+                            .to_string();
+                    let command_digest = *surface_sha256(
+                        &serde_json::to_vec(&(
+                            "recover_goal_run",
+                            &session_id,
+                            goal.goal_id.as_str(),
+                            goal.goal_revision.get(),
+                            surface_run.operation_id.as_bytes(),
+                            &stale_identity,
+                        ))
+                        .expect("Goal recovery digest input is serializable"),
+                    )
+                    .as_bytes();
+                    let mutation = runtime
+                        .recover_run_for_surface(
+                            RecoverGoalRunForSurfaceInput {
+                                session_id: session_id.clone(),
+                                expected_goal_id: stored.goal_id,
+                                expected_goal_revision,
+                                stale_identity: stale_identity.map(Box::new),
+                                recovery_message,
+                                recovered_at: chrono::Utc::now().timestamp(),
+                            },
+                            GoalSurfaceMutationContext {
+                                store_commit_id: uuid::Uuid::now_v7().to_string(),
+                                command_digest,
+                                goal_owner_epoch: coordinator
+                                    .state()
+                                    .snapshot()
+                                    .thread
+                                    .owner_epoch
+                                    .get(),
+                            },
+                        )
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: format!("failed to recover durable Goal run: {error}"),
+                        })?;
+                    settle_goal_surface_mutation_on_start(coordinator, &runtime, &mutation)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_interrupted_workflow_surfaces_on_start(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    loop {
+        let snapshot = coordinator.state().snapshot().clone();
+        let Some((task, workflow)) = snapshot.tasks.iter().find_map(|task| {
+            let background_fence = task.background_fence.as_ref()?;
+            let operation_terminal = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == background_fence.operation_fence.operation_id
+                    && operation.terminal.is_some()
+            });
+            if !operation_terminal
+                || !matches!(
+                    task.status,
+                    surface::SurfaceTaskStatus::Queued
+                        | surface::SurfaceTaskStatus::Running
+                        | surface::SurfaceTaskStatus::Paused
+                        | surface::SurfaceTaskStatus::Stopping
+                        | surface::SurfaceTaskStatus::ApprovalRequired
+                )
+            {
+                return None;
+            }
+            let workflow = snapshot.workflows.iter().find(|workflow| {
+                workflow.task_id == task.task_id
+                    && matches!(
+                        workflow.status,
+                        surface::SurfaceWorkflowStatus::Queued
+                            | surface::SurfaceWorkflowStatus::Running
+                            | surface::SurfaceWorkflowStatus::Paused
+                            | surface::SurfaceWorkflowStatus::Stopping
+                            | surface::SurfaceWorkflowStatus::AsyncLaunched
+                    )
+            })?;
+            Some((task.clone(), workflow.clone()))
+        }) else {
+            return Ok(());
+        };
+
+        let next_task_revision =
+            surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "recovered workflow task revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "recovered workflow task revision is invalid".to_string(),
+            })?;
+        let stopping_revision = if workflow.status == surface::SurfaceWorkflowStatus::Stopping {
+            workflow.revision
+        } else {
+            surface::WorkflowRevision::try_new(workflow.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "recovered workflow stopping revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "recovered workflow stopping revision is invalid".to_string(),
+            })?
+        };
+        let stopped_revision =
+            surface::WorkflowRevision::try_new(stopping_revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "recovered workflow stopped revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "recovered workflow stopped revision is invalid".to_string(),
+            })?;
+        let result_revision =
+            surface::WorkflowRevision::try_new(stopped_revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "recovered workflow result revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "recovered workflow result revision is invalid".to_string(),
+            })?;
+        let reason =
+            surface::DisplayText::new("Workflow interrupted by runtime owner restart".to_string());
+        let mut events = vec![(
+            surface::SurfaceScope::Thread,
+            surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                task_id: task.task_id,
+                expected_revision: task.revision,
+                next_revision: next_task_revision,
+                status: surface::SurfaceTaskStatus::Stopped,
+                completed_at: Some(surface::UnixMillis::new(
+                    chrono::Utc::now().timestamp_millis(),
+                )),
+                result: Some(reason.clone()),
+                error: None,
+            }),
+        )];
+        if workflow.status != surface::SurfaceWorkflowStatus::Stopping {
+            events.push((
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::Stopping {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow.workflow_run_id.clone(),
+                        workflow_revision: workflow.revision,
+                        parent: workflow.parent.clone(),
+                    },
+                    next_revision: stopping_revision,
+                    reason: reason.clone(),
+                }),
+            ));
+        }
+        events.extend([
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::Stopped {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow.workflow_run_id.clone(),
+                        workflow_revision: stopping_revision,
+                        parent: workflow.parent.clone(),
+                    },
+                    next_revision: stopped_revision,
+                    reason: reason.clone(),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::ResultReady {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow.workflow_run_id.clone(),
+                        workflow_revision: stopped_revision,
+                        parent: workflow.parent,
+                    },
+                    next_revision: result_revision,
+                    result: surface::SurfaceWorkflowResult {
+                        result_id: surface::SurfaceWorkflowResultId::try_new(format!(
+                            "workflow-result-{}",
+                            workflow.workflow_run_id.as_str()
+                        ))
+                        .map_err(|_| {
+                            RuntimeHostError::ThreadStartFailed {
+                                message: "recovered workflow result identity is invalid"
+                                    .to_string(),
+                            }
+                        })?,
+                        tool_use_id: None,
+                        status: surface::SurfaceWorkflowResultStatus::Failed,
+                        content: reason,
+                        acknowledged_by_operation: None,
+                    },
+                }),
+            ),
+        ]);
+        let batch = runtime_surface_event_batch(&snapshot, events, None);
+        coordinator.commit_actor_batch(&batch).map_err(|error| {
+            RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to reconcile interrupted typed workflow surface: {error:?}"
+                ),
+            }
+        })?;
+    }
+}
+
+fn reconcile_durable_workflow_outcomes_on_start(
+    thread: &RuntimeThread,
+    config: &RunConfig,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    let cwd = config
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "workflow recovery requires a working directory".to_string(),
+        })?;
+    let task_registry = thread.session().task_registry().clone();
+    let runner =
+        WorkflowRunner::for_session(config.clone(), task_registry, &cwd).map_err(|error| {
+            RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to resolve workflow runtime storage: {error}"),
+            }
+        })?;
+    loop {
+        let snapshot = coordinator.state().snapshot().clone();
+        let mut durable_outcome = None;
+        for task in &snapshot.tasks {
+            let Some(background_fence) = task.background_fence.as_ref() else {
+                continue;
+            };
+            if snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == background_fence.operation_fence.operation_id
+                    && operation.terminal.is_some()
+            }) || !matches!(
+                task.status,
+                surface::SurfaceTaskStatus::Queued
+                    | surface::SurfaceTaskStatus::Running
+                    | surface::SurfaceTaskStatus::Paused
+                    | surface::SurfaceTaskStatus::Stopping
+                    | surface::SurfaceTaskStatus::ApprovalRequired
+            ) {
+                continue;
+            }
+            let Some(workflow) = snapshot.workflows.iter().find(|workflow| {
+                workflow.task_id == task.task_id
+                    && matches!(
+                        workflow.status,
+                        surface::SurfaceWorkflowStatus::Running
+                            | surface::SurfaceWorkflowStatus::Stopping
+                            | surface::SurfaceWorkflowStatus::AsyncLaunched
+                    )
+            }) else {
+                continue;
+            };
+            let record = runner
+                .reconcile_durable_terminal_outcome(
+                    task.task_id.as_str(),
+                    workflow.workflow_run_id.as_str(),
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!(
+                        "failed to reconcile durable workflow outcome stores: {error}"
+                    ),
+                })?;
+            if let Some(record) = record {
+                durable_outcome = Some((task.clone(), workflow.clone(), record));
+                break;
+            }
+            runner
+                .settle_runtime_restart_without_durable_outcome(
+                    task.task_id.as_str(),
+                    workflow.workflow_run_id.as_str(),
+                )
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to settle interrupted workflow persistence: {error}"),
+                })?;
+        }
+        let Some((task, workflow, record)) = durable_outcome else {
+            return Ok(());
+        };
+
+        let background_fence = task
+            .background_fence
+            .clone()
+            .expect("typed workflow task owns a background fence");
+        let operation_id = background_fence.operation_fence.operation_id.clone();
+        let next_task_revision =
+            surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "durable workflow task revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "durable workflow task revision is invalid".to_string(),
+            })?;
+        let next_workflow_revision =
+            surface::WorkflowRevision::try_new(workflow.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "durable workflow revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "durable workflow revision is invalid".to_string(),
+            })?;
+        let second_workflow_revision = surface::WorkflowRevision::try_new(
+            next_workflow_revision.get().checked_add(1).ok_or_else(|| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: "durable workflow second revision exhausted".to_string(),
+                }
+            })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "durable workflow second revision is invalid".to_string(),
+        })?;
+        let workflow_fence = surface::SurfaceWorkflowFence {
+            workflow_run_id: workflow.workflow_run_id.clone(),
+            workflow_revision: workflow.revision,
+            parent: workflow.parent.clone(),
+        };
+        let content = surface::DisplayText::new(
+            record
+                .result
+                .clone()
+                .or_else(|| record.error.clone())
+                .unwrap_or_else(|| "Workflow stopped".to_string()),
+        );
+        let usage = surface_usage_totals(record.usage.clone().unwrap_or_default());
+        let diagnostic =
+            surface::SafeDiagnosticText::try_new("background workflow failed before projection")
+                .expect("fixed diagnostic is bounded");
+        let projected_status = if workflow.status == surface::SurfaceWorkflowStatus::Stopping {
+            TaskStatus::Stopped
+        } else {
+            record.status
+        };
+        let (
+            task_status,
+            workflow_patches,
+            terminal_workflow_revision,
+            result_status,
+            stop_reason,
+            terminal,
+        ) = match projected_status {
+            TaskStatus::Completed => (
+                surface::SurfaceTaskStatus::Completed,
+                vec![surface::WorkflowPatch::Completed {
+                    fence: workflow_fence,
+                    next_revision: next_workflow_revision,
+                }],
+                next_workflow_revision,
+                surface::SurfaceWorkflowResultStatus::Success,
+                surface::GenerationStopReason::Completed {
+                    status: surface::GenerationCompletionStatus::Success,
+                },
+                surface::OperationTerminal::Succeeded {
+                    usage: usage.clone(),
+                },
+            ),
+            TaskStatus::Stopped => {
+                let (patches, terminal_revision) =
+                    if workflow.status == surface::SurfaceWorkflowStatus::Stopping {
+                        (
+                            vec![surface::WorkflowPatch::Stopped {
+                                fence: workflow_fence,
+                                next_revision: next_workflow_revision,
+                                reason: content.clone(),
+                            }],
+                            next_workflow_revision,
+                        )
+                    } else {
+                        (
+                            vec![
+                                surface::WorkflowPatch::Stopping {
+                                    fence: workflow_fence,
+                                    next_revision: next_workflow_revision,
+                                    reason: content.clone(),
+                                },
+                                surface::WorkflowPatch::Stopped {
+                                    fence: surface::SurfaceWorkflowFence {
+                                        workflow_run_id: workflow.workflow_run_id.clone(),
+                                        workflow_revision: next_workflow_revision,
+                                        parent: workflow.parent.clone(),
+                                    },
+                                    next_revision: second_workflow_revision,
+                                    reason: content.clone(),
+                                },
+                            ],
+                            second_workflow_revision,
+                        )
+                    };
+                (
+                    surface::SurfaceTaskStatus::Stopped,
+                    patches,
+                    terminal_revision,
+                    surface::SurfaceWorkflowResultStatus::Failed,
+                    surface::GenerationStopReason::Cancelled {
+                        cause: surface::TerminalizationCause::UserCancel,
+                    },
+                    surface::OperationTerminal::Cancelled {
+                        reason: surface::CancelReason::User,
+                    },
+                )
+            }
+            TaskStatus::Cancelled => (
+                surface::SurfaceTaskStatus::Cancelled,
+                vec![surface::WorkflowPatch::Cancelled {
+                    fence: workflow_fence,
+                    next_revision: next_workflow_revision,
+                    reason: content.clone(),
+                }],
+                next_workflow_revision,
+                surface::SurfaceWorkflowResultStatus::Failed,
+                surface::GenerationStopReason::Cancelled {
+                    cause: surface::TerminalizationCause::UserCancel,
+                },
+                surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User,
+                },
+            ),
+            TaskStatus::Failed => (
+                surface::SurfaceTaskStatus::Failed,
+                vec![surface::WorkflowPatch::Failed {
+                    fence: workflow_fence,
+                    next_revision: next_workflow_revision,
+                    error: content.clone(),
+                }],
+                next_workflow_revision,
+                surface::SurfaceWorkflowResultStatus::Failed,
+                surface::GenerationStopReason::ExecutionFailed {
+                    class: surface::GenerationExecutionFailureClass::Workflow,
+                    message: diagnostic.clone(),
+                },
+                surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::Workflow,
+                    message: diagnostic,
+                },
+            ),
+            _ => unreachable!("candidate durable workflow outcome is terminal"),
+        };
+        let result_revision = surface::WorkflowRevision::try_new(
+            terminal_workflow_revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "durable workflow result revision exhausted".to_string(),
+                })?,
+        )
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "durable workflow result revision is invalid".to_string(),
+        })?;
+        let finalize_intent_id =
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let terminal_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let mut completion_events = vec![(
+            surface::SurfaceScope::Thread,
+            surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                task_id: task.task_id,
+                expected_revision: task.revision,
+                next_revision: next_task_revision,
+                status: task_status,
+                completed_at: record.completed_at_ms.map(surface::UnixMillis::new),
+                result: record.result.map(surface::DisplayText::new),
+                error: record.error.map(surface::DisplayText::new),
+            }),
+        )];
+        completion_events.extend(workflow_patches.into_iter().map(|patch| {
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(patch),
+            )
+        }));
+        completion_events.extend([
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Workflow(surface::WorkflowPatch::ResultReady {
+                    fence: surface::SurfaceWorkflowFence {
+                        workflow_run_id: workflow.workflow_run_id.clone(),
+                        workflow_revision: terminal_workflow_revision,
+                        parent: workflow.parent.clone(),
+                    },
+                    next_revision: result_revision,
+                    result: surface::SurfaceWorkflowResult {
+                        result_id: surface::SurfaceWorkflowResultId::try_new(format!(
+                            "workflow-result-{}",
+                            workflow.workflow_run_id.as_str()
+                        ))
+                        .map_err(|_| {
+                            RuntimeHostError::ThreadStartFailed {
+                                message: "durable workflow result identity is invalid".to_string(),
+                            }
+                        })?,
+                        tool_use_id: None,
+                        status: result_status,
+                        content,
+                        acknowledged_by_operation: None,
+                    },
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: background_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+                    fence: background_fence.operation_fence.clone(),
+                    reason: stop_reason.clone(),
+                    usage_delta: usage.clone(),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: background_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::FinalizationStarted {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal_commit_id: terminal_commit_id.clone(),
+                    selected_cause: surface::OperationFinalizationCause::GenerationStop(
+                        stop_reason,
+                    ),
+                    suspended_cause: None,
+                    expected_settlements: Vec::new(),
+                }),
+            ),
+        ]);
+        let completion_batch = runtime_surface_event_batch(&snapshot, completion_events, None);
+        coordinator
+            .commit_workflow_background_stop_batch(
+                background_fence.clone(),
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+                &completion_batch,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to project durable workflow completion during recovery: {error:?}"
+                ),
+            })?;
+        let terminal_batch = runtime_surface_event_batch(
+            coordinator.state().snapshot(),
+            vec![(
+                surface::SurfaceScope::Background {
+                    fence: background_fence,
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                    record: surface::OperationTerminalRecord {
+                        operation_id: operation_id.clone(),
+                        finalize_intent_id: finalize_intent_id.clone(),
+                        terminal,
+                        usage,
+                        source_diagnostic_digest: None,
+                        settlement_receipts: Vec::new(),
+                        completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                            "provider recovery terminal has no verifier proof",
+                        ),
+                        committed_at: surface::UnixMillis::new(
+                            chrono::Utc::now().timestamp_millis(),
+                        ),
+                    },
+                }),
+            )],
+            Some(terminal_commit_id.clone()),
+        );
+        coordinator
+            .commit_finalizer_batch(operation_id, finalize_intent_id, &terminal_batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to terminalize durable workflow completion during recovery: {error:?}"
+                ),
+            })?;
+    }
+}
+
+fn interrupted_background_provider_reply(
+    snapshot: &surface::SurfaceSnapshot,
+    fence: &surface::SurfaceOperationFence,
+    response: Option<&crate::model_response::RuntimeModelResponse>,
+) -> Option<crate::model_response::RuntimeModelResponse> {
+    let response = response?;
+    let partial = published_reply_prefix(
+        snapshot,
+        fence,
+        &response.identity,
+        response
+            .response
+            .assistant_content
+            .as_deref()
+            .unwrap_or_default(),
+    );
+    crate::provider_turn::cut_short_response(
+        partial,
+        &response.identity,
+        deepanvil_core::conversation::CutShort::Interrupted,
+    )
+}
+
+fn reconcile_foreground_history_on_start(
+    thread: &mut RuntimeThread,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+    config: &RunConfig,
+) -> Result<(), RuntimeHostError> {
+    let snapshot = coordinator.state().snapshot();
+    let Some(operation) = snapshot.foreground_operation.as_ref() else {
+        return Ok(());
+    };
+    let Some((_, writer)) = thread.session().event_publication_store() else {
+        return Ok(());
+    };
+    let startup_error = |error: &dyn fmt::Debug| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to restore foreground conversation history: {error:?}"),
+    };
+    let mut journaled_items = HashSet::new();
+    let mut journaled_results = HashSet::new();
+    let mut unscoped_results = HashSet::new();
+    let mut journaled_prompt_turns = HashSet::new();
+    let mut has_unscoped_prompts = false;
+    let live_items = snapshot
+        .items
+        .iter()
+        .map(surface::surface_item_id)
+        .collect::<HashSet<_>>();
+    let live_calls = snapshot
+        .tools
+        .iter()
+        .map(|tool| (&tool.request.turn_id, &tool.request.tool_call_id))
+        .collect::<HashSet<_>>();
+    let mut legacy_steers = HashMap::new();
+    for record in writer.conversation_records() {
+        let has_surface_id = record
+            .item_id
+            .as_ref()
+            .is_some_and(|id| live_items.contains(id));
+        if let Some(id) = record.item_id {
+            journaled_items.insert(id);
+        }
+        match Message::from(record.message) {
+            Message::Tool { tool_call_id, .. } => {
+                if let Some(turn) = record.turn_id {
+                    journaled_results.insert((turn, tool_call_id));
+                } else {
+                    unscoped_results.insert(tool_call_id);
+                }
+            }
+            Message::User {
+                origin: deepanvil_core::conversation::UserOrigin::Steer,
+                content,
+                ..
+            } => {
+                if !has_surface_id && let Some(turn) = record.turn_id {
+                    let text = surface_persisted_display_text(
+                        &deepanvil_core::external_content::unmark(&content),
+                    );
+                    *legacy_steers
+                        .entry((turn, text.as_str().to_owned()))
+                        .or_insert(0) += 1;
+                }
+            }
+            Message::User { .. } => {
+                if let Some(turn) = record.turn_id {
+                    journaled_prompt_turns.insert(turn);
+                } else {
+                    has_unscoped_prompts = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Legacy user rows have neither ID. Match them to the resolved input
+    // preceding them in the journal. New files skip this additional scan.
+    let mut unscoped_prompts = VecDeque::new();
+    if has_unscoped_prompts {
+        use crate::thread_store::{
+            HydrateImages, SessionRecord, SessionRecordSnapshot, StoredMessage,
+        };
+        use deepanvil_core::conversation::UserOrigin;
+
+        let transcript =
+            SessionRecordSnapshot::open(writer.path()).map_err(|error| startup_error(&error))?;
+        let mut records = transcript
+            .records(HydrateImages::NotToolMessages)
+            .map_err(|error| startup_error(&error))?;
+        while let Some(record) = records.next() {
+            if let SessionRecord::Message {
+                turn_id: None,
+                message:
+                    StoredMessage::User {
+                        content,
