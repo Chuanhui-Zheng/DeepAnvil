@@ -26026,3 +26026,816 @@ impl ThreadActor {
             .thread
             .session()
             .session_id()
+            .map(str::to_string);
+        let runtime = result.state.thread.initialized_goal_runtime_handle();
+        let unavailable = || LegacyGoalContinuationResult {
+            admission: GoalContinuationAdmission::Reject {
+                code: GoalContinuationRejectCode::RuntimeUnavailable,
+                message: "goal continuation requires an initialized persistent session".to_string(),
+            },
+            envelope: None,
+            record: None,
+        };
+        let (Some(session_id), Some(runtime)) = (session_id, runtime) else {
+            self.finish_legacy_goal_continuation_worker(active, result, Ok(unavailable()));
+            return Ok(());
+        };
+        let work = LegacyGoalContinuationWork {
+            runtime,
+            session_id,
+            preflight: GoalContinuationPreflight {
+                cancelled: active.generation.cancel.is_cancelled(),
+                disposition,
+                queued_user_input: active.steer_handle.has_pending(),
+                active_workflow: result.state.thread.session().has_active_workflows(),
+                plan_mode: active.config.approval_mode == ApprovalMode::Plan,
+                duplicate_admission: active.goal_admitted_generation == Some(fence),
+            },
+            trigger,
+            last_outer_status,
+            last_end_reason,
+            plan_snapshot: conversation
+                .internal_context
+                .get(deepanvil_core::conversation::PLAN_CONTEXT_FRAGMENT_ID)
+                .map(|fragment| fragment.content.clone()),
+            previous_checkpoint: previous_assistant_checkpoint(conversation),
+        };
+        if self.goal_controller.is_blocking() {
+            self.finish_legacy_goal_continuation_worker(active, result, Ok(unavailable()));
+            return Ok(());
+        }
+        let spawned = self.spawn_goal_blocking(
+            "legacy Goal continuation preview",
+            GoalBlockingCompletionKind::PreviewCommit,
+            move || prepare_legacy_goal_continuation_worker(work),
+            move |actor, worker| {
+                actor.finish_legacy_goal_continuation_worker(active, result, worker);
+            },
+        );
+        debug_assert!(
+            spawned.is_ok(),
+            "legacy Goal continuation worker was prevalidated"
+        );
+        Ok(())
+    }
+
+    fn finish_legacy_goal_continuation_worker(
+        &mut self,
+        mut active: ActiveOperation,
+        mut result: OperationTaskResult,
+        worker: Result<LegacyGoalContinuationResult, RuntimeHostError>,
+    ) {
+        let prepared = worker.unwrap_or_else(|error| LegacyGoalContinuationResult {
+            admission: GoalContinuationAdmission::Reject {
+                code: GoalContinuationRejectCode::RuntimeUnavailable,
+                message: error.to_string(),
+            },
+            envelope: None,
+            record: None,
+        });
+        if let Some(record) = prepared.record.as_ref() {
+            let (admitted, reason) = match &prepared.admission {
+                GoalContinuationAdmission::Admit { reason } => {
+                    (true, goal_continuation_reason_name(*reason))
+                }
+                GoalContinuationAdmission::Reject { code, .. } => {
+                    (false, goal_continuation_reject_name(*code))
+                }
+            };
+            observe_runtime_event(
+                active.request.event_observer().as_deref(),
+                result.state.events.goal_continuation_admission(
+                    &record.goal_id,
+                    record.current_run.as_ref().map(|run| &run.goal_run_id),
+                    record
+                        .current_run
+                        .as_ref()
+                        .and_then(|run| run.outer_turn_id.as_ref()),
+                    admitted,
+                    reason,
+                    &record.state,
+                    record
+                        .current_run
+                        .as_ref()
+                        .map(|run| run.continuation_count)
+                        .unwrap_or_default(),
+                ),
+            );
+        }
+        match (prepared.admission, prepared.envelope) {
+            (GoalContinuationAdmission::Admit { .. }, Some(mut envelope)) => {
+                active.goal_admitted_generation = Some(active.generation.context.fence());
+                if let Err(error) = result.writer.finish_generation(false) {
+                    self.complete_failed_legacy_goal_operation(active, result.state, error);
+                    return;
+                }
+                if let Some(task_id) = active.runtime_task_id.as_deref() {
+                    result
+                        .state
+                        .thread
+                        .lifecycle_mut()
+                        .start_task_with_id(RuntimeTaskKind::Agent, task_id);
+                }
+                let continuation = active
+                    .generation
+                    .context
+                    .fence()
+                    .generation_id()
+                    .as_u64()
+                    .saturating_add(1);
+                envelope.continuation = usize::try_from(continuation).unwrap_or(usize::MAX);
+                // The first prompt's record does not fit this one.
+                let prompt = goal_continuation_envelope_prompt(&envelope);
+                active.request.prompt = prompt.text;
+                active.request.typed_parts = Some(prompt.typed);
+                active.request.turn_id = TurnId::new();
+                active.request.continuation = None;
+                active.request.goal_turn_origin =
+                    deepanvil_core::goal_runtime::GoalTurnOrigin::Continuation;
+                active.request.resumes_existing_turn = false;
+                let context = GenerationContext::new(
+                    active.generation.context.fence().next(),
+                    active.steer_handle.clone(),
+                    false,
+                    HostedGenerationHandlers::default(),
+                    active.config.clone(),
+                    active.execution_policy.clone(),
+                );
+                let state = self.flush_provider_replies_before_continuation(result.state);
+                active.generation = self.spawn_generation(
+                    state,
+                    &active.request,
+                    self.goal_controller
+                        .active_turn(active.operation_id)
+                        .cloned(),
+                    result.writer,
+                    context,
+                );
+                self.active = Some(active);
+            }
+            (GoalContinuationAdmission::Reject { code, message }, _) => {
+                self.persist_queued_goal_input(&mut result.state, &active, code);
+                let pause_reason = match code {
+                    GoalContinuationRejectCode::QueuedUserInput
+                    | GoalContinuationRejectCode::PendingInteraction
+                    | GoalContinuationRejectCode::PlanMode => {
+                        Some(deepanvil_core::goal_runtime::GoalPauseReason::User)
+                    }
+                    GoalContinuationRejectCode::ActiveWorkflow => {
+                        Some(deepanvil_core::goal_runtime::GoalPauseReason::WaitingForWorkflow)
+                    }
+                    GoalContinuationRejectCode::DuplicateAdmission => {
+                        Some(deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure)
+                    }
+                    _ => None,
+                };
+                if let Some(pause_reason) = pause_reason {
+                    result.state.thread.session_mut().replace_goal_context(None);
+                    if let Err(error) = self.dispatch_legacy_goal_pause_before_completion(
+                        active,
+                        result,
+                        pause_reason,
+                        message,
+                    ) {
+                        eprintln!("deepanvil: failed to dispatch rejected Goal pause: {error}");
+                        self.operation_recovery.terminal_blocked = Some(error.to_string());
+                    }
+                    return;
+                }
+                if let Err(error) = self.finish_legacy_goal_without_continuation(active, result) {
+                    self.operation_recovery.terminal_blocked = Some(error.to_string());
+                }
+            }
+            _ => {
+                if let Err(error) = self.finish_legacy_goal_without_continuation(active, result) {
+                    self.operation_recovery.terminal_blocked = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    fn dispatch_legacy_goal_pause_before_completion(
+        &mut self,
+        active: ActiveOperation,
+        result: OperationTaskResult,
+        reason: deepanvil_core::goal_runtime::GoalPauseReason,
+        message: String,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(control) = self
+            .goal_controller
+            .active_control(active.operation_id)
+            .cloned()
+        else {
+            return self.finish_legacy_goal_without_continuation(active, result);
+        };
+        let operation_id = active.operation_id;
+        self.spawn_goal_blocking(
+            "rejected legacy Goal continuation pause",
+            GoalBlockingCompletionKind::PauseResume,
+            move || prepare_goal_pause_worker(control, reason, message),
+            move |actor, settlement| {
+                let mut result = result;
+                match settlement {
+                    Ok(Some(event)) => {
+                        Self::publish_goal_pause_event(&mut result.state, &active, &event);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("deepanvil: rejected Goal pause settlement failed: {error}");
+                        result.outcome = GenerationTaskOutcome::ExecutionFailed {
+                            kind: io::ErrorKind::Other,
+                            message: error.to_string(),
+                        };
+                    }
+                }
+                if let Err(error) = actor.finish_legacy_goal_without_continuation(active, result) {
+                    actor.goal_controller.clear_active(operation_id);
+                    actor.operation_recovery.terminal_blocked = Some(error.to_string());
+                }
+            },
+        )
+    }
+
+    fn complete_failed_legacy_goal_operation(
+        &mut self,
+        active: ActiveOperation,
+        state: ThreadActorState,
+        error: io::Error,
+    ) {
+        self.state = Some(state);
+        self.goal_controller.clear_active(active.operation_id);
+        let completed = active.completion.complete(OperationTerminal {
+            operation_id: active.operation_id,
+            outcome: OperationOutcome::ExecutionFailed {
+                kind: error.kind(),
+                message: error.to_string(),
+            },
+        });
+        debug_assert!(completed, "operation terminal must complete exactly once");
+    }
+
+    fn finish_legacy_goal_without_continuation(
+        &mut self,
+        active: ActiveOperation,
+        mut result: OperationTaskResult,
+    ) -> Result<(), RuntimeHostError> {
+        if let Err(error) = result.writer.finish_generation(true) {
+            self.complete_failed_legacy_goal_operation(active, result.state, error);
+            return Ok(());
+        }
+        let outcome = match result.outcome {
+            GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                status,
+                writes_applied,
+                ..
+            }) => {
+                let mut completion_event = result.state.events.session_completed(
+                    status.clone(),
+                    result.state.thread.session().session_id(),
+                    writes_applied,
+                );
+                result
+                    .state
+                    .thread
+                    .session()
+                    .apply_completion_context(&mut completion_event.payload);
+                observe_runtime_event(active.request.event_observer().as_deref(), completion_event);
+                OperationOutcome::Completed(status.clone())
+            }
+            GenerationTaskOutcome::ExecutionFailed { kind, message } => {
+                OperationOutcome::ExecutionFailed { kind, message }
+            }
+            GenerationTaskOutcome::Panicked { message } => OperationOutcome::Panicked { message },
+            GenerationTaskOutcome::Executed(ThreadOperationOutcome::ProviderSuspended {
+                ..
+            }) => OperationOutcome::ExecutionFailed {
+                kind: io::ErrorKind::Other,
+                message: "legacy Goal continuation unexpectedly suspended its provider".to_string(),
+            },
+        };
+        self.state = Some(result.state);
+        self.goal_controller.clear_active(active.operation_id);
+        let completed = active.completion.complete(OperationTerminal {
+            operation_id: active.operation_id,
+            outcome,
+        });
+        debug_assert!(completed, "operation terminal must complete exactly once");
+        Ok(())
+    }
+
+    fn persist_queued_goal_input(
+        &self,
+        state: &mut ThreadActorState,
+        active: &ActiveOperation,
+        code: GoalContinuationRejectCode,
+    ) {
+        if code != GoalContinuationRejectCode::QueuedUserInput {
+            return;
+        }
+        self.persist_pending_steer_inputs(state, active);
+    }
+
+    fn persist_pending_steer_inputs(&self, state: &mut ThreadActorState, active: &ActiveOperation) {
+        for steer in active.steer_handle.drain_inputs() {
+            state.thread.session_mut().append_pending_steer(&steer);
+        }
+    }
+}
+
+fn cancel_and_join_background_workflows(
+    task_registry: &TaskRegistry,
+    events: &EventFactory,
+    observer: Option<Arc<dyn EventObserver>>,
+    workflows: RuntimeBackgroundWorkflows,
+) {
+    for workflow in workflows.into_inner() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        run_workflow_background_task(
+            workflow,
+            WorkflowBackgroundTaskContext {
+                task_registry: task_registry.clone(),
+                observer: observer.clone(),
+                events: events.fork(),
+            },
+            &cancel,
+        );
+    }
+}
+
+fn cancel_and_join_provider_suspension(suspension: &mut RuntimeProviderSuspension) {
+    suspension.cancel();
+    loop {
+        match suspension.recv_timeout(Duration::from_millis(10)) {
+            Ok(RuntimeProviderSuspensionEvent::Completed(_))
+            | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(RuntimeProviderSuspensionEvent::Step(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn parse_hosted_workflow_args(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    if trimmed.starts_with('{') {
+        let value: Value = serde_json::from_str(trimmed).map_err(|error| error.to_string())?;
+        if value.is_object() {
+            return Ok(value);
+        }
+        return Err("workflow args JSON must be an object".to_string());
+    }
+
+    let mut object = serde_json::Map::new();
+    for part in trimmed.split_whitespace() {
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!("workflow arg `{part}` must use key=value"));
+        };
+        if key.trim().is_empty() {
+            return Err("workflow arg key cannot be empty".to_string());
+        }
+        let parsed_value =
+            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
+        object.insert(key.to_string(), parsed_value);
+    }
+    Ok(Value::Object(object))
+}
+
+fn run_workflow_background_task(
+    workflow: BackgroundWorkflowRun,
+    context: WorkflowBackgroundTaskContext,
+    cancel: &CancelToken,
+) {
+    let BackgroundWorkflowRun {
+        task_id,
+        run_id,
+        workflow_name,
+        handle,
+        tool_use_id,
+        ..
+    } = workflow;
+    let mut events = context.events;
+    let mut stop_requested = false;
+    while !handle.is_finished() {
+        if cancel.is_cancelled() && !stop_requested {
+            let _ = context.task_registry.request_stop(&task_id);
+            stop_requested = true;
+        }
+        observe_runtime_event(
+            context.observer.as_deref(),
+            events.workflow_tasks_updated(&context.task_registry.list()),
+        );
+        thread::sleep(WORKFLOW_BACKGROUND_POLL_INTERVAL);
+    }
+
+    let joined = handle.join();
+    emit_workflow_task_status(
+        context.observer.as_deref(),
+        &mut events,
+        &context.task_registry,
+        &task_id,
+    );
+    let task_status = context.task_registry.get(&task_id).map(|task| task.status);
+    match joined {
+        Ok(Ok(result)) if task_status == Some(TaskStatus::Completed) => {
+            observe_runtime_event(
+                context.observer.as_deref(),
+                events.workflow_completed(&task_id, &run_id, &workflow_name),
+            );
+            observe_runtime_event(
+                context.observer.as_deref(),
+                events.workflow_result_available(
+                    &task_id,
+                    &run_id,
+                    &workflow_name,
+                    tool_use_id.as_deref(),
+                    "completed",
+                    &result.status_line,
+                ),
+            );
+        }
+        Ok(Ok(result)) => {
+            observe_runtime_event(
+                context.observer.as_deref(),
+                events.workflow_failed(
+                    &task_id,
+                    &run_id,
+                    &workflow_name,
+                    tool_use_id.as_deref(),
+                    &result.status_line,
+                ),
+            );
+        }
+        Ok(Err(error)) => {
+            observe_runtime_event(
+                context.observer.as_deref(),
+                events.workflow_failed(
+                    &task_id,
+                    &run_id,
+                    &workflow_name,
+                    tool_use_id.as_deref(),
+                    &error.to_string(),
+                ),
+            );
+        }
+        Err(_) => {
+            let _ = context
+                .task_registry
+                .fail(&task_id, "workflow thread panicked".to_string());
+            emit_workflow_task_status(
+                context.observer.as_deref(),
+                &mut events,
+                &context.task_registry,
+                &task_id,
+            );
+            observe_runtime_event(
+                context.observer.as_deref(),
+                events.workflow_failed(
+                    &task_id,
+                    &run_id,
+                    &workflow_name,
+                    tool_use_id.as_deref(),
+                    "workflow thread panicked",
+                ),
+            );
+        }
+    }
+}
+
+fn emit_workflow_task_status(
+    observer: Option<&dyn EventObserver>,
+    events: &mut EventFactory,
+    task_registry: &TaskRegistry,
+    task_id: &str,
+) {
+    let tasks = task_registry.list();
+    if let Some(task) = tasks.iter().find(|task| task.id == task_id) {
+        observe_runtime_event(observer, events.task_status_updated(task));
+    }
+    observe_runtime_event(observer, events.workflow_tasks_updated(&tasks));
+}
+
+fn run_hosted_operation(
+    executor: &dyn ThreadOperationExecutor,
+    thread: &mut RuntimeThread,
+    events: &mut EventFactory,
+    request: &HostedTurnRequest,
+    generation: &GenerationContext,
+    writer: &mut (dyn io::Write + Send),
+    cancel: &CancelToken,
+) -> io::Result<ThreadOperationOutcome> {
+    match request.envelope {
+        HostedOperationEnvelope::Turn => {
+            let turn_request = request.thread_turn_request(generation);
+            let event_observer = request.event_observer();
+            if request.allows_goal_tools()
+                && let Some(session_id) = thread.session().session_id().map(str::to_string)
+            {
+                let handle = thread.goal_runtime_handle().map_err(io::Error::other)?;
+                let goal = handle
+                    .project_thread_goal(&session_id)
+                    .map_err(io::Error::other)?;
+                thread.session_mut().replace_goal_context(
+                    goal.as_ref()
+                        .map(crate::agent_common::format_goal_mode_instructions),
+                );
+            } else if !request.allows_goal_tools() {
+                thread.session_mut().replace_goal_context(None);
+            }
+            let binding = if request.surface_goal_owned {
+                let handle = thread.goal_runtime_handle().map_err(io::Error::other)?;
+                let turn = request.surface_goal_turn.clone().ok_or_else(|| {
+                    io::Error::other("surface-owned Goal turn identity is missing")
+                })?;
+                Some(thread.bind_surface_goal_turn(handle, turn))
+            } else {
+                let binding = thread.begin_goal_turn(&turn_request)?;
+                RuntimeThread::emit_goal_turn_started(
+                    binding.as_ref(),
+                    events,
+                    event_observer.as_deref(),
+                );
+                binding
+            };
+            let usage_before = thread.session().aggregate_usage_totals();
+            let progress_baseline =
+                crate::thread::TurnProgressBaseline::capture(thread.session().conversation());
+            let outcome = executor.run_turn(thread, request, generation, events, writer, cancel);
+            let (status, end_reason, terminal) = match &outcome {
+                Ok(ThreadOperationOutcome::Completed {
+                    status,
+                    end_reason,
+                    terminal,
+                    ..
+                }) => (status.clone(), *end_reason, terminal.clone()),
+                Ok(ThreadOperationOutcome::ProviderSuspended { .. }) => (
+                    RunStatus::ApprovalRequired,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                ),
+                Err(_) => (
+                    RunStatus::Failed,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                ),
+            };
+            let usage = crate::thread::goal_usage_delta(
+                usage_before,
+                thread.session().aggregate_usage_totals(),
+            );
+            let evidence = crate::thread::turn_progress_evidence_since(
+                thread.session().conversation(),
+                &progress_baseline,
+            );
+            if !request.surface_goal_owned {
+                // A settlement failure keeps the binding in place so the
+                // supervisor-side settler can finish the turn after the join.
+                thread.finish_goal_turn(
+                    binding.as_ref(),
+                    status,
+                    end_reason,
+                    terminal,
+                    usage,
+                    Some(events),
+                    event_observer.as_deref(),
+                    evidence,
+                    generation.config(),
+                    cancel.clone(),
+                )?;
+            } else {
+                let binding = binding.as_ref().ok_or_else(|| {
+                    io::Error::other("surface Goal turn lost its runtime binding")
+                })?;
+                let turn = binding
+                    .turn
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("surface Goal turn lost its actor context"))?;
+                let goal_status = if matches!(
+                    terminal,
+                    Some(deepanvil_core::budget::OperationTerminal::Stopped { .. })
+                ) {
+                    deepanvil_core::goal_runtime::GoalTurnStatus::BudgetExhausted
+                } else {
+                    match status {
+                        RunStatus::Success => deepanvil_core::goal_runtime::GoalTurnStatus::Success,
+                        RunStatus::Cancelled => deepanvil_core::goal_runtime::GoalTurnStatus::Cancelled,
+                        RunStatus::ApprovalRequired => {
+                            deepanvil_core::goal_runtime::GoalTurnStatus::ApprovalRequired
+                        }
+                        RunStatus::Failed
+                        | RunStatus::VerificationFailed
+                        | RunStatus::Blocked { .. } => {
+                            deepanvil_core::goal_runtime::GoalTurnStatus::Failed
+                        }
+                    }
+                };
+                binding
+                    .handle
+                    .record_turn_result_for_surface(
+                        &turn.session_id,
+                        goal_status,
+                        end_reason,
+                        terminal,
+                        usage,
+                        evidence.tool_count,
+                        evidence.model_response_count,
+                        evidence.has_substantive_progress(),
+                        (!evidence.has_substantive_progress()).then(|| {
+                            crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string()
+                        }),
+                    )
+                    .map_err(io::Error::other)?;
+                thread.clear_goal_turn_binding();
+            }
+            if request.allows_goal_tools()
+                && let Some(session_id) = thread.session().session_id().map(str::to_string)
+            {
+                let keep_context = thread
+                    .goal_runtime_handle()
+                    .ok()
+                    .and_then(|handle| handle.read(&session_id).ok().flatten())
+                    .is_some_and(|record| record.state.should_continue());
+                if !keep_context {
+                    thread.session_mut().replace_goal_context(None);
+                }
+            }
+            outcome
+        }
+        HostedOperationEnvelope::HeadlessSession => run_headless_session(
+            executor, thread, events, request, generation, writer, cancel,
+        ),
+    }
+}
+
+fn run_headless_session(
+    executor: &dyn ThreadOperationExecutor,
+    thread: &mut RuntimeThread,
+    events: &mut EventFactory,
+    request: &HostedTurnRequest,
+    generation: &GenerationContext,
+    writer: &mut (dyn io::Write + Send),
+    cancel: &CancelToken,
+) -> io::Result<ThreadOperationOutcome> {
+    let config = generation.config();
+    let cwd_path = config.cwd.clone().unwrap_or(std::env::current_dir()?);
+    let cwd = cwd_path.display().to_string();
+    let mut sink = EventSink::new(writer, config.output_format)
+        .with_optional_observer(request.event_observer());
+    let startup_warnings = crate::shell_readiness::ShellReadiness::run_startup_warnings(config);
+    sink.emit(events.session_started(
+        &cwd,
+        config.approval_mode.as_str(),
+        config.provider.as_str(),
+        config.verifier.as_deref(),
+        &startup_warnings,
+    ))?;
+    if let Err(error) = thread.session().hooks().run(
+        HookEvent::SessionStart,
+        HookContext {
+            cwd: &cwd,
+            session_status: None,
+            tool_request: None,
+            tool_result: None,
+            before_messages: None,
+            after_messages: None,
+            usage: None,
+        },
+    ) {
+        sink.emit(events.error(&format!("session_start hook failed: {error}")))?;
+    }
+
+    let outcome = executor.run_turn(
+        thread,
+        request,
+        generation,
+        events,
+        sink.writer_mut(),
+        cancel,
+    )?;
+
+    let status = match &outcome {
+        ThreadOperationOutcome::Completed { status, .. } => status.clone(),
+        ThreadOperationOutcome::ProviderSuspended { .. } => RunStatus::Success,
+    };
+    if let Err(error) = thread.session().hooks().run(
+        HookEvent::SessionEnd,
+        HookContext {
+            cwd: &cwd,
+            session_status: Some(status.as_str()),
+            tool_request: None,
+            tool_result: None,
+            before_messages: None,
+            after_messages: None,
+            usage: None,
+        },
+    ) {
+        sink.emit(events.error(&format!("session_end hook failed: {error}")))?;
+    }
+    if let ThreadOperationOutcome::Completed {
+        terminal,
+        verification,
+        writes_applied,
+        background_workflows: _,
+        ..
+    } = &outcome
+    {
+        // The resume boundary for a budget stop is committed by the agent
+        // loop itself (OperationContext::commit_budget_stop_with_boundary)
+        // in the correct order: session checkpoint with the durable
+        // last-committed message id first, then journal checkpoint +
+        // terminal. Nothing is written here so the boundary can never be
+        // duplicated or come after the terminal.
+        let mut completion = if let Some(terminal) = terminal {
+            // Legacy statuses that predate typed terminals keep their own
+            // session status: approval-required and verification-failed are
+            // distinct outcomes, not generic runtime failures. Typed stops
+            // (and every other terminal) project through the terminal object.
+            if matches!(
+                terminal,
+                deepanvil_core::budget::OperationTerminal::Stopped { .. }
+            ) || !matches!(
+                status,
+                RunStatus::ApprovalRequired | RunStatus::VerificationFailed
+            ) {
+                events.session_completed_terminal_with_verification(
+                    terminal,
+                    thread.session().session_id(),
+                    verification.as_ref(),
+                    *writes_applied,
+                )
+            } else {
+                events.session_completed_with_verification(
+                    status,
+                    thread.session().session_id(),
+                    verification.as_ref(),
+                    *writes_applied,
+                )
+            }
+        } else {
+            events.session_completed_with_verification(
+                status,
+                thread.session().session_id(),
+                verification.as_ref(),
+                *writes_applied,
+            )
+        };
+        thread
+            .session()
+            .apply_completion_context(&mut completion.payload);
+        sink.emit(completion)?;
+    }
+    Ok(outcome)
+}
+
+/// Settles a suspended provider exchange against the operation's journal:
+/// accounting resumes from the exact usage snapshot taken at suspension,
+/// provider cost and wall time are recorded, and the terminal derives from
+/// the controller AFTER accounting — an over-budget exchange commits a
+/// non-resumable Stopped terminal, never a success. ApprovalRequired stays
+/// non-terminal unless the exchange exhausted the budget (a parked operation
+/// whose budget is gone must surface the stop instead of parking forever).
+fn settle_suspended_operation(
+    handle: &crate::provider_stream::SuspendedOperationHandle,
+    response: Option<&crate::model_response::RuntimeModelResponse>,
+    model: Option<&str>,
+    status: RunStatus,
+    error: Option<&str>,
+) -> io::Result<Option<deepanvil_core::budget::OperationTerminal>> {
+    let mut last_error = None;
+    for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+        match settle_suspended_operation_once(handle, response, model, status.clone(), error) {
+            Ok(terminal) => return Ok(terminal),
+            Err(settle_error) => {
+                last_error = Some(settle_error);
+                if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                    std::thread::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL);
+                }
+            }
+        }
+    }
+    Err(last_error.expect("at least one suspended-operation settlement attempt"))
+}
+
+fn settle_suspended_operation_once(
+    handle: &crate::provider_stream::SuspendedOperationHandle,
+    response: Option<&crate::model_response::RuntimeModelResponse>,
+    model: Option<&str>,
+    status: RunStatus,
+    error: Option<&str>,
+) -> io::Result<Option<deepanvil_core::budget::OperationTerminal>> {
+    let mut operation = crate::operation_context::OperationContext::reopen_suspended(
+        handle.journal_path.clone(),
+        handle.budget_spec,
+        &handle.operation_id,
+    )?;
+    if let Some(terminal) = operation.journal.terminal().cloned() {
+        return Ok(Some(terminal));
+    }
+    let usage =
+        response.and_then(|response| provider_response_usage_totals(&response.response, model));
+    let mut budget_stop = None;
+    if let Some(usage) = usage {
+        // Response usage is this provider exchange's delta. The suspended
+        // snapshot already contains earlier exchanges, so subtracting it here
+        // would undercharge every background completion.
