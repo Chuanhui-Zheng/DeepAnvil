@@ -9766,3 +9766,816 @@ fn reconcile_durable_provider_outcomes_on_start(
                     _ => None,
                 })
                 .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "recovered background approval has no tool request".to_string(),
+                })?;
+            let authority = ThreadActor::surface_authority_for_tool(
+                &snapshot,
+                &background_fence.operation_fence,
+                &tool,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("recovered background approval authority is invalid: {error}"),
+            })?;
+            let interaction_id =
+                surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7");
+            let revision = surface::InteractionRevision::try_new(1).expect("one is valid");
+            let route_epoch = surface::ResponseRouteEpoch::try_new(1).expect("one is valid");
+            let change = mcp_registry.definition_change(tool.name.as_str());
+            let request = surface::SurfaceInteractionRequest::BackgroundApproval {
+                task: surface::SurfaceTaskFence {
+                    task_id: task.task_id.clone(),
+                    task_revision: next_task_revision,
+                    background_owner: task.background_fence.clone(),
+                },
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .as_ref()
+                    .and_then(|change| surface::NonEmptyText::try_new(change.digest.clone()).ok()),
+                mcp_definition_change: change
+                    .as_ref()
+                    .map(|change| surface::DisplayText::new(change.summary())),
+                tool,
+                authority,
+            };
+            let recovery_disposition =
+                surface::InteractionUnavailableDisposition::AwaitCapableAttachment {
+                    deadline: surface::InteractionExpiryDeadline {
+                        issuing_host_incarnation: host_incarnation.clone(),
+                        expires_at: surface::MonotonicInstant {
+                            clock_id: surface::HostMonotonicClockId::try_from_bytes(
+                                *uuid::Uuid::now_v7().as_bytes(),
+                            )
+                            .expect("generated UUID is v7"),
+                            tick: surface::MonotonicTick::new(u64::MAX),
+                        },
+                        observed_expires_at: None,
+                    },
+                };
+            suspension_events.extend([
+                (
+                    surface::SurfaceScope::Thread,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                        task_id: task.task_id.clone(),
+                        expected_revision: task.revision,
+                        next_revision: next_task_revision,
+                        status: surface::SurfaceTaskStatus::ApprovalRequired,
+                        completed_at: None,
+                        result: None,
+                        error: None,
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Background {
+                        fence: background_fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+                        fence: background_fence.operation_fence.clone(),
+                        reason: surface::GenerationStopReason::ProviderSuspended,
+                        usage_delta: surface_usage_totals(outcome.usage.unwrap_or_default()),
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Background {
+                        fence: background_fence.clone(),
+                    },
+                    surface::SurfaceEvent::Interaction(surface::InteractionPatch::Requested {
+                        interaction: surface::SurfaceInteractionView {
+                            interaction_id,
+                            revision,
+                            fence: background_fence.operation_fence.clone(),
+                            kind: surface::SurfaceInteractionKind::BackgroundApproval,
+                            request,
+                            route: surface::SurfaceInteractionRoute::Unassigned {
+                                epoch: route_epoch,
+                            },
+                            lifecycle: surface::SurfaceInteractionLifecycle::Requested,
+                            recovery_disposition,
+                        },
+                    }),
+                ),
+                (
+                    surface::SurfaceScope::Background {
+                        fence: background_fence.clone(),
+                    },
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Suspended {
+                        operation_id: operation_id.clone(),
+                        cause: surface::SuspensionCause::ProviderSuspended {
+                            generation_id: background_fence.operation_fence.generation_id,
+                        },
+                    }),
+                ),
+            ]);
+            let suspension_batch = runtime_surface_event_batch(&snapshot, suspension_events, None);
+            let parked = if let Some(refused) =
+                crate::background_turn::parking_refused_for_test(task_registry.session_id())
+            {
+                Err(refused)
+            } else {
+                coordinator.commit_provider_background_suspend_batch(
+                    background_fence.clone(),
+                    &suspension_batch,
+                )
+            };
+            match parked {
+                Ok(_) => {
+                    mirror_recovered_typed_provider_outcome(
+                        &task_registry,
+                        task.task_id.as_str(),
+                        &outcome,
+                        false,
+                    );
+                    task_registry
+                        .clear_typed_provider_outcome(task.task_id.as_str())
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: format!(
+                                "failed to clear recovered background approval outcome for {}: {error}",
+                                task.task_id.as_str()
+                            ),
+                        })?;
+                    continue;
+                }
+                // A rule refuses to park the call, or the batch is too
+                // large or invalid, and would be on every resume: the turn
+                // ends as failed instead, without the reply, and the
+                // conversation opens.
+                Err(
+                    surface::SurfaceCommitError::StalePublisherPermit
+                    | surface::SurfaceCommitError::OversizedBatch
+                    | surface::SurfaceCommitError::InvalidBatch(_),
+                ) => {
+                    outcome.status = TaskStatus::Failed;
+                    outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+                    outcome.response = None;
+                }
+                Err(error) => {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to recover durable background approval suspension: {error:?}"
+                        ),
+                    });
+                }
+            }
+        }
+        let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
+        let failure_message = surface::SafeDiagnosticText::try_new(
+            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
+                TURN_THAT_CANNOT_PARK
+            } else {
+                "background provider failed before projection"
+            },
+        )
+        .expect("fixed diagnostic is bounded");
+        let approval_message =
+            surface::SafeDiagnosticText::try_new("background provider requires approval")
+                .expect("fixed diagnostic is bounded");
+        let budget_terminal = outcome
+            .operation_terminal
+            .as_ref()
+            .and_then(surface_budget_from_core_terminal);
+        let (task_status, stop_reason, terminal) = if committed_user_cancel {
+            (
+                surface::SurfaceTaskStatus::Cancelled,
+                surface::GenerationStopReason::Cancelled {
+                    cause: surface::TerminalizationCause::UserCancel,
+                },
+                surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User,
+                },
+            )
+        } else if let Some(budget) = budget_terminal {
+            (
+                surface::SurfaceTaskStatus::Stopped,
+                surface::GenerationStopReason::Completed {
+                    status: surface::GenerationCompletionStatus::BudgetExhausted {
+                        budget: budget.clone(),
+                    },
+                },
+                surface::OperationTerminal::BudgetExhausted { budget },
+            )
+        } else {
+            match outcome.status {
+                TaskStatus::Completed => (
+                    surface::SurfaceTaskStatus::Completed,
+                    surface::GenerationStopReason::Completed {
+                        status: surface::GenerationCompletionStatus::Success,
+                    },
+                    surface::OperationTerminal::Succeeded {
+                        usage: usage.clone(),
+                    },
+                ),
+                TaskStatus::ApprovalRequired => (
+                    surface::SurfaceTaskStatus::ApprovalRequired,
+                    surface::GenerationStopReason::ExecutionFailed {
+                        class: surface::GenerationExecutionFailureClass::LegacyApprovalRequired,
+                        message: approval_message.clone(),
+                    },
+                    surface::OperationTerminal::Failed {
+                        class: surface::FailureClass::LegacyApprovalRequired,
+                        message: approval_message,
+                    },
+                ),
+                TaskStatus::Stopped | TaskStatus::Cancelled => (
+                    if outcome.status == TaskStatus::Stopped {
+                        surface::SurfaceTaskStatus::Stopped
+                    } else {
+                        surface::SurfaceTaskStatus::Cancelled
+                    },
+                    surface::GenerationStopReason::Cancelled {
+                        cause: surface::TerminalizationCause::UserCancel,
+                    },
+                    surface::OperationTerminal::Cancelled {
+                        reason: surface::CancelReason::User,
+                    },
+                ),
+                TaskStatus::Failed => (
+                    surface::SurfaceTaskStatus::Failed,
+                    surface::GenerationStopReason::ExecutionFailed {
+                        class: surface::GenerationExecutionFailureClass::RuntimeInvariant,
+                        message: failure_message.clone(),
+                    },
+                    surface::OperationTerminal::Failed {
+                        class: surface::FailureClass::RuntimeInvariant,
+                        message: failure_message,
+                    },
+                ),
+                _ => unreachable!("candidate durable provider outcome is terminal"),
+            }
+        };
+        let next_task_revision =
+            surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "durable provider task revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "durable provider task revision is invalid".to_string(),
+            })?;
+        let finalize_intent_id =
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let terminal_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let mut completion_events = outcome
+            .response
+            .as_ref()
+            .map(|response| {
+                build_background_provider_response_events(
+                    &snapshot,
+                    &background_fence,
+                    response,
+                    registry,
+                )
+            })
+            .transpose()
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to rebuild durable provider response during recovery: {error}"
+                ),
+            })?
+            .unwrap_or_default();
+        completion_events.extend([
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                    task_id: task.task_id.clone(),
+                    expected_revision: task.revision,
+                    next_revision: next_task_revision,
+                    status: task_status,
+                    completed_at: Some(surface::UnixMillis::new(outcome.completed_at_ms)),
+                    result: if committed_user_cancel {
+                        Some(surface::DisplayText::new("Background turn cancelled"))
+                    } else if outcome.status == TaskStatus::Completed {
+                        Some(surface::DisplayText::new("success"))
+                    } else {
+                        None
+                    },
+                    error: if committed_user_cancel {
+                        None
+                    } else {
+                        outcome.error.clone().map(surface::DisplayText::new)
+                    },
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: background_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+                    fence: background_fence.operation_fence.clone(),
+                    reason: stop_reason.clone(),
+                    usage_delta: usage.clone(),
+                }),
+            ),
+            (
+                surface::SurfaceScope::Background {
+                    fence: background_fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::FinalizationStarted {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal_commit_id: terminal_commit_id.clone(),
+                    selected_cause: surface::OperationFinalizationCause::GenerationStop(
+                        stop_reason,
+                    ),
+                    suspended_cause: None,
+                    expected_settlements: Vec::new(),
+                }),
+            ),
+        ]);
+        let completion_batch = runtime_surface_event_batch(&snapshot, completion_events, None);
+        coordinator
+            .commit_provider_background_stop_batch(
+                background_fence.clone(),
+                operation_id.clone(),
+                finalize_intent_id.clone(),
+                &completion_batch,
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to project durable provider completion during recovery: {error:?}"
+                ),
+            })?;
+        if let Some(reply) = background_provider_reply(outcome.response.as_ref()) {
+            journal_background_provider_reply(
+                thread,
+                &mut events,
+                coordinator.state().snapshot(),
+                reply,
+                false,
+                false,
+            )?;
+        }
+        let terminal_batch = runtime_surface_event_batch(
+            coordinator.state().snapshot(),
+            vec![(
+                surface::SurfaceScope::Background {
+                    fence: background_fence,
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                    record: surface::OperationTerminalRecord {
+                        operation_id: operation_id.clone(),
+                        finalize_intent_id: finalize_intent_id.clone(),
+                        terminal,
+                        usage,
+                        source_diagnostic_digest: None,
+                        settlement_receipts: Vec::new(),
+                        completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                            "workflow recovery terminal has no verifier proof",
+                        ),
+                        committed_at: surface::UnixMillis::new(
+                            chrono::Utc::now().timestamp_millis(),
+                        ),
+                    },
+                }),
+            )],
+            Some(terminal_commit_id),
+        );
+        coordinator
+            .commit_finalizer_batch(operation_id, finalize_intent_id, &terminal_batch)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to terminalize durable provider completion during recovery: {error:?}"
+                ),
+            })?;
+        mirror_recovered_typed_provider_outcome(
+            &task_registry,
+            task.task_id.as_str(),
+            &outcome,
+            committed_user_cancel,
+        );
+        task_registry
+            .clear_typed_provider_outcome(task.task_id.as_str())
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "failed to clear recovered typed provider outcome for {}: {error}",
+                    task.task_id.as_str()
+                ),
+            })?;
+    }
+}
+
+fn mirror_recovered_typed_provider_outcome(
+    task_registry: &TaskRegistry,
+    task_id: &str,
+    outcome: &DurableTypedProviderOutcome,
+    committed_user_cancel: bool,
+) {
+    if let Err(error) =
+        refresh_recovered_task_mirror(task_registry, task_id, outcome, committed_user_cancel)
+    {
+        eprintln!("deepanvil: recovered typed provider outcome could not refresh task mirror: {error}");
+    }
+}
+
+fn refresh_recovered_task_mirror(
+    task_registry: &TaskRegistry,
+    task_id: &str,
+    outcome: &DurableTypedProviderOutcome,
+    committed_user_cancel: bool,
+) -> Result<(), String> {
+    // A reply can wait for the turn in front after its task has ended, so a
+    // restart in between finds a task with nothing left to add.
+    let ended = task_registry
+        .get(task_id)
+        .is_some_and(|task| !task.status.is_active());
+    if committed_user_cancel {
+        task_registry.stop_with_usage(task_id, "cancelled".to_string(), outcome.usage)
+    } else {
+        match outcome.status {
+            TaskStatus::Completed | TaskStatus::Blocked | TaskStatus::Failed if ended => Ok(()),
+            TaskStatus::Completed => task_registry
+                .apply_main_session_terminal_update(
+                    task_id,
+                    MainSessionTerminalUpdate::Completed {
+                        result: "success".to_string(),
+                    },
+                    outcome.usage,
+                )
+                .map(|_| ()),
+            TaskStatus::ApprovalRequired => match outcome.response.clone() {
+                Some(response) => task_registry
+                    .approval_required_for_pending_provider_response_with_usage(
+                        task_id,
+                        "approval_required".to_string(),
+                        response,
+                        outcome.usage,
+                    ),
+                None => Err("recovered approval outcome lost its provider response".to_string()),
+            },
+            TaskStatus::Stopped | TaskStatus::Cancelled => {
+                let result = if matches!(
+                    outcome.operation_terminal,
+                    Some(deepanvil_core::budget::OperationTerminal::Stopped { .. })
+                ) {
+                    "budget_exhausted"
+                } else {
+                    "cancelled"
+                };
+                task_registry.stop_with_usage(task_id, result.to_string(), outcome.usage)
+            }
+            TaskStatus::Blocked => task_registry
+                .apply_main_session_terminal_update(
+                    task_id,
+                    MainSessionTerminalUpdate::Blocked {
+                        error: outcome
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "background provider blocked".to_string()),
+                    },
+                    outcome.usage,
+                )
+                .map(|_| ()),
+            TaskStatus::Failed => task_registry
+                .apply_main_session_terminal_update(
+                    task_id,
+                    MainSessionTerminalUpdate::Failed {
+                        error: outcome
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "background provider failed".to_string()),
+                    },
+                    outcome.usage,
+                )
+                .map(|_| ()),
+            TaskStatus::Queued
+            | TaskStatus::Running
+            | TaskStatus::Paused
+            | TaskStatus::Stopping => Err("recovered provider outcome is not terminal".to_string()),
+        }
+    }
+}
+
+fn reconcile_terminal_main_session_tasks(
+    task_registry: &TaskRegistry,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    loop {
+        let snapshot = coordinator.state().snapshot().clone();
+        let Some((task, terminal)) = snapshot.tasks.iter().find_map(|task| {
+            if task.task_type != surface::SurfaceTaskType::MainSession
+                || !matches!(
+                    task.status,
+                    surface::SurfaceTaskStatus::Queued
+                        | surface::SurfaceTaskStatus::Running
+                        | surface::SurfaceTaskStatus::Paused
+                        | surface::SurfaceTaskStatus::Stopping
+                        | surface::SurfaceTaskStatus::ApprovalRequired
+                )
+            {
+                return None;
+            }
+            let operation_id = task.parent_operation.as_ref()?;
+            let terminal = snapshot
+                .operation_history
+                .iter()
+                .find(|operation| &operation.operation_id == operation_id)?
+                .terminal
+                .as_ref()?;
+            if task.status == surface::SurfaceTaskStatus::ApprovalRequired
+                && matches!(
+                    terminal.terminal,
+                    surface::OperationTerminal::Failed {
+                        class: surface::FailureClass::LegacyApprovalRequired,
+                        ..
+                    }
+                )
+            {
+                return None;
+            }
+            Some((task.clone(), terminal.clone()))
+        }) else {
+            return Ok(());
+        };
+        let next_revision =
+            surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(
+                || RuntimeHostError::ThreadStartFailed {
+                    message: "recovered main-session task revision exhausted".to_string(),
+                },
+            )?)
+            .map_err(|_| RuntimeHostError::ThreadStartFailed {
+                message: "recovered main-session task revision is invalid".to_string(),
+            })?;
+        let (status, result, error) = match &terminal.terminal {
+            surface::OperationTerminal::Succeeded { .. } => (
+                surface::SurfaceTaskStatus::Completed,
+                Some(surface::DisplayText::new("Background turn completed")),
+                None,
+            ),
+            surface::OperationTerminal::Cancelled { .. }
+            | surface::OperationTerminal::NotAdmitted { .. } => (
+                surface::SurfaceTaskStatus::Cancelled,
+                Some(surface::DisplayText::new("Background turn cancelled")),
+                None,
+            ),
+            surface::OperationTerminal::Shutdown { .. } => (
+                surface::SurfaceTaskStatus::Stopped,
+                Some(surface::DisplayText::new(
+                    "Background turn stopped during runtime recovery",
+                )),
+                None,
+            ),
+            surface::OperationTerminal::Failed { message, .. } => (
+                surface::SurfaceTaskStatus::Failed,
+                None,
+                Some(surface::DisplayText::new(message.as_str())),
+            ),
+            surface::OperationTerminal::BudgetExhausted { .. } => (
+                surface::SurfaceTaskStatus::Failed,
+                None,
+                Some(surface::DisplayText::new(
+                    "Background turn exhausted its runtime budget",
+                )),
+            ),
+            surface::OperationTerminal::Panicked { message }
+            | surface::OperationTerminal::JoinFailed { message } => (
+                surface::SurfaceTaskStatus::Failed,
+                None,
+                Some(surface::DisplayText::new(message.as_str())),
+            ),
+            surface::OperationTerminal::Blocked { blocker, .. } => (
+                surface::SurfaceTaskStatus::Blocked,
+                None,
+                Some(surface::DisplayText::new(blocker.summary.as_str())),
+            ),
+            surface::OperationTerminal::AbortedByRuntimeRestart { .. } => (
+                surface::SurfaceTaskStatus::Stopped,
+                Some(surface::DisplayText::new(
+                    "Background turn stopped during runtime recovery",
+                )),
+                None,
+            ),
+        };
+        let batch = runtime_surface_event_batch(
+            &snapshot,
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                    task_id: task.task_id.clone(),
+                    expected_revision: task.revision,
+                    next_revision,
+                    status,
+                    completed_at: Some(surface::UnixMillis::new(
+                        chrono::Utc::now().timestamp_millis(),
+                    )),
+                    result: result.clone(),
+                    error: error.clone(),
+                }),
+            )],
+            None,
+        );
+        let mut committed = None;
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            match coordinator.commit_actor_batch(&batch) {
+                Ok(_) => {
+                    committed = Some(Ok(()));
+                    break;
+                }
+                Err(surface::SurfaceCommitError::Ledger(error))
+                    if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS
+                        && matches!(
+                            error,
+                            surface::SurfaceLedgerError::AppendFailed
+                                | surface::SurfaceLedgerError::PartialAppend
+                                | surface::SurfaceLedgerError::CheckpointFailed
+                        ) => {}
+                Err(error) => {
+                    committed = Some(Err(error));
+                    break;
+                }
+            }
+        }
+        match committed {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to reconcile terminal main-session task: {error:?}"),
+                });
+            }
+            None => {
+                return Err(RuntimeHostError::ThreadStartFailed {
+                    message: "terminal main-session task reconciliation exhausted bounded retries"
+                        .to_string(),
+                });
+            }
+        }
+
+        let legacy_usage = terminal.usage.to_core();
+        match status {
+            surface::SurfaceTaskStatus::Completed => {
+                let _ = task_registry.apply_main_session_terminal_update(
+                    task.task_id.as_str(),
+                    MainSessionTerminalUpdate::Completed {
+                        result: result
+                            .as_ref()
+                            .map(|value| value.as_str().to_string())
+                            .unwrap_or_default(),
+                    },
+                    Some(legacy_usage),
+                );
+            }
+            surface::SurfaceTaskStatus::Blocked => {
+                let _ = task_registry.apply_main_session_terminal_update(
+                    task.task_id.as_str(),
+                    MainSessionTerminalUpdate::Blocked {
+                        error: error
+                            .as_ref()
+                            .map(|value| value.as_str().to_string())
+                            .unwrap_or_else(|| "Background turn blocked".to_string()),
+                    },
+                    Some(legacy_usage),
+                );
+            }
+            surface::SurfaceTaskStatus::Failed => {
+                let _ = task_registry.apply_main_session_terminal_update(
+                    task.task_id.as_str(),
+                    MainSessionTerminalUpdate::Failed {
+                        error: error
+                            .as_ref()
+                            .map(|value| value.as_str().to_string())
+                            .unwrap_or_else(|| "Background turn failed".to_string()),
+                    },
+                    Some(legacy_usage),
+                );
+            }
+            surface::SurfaceTaskStatus::Stopped | surface::SurfaceTaskStatus::Cancelled => {
+                let _ = task_registry.stop(
+                    task.task_id.as_str(),
+                    result
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_else(|| "Background turn stopped".to_string()),
+                );
+            }
+            _ => unreachable!("recovery maps only terminal main-session task states"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PreparedMainSessionTaskTerminalProjection {
+    event: (surface::SurfaceScope, surface::SurfaceEvent),
+    task_id: surface::SurfaceTaskId,
+    status: surface::SurfaceTaskStatus,
+    result: Option<surface::DisplayText>,
+    error: Option<surface::DisplayText>,
+}
+
+fn prepare_main_session_task_terminal_projection(
+    snapshot: &surface::SurfaceSnapshot,
+    operation_id: &surface::SurfaceOperationId,
+    terminal: &surface::OperationTerminalRecord,
+) -> Result<Option<PreparedMainSessionTaskTerminalProjection>, RuntimeHostError> {
+    let Some(task) = snapshot
+        .tasks
+        .iter()
+        .find(|task| {
+            task.task_type == surface::SurfaceTaskType::MainSession
+                && task.parent_operation.as_ref() == Some(operation_id)
+                && matches!(
+                    task.status,
+                    surface::SurfaceTaskStatus::Queued
+                        | surface::SurfaceTaskStatus::Running
+                        | surface::SurfaceTaskStatus::Paused
+                        | surface::SurfaceTaskStatus::Stopping
+                        | surface::SurfaceTaskStatus::ApprovalRequired
+                )
+        })
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let next_revision =
+        surface::TaskRevision::try_new(task.revision.get().checked_add(1).ok_or_else(|| {
+            RuntimeHostError::ThreadStartFailed {
+                message: "main-session task terminal revision exhausted".to_string(),
+            }
+        })?)
+        .map_err(|_| RuntimeHostError::ThreadStartFailed {
+            message: "main-session task terminal revision is invalid".to_string(),
+        })?;
+    let (status, result, error) = match &terminal.terminal {
+        surface::OperationTerminal::Succeeded { .. } => (
+            surface::SurfaceTaskStatus::Completed,
+            Some(surface::DisplayText::new("Background turn completed")),
+            None,
+        ),
+        surface::OperationTerminal::Cancelled { .. }
+        | surface::OperationTerminal::NotAdmitted { .. } => (
+            surface::SurfaceTaskStatus::Cancelled,
+            Some(surface::DisplayText::new("Background turn cancelled")),
+            None,
+        ),
+        surface::OperationTerminal::Shutdown { .. }
+        | surface::OperationTerminal::AbortedByRuntimeRestart { .. } => (
+            surface::SurfaceTaskStatus::Stopped,
+            Some(surface::DisplayText::new("Background turn stopped")),
+            None,
+        ),
+        surface::OperationTerminal::Failed { message, .. }
+        | surface::OperationTerminal::Panicked { message }
+        | surface::OperationTerminal::JoinFailed { message } => (
+            surface::SurfaceTaskStatus::Failed,
+            None,
+            Some(surface::DisplayText::new(message.as_str())),
+        ),
+        surface::OperationTerminal::BudgetExhausted { .. } => (
+            surface::SurfaceTaskStatus::Failed,
+            None,
+            Some(surface::DisplayText::new(
+                "Background turn exhausted its runtime budget",
+            )),
+        ),
+        surface::OperationTerminal::Blocked { blocker, .. } => (
+            surface::SurfaceTaskStatus::Blocked,
+            None,
+            Some(surface::DisplayText::new(blocker.summary.as_str())),
+        ),
+    };
+    let event = (
+        surface::SurfaceScope::Thread,
+        surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+            task_id: task.task_id.clone(),
+            expected_revision: task.revision,
+            next_revision,
+            status,
+            completed_at: Some(surface::UnixMillis::new(
+                chrono::Utc::now().timestamp_millis(),
+            )),
+            result: result.clone(),
+            error: error.clone(),
+        }),
+    );
+    Ok(Some(PreparedMainSessionTaskTerminalProjection {
+        event,
+        task_id: task.task_id,
+        status,
+        result,
+        error,
+    }))
+}
+
+fn mirror_main_session_task_terminal_projection(
+    task_registry: &TaskRegistry,
+    terminal: &surface::OperationTerminalRecord,
+    projection: &PreparedMainSessionTaskTerminalProjection,
+) {
+    let legacy_usage = terminal.usage.to_core();
+    match projection.status {
+        surface::SurfaceTaskStatus::Completed => {
+            let _ = task_registry.apply_main_session_terminal_update(
+                projection.task_id.as_str(),
+                MainSessionTerminalUpdate::Completed {
+                    result: projection
+                        .result
+                        .as_ref()
+                        .map(|value| value.as_str().to_string())
+                        .unwrap_or_default(),
+                },
+                Some(legacy_usage),
+            );
+        }
+        surface::SurfaceTaskStatus::Blocked => {
+            let _ = task_registry.apply_main_session_terminal_update(
+                projection.task_id.as_str(),
