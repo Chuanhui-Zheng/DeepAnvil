@@ -19522,3 +19522,816 @@ impl ThreadActor {
                 .load(Ordering::Acquire)
             && self
                 .handle
+                .prompt_queue_surface_attached
+                .load(Ordering::Acquire)
+            && self.prompt_queue.snapshot().items.is_empty()
+            && !self.surface_holds_the_thread()
+    }
+
+    fn try_idle_wakes(&mut self, #[cfg(test)] between_checks: impl FnOnce(&RuntimeThreadHandle)) {
+        // A surface can attach from another thread. If it does so after the
+        // alarm check, give due alarms first chance on the next pass.
+        let was_ready = self.can_wake_idle_thread();
+        self.try_wake_for_due_alarms();
+        #[cfg(test)]
+        between_checks(&self.handle);
+        if was_ready {
+            self.try_wake_for_finished_child_results();
+        }
+    }
+
+    /// Deliver all owed child results in one turn when the main thread is idle.
+    fn try_wake_for_finished_child_results(&mut self) {
+        if !self.can_wake_idle_thread()
+            || self.prompt_queue.snapshot().paused
+            || self
+                .last_child_results_wake
+                .is_some_and(|at| at.elapsed() < CHILD_RESULTS_WAKE_BACKOFF)
+        {
+            return;
+        }
+        let owed = self
+            .state
+            .as_ref()
+            .map(|state| {
+                state
+                    .thread
+                    .session()
+                    .task_registry()
+                    .root_subagent_results_that_wake_parent()
+            })
+            .unwrap_or_default();
+        // A wake whose turn left these same results undelivered (the session
+        // could not record them, the turn failed) would only repeat, a paid
+        // turn every few seconds: wait until another agent finishes.
+        if owed.is_empty() || owed == self.last_child_results_wake_owed {
+            return;
+        }
+        let started = self.runtime_started_turn(None);
+        if started.observer.is_none() {
+            return;
+        }
+        self.last_child_results_wake = Some(Instant::now());
+        self.last_child_results_wake_owed = owed;
+        self.start_idle_wake(
+            CHILD_RESULTS_WAKE_PROMPT,
+            started,
+            "finished background agents could not wake the thread",
+        );
+    }
+
+    fn try_wake_for_due_alarms(&mut self) {
+        let Some(store) = self.handle.alarms.as_ref() else {
+            return;
+        };
+        let due = store.due();
+        if due.is_empty() {
+            store.set_hold(None);
+            return;
+        }
+        if self.prompt_queue.snapshot().paused {
+            store.set_hold(Some(AlarmHold::Interrupted));
+            return;
+        }
+        if store.hold_at_wake_limit() {
+            return;
+        }
+        if store.view().hold.is_some()
+            || !self.can_wake_idle_thread()
+            || self
+                .last_alarm_wake
+                .is_some_and(|at| at.elapsed() < ALARM_WAKE_BACKOFF)
+        {
+            return;
+        }
+        let ids: Vec<_> = due.into_iter().map(|alarm| alarm.id).collect();
+        if ids == self.last_alarm_wake_due {
+            return;
+        }
+        let started = self.runtime_started_turn(None);
+        if started.observer.is_none() || !store.try_count_due_wake() {
+            return;
+        }
+        self.last_alarm_wake = Some(Instant::now());
+        self.last_alarm_wake_due = ids;
+        self.start_idle_wake(
+            ALARM_WAKE_PROMPT,
+            started,
+            "a due alarm could not wake the thread",
+        );
+    }
+
+    fn reset_alarm_wakes(&mut self) {
+        if let Some(store) = &self.handle.alarms {
+            self.last_alarm_wake_due.clear();
+            store.reset_wakes();
+        }
+    }
+
+    fn apply_alarm_control(&mut self, action: AlarmControl) -> Result<AlarmsView, AlarmError> {
+        let store = self.handle.alarms().ok_or(AlarmError::RuntimeUnavailable)?;
+        match action {
+            AlarmControl::Cancel { id } => {
+                store.cancel(&id)?;
+            }
+            AlarmControl::Continue => {
+                let queue = self.prompt_queue.snapshot();
+                if queue.paused && store.view().hold == Some(AlarmHold::Interrupted) {
+                    self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Start {
+                        expected_revision: queue.revision,
+                    })
+                    .map_err(|error| AlarmError::NotSaved(error.to_string()))?;
+                }
+                self.reset_alarm_wakes();
+            }
+        }
+        Ok(store.view())
+    }
+
+    fn start_idle_wake(&mut self, prompt: &str, mut started: RuntimeStartedTurn, failure: &str) {
+        started.started_by_person = false;
+        let follows_surface =
+            started.surface_observers.is_some() && self.resident_surface.0.is_some();
+        match self.start_runtime_turn_on_surface(prompt, None, &[], started.clone()) {
+            Ok(_) => return,
+            Err(error) if follows_surface => {
+                eprintln!("deepanvil: {failure}: {error:?}");
+                return;
+            }
+            Err(_) => {}
+        }
+        // The surface could not take the turn: it runs unrecorded there, as
+        // on a thread that has none.
+        let request = started.apply(HostedTurnRequest::new(prompt));
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.handle_idle_command(ThreadCommand::StartTurn {
+            request: Box::new(request),
+            writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
+            config: None,
+            reply: reply_tx,
+        });
+        match receive_reply(reply_rx, "background results turn start") {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) | Err(error) => {
+                eprintln!("deepanvil: {failure}: {error}");
+            }
+        }
+    }
+
+    /// What a turn this thread starts on its own is watched and answered
+    /// through: whatever the surface that shows the thread last handed over.
+    fn runtime_started_turn(&self, turn_id: Option<TurnId>) -> RuntimeStartedTurn {
+        let observers = self
+            .handle
+            .prompt_queue_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        RuntimeStartedTurn {
+            turn_id,
+            observer: observers.as_ref().map(|observers| observers.raw.clone()),
+            surface_observers: observers.and_then(|observers| observers.surface),
+            interaction_handlers: self
+                .handle
+                .prompt_queue_interaction_handlers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            headless_root: false,
+            unattended: false,
+            started_by_person: true,
+        }
+    }
+
+    fn register_task_prompt_queue(
+        &mut self,
+        close: SyncSender<TaskQueueClosed>,
+        cancel: CancelToken,
+        turn: DelegatedTurnStart,
+    ) -> Result<(), RuntimeHostError> {
+        let extensions = self
+            .state
+            .as_ref()
+            .map(|state| state.thread.thread_extensions());
+        let policy = extensions.and_then(|ext| {
+            ext.get::<crate::agent_controller::AgentThreadPolicy>()
+                .map(|policy| (ext, policy))
+        });
+        let Some((extensions, policy)) = policy.filter(|_| self.task_prompt_queue.is_none()) else {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "cannot register the agent's prompt queue".into(),
+            });
+        };
+        let mut policy = (*policy).clone();
+        policy.task_gated = true;
+        extensions.insert(policy);
+        self.task_prompt_queue = Some(TaskPromptQueue {
+            close,
+            cancel,
+            turn,
+            last_operation: None,
+            reply: None,
+            usage: UsageTotals::default(),
+            unapplied_steers: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn close_task_prompt_queue(
+        &mut self,
+        reason: crate::prompt_queue::QueueCloseReason,
+        failure: Option<(RunStatus, Option<String>)>,
+    ) {
+        if let Some(gate) = self.task_prompt_queue.take() {
+            use crate::prompt_queue::QueueCloseReason;
+
+            let (reason, failure) = if gate.cancel.is_cancelled() {
+                (QueueCloseReason::Stopped, None)
+            } else {
+                (reason, failure)
+            };
+            let snapshot = self.prompt_queue.close(
+                reason,
+                gate.unapplied_steers,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            if let Err(error) = self.persist_prompt_queue(&snapshot) {
+                eprintln!("deepanvil: could not persist the agent's closed prompt queue: {error}");
+            }
+            self.handle.prompt_queue_updates.send_replace(snapshot);
+            let _ = gate.close.send(TaskQueueClosed {
+                reason,
+                last_operation: gate.last_operation,
+                reply: gate.reply,
+                usage: gate.usage,
+                failure,
+            });
+        }
+    }
+
+    fn fail_task_prompt_queue(&mut self, message: String) {
+        self.close_task_prompt_queue(
+            crate::prompt_queue::QueueCloseReason::Failed,
+            Some((RunStatus::Failed, Some(message))),
+        );
+    }
+
+    fn task_queue_stop_requested(&self) -> bool {
+        self.task_prompt_queue
+            .as_ref()
+            .is_some_and(|gate| gate.cancel.is_cancelled())
+    }
+
+    fn close_stopped_idle_task_queue(&mut self) -> bool {
+        // The launcher owns the first admission, including its raw fallback.
+        // Its generation checks the same task token before executing.
+        let stopping = self.task_queue_stop_requested()
+            && self
+                .task_prompt_queue
+                .as_ref()
+                .is_some_and(|gate| gate.last_operation.is_some());
+        if stopping {
+            self.close_task_prompt_queue(crate::prompt_queue::QueueCloseReason::Stopped, None);
+        }
+        stopping
+    }
+
+    fn try_drain_prompt_queue(&mut self) {
+        // Each message given back lets the next one try, in a loop: a full
+        // queue of them is no deeper on the stack than one.
+        while self.drain_one_queued_prompt() == QueuedPromptDrain::GaveBack {}
+    }
+
+    /// Starts the next queued message, or gives it back to the person with
+    /// why when it cannot start, or does nothing when nothing may start now.
+    fn drain_one_queued_prompt(&mut self) -> QueuedPromptDrain {
+        use crate::prompt_queue::QueueCloseReason;
+
+        let queue = self.prompt_queue.snapshot();
+        if self.active.is_some() || self.goal_controller.is_blocking() || queue.closed.is_some() {
+            return QueuedPromptDrain::Done;
+        }
+        if self.close_stopped_idle_task_queue() {
+            return QueuedPromptDrain::Done;
+        }
+        if let Some(gate) = self.task_prompt_queue.as_ref() {
+            if gate.last_operation.is_none() {
+                // The launcher owns the first admission, including its raw fallback.
+                return QueuedPromptDrain::Done;
+            }
+            if let Some(error) = self.operation_recovery.terminal_blocked.clone() {
+                self.fail_task_prompt_queue(error);
+                return QueuedPromptDrain::Done;
+            }
+        } else if queue.paused
+            || !self
+                .handle
+                .prompt_queue_dispatch_ready
+                .load(Ordering::Acquire)
+        {
+            return QueuedPromptDrain::Done;
+        }
+        if !self.reconcile_prompt_queue_dispatch() {
+            self.fail_task_prompt_queue(
+                "could not reconcile the agent's prompt queue dispatch".into(),
+            );
+            return QueuedPromptDrain::Done;
+        }
+        if self.surface_holds_the_thread() {
+            return QueuedPromptDrain::Done;
+        }
+        if self.task_prompt_queue.is_some() && self.prompt_queue.snapshot().items.is_empty() {
+            #[cfg(test)]
+            {
+                let hold = held_queue_close_for_test()
+                    .lock()
+                    .unwrap()
+                    .remove(self.handle.thread_id());
+                if let Some((reached, release)) = hold {
+                    let _ = reached.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            self.close_task_prompt_queue(QueueCloseReason::Finished, None);
+            return QueuedPromptDrain::Done;
+        }
+        if queue.paused {
+            self.fail_task_prompt_queue("the agent's prompt queue was paused".into());
+            return QueuedPromptDrain::Done;
+        }
+        let before = self.prompt_queue.clone();
+        let Some((prepared, item)) = self.prompt_queue.prepare_dispatch() else {
+            return QueuedPromptDrain::Done;
+        };
+        if let Err(error) = self.persist_prompt_queue(&prepared) {
+            self.prompt_queue = before;
+            if self.task_prompt_queue.is_some() {
+                self.fail_task_prompt_queue(error.to_string());
+            }
+            return QueuedPromptDrain::Done;
+        }
+        self.handle
+            .prompt_queue_updates
+            .send_replace(prepared.clone());
+        #[cfg(test)]
+        {
+            let hold = held_queue_admission_for_test()
+                .lock()
+                .unwrap()
+                .remove(self.handle.thread_id());
+            if let Some((reached, release)) = hold {
+                reached.send(()).unwrap();
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        if self.close_stopped_idle_task_queue() {
+            return QueuedPromptDrain::Done;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let cwd = self
+            .config
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let workspace_roots = self
+            .config
+            .runtime_workspace_roots
+            .clone()
+            .filter(|roots| !roots.is_empty())
+            .unwrap_or_else(|| vec![cwd.clone()]);
+        // As a typed turn reads them: an image a mention names goes to the
+        // model as an image, ahead of the ones attached beside the text.
+        let expanded = match crate::mentions::expand_mentions_for_model(
+            &item.input.text,
+            &item.input.mention_bindings,
+            &cwd,
+            &workspace_roots,
+            &self.handle.mcp_registry,
+        ) {
+            Ok(expanded) => expanded,
+            Err(error) if self.task_prompt_queue.is_some() => {
+                let rolled_back = self.prompt_queue.rollback_dispatch();
+                let _ = self.persist_prompt_queue(&rolled_back);
+                self.fail_task_prompt_queue(error);
+                return QueuedPromptDrain::Done;
+            }
+            // The message goes back to the person with why, and the ones
+            // behind it go on.
+            Err(error) => {
+                return self.return_prepared_queue_message(&item.id, error, "mention expansion");
+            }
+        };
+        let crate::mentions::ExpandedPrompt {
+            text: prompt,
+            images: mut mentioned_images,
+            typed,
+        } = expanded;
+        mentioned_images.extend(item.input.images);
+        let images = mentioned_images;
+        let mut started = self.runtime_started_turn(Some(item.client_user_message_id.turn_id()));
+        if let Some(gate) = &self.task_prompt_queue {
+            started.unattended = true;
+            started.observer = Some(gate.turn.observer.clone());
+            started.headless_root = gate.turn.headless_root;
+            started.interaction_handlers = PromptQueueInteractionHandlers {
+                approval: gate.turn.approval.clone(),
+                permission: gate.turn.permission.clone(),
+                ..Default::default()
+            };
+        }
+        // A stop observed before admission leaves the prepared entry intact.
+        // After admission the active operation owns the head and is cancelled.
+        if self.close_stopped_idle_task_queue() {
+            return QueuedPromptDrain::Done;
+        }
+        // Images the surface would refuse, such as ones each within its
+        // inline limit but over it together, would pause the queue: the
+        // message goes back to the person with why, as one whose mentions
+        // cannot be read does.
+        if self.task_prompt_queue.is_none()
+            && started.surface_observers.is_some()
+            && self.resident_surface.0.is_some()
+            && let Some(reason) = thread_actor_operation::surface_refused_images(&images)
+        {
+            return self.return_prepared_queue_message(&item.id, reason, "image admission");
+        }
+        self.reset_alarm_wakes();
+        let start = match self.start_runtime_turn_on_surface(
+            &prompt,
+            typed.as_ref(),
+            &images,
+            started.clone(),
+        ) {
+            Ok(operation_id) => Ok(Ok(operation_id)),
+            Err(error)
+                if self.task_prompt_queue.is_some()
+                    || (started.surface_observers.is_some()
+                        && self.resident_surface.0.is_some()) =>
+            {
+                Ok(Err(RuntimeHostError::ThreadStartFailed {
+                    message: format!("queued surface admission failed: {error:?}"),
+                }))
+            }
+            // The surface could not take the turn: it runs unrecorded there,
+            // as on a thread that has none.
+            Err(_) => {
+                let request = started.apply(
+                    HostedTurnRequest::new(prompt)
+                        .with_typed_parts(typed)
+                        .with_images(images),
+                );
+                self.handle_idle_command(ThreadCommand::StartTurn {
+                    request: Box::new(request),
+                    writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
+                    config: None,
+                    reply: reply_tx,
+                });
+                receive_reply(reply_rx, "queued prompt runtime start")
+                    .map(|started| started.map(|operation| operation.id()))
+            }
+        };
+        match start {
+            Ok(Ok(operation_id)) => {
+                if let Some(accepted) = self
+                    .prompt_queue
+                    .accept_dispatch(&item.id, format!("{operation_id:?}"))
+                {
+                    if self.persist_prompt_queue(&accepted).is_ok() {
+                        self.handle.prompt_queue_updates.send_replace(accepted);
+                    }
+                }
+            }
+            Ok(Err(error)) => self.reject_prompt_queue_dispatch(error.to_string(), "runtime start"),
+            Err(error) => {
+                self.reject_prompt_queue_dispatch(error.to_string(), "runtime start reply")
+            }
+        }
+        QueuedPromptDrain::Done
+    }
+
+    /// Gives the prepared queued message back to the person with why: the
+    /// ones behind it may go on. One that cannot be given back pauses the
+    /// queue, as a failed start does.
+    fn return_prepared_queue_message(
+        &mut self,
+        id: &crate::prompt_queue::QueuedSubmissionId,
+        reason: String,
+        boundary: &str,
+    ) -> QueuedPromptDrain {
+        let Some(returned) = self.prompt_queue.return_prepared(id, reason.clone()) else {
+            self.reject_prompt_queue_dispatch(reason, boundary);
+            return QueuedPromptDrain::Done;
+        };
+        let _ = self.persist_prompt_queue(&returned);
+        self.handle.prompt_queue_updates.send_replace(returned);
+        QueuedPromptDrain::GaveBack
+    }
+
+    fn reject_prompt_queue_dispatch(&mut self, message: String, boundary: &str) {
+        let rolled_back = self.prompt_queue.rollback_dispatch();
+        if self.persist_prompt_queue(&rolled_back).is_ok() {
+            self.handle.prompt_queue_updates.send_replace(rolled_back);
+        }
+        if self.task_prompt_queue.is_some() {
+            self.fail_task_prompt_queue(message);
+        } else {
+            self.pause_prompt_queue_for_boundary();
+            eprintln!("deepanvil: queued prompt {boundary} failed: {message}");
+        }
+    }
+
+    fn one_shot_close_ready(&self) -> bool {
+        let Some(resident) = self.resident_surface.0.as_ref() else {
+            return false;
+        };
+        let close_after = match &resident.coordinator.state().snapshot().thread.persistence {
+            surface::ThreadPersistence::EphemeralNonCataloguedOneShot { close_after } => {
+                *close_after
+            }
+            surface::ThreadPersistence::RecordedCatalogued
+            | surface::ThreadPersistence::EphemeralAttached => return false,
+        };
+        let completion_visible =
+            resident
+                .commit
+                .terminal_values()
+                .any(|terminal| match close_after {
+                    surface::FirstOperationCompletionPolicy::Terminal => true,
+                    surface::FirstOperationCompletionPolicy::NotAdmitted => {
+                        matches!(
+                            terminal.terminal,
+                            surface::OperationTerminal::NotAdmitted { .. }
+                        )
+                    }
+                });
+        // A detached worker may outlive the parent generation.  Do not close
+        // an ephemeral thread merely because its parent terminal is visible:
+        // the owner binding and every relay frame must first reach the
+        // surface cursor.  Read failures are treated as not-ready so a
+        // transient persistence problem cannot silently discard activity.
+        let detached_relay_pending = self.detached_relay_pending_for_close();
+        let detached_permission_pending = self.detached_permission_pending_for_close();
+        completion_visible
+            && !detached_relay_pending
+            && !detached_permission_pending
+            && !resident.coordinator.has_incomplete_batch()
+            && !self.has_pending_surface_transition_retry()
+            && self.operation_recovery.terminal_blocked.is_none()
+    }
+
+    fn detached_relay_pending_for_close(&self) -> bool {
+        let Some(state) = self.state.as_ref() else {
+            return true;
+        };
+        let registry = state.thread.session().task_registry().clone();
+        let bindings = match registry.detached_subagent_bindings() {
+            Ok(bindings) => bindings,
+            Err(_) => return true,
+        };
+        let snapshot = self
+            .resident_surface
+            .0
+            .as_ref()
+            .map(|resident| resident.coordinator.state().snapshot().clone());
+        for binding in bindings {
+            let Some(task) = registry.summary(&binding.task_id) else {
+                return true;
+            };
+            // A cancellation request is authoritative even if the worker
+            // wins a final relay append race. Those frames are stale and do
+            // not need to hold an ephemeral thread open for delivery.
+            match registry.subagent_relay_replay_allowed(&binding.task_id) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return true,
+            }
+            if !matches!(
+                task.status,
+                deepanvil_core::task_types::TaskStatus::Stopped
+                    | deepanvil_core::task_types::TaskStatus::Completed
+                    | deepanvil_core::task_types::TaskStatus::Failed
+                    | deepanvil_core::task_types::TaskStatus::Blocked
+                    | deepanvil_core::task_types::TaskStatus::Cancelled
+            ) {
+                return true;
+            }
+            let after_sequence = snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .subagents
+                        .iter()
+                        .find(|subagent| subagent.task_id.as_str() == binding.task_id)
+                        .map(|subagent| subagent.source.source_sequence)
+                })
+                .unwrap_or(0);
+            let reader = match registry
+                .open_subagent_event_relay_reader(&binding.task_id, binding.attempt_id.as_str())
+            {
+                Ok(reader) => reader,
+                Err(_) => return true,
+            };
+            match reader.read_page(after_sequence) {
+                Ok(page) if page.records.is_empty() => {}
+                Ok(_) | Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    fn detached_permission_pending_for_close(&self) -> bool {
+        let Some(state) = self.state.as_ref() else {
+            return true;
+        };
+        state
+            .thread
+            .session()
+            .task_registry()
+            .has_pending_detached_permission_requests()
+            .unwrap_or(true)
+    }
+
+    async fn close_ephemeral_one_shot(
+        &mut self,
+        command_rx: &mut tokio_mpsc::Receiver<ThreadCommand>,
+    ) -> Result<(), surface::SurfaceClientCommandError> {
+        let snapshot = self.resident_surface.coordinator.state().snapshot().clone();
+        let barrier_id =
+            surface::SurfaceSettlementId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let closing_commit_id =
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7");
+        let plan_digest = surface_sha256(
+            &serde_json::to_vec(&(
+                "ephemeral_one_shot_close",
+                &snapshot.thread.thread_id,
+                snapshot.thread.owner_epoch,
+                &barrier_id,
+            ))
+            .expect("ephemeral close plan is serializable"),
+        );
+        let reason = surface::SurfaceShutdownReason::ThreadClose;
+        let closing_batch = self.surface_event_batch_with_commit_id(
+            vec![(
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Session(surface::SessionPatch::Closing {
+                    reason,
+                    barrier_id: barrier_id.clone(),
+                    closing_commit_id: closing_commit_id.clone(),
+                    plan_digest: plan_digest.clone(),
+                }),
+            )],
+            Some(closing_commit_id.clone()),
+        );
+        let mut closing_committed = false;
+        let mut closed_batch = None;
+        let mut last_error = surface::SurfaceClientCommandError::RuntimeUnavailable;
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            let mut result = Ok(());
+            if !closing_committed {
+                #[cfg(test)]
+                let inject_close_failure = if self.ephemeral_close_commit_failures > 0 {
+                    self.ephemeral_close_commit_failures -= 1;
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(test))]
+                let inject_close_failure = false;
+                result = if inject_close_failure {
+                    Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                } else {
+                    self.commit_surface_actor_batch_with_retry(&closing_batch)
+                };
+                closing_committed = result.is_ok();
+            }
+            if result.is_ok() {
+                result = self
+                    .shutdown_background_tasks(reason, command_rx)
+                    .await
+                    .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+            if result.is_ok()
+                && (self.has_pending_surface_transition_retry()
+                    || self.operation_recovery.terminal_blocked.is_some())
+            {
+                result = Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
+            }
+            if result.is_ok() {
+                if closed_batch.is_none() {
+                    closed_batch = Some(self.surface_event_batch_with_commit_id(
+                        vec![(
+                            surface::SurfaceScope::Thread,
+                            surface::SurfaceEvent::Session(surface::SessionPatch::Closed {
+                                reason,
+                                barrier_id: barrier_id.clone(),
+                                closing_commit_id: closing_commit_id.clone(),
+                                plan_digest: plan_digest.clone(),
+                            }),
+                        )],
+                        None,
+                    ));
+                }
+                result = self.commit_surface_actor_batch_with_retry(
+                    closed_batch.as_ref().expect("closed batch was prepared"),
+                );
+            }
+            match result {
+                Ok(()) => {
+                    self.operation_recovery.live_input_capsules.clear();
+                    return Ok(());
+                }
+                Err(error) => last_error = error,
+            }
+            if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+                tokio::time::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL).await;
+            }
+        }
+        Err(last_error)
+    }
+
+    fn open_goal_runtime_off_actor(
+        &mut self,
+        reply: SyncSender<Result<GoalRuntimeHandle, RuntimeHostError>>,
+    ) {
+        let completion_tx = self.goal_controller.completion_sender();
+        let session_id = self.handle.session_id.clone();
+        let began_blocking = self.goal_controller.begin_blocking();
+        debug_assert!(began_blocking);
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let (handle, join) = GoalRuntimeHandle::open_default().map_err(|error| {
+                    RuntimeHostError::GoalControlFailed {
+                        message: error.to_string(),
+                    }
+                })?;
+                let recoveries = match session_id {
+                    Some(session_id) => handle.take_recoveries(&session_id),
+                    None => Ok(Vec::new()),
+                };
+                let recoveries = match recoveries {
+                    Ok(recoveries) => recoveries,
+                    Err(error) => {
+                        let _ = handle.shutdown();
+                        let _ = join.join();
+                        return Err(RuntimeHostError::GoalControlFailed {
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                Ok(OpenedGoalRuntime {
+                    handle,
+                    join: Some(join),
+                    recoveries,
+                })
+            })
+            .await
+            .map_err(|error| RuntimeHostError::GoalControlFailed {
+                message: format!("goal runtime initialization task failed: {error}"),
+            })
+            .and_then(|result| result);
+            let _ = completion_tx
+                .send(GoalBlockingCompletion::RuntimeOpened { reply, result })
+                .await;
+        });
+    }
+
+    fn handle_goal_blocking_completion(&mut self, completion: ThreadGoalBlockingCompletion) {
+        self.goal_controller.finish_blocking();
+        let mut runtime_open_error = None;
+        match completion {
+            GoalBlockingCompletion::RuntimeOpened { reply, result } => {
+                let result = result.and_then(|mut opened| {
+                    let Some(state) = self.state.as_mut() else {
+                        let _ = opened.handle.shutdown();
+                        if let Some(join) = opened.join.take() {
+                            let _ = join.join();
+                        }
+                        return Err(RuntimeHostError::ThreadUnavailable);
+                    };
+                    let returned = opened.handle.clone();
+                    state
+                        .thread
+                        .install_goal_runtime(
+                            opened.handle,
+                            opened
+                                .join
+                                .take()
+                                .expect("opened Goal runtime owns its join"),
+                        )
+                        .map_err(|error| RuntimeHostError::GoalControlFailed {
+                            message: error.to_string(),
+                        })?;
+                    Self::publish_goal_recovery_records(state, opened.recoveries, None);
+                    Ok(returned)
+                });
+                runtime_open_error = result.as_ref().err().cloned();
+                let _ = reply.send(result);
+            }
+            GoalBlockingCompletion::SetGoal { reply, result } => {
+                let result = result
+                    .and_then(|worker| self.settle_goal_surface_worker(worker))
+                    .and_then(|goal| {
+                        goal.ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                            message: "Goal disappeared after its typed commit".to_string(),
