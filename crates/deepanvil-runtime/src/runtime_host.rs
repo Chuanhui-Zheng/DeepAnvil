@@ -26839,3 +26839,816 @@ fn settle_suspended_operation_once(
         // Response usage is this provider exchange's delta. The suspended
         // snapshot already contains earlier exchanges, so subtracting it here
         // would undercharge every background completion.
+        let spent = crate::cost::usd_to_micros(usage.estimated_cost_usd);
+        if spent > 0 {
+            let accounting_id = format!(
+                "provider-response:{}",
+                response
+                    .expect("usage came from a provider response")
+                    .identity
+                    .item_ids
+                    .agent_message_item_id()
+            );
+            match operation.record_cost_usd_micros(spent, &accounting_id)? {
+                Ok(()) => {}
+                Err(stop) => budget_stop = Some(stop),
+            }
+        }
+    }
+    if budget_stop.is_none() {
+        match operation.sync_wall_time()? {
+            Ok(()) => {}
+            Err(stop) => budget_stop = Some(stop),
+        }
+    }
+    if status == RunStatus::ApprovalRequired && budget_stop.is_none() {
+        return Ok(None);
+    }
+    if let Some(_stop) = budget_stop {
+        // The exchange exceeded the budget: a non-resumable Stopped terminal
+        // (no durable conversation boundary exists in the background path).
+        let checkpoint_id = format!("{}-budget-stop", handle.operation_id);
+        let terminal =
+            operation.commit_non_resumable_budget_stop(&handle.operation_id, &checkpoint_id)?;
+        return Ok(Some(terminal));
+    }
+    let terminal = match status {
+        RunStatus::Success => deepanvil_core::budget::OperationTerminal::Completed {
+            usage: operation.controller.usage(),
+        },
+        RunStatus::Cancelled => deepanvil_core::budget::OperationTerminal::Cancelled {
+            reason: deepanvil_core::budget::CancelReason::User,
+            checkpoint_id: None,
+        },
+        RunStatus::Blocked { blocker } => deepanvil_core::budget::OperationTerminal::Blocked {
+            blocker,
+            usage: operation.controller.usage(),
+        },
+        _ => deepanvil_core::budget::OperationTerminal::Failed {
+            class: deepanvil_core::budget::FailureClass::Provider,
+            message: error.unwrap_or_default().to_string(),
+        },
+    };
+    operation.commit_terminal(&handle.operation_id, terminal.clone())?;
+    Ok(Some(terminal))
+}
+
+fn run_provider_background_task(
+    mut suspension: RuntimeProviderSuspension,
+    mut context: ProviderBackgroundTaskContext,
+    cancel: &CancelToken,
+) {
+    let mut events = context.events;
+    let mut buffered_steps = Vec::new();
+    let mut cancelled = false;
+    let mut response = None;
+    let mut disconnected = false;
+
+    loop {
+        if !cancelled
+            && (cancel.is_cancelled() || context.task_registry.is_cancelled(&context.task_id))
+        {
+            cancelled = true;
+            suspension.cancel();
+        }
+        match suspension.recv_timeout(Duration::from_millis(10)) {
+            Ok(RuntimeProviderSuspensionEvent::Step(step)) => {
+                if cancelled {
+                    continue;
+                }
+                if background_task_is_foregrounded(&context.task_registry, &context.task_id) {
+                    commit_or_emit_provider_steps(
+                        context.surface_provider_ingress.as_deref(),
+                        context.observer.as_deref(),
+                        &mut events,
+                        &context.response_identity,
+                        buffered_steps.drain(..),
+                    );
+                    commit_or_emit_provider_steps(
+                        context.surface_provider_ingress.as_deref(),
+                        context.observer.as_deref(),
+                        &mut events,
+                        &context.response_identity,
+                        std::iter::once(step),
+                    );
+                } else if background_step_is_visible(&step) {
+                    buffered_steps.push(step);
+                }
+            }
+            Ok(RuntimeProviderSuspensionEvent::Completed(completed)) => {
+                response = Some(completed);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                disconnected = true;
+                break;
+            }
+        }
+    }
+
+    let usage = response.as_ref().and_then(|response| {
+        provider_response_usage_totals(&response.response, context.model.as_deref())
+    });
+    let mut status = RunStatus::Failed;
+    let mut error = None;
+
+    if cancelled || cancel.is_cancelled() || context.task_registry.is_cancelled(&context.task_id) {
+        status = RunStatus::Cancelled;
+    } else if disconnected {
+        error = Some("provider stream ended without a response".to_string());
+    } else if let Some(response) = response.as_ref() {
+        if provider_response_requires_approval(&response.response) {
+            status = RunStatus::ApprovalRequired;
+        } else if let Some(provider_error) = provider_response_error(&response.response) {
+            error = Some(provider_error);
+        } else {
+            status = RunStatus::Success;
+        }
+    }
+
+    let was_cancelled = status == RunStatus::Cancelled;
+    if status == RunStatus::Failed
+        && let Some(response) = response.as_mut()
+        && let Some(partial) = response
+            .response
+            .error()
+            .and_then(|error| error.partial_reply.clone())
+        && crate::provider_turn::partial_reply_has_visible_text(&partial.content)
+    {
+        response.response.assistant_content = Some(partial.content);
+        response.response.assistant_reasoning = partial.reasoning;
+        response.response.tool_calls.clear();
+        response.cut_short = Some(deepanvil_core::conversation::CutShort::OutputLimit);
+    }
+
+    // The suspended operation settles against its authoritative journal:
+    // provider cost and wall time land in the budget controller, and the
+    // operation terminal commits once (ApprovalRequired is not a terminal —
+    // the operation stays parked for approval and may resume).
+    let mut operation_terminal = None;
+    if let Some(handle) = suspension.operation() {
+        match settle_suspended_operation(
+            handle,
+            response.as_ref(),
+            context.model.as_deref(),
+            status.clone(),
+            error.as_deref(),
+        ) {
+            Ok(terminal) => {
+                operation_terminal = terminal;
+                if let Some(deepanvil_core::budget::OperationTerminal::Stopped { reason, .. }) =
+                    operation_terminal.as_ref()
+                {
+                    status = RunStatus::Failed;
+                    error = Some(format!("budget stopped: {}", reason.as_str()));
+                }
+            }
+            Err(settle_error) => {
+                status = RunStatus::Failed;
+                error = Some(format!(
+                    "failed to settle suspended operation journal: {settle_error}"
+                ));
+            }
+        }
+    }
+
+    if was_cancelled && context.surface_outcome.is_some() {
+        let response = response.get_or_insert_with(|| {
+            crate::model_response::RuntimeModelResponse::from_parts(
+                ProviderResponse {
+                    steps: Vec::new(),
+                    assistant_content: None,
+                    assistant_reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                context.response_identity.clone(),
+            )
+        });
+        if response.response.assistant_content.is_none() {
+            response.response.assistant_content = response
+                .response
+                .error()
+                .and_then(|error| error.partial_reply.as_ref())
+                .map(|partial| partial.content.clone())
+                .or(Some(suspension.delivered.content));
+        }
+    } else if was_cancelled {
+        response = crate::provider_turn::cut_short_response(
+            suspension.delivered,
+            &context.response_identity,
+            deepanvil_core::conversation::CutShort::Interrupted,
+        );
+    }
+    if status == RunStatus::ApprovalRequired
+        && let Some(response) = &mut response
+    {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::tool_types::{ToolName, ToolRequest};
+
+        response.background_patch = Some(crate::model_response::BackgroundPatchContext {
+            enabled: context.apply_patch,
+            fingerprint: context
+                .apply_patch
+                .then(|| {
+                    let call =
+                        crate::tasks::pending_tool_call_from_provider_response(&response.response)?;
+                    if call.name != "apply_patch" {
+                        return None;
+                    }
+                    let request = ToolRequest {
+                        id: call.id,
+                        name: ToolName::ApplyPatch,
+                        action: ActionKind::Write,
+                        target: call.target,
+                        raw_arguments: Some(call.arguments),
+                    };
+                    deepanvil_tools::apply_patch::prepare(&request, &context.cwd, || {
+                        cancel.is_cancelled()
+                    })
+                    .ok()?
+                    .approval_fingerprint()
+                })
+                .flatten(),
+        });
+    }
+
+    if let Some(surface_outcome) = context.surface_outcome {
+        let completed_at_ms = chrono::Utc::now().timestamp_millis();
+        let outcome = TypedProviderBackgroundOutcome {
+            response,
+            status: status.clone(),
+            error,
+            usage,
+            operation_terminal,
+            completed_at_ms,
+        };
+        *surface_outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+        let _ = context.task_registry.record_typed_provider_outcome(
+            &context.task_id,
+            durable_typed_provider_outcome(&outcome),
+        );
+        return;
+    }
+
+    if let Some(response) = &response
+        && response.cut_short.is_some()
+        && let Err(error) =
+            observe_event(None, events.model_response_completed(&response.completed()))
+    {
+        tracing::warn!(%error, "failed to record the cut-short background reply");
+    }
+
+    if let Some(usage) = usage {
+        let totals = context.usage_ledger.add(usage);
+        observe_runtime_event(context.observer.as_deref(), events.usage_updated(totals));
+    }
+    let was_backgrounded = context
+        .task_registry
+        .get(&context.task_id)
+        .is_some_and(|task| task.is_backgrounded);
+    if matches!(
+        operation_terminal,
+        Some(deepanvil_core::budget::OperationTerminal::Stopped { .. })
+    ) {
+        let _ = context.task_registry.stop_with_usage(
+            &context.task_id,
+            "budget_exhausted".to_string(),
+            usage,
+        );
+    } else {
+        match status {
+            RunStatus::Cancelled => {
+                let _ = context.task_registry.stop_with_usage(
+                    &context.task_id,
+                    status.as_str().to_string(),
+                    usage,
+                );
+            }
+            RunStatus::ApprovalRequired => {
+                if let Some(response) = response {
+                    let _ = context
+                        .task_registry
+                        .approval_required_for_pending_provider_response_with_usage(
+                            &context.task_id,
+                            status.as_str().to_string(),
+                            response,
+                            usage,
+                        );
+                }
+            }
+            RunStatus::Success => {
+                let _ = context.task_registry.apply_main_session_terminal_update(
+                    &context.task_id,
+                    MainSessionTerminalUpdate::Completed {
+                        result: status.as_str().to_string(),
+                    },
+                    usage,
+                );
+            }
+            RunStatus::Blocked { ref blocker } => {
+                let _ = context.task_registry.apply_main_session_terminal_update(
+                    &context.task_id,
+                    MainSessionTerminalUpdate::Blocked {
+                        error: blocker.summary.clone(),
+                    },
+                    usage,
+                );
+            }
+            RunStatus::Failed | RunStatus::VerificationFailed => {
+                let _ = context.task_registry.apply_main_session_terminal_update(
+                    &context.task_id,
+                    MainSessionTerminalUpdate::Failed {
+                        error: error
+                            .clone()
+                            .unwrap_or_else(|| "background provider failed".to_string()),
+                    },
+                    usage,
+                );
+            }
+        }
+    }
+    if let Some(writer) = &mut context.history_writer {
+        let _ = writer.append_background_task_provider_response(
+            &context.task_id,
+            status.as_str(),
+            error.as_deref(),
+            usage,
+        );
+    }
+    emit_task_status_update(
+        context.observer.clone(),
+        &mut events,
+        &context.task_registry,
+        &context.task_id,
+    )
+    .ok();
+    if !was_backgrounded {
+        emit_provider_steps(
+            context.observer.as_deref(),
+            &mut events,
+            &context.response_identity,
+            buffered_steps,
+        );
+        if let Some(error) = error.as_deref() {
+            observe_runtime_event(context.observer.as_deref(), events.error(error));
+        }
+        observe_runtime_event(
+            context.observer.as_deref(),
+            events.session_completed(status, None, false),
+        );
+    }
+}
+
+fn emit_task_status_update(
+    observer: Option<Arc<dyn EventObserver>>,
+    events: &mut EventFactory,
+    task_registry: &TaskRegistry,
+    task_id: &str,
+) -> io::Result<()> {
+    let task = task_registry
+        .list()
+        .into_iter()
+        .find(|task| task.id == task_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "background task not found"))?;
+    observe_event(observer.as_deref(), events.task_status_updated(&task))
+}
+
+fn background_task_is_foregrounded(task_registry: &TaskRegistry, task_id: &str) -> bool {
+    task_registry
+        .get(task_id)
+        .is_some_and(|task| task.status == TaskStatus::Running && !task.is_backgrounded)
+}
+
+fn background_step_is_visible(step: &ProviderStep) -> bool {
+    matches!(
+        step,
+        ProviderStep::ReasoningDelta(_)
+            | ProviderStep::MessageDelta(_)
+            | ProviderStep::ToolCallProgress(_)
+    )
+}
+
+fn emit_provider_steps(
+    observer: Option<&dyn EventObserver>,
+    events: &mut EventFactory,
+    identity: &ModelResponseIdentity,
+    steps: impl IntoIterator<Item = ProviderStep>,
+) {
+    for step in steps {
+        match step {
+            ProviderStep::ReasoningDelta(text) => {
+                observe_runtime_event(observer, events.assistant_reasoning_delta(identity, &text));
+            }
+            ProviderStep::MessageDelta(text) => {
+                observe_runtime_event(observer, events.assistant_message_delta(identity, &text));
+            }
+            ProviderStep::ToolCallProgress(progress) => {
+                observe_runtime_event(observer, events.tool_call_progress(&progress));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn commit_or_emit_provider_steps(
+    surface_ingress: Option<&dyn surface::RuntimeProviderResponseIngress>,
+    observer: Option<&dyn EventObserver>,
+    events: &mut EventFactory,
+    identity: &ModelResponseIdentity,
+    steps: impl IntoIterator<Item = ProviderStep>,
+) {
+    for step in steps {
+        if let Some(surface_ingress) = surface_ingress {
+            let _ = surface_ingress.commit_provider_step(identity, &step);
+        } else {
+            emit_provider_steps(observer, events, identity, std::iter::once(step));
+        }
+    }
+}
+
+fn observe_runtime_event(observer: Option<&dyn EventObserver>, event: EventDraft) {
+    let _ = observe_event(observer, event);
+}
+
+fn provider_response_requires_approval(response: &ProviderResponse) -> bool {
+    !response.tool_calls.is_empty()
+        || response
+            .steps
+            .iter()
+            .any(|step| matches!(step, ProviderStep::ToolCall(_)))
+}
+
+fn provider_response_error(response: &ProviderResponse) -> Option<String> {
+    response.steps.iter().find_map(|step| match step {
+        ProviderStep::Error(error) => Some(error.message.clone()),
+        _ => None,
+    })
+}
+
+fn provider_response_usage_totals(
+    response: &ProviderResponse,
+    model: Option<&str>,
+) -> Option<UsageTotals> {
+    let usage = response.usage.filter(|usage| !usage.is_empty())?;
+    let mut tracker = crate::cost::CostTracker::new(model);
+    Some(tracker.add_usage(usage))
+}
+
+fn surface_budget_from_core_terminal(
+    terminal: &deepanvil_core::budget::OperationTerminal,
+) -> Option<surface::OperationBudget> {
+    match terminal {
+        deepanvil_core::budget::OperationTerminal::Stopped { reason, usage, .. } => {
+            Some(surface_budget_from_stop(*reason, *usage))
+        }
+        _ => None,
+    }
+}
+
+fn surface_budget_from_stop(
+    reason: deepanvil_core::budget::StopReason,
+    usage: deepanvil_core::budget::BudgetUsage,
+) -> surface::OperationBudget {
+    match reason {
+        deepanvil_core::budget::StopReason::TurnBudget { max_turns } => {
+            surface::OperationBudget::TurnRequests {
+                scope: surface::TurnRequestBudgetScope::AgentLoop,
+                limit: u64::from(max_turns),
+                observed: u64::from(usage.turns),
+            }
+        }
+        deepanvil_core::budget::StopReason::ToolCallBudget { max_tool_calls } => {
+            surface::OperationBudget::ToolCalls {
+                limit: u64::from(max_tool_calls),
+                observed: u64::from(usage.tool_calls),
+            }
+        }
+        deepanvil_core::budget::StopReason::CostBudget {
+            max_cost_usd_micros,
+        } => surface::OperationBudget::MonetaryBudgetUsdMicros {
+            limit: max_cost_usd_micros,
+            observed: usage.cost_usd_micros,
+        },
+        deepanvil_core::budget::StopReason::WallTimeBudget { max_wall_time_ms } => {
+            surface::OperationBudget::WallTimeMs {
+                limit: max_wall_time_ms,
+                observed: usage.wall_time_ms,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GoalContinuationTrigger {
+    Progress,
+    BudgetStop,
+    GapFeedback,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GoalContinuationEnvelope {
+    objective: String,
+    continuation: usize,
+    trigger: GoalContinuationTrigger,
+    tokens_used: i64,
+    token_budget: Option<i64>,
+    last_gap_fingerprint: Option<String>,
+    last_outer_status: Option<&'static str>,
+    last_end_reason: Option<&'static str>,
+    plan_snapshot: Option<String>,
+    previous_checkpoint: Option<String>,
+}
+
+fn goal_continuation_trigger_name(trigger: GoalContinuationTrigger) -> &'static str {
+    match trigger {
+        GoalContinuationTrigger::Progress => "progress",
+        GoalContinuationTrigger::BudgetStop => "budget_stop",
+        GoalContinuationTrigger::GapFeedback => "gap_feedback",
+    }
+}
+
+/// The prompt of a goal's next step, and what of it counts as typed.
+pub(crate) struct GoalContinuationPrompt {
+    pub(crate) text: String,
+    /// The goal's objective as it stands in the text. The rest is DeepAnvil's,
+    /// with up to 4,000 characters of the model's last answer in it, so a
+    /// `$skill:arg` quoted there is not invoked.
+    pub(crate) typed: deepanvil_core::conversation::TypedParts,
+}
+
+fn goal_continuation_envelope_prompt(
+    envelope: &GoalContinuationEnvelope,
+) -> GoalContinuationPrompt {
+    let prompt = goal_continuation_envelope_text(envelope);
+    let start = format!(
+        "[Goal continuation #{}]\nContinue working on this persistent goal.\n\n<objective>\n",
+        envelope.continuation
+    )
+    .len();
+    GoalContinuationPrompt {
+        text: prompt,
+        typed: deepanvil_core::conversation::TypedParts::one(start..start + envelope.objective.len()),
+    }
+}
+
+fn goal_continuation_envelope_text(envelope: &GoalContinuationEnvelope) -> String {
+    let token_budget = envelope
+        .token_budget
+        .map(|budget| budget.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let tokens_remaining = envelope
+        .token_budget
+        .map(|budget| (budget - envelope.tokens_used).max(0).to_string())
+        .unwrap_or_else(|| "unbounded".to_string());
+    let last_status = envelope.last_outer_status.unwrap_or("unknown");
+    let last_reason = envelope.last_end_reason.unwrap_or("unclassified");
+    let open_gap = envelope
+        .last_gap_fingerprint
+        .as_deref()
+        .unwrap_or("none reported");
+    let trigger = goal_continuation_trigger_name(envelope.trigger);
+    let plan_snapshot = envelope
+        .plan_snapshot
+        .as_deref()
+        .unwrap_or("No task plan snapshot was recorded.");
+    let previous_checkpoint = envelope
+        .previous_checkpoint
+        .as_deref()
+        .unwrap_or("No assistant checkpoint was recorded.");
+    let next_action = match envelope.trigger {
+        GoalContinuationTrigger::BudgetStop => {
+            "The previous outer turn stopped on an explicit budget before finishing. \
+Do not restart from scratch. Resume from durable worktree evidence, finish the highest-value \
+unfinished requirements, and leave a clear next action if another outer turn is still needed. \
+Do not mark complete merely because a turn budget expired."
+        }
+        GoalContinuationTrigger::GapFeedback => {
+            "The previous outer turn left an open model-fixable gap. Address that gap with \
+fresh evidence rather than restating the same blocker without progress."
+        }
+        GoalContinuationTrigger::Progress => {
+            "Continue from current evidence. Preserve the full objective, verify every \
+requirement before completion, and use update_goal only with structured evidence."
+        }
+    };
+
+    format!(
+        "[Goal continuation #{continuation}]\n\
+Continue working on this persistent goal.\n\
+\n\
+<objective>\n{objective}\n</objective>\n\
+\n\
+Continuation envelope:\n\
+- trigger: {trigger}\n\
+- previous outer-turn status: {last_status}\n\
+- previous end reason: {last_reason}\n\
+- tokens used: {tokens_used}\n\
+- token budget: {token_budget}\n\
+- tokens remaining: {tokens_remaining}\n\
+- open gap fingerprint: {open_gap}\n\
+\n\
+Current task plan snapshot:\n\
+{plan_snapshot}\n\
+\n\
+Previous assistant checkpoint (verify against current state):\n\
+{previous_checkpoint}\n\
+\n\
+Next action:\n{next_action}",
+        continuation = envelope.continuation,
+        objective = envelope.objective,
+        tokens_used = envelope.tokens_used,
+        plan_snapshot = plan_snapshot,
+        previous_checkpoint = previous_checkpoint,
+    )
+}
+
+const GOAL_CONTINUATION_CHECKPOINT_MAX_CHARS: usize = 4_000;
+
+fn previous_assistant_checkpoint(conversation: &Conversation) -> Option<String> {
+    let content = conversation.messages.iter().rev().find_map(|message| {
+        let Message::Assistant {
+            content: Some(content),
+            ..
+        } = message
+        else {
+            return None;
+        };
+        let content = content.trim();
+        (!content.is_empty()).then_some(content)
+    })?;
+    let mut chars = content.chars();
+    let mut checkpoint = chars
+        .by_ref()
+        .take(GOAL_CONTINUATION_CHECKPOINT_MAX_CHARS)
+        .collect::<String>();
+    if chars.next().is_some() {
+        checkpoint.push_str("\n[checkpoint truncated]");
+    }
+    Some(checkpoint)
+}
+
+fn goal_continuation_reason_name(
+    reason: deepanvil_core::goal_runtime::GoalContinuationReason,
+) -> &'static str {
+    match reason {
+        deepanvil_core::goal_runtime::GoalContinuationReason::Initial => "initial",
+        deepanvil_core::goal_runtime::GoalContinuationReason::Progress => "progress",
+        deepanvil_core::goal_runtime::GoalContinuationReason::GapFeedback => "gap_feedback",
+        deepanvil_core::goal_runtime::GoalContinuationReason::Resume => "resume",
+        deepanvil_core::goal_runtime::GoalContinuationReason::WorkflowNotification => {
+            "workflow_notification"
+        }
+    }
+}
+
+fn goal_continuation_reject_name(code: GoalContinuationRejectCode) -> &'static str {
+    match code {
+        GoalContinuationRejectCode::GoalInactive => "goal_inactive",
+        GoalContinuationRejectCode::Cancelled => "cancelled",
+        GoalContinuationRejectCode::NonSuccessfulTurn => "non_successful_turn",
+        GoalContinuationRejectCode::QueuedUserInput => "queued_user_input",
+        GoalContinuationRejectCode::PendingInteraction => "pending_interaction",
+        GoalContinuationRejectCode::ActiveWorkflow => "active_workflow",
+        GoalContinuationRejectCode::PlanMode => "plan_mode",
+        GoalContinuationRejectCode::DuplicateAdmission => "duplicate_admission",
+        GoalContinuationRejectCode::PendingVerification => "pending_verification",
+        GoalContinuationRejectCode::BudgetLimited => "budget_limited",
+        GoalContinuationRejectCode::RuntimeUnavailable => "runtime_unavailable",
+    }
+}
+
+fn usage_totals_delta(before: UsageTotals, after: UsageTotals) -> UsageTotals {
+    after.minus(before)
+}
+
+fn subtract_usage_totals(total: UsageTotals, credit: UsageTotals) -> UsageTotals {
+    total.minus(credit)
+}
+
+fn surface_usage_totals(usage: UsageTotals) -> surface::UsageTotals {
+    surface::UsageTotals::from_core(usage)
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "operation executor panicked".to_string()
+}
+
+/// The cadence of the detached-child poll: relay progress and permission
+/// requests. It must be one timer for the whole actor run. A sleep armed
+/// inside `select!` starts over on every loop turn, so any arm that fires
+/// sooner, such as the 25ms terminal-waiter tick held for a whole TUI turn,
+/// postponed the poll until the turn ended.
+fn subagent_relay_poll_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(SUBAGENT_RELAY_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// Rearms the detached-child poll once its drain has run, a whole period
+/// from now. The interval ticks at fixed times, so a drain as long as the
+/// period left the next tick already due, and the actor loops, which poll
+/// their arms in order, took it again every turn and never reached the
+/// commands behind it.
+fn rearm_subagent_relay_poll(poll: &mut tokio::time::Interval) {
+    poll.reset();
+}
+
+async fn wait_for_surface_transition_retry(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn receive_reply<T>(
+    receiver: mpsc::Receiver<T>,
+    owner: &'static str,
+) -> Result<T, RuntimeHostError> {
+    receiver
+        .recv()
+        .map_err(|_| RuntimeHostError::ResponseChannelClosed { owner })
+}
+
+fn send_host_shutdown(
+    sender: &tokio_mpsc::Sender<HostCommand>,
+    mut command: HostCommand,
+) -> Result<(), RuntimeHostError> {
+    loop {
+        match sender.try_send(command) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(returned)) => {
+                command = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Closed(_)) => return Err(RuntimeHostError::HostUnavailable),
+        }
+    }
+}
+
+fn send_thread_shutdown(
+    sender: &tokio_mpsc::Sender<ThreadCommand>,
+    mut command: ThreadCommand,
+) -> Result<(), RuntimeHostError> {
+    loop {
+        match sender.try_send(command) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(returned)) => {
+                command = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Closed(_)) => return Err(RuntimeHostError::ThreadUnavailable),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "test_support/computer_use.rs"]
+pub mod test_support;
+
+#[cfg(test)]
+mod relay_poll_tests {
+    use super::rearm_subagent_relay_poll;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_slow_relay_drain_does_not_leave_the_next_poll_due() {
+        // The poll ticks at fixed times. A drain as long as the period left
+        // the next tick already due, and the actor loops, which poll their
+        // arms in order, chose it again every turn and never reached the
+        // commands behind it.
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        poll.tick().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        rearm_subagent_relay_poll(&mut poll);
+
+        assert!(
+            tokio::time::timeout(Duration::ZERO, poll.tick())
+                .await
+                .is_err(),
+            "the next poll must wait a whole period after a slow drain"
+        );
+    }
+}
+
+#[cfg(test)]
+fn shutdown_reply_holds() -> &'static Mutex<HashMap<String, mpsc::Receiver<()>>> {
+    static HOLDS: std::sync::OnceLock<Mutex<HashMap<String, mpsc::Receiver<()>>>> =
+        std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+#[path = "runtime_host_tests.rs"]
+mod tests;
