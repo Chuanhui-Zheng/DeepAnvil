@@ -17896,3 +17896,816 @@ fn prepare_goal_surface_finalization_worker(
         goal_revision,
         terminalization,
         terminal,
+        surface_usage,
+        completed_turn,
+        goal_verification,
+        active_workflow,
+        last_model_response,
+        config,
+        cancel,
+        thread_id,
+        owner_epoch,
+    } = work;
+    let (pause_reason, default_pause_message) = match terminalization {
+        Some(
+            surface::TerminalizationCause::UserCancel | surface::TerminalizationCause::GoalPause,
+        ) => (
+            surface::SurfaceGoalPauseReason::User,
+            "Goal operation paused by user",
+        ),
+        Some(
+            surface::TerminalizationCause::HostShutdown
+            | surface::TerminalizationCause::ThreadClose,
+        ) => (
+            surface::SurfaceGoalPauseReason::Infrastructure,
+            "Goal operation paused during runtime shutdown",
+        ),
+        None => (
+            surface::SurfaceGoalPauseReason::NoProgress,
+            "Goal outer turn ended without an admitted continuation",
+        ),
+    };
+    let default_paused_state = surface::SurfaceGoalState::Paused {
+        reason: pause_reason,
+        message: surface::DisplayText::new(default_pause_message),
+    };
+    let goal_status = match &terminal {
+        surface::OperationTerminal::Succeeded { .. } => surface::GoalOuterTurnStatus::Success,
+        surface::OperationTerminal::Cancelled { .. }
+        | surface::OperationTerminal::Shutdown { .. } => surface::GoalOuterTurnStatus::Cancelled,
+        surface::OperationTerminal::BudgetExhausted { .. } => {
+            surface::GoalOuterTurnStatus::BudgetExhausted
+        }
+        surface::OperationTerminal::Failed {
+            class: surface::FailureClass::LegacyApprovalRequired,
+            ..
+        } => surface::GoalOuterTurnStatus::ApprovalRequired,
+        _ => surface::GoalOuterTurnStatus::Failed,
+    };
+    let core_usage = core_goal_turn_usage(&surface_usage);
+    let mut verification_patch = None;
+    let fallback_progress = GoalSurfaceTurnProgress {
+        tool_count: 0,
+        model_response_count: 0,
+        gap_fingerprint: Some(
+            crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string(),
+        ),
+    };
+    let (next_action, selected_goal_state, decision_message, turn_progress, goal_usage) = if matches!(
+        terminal,
+        surface::OperationTerminal::Succeeded { .. }
+            | surface::OperationTerminal::BudgetExhausted { .. }
+    ) {
+        let core_status = completed_turn
+            .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+                message: "typed Goal finalization lost its completed turn outcome".to_string(),
+            })?
+            .goal_status();
+        let preview = |usage, verification| {
+            control
+                .runtime
+                .preview_outer_turn_for_surface(
+                    &control.session_id,
+                    core_status,
+                    usage,
+                    verification,
+                )
+                .map_err(|error| RuntimeHostError::GoalControlFailed {
+                    message: error.to_string(),
+                })
+        };
+        let decided = if let Some(verification) = goal_verification {
+            verification_patch = Some(surface_goal_verification(&verification.result)?);
+            preview(core_usage, Some(verification))?
+        } else {
+            let pending = preview(core_usage.clone(), None)?;
+            if let deepanvil_core::goal_runtime::GoalNextAction::Verify { intent } = pending.action {
+                let verification = verify_goal_surface_intent(
+                    &control,
+                    identity.goal_outer_turn_id.as_str(),
+                    intent,
+                    config,
+                    cancel,
+                    active_workflow,
+                    last_model_response,
+                )?;
+                verification_patch = Some(surface_goal_verification(&verification.result)?);
+                preview(core_usage, Some(verification))?
+            } else {
+                pending
+            }
+        };
+        let action = match decided.action {
+            deepanvil_core::goal_runtime::GoalNextAction::Complete { evidence } => (
+                surface::GoalOuterTurnNextAction::Complete,
+                surface_goal_state(&deepanvil_core::goal_runtime::GoalState::Complete { evidence })?,
+                "Goal completion verified".to_string(),
+            ),
+            deepanvil_core::goal_runtime::GoalNextAction::Blocked { blocker } => (
+                surface::GoalOuterTurnNextAction::Blocked,
+                surface_goal_state(&deepanvil_core::goal_runtime::GoalState::Blocked { blocker })?,
+                "Goal blocked state verified".to_string(),
+            ),
+            deepanvil_core::goal_runtime::GoalNextAction::BudgetLimited => (
+                surface::GoalOuterTurnNextAction::BudgetLimited,
+                surface::SurfaceGoalState::BudgetLimited,
+                "Goal token budget exhausted".to_string(),
+            ),
+            deepanvil_core::goal_runtime::GoalNextAction::Pause { reason, message } => (
+                surface::GoalOuterTurnNextAction::Pause,
+                surface_goal_state(&deepanvil_core::goal_runtime::GoalState::Paused {
+                    reason,
+                    message: message.clone(),
+                })?,
+                message,
+            ),
+            deepanvil_core::goal_runtime::GoalNextAction::Continue { .. }
+            | deepanvil_core::goal_runtime::GoalNextAction::Verify { .. } => (
+                surface::GoalOuterTurnNextAction::Pause,
+                default_paused_state.clone(),
+                default_pause_message.to_string(),
+            ),
+        };
+        (
+            action.0,
+            action.1,
+            action.2,
+            decided.progress,
+            surface_goal_usage(decided.usage),
+        )
+    } else {
+        let mut fallback_usage = core_usage;
+        if let Some(verification) = goal_verification.as_ref() {
+            fallback_usage.saturating_add_assign(&verification.usage);
+        }
+        (
+            surface::GoalOuterTurnNextAction::Pause,
+            default_paused_state.clone(),
+            default_pause_message.to_string(),
+            fallback_progress,
+            surface_goal_usage(fallback_usage),
+        )
+    };
+    let stop_binding = match &terminal {
+        surface::OperationTerminal::Succeeded { .. }
+        | surface::OperationTerminal::BudgetExhausted { .. } => {
+            surface::GoalContinuationStopReason::GoalInactive {
+                state: selected_goal_state,
+            }
+        }
+        surface::OperationTerminal::Cancelled { .. }
+        | surface::OperationTerminal::Shutdown { .. } => terminalization.map_or_else(
+            || surface::GoalContinuationStopReason::PredecessorNotSuccessful {
+                status: surface::GoalPredecessorStatus::Cancelled,
+                terminal: terminal.clone(),
+            },
+            |cause| surface::GoalContinuationStopReason::TerminalizingControl { cause },
+        ),
+        _ => surface::GoalContinuationStopReason::PredecessorNotSuccessful {
+            status: surface::GoalPredecessorStatus::Failed,
+            terminal: terminal.clone(),
+        },
+    };
+    let finish_input = FinishGoalOuterTurnForSurfaceInput {
+        session_id: control.session_id.clone(),
+        expected_goal_id: deepanvil_core::goal_runtime::GoalId::parse(identity.goal_id.as_str())
+            .map_err(|message| RuntimeHostError::GoalControlFailed { message })?,
+        expected_goal_revision: u32::try_from(goal_revision).map_err(|_| {
+            RuntimeHostError::GoalControlFailed {
+                message: "Goal revision exceeds durable store range".to_string(),
+            }
+        })?,
+        identity: Box::new(identity.clone()),
+        status: goal_status,
+        usage: goal_usage,
+        progress: turn_progress,
+        next_action,
+        verification: verification_patch.clone(),
+        continuation: None,
+        stop_reason: stop_binding.clone(),
+        terminal: terminal.clone(),
+        pause_message: decision_message,
+        finished_at: chrono::Utc::now().timestamp(),
+    };
+    let finished_commit_id = uuid::Uuid::now_v7().to_string();
+    let verification_commit_id = verification_patch
+        .as_ref()
+        .map(|_| uuid::Uuid::now_v7().to_string());
+    let decision_commit_id = uuid::Uuid::now_v7().to_string();
+    let finished_digest = surface_goal_finish_command_digest(&finish_input);
+    let verification_digest = verification_patch.as_ref().map(|verification| {
+        *surface_sha256(
+            &serde_json::to_vec(&("goal_verification_completed", &identity, verification))
+                .expect("Goal verification digest input is serializable"),
+        )
+        .as_bytes()
+    });
+    let decision_digest = *surface_sha256(
+        &serde_json::to_vec(&(
+            "goal_continuation_stopped",
+            &identity,
+            &stop_binding,
+            &terminal,
+        ))
+        .expect("Goal continuation digest input is serializable"),
+    )
+    .as_bytes();
+    let mut contexts = vec![GoalSurfaceMutationContext {
+        store_commit_id: finished_commit_id,
+        command_digest: finished_digest,
+        goal_owner_epoch: owner_epoch.get(),
+    }];
+    if let (Some(store_commit_id), Some(command_digest)) =
+        (verification_commit_id, verification_digest)
+    {
+        contexts.push(GoalSurfaceMutationContext {
+            store_commit_id,
+            command_digest,
+            goal_owner_epoch: owner_epoch.get(),
+        });
+    }
+    contexts.push(GoalSurfaceMutationContext {
+        store_commit_id: decision_commit_id,
+        command_digest: decision_digest,
+        goal_owner_epoch: owner_epoch.get(),
+    });
+    let mutations = control
+        .runtime
+        .finish_outer_turn_for_surface(finish_input, contexts)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    let (finished, verification, decision) = match mutations.as_slice() {
+        [finished, decision] => (finished, None, decision),
+        [finished, verification, decision] => (finished, Some(verification), decision),
+        _ => {
+            return Err(RuntimeHostError::GoalControlFailed {
+                message: "Goal outer-turn settlement returned an invalid receipt sequence"
+                    .to_string(),
+            });
+        }
+    };
+    let (finished_fence, finished_digest, _, finished_scope, finished_event) =
+        surface_goal_mutation_event(finished, thread_id.clone())?;
+    let (decision_fence, decision_digest, _, decision_scope, decision_event) =
+        surface_goal_mutation_event(decision, thread_id.clone())?;
+    let mut events = vec![(finished_scope, finished_event)];
+    let verification_authority = if let Some(verification) = verification {
+        let (fence, digest, _, scope, event) =
+            surface_goal_mutation_event(verification, thread_id)?;
+        events.push((scope, event));
+        Some((fence, digest))
+    } else {
+        None
+    };
+    events.push((decision_scope, decision_event));
+    Ok(GoalSurfaceFinalizationWorkerResult::Prepared(
+        PreparedGoalSurfaceFinalization {
+            runtime: control.runtime,
+            mutations,
+            events,
+            finished_fence,
+            finished_digest,
+            verification_authority,
+            decision_fence,
+            decision_digest,
+        },
+    ))
+}
+
+fn prepare_goal_surface_continuation_worker(
+    work: GoalSurfaceContinuationWork,
+) -> Result<GoalSurfaceContinuationWorkerResult, RuntimeHostError> {
+    let pending = work
+        .control
+        .runtime
+        .pending_surface_mutations(&work.control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    if !pending.is_empty() {
+        return Ok(GoalSurfaceContinuationWorkerResult::Reconcile {
+            worker: GoalSurfaceWorkerResult {
+                runtime: work.control.runtime.clone(),
+                mutations: pending,
+                projected_goal: None,
+            },
+            work,
+        });
+    }
+
+    let GoalSurfaceContinuationWork {
+        control,
+        snapshot,
+        operation_id,
+        surface_usage,
+        completed_turn,
+        active_workflow,
+        last_model_response,
+        plan_snapshot,
+        previous_checkpoint,
+        config,
+        cancel,
+    } = work;
+    let operation = snapshot
+        .foreground_operation
+        .as_ref()
+        .filter(|operation| operation.operation_id == operation_id)
+        .cloned()
+        .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+            message: "typed Goal continuation lost its foreground operation".to_string(),
+        })?;
+    let predecessor_generation = operation.generations.last().cloned().ok_or_else(|| {
+        RuntimeHostError::ThreadStartFailed {
+            message: "typed Goal continuation lost its predecessor generation".to_string(),
+        }
+    })?;
+    let predecessor = predecessor_generation
+        .goal_identity
+        .clone()
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "typed Goal continuation lacks its predecessor identity".to_string(),
+        })?;
+    let core_usage = core_goal_turn_usage(&surface_usage);
+    let preview = control
+        .runtime
+        .preview_outer_turn_for_surface(
+            &control.session_id,
+            completed_turn.goal_status(),
+            core_usage.clone(),
+            None,
+        )
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    let (decided, verification) = match preview.action {
+        deepanvil_core::goal_runtime::GoalNextAction::Verify { intent } => {
+            let verification = verify_goal_surface_intent(
+                &control,
+                predecessor.goal_outer_turn_id.as_str(),
+                intent,
+                config,
+                cancel,
+                active_workflow,
+                last_model_response,
+            )?;
+            let decided = control
+                .runtime
+                .preview_outer_turn_for_surface(
+                    &control.session_id,
+                    completed_turn.goal_status(),
+                    core_usage,
+                    Some(verification.clone()),
+                )
+                .map_err(|error| RuntimeHostError::GoalControlFailed {
+                    message: error.to_string(),
+                })?;
+            (decided, Some(verification))
+        }
+        _ => (preview, None),
+    };
+    let reason = match &decided.action {
+        deepanvil_core::goal_runtime::GoalNextAction::Continue {
+            reason: deepanvil_core::goal_runtime::GoalContinuationReason::Progress,
+        } => surface::GoalContinuationAdmitReason::Progress,
+        deepanvil_core::goal_runtime::GoalNextAction::Continue {
+            reason: deepanvil_core::goal_runtime::GoalContinuationReason::GapFeedback,
+        } => surface::GoalContinuationAdmitReason::GapFeedback,
+        _ => {
+            return Ok(GoalSurfaceContinuationWorkerResult::NoContinuation(
+                verification,
+            ));
+        }
+    };
+    let verification_patch = verification
+        .as_ref()
+        .map(|output| surface_goal_verification(&output.result))
+        .transpose()?;
+    let goal_usage = surface_goal_usage(decided.usage);
+    let record = control
+        .runtime
+        .read(&control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "Goal disappeared before continuation admission".to_string(),
+        })?;
+    let successor_outer_turn_count =
+        predecessor.outer_turn_count.checked_add(1).ok_or_else(|| {
+            RuntimeHostError::GoalControlFailed {
+                message: "Goal outer-turn count exhausted".to_string(),
+            }
+        })?;
+    let last_gap_fingerprint = decided.progress.gap_fingerprint.clone();
+    let trigger = if matches!(
+        completed_turn.terminal,
+        Some(deepanvil_core::budget::OperationTerminal::Stopped {
+            resumable: true,
+            ..
+        })
+    ) {
+        GoalContinuationTrigger::BudgetStop
+    } else if matches!(reason, surface::GoalContinuationAdmitReason::GapFeedback) {
+        GoalContinuationTrigger::GapFeedback
+    } else {
+        GoalContinuationTrigger::Progress
+    };
+    let continuation_prompt = goal_continuation_envelope_prompt(&GoalContinuationEnvelope {
+        objective: record.objective,
+        continuation: usize::try_from(successor_outer_turn_count).unwrap_or(usize::MAX),
+        trigger,
+        tokens_used: record.usage.charged_tokens(),
+        token_budget: record.token_budget,
+        last_gap_fingerprint,
+        // The typed terminal owns budget facts: a budget stop reports the
+        // surface status string derived from the terminal, never a plain
+        // status projection.
+        last_outer_status: Some(match &completed_turn.terminal {
+            Some(deepanvil_core::budget::OperationTerminal::Stopped { .. }) => "budget_exhausted",
+            _ => completed_turn.status.as_str(),
+        }),
+        last_end_reason: Some(match &completed_turn.terminal {
+            Some(deepanvil_core::budget::OperationTerminal::Stopped { .. }) => "budget_stop",
+            _ => completed_turn.end_reason.as_str(),
+        }),
+        plan_snapshot,
+        previous_checkpoint,
+    });
+    let continuation_request = surface::SurfaceInputRequest {
+        blocks: surface::NonEmptyVec::try_new(vec![surface::SurfaceInputRequestBlock::Text {
+            text: surface::DisplayText::new(continuation_prompt.text.as_str()),
+        }])
+        .expect("Goal continuation produces one input block"),
+        typed: Some(continuation_prompt.typed.clone()),
+    };
+    let continuation_input = resolve_surface_input(&continuation_request).ok_or_else(|| {
+        RuntimeHostError::ThreadStartFailed {
+            message: "Goal continuation input cannot be resolved".to_string(),
+        }
+    })?;
+    let continuation_request_digest = surface_sha256(
+        &serde_json::to_vec(&continuation_request)
+            .expect("Goal continuation input is serializable"),
+    );
+    let continuation_replayability = match &predecessor_generation.replayability {
+        surface::Replayability::Replayable {
+            cwd,
+            workspace_roots,
+            settings_revision,
+            policy_epoch,
+            tool_schema_digest,
+            ..
+        } => surface::Replayability::Replayable {
+            capsule_digest: continuation_request_digest.clone(),
+            request: Some(continuation_request),
+            request_digest: Some(continuation_request_digest.clone()),
+            cwd: cwd.clone(),
+            workspace_roots: workspace_roots.clone(),
+            settings_revision: *settings_revision,
+            policy_epoch: *policy_epoch,
+            tool_schema_digest: tool_schema_digest.clone(),
+        },
+        surface::Replayability::NonReplayable { .. } => {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: "Goal continuation lacks a replayable predecessor capsule".to_string(),
+            });
+        }
+    };
+    let successor_fence = surface::SurfaceOperationFence {
+        thread_id: predecessor.operation_fence.thread_id.clone(),
+        thread_owner_epoch: predecessor.operation_fence.thread_owner_epoch,
+        operation_id: predecessor.operation_fence.operation_id.clone(),
+        generation_id: surface::SurfaceGenerationId::new(
+            predecessor
+                .operation_fence
+                .generation_id
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "Goal continuation generation id exhausted".to_string(),
+                })?,
+        ),
+    };
+    let logical_turn_id = TurnId::new();
+    let input_item_id = surface::SurfaceItemId::new();
+    let presentation = surface::SurfaceInputPresentation::Visible {
+        text: surface_input_presentation_text(&continuation_input),
+    };
+    let correlation_id =
+        surface::SurfaceInputCorrelationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .expect("generated UUID is v7");
+    let successor = surface::SurfaceGoalGenerationIdentity {
+        goal_id: predecessor.goal_id.clone(),
+        goal_run_id: predecessor.goal_run_id.clone(),
+        operation_fence: successor_fence.clone(),
+        goal_outer_turn_id: surface::SurfaceGoalOuterTurnId::try_new(
+            deepanvil_core::goal_runtime::GoalOuterTurnId::new().to_string(),
+        )
+        .map_err(surface_goal_value_error)?,
+        logical_turn_id: logical_turn_id.clone(),
+        canonical_input_item_id: input_item_id.clone(),
+        outer_turn_origin: surface::GoalOuterTurnOrigin::Continuation,
+        attempt: surface::GenerationAttempt::Initial,
+        predecessor_fence: Some(predecessor.operation_fence.clone()),
+        objective_revision: predecessor.objective_revision,
+        outer_turn_count: successor_outer_turn_count,
+    };
+    let successor_generation = surface::GenerationRecord {
+        fence: successor_fence.clone(),
+        logical_turn_id: logical_turn_id.clone(),
+        input: surface::GenerationInputState::Pending {
+            input_item_id: input_item_id.clone(),
+            presentation: presentation.clone(),
+            correlation_id: correlation_id.clone(),
+        },
+        predecessor: Some(predecessor.operation_fence.clone()),
+        attempt: surface::GenerationAttempt::Initial,
+        goal_identity: Some(successor.clone()),
+        replayability: continuation_replayability.clone(),
+        required_capabilities: predecessor_generation.required_capabilities.clone(),
+        capability_fingerprint: predecessor_generation.capability_fingerprint.clone(),
+        phase: surface::GenerationPhase::Reserved,
+        started_witness: None,
+        stop_reason: None,
+    };
+    let goal_revision = snapshot
+        .goal
+        .as_ref()
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "Goal continuation lacks its snapshot".to_string(),
+        })?
+        .goal_revision
+        .get();
+    let finished_commit_id = uuid::Uuid::now_v7().to_string();
+    let verification_commit_id = verification_patch
+        .as_ref()
+        .map(|_| uuid::Uuid::now_v7().to_string());
+    let decision_commit_id = uuid::Uuid::now_v7().to_string();
+    let (finished_goal_status, predecessor_completion_status, predecessor_terminal) =
+        match &completed_turn {
+            CompletedTurnOutcome {
+                status: RunStatus::Success,
+                ..
+            } => (
+                surface::GoalOuterTurnStatus::Success,
+                surface::GenerationCompletionStatus::Success,
+                surface::OperationTerminal::Succeeded {
+                    usage: surface_usage.clone(),
+                },
+            ),
+            CompletedTurnOutcome {
+                status: RunStatus::Failed,
+                terminal:
+                    Some(deepanvil_core::budget::OperationTerminal::Stopped {
+                        reason: stop_reason,
+                        usage: stop_usage,
+                        ..
+                    }),
+                ..
+            } => {
+                // No fixed ceiling exists; the observed/limit pair reflects the
+                // typed stop reason carried by the operation terminal.
+                let budget = surface_budget_from_stop(*stop_reason, *stop_usage);
+                (
+                    surface::GoalOuterTurnStatus::BudgetExhausted,
+                    surface::GenerationCompletionStatus::BudgetExhausted {
+                        budget: budget.clone(),
+                    },
+                    surface::OperationTerminal::BudgetExhausted { budget },
+                )
+            }
+            _ => {
+                return Err(RuntimeHostError::GoalControlFailed {
+                    message: "typed Goal continuation received a non-resumable completed outcome"
+                        .to_string(),
+                });
+            }
+        };
+    let finish_input = FinishGoalOuterTurnForSurfaceInput {
+        session_id: control.session_id.clone(),
+        expected_goal_id: deepanvil_core::goal_runtime::GoalId::parse(predecessor.goal_id.as_str())
+            .map_err(|message| RuntimeHostError::GoalControlFailed { message })?,
+        expected_goal_revision: u32::try_from(goal_revision).map_err(|_| {
+            RuntimeHostError::GoalControlFailed {
+                message: "Goal revision exceeds durable store range".to_string(),
+            }
+        })?,
+        identity: Box::new(predecessor.clone()),
+        status: finished_goal_status,
+        usage: goal_usage,
+        progress: decided.progress,
+        next_action: surface::GoalOuterTurnNextAction::Continue,
+        verification: verification_patch.clone(),
+        continuation: Some(AdmittedGoalContinuationForSurface {
+            reason,
+            successor: Box::new(successor.clone()),
+            provider_turn_id: logical_turn_id.to_string(),
+        }),
+        stop_reason: surface::GoalContinuationStopReason::VerificationPending,
+        terminal: predecessor_terminal,
+        pause_message: "Goal continuation admitted".to_string(),
+        finished_at: chrono::Utc::now().timestamp(),
+    };
+    let finished_digest = surface_goal_finish_command_digest(&finish_input);
+    let verification_digest = verification_patch.as_ref().map(|verification| {
+        *surface_sha256(
+            &serde_json::to_vec(&("goal_verification_completed", &predecessor, verification))
+                .expect("Goal continuation verification digest is serializable"),
+        )
+        .as_bytes()
+    });
+    let decision_digest = *surface_sha256(
+        &serde_json::to_vec(&(
+            "goal_continuation_admitted",
+            &predecessor,
+            &successor,
+            reason,
+        ))
+        .expect("Goal continuation admission digest is serializable"),
+    )
+    .as_bytes();
+    let mut contexts = vec![GoalSurfaceMutationContext {
+        store_commit_id: finished_commit_id,
+        command_digest: finished_digest,
+        goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+    }];
+    if let (Some(store_commit_id), Some(command_digest)) =
+        (verification_commit_id, verification_digest)
+    {
+        contexts.push(GoalSurfaceMutationContext {
+            store_commit_id,
+            command_digest,
+            goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+        });
+    }
+    contexts.push(GoalSurfaceMutationContext {
+        store_commit_id: decision_commit_id,
+        command_digest: decision_digest,
+        goal_owner_epoch: snapshot.thread.owner_epoch.get(),
+    });
+    let mutations = control
+        .runtime
+        .finish_outer_turn_for_surface(finish_input, contexts)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?;
+    let (finished, verification, decision) = match mutations.as_slice() {
+        [finished, decision] => (finished, None, decision),
+        [finished, verification, decision] => (finished, Some(verification), decision),
+        _ => {
+            return Err(RuntimeHostError::GoalControlFailed {
+                message: "Goal continuation returned an invalid receipt sequence".to_string(),
+            });
+        }
+    };
+    let (finished_fence, finished_digest, _, finished_scope, finished_event) =
+        surface_goal_mutation_event(finished, snapshot.thread.thread_id.clone())?;
+    let (decision_fence, decision_digest, _, decision_scope, decision_event) =
+        surface_goal_mutation_event(decision, snapshot.thread.thread_id.clone())?;
+    let generation_scope = surface::SurfaceScope::Generation {
+        fence: predecessor.operation_fence.clone(),
+    };
+    let mut continuation_events = snapshot
+        .assistant_streams
+        .iter()
+        .filter(|stream| {
+            stream.fence == predecessor.operation_fence
+                && stream.state == surface::SurfaceAssistantStreamState::Open
+        })
+        .map(|stream| {
+            (
+                generation_scope.clone(),
+                surface::SurfaceEvent::Assistant(surface::AssistantPatch::StreamDiscarded {
+                    stream_id: stream.stream_id.clone(),
+                    reason: surface::AssistantDiscardReason::ProviderFailed,
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+    continuation_events.push((
+        generation_scope,
+        surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationStopped {
+            fence: predecessor.operation_fence.clone(),
+            reason: surface::GenerationStopReason::Completed {
+                status: predecessor_completion_status,
+            },
+            usage_delta: surface_usage,
+        }),
+    ));
+    continuation_events.push((
+        surface::SurfaceScope::Generation {
+            fence: successor_fence.clone(),
+        },
+        surface::SurfaceEvent::Operation(surface::OperationPatch::GenerationReserved {
+            generation: successor_generation,
+        }),
+    ));
+    continuation_events.push((
+        surface::SurfaceScope::Generation {
+            fence: successor_fence.clone(),
+        },
+        surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+            item: surface::SurfaceItem::UserMessage {
+                id: input_item_id.clone(),
+                turn_id: logical_turn_id.clone(),
+                input: surface::SurfaceUserInputState::Pending {
+                    presentation,
+                    correlation_id,
+                },
+                pinned: true,
+                origin: surface::SurfaceItemOrigin::GoalContinuation,
+            },
+        }),
+    ));
+    continuation_events.push((finished_scope, finished_event));
+    let verification_authority = if let Some(verification) = verification {
+        let (fence, digest, _, scope, event) =
+            surface_goal_mutation_event(verification, snapshot.thread.thread_id.clone())?;
+        continuation_events.push((scope, event));
+        Some((fence, digest))
+    } else {
+        None
+    };
+    continuation_events.push((decision_scope, decision_event));
+
+    let started_commit_id =
+        surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .expect("generated UUID is v7");
+    let started_events = vec![surface::OperationPatch::GenerationStarted {
+        fence: successor_fence.clone(),
+        witness: surface::GenerationStartedWitness {
+            started_commit_id: started_commit_id.clone(),
+            settings_revision: operation.intent.settings_revision,
+            policy_epoch: operation.intent.policy_epoch,
+            durable_replayability_digest: surface::canonical_replayability_digest(
+                &continuation_replayability,
+            ),
+            capability_fingerprint: predecessor_generation.capability_fingerprint,
+        },
+    }];
+    let resolved_fact = surface::SurfaceResolvedInputFact::Replayable {
+        input: surface_input_for_persisted_presentation(&continuation_input),
+        request_digest: continuation_request_digest,
+    };
+    let resolved_events = vec![
+        (
+            surface::SurfaceScope::Generation {
+                fence: successor_fence.clone(),
+            },
+            surface::SurfaceEvent::Operation(surface::OperationPatch::InputBindingsResolved {
+                fence: successor_fence.clone(),
+                input_item_id: input_item_id.clone(),
+                fact: resolved_fact.clone(),
+            }),
+        ),
+        (
+            surface::SurfaceScope::Generation {
+                fence: successor_fence.clone(),
+            },
+            surface::SurfaceEvent::Item(surface::ItemPatch::InputResolved {
+                item_id: input_item_id,
+                fact: resolved_fact,
+            }),
+        ),
+    ];
+    let legacy_task_id = format!("typed-goal-continuation-{}", uuid::Uuid::now_v7());
+    let loop_events = vec![surface::OperationPatch::AgentLoopTurnStarted {
+        turn: surface::SurfaceAgentLoopTurn {
+            turn_id: logical_turn_id,
+            fence: successor_fence.clone(),
+            ordinal: 0,
+            task_id: surface::SurfaceTaskId::try_new(legacy_task_id.clone())
+                .expect("generated task id is non-empty"),
+            admitted_main_task_id: None,
+            task_status: surface::SurfaceTaskRunningStatus::Running,
+        },
+    }];
+    Ok(GoalSurfaceContinuationWorkerResult::Prepared(
+        PreparedGoalSurfaceContinuation {
+            runtime: control.runtime,
+            mutations,
+            continuation_events,
+            finished_fence,
+            finished_digest,
+            verification_authority,
+            decision_fence,
+            decision_digest,
+            predecessor_fence: predecessor.operation_fence,
+            successor,
+            continuation_prompt,
+            legacy_task_id,
+            started_commit_id,
+            started_events,
+            resolved_events,
+            loop_events,
+        },
+    ))
+}
+
+fn read_goal_recovery_pending_worker(
+    control: ActiveGoalControl,
+) -> Result<GoalRecoveryPendingResult, RuntimeHostError> {
+    let pending = control
+        .runtime
+        .pending_surface_mutations(&control.session_id)
