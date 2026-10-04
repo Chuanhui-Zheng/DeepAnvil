@@ -25213,3 +25213,816 @@ impl ThreadActor {
                     self.operation_recovery.terminal_blocked = Some(error.to_string());
                 }
             }
+        }
+    }
+
+    fn retain_provider_transfer_for_cold_recovery(&mut self) {
+        let Some(mut pending) = self.operation_recovery.pending_provider_transfer.take() else {
+            return;
+        };
+        cancel_and_join_provider_suspension(&mut pending.suspension);
+        let _ = pending
+            .request
+            .reply
+            .send(Err(surface::SurfaceClientCommandError::RuntimeUnavailable));
+        self.goal_controller
+            .clear_active(pending.active.operation_id);
+        let completed = pending.active.completion.complete(OperationTerminal {
+            operation_id: pending.active.operation_id,
+            outcome: OperationOutcome::ExecutionFailed {
+                kind: io::ErrorKind::Other,
+                message: "typed provider transfer recovery was retained for cold restart"
+                    .to_string(),
+            },
+        });
+        debug_assert!(completed);
+        self.state = Some(pending.state);
+    }
+
+    fn finish_generation(
+        &mut self,
+        active: ActiveOperation,
+        result: Result<OperationTaskResult, tokio::task::JoinError>,
+        allow_resume: bool,
+    ) -> Result<(), RuntimeHostError> {
+        let operation_id = active.operation_id;
+        let allow_resume = allow_resume && !self.task_queue_stop_requested();
+        let result = self.finish_generation_inner(active, result, allow_resume, true);
+        if result.is_err() {
+            self.goal_controller.clear_active(operation_id);
+        }
+        if let Err(error) = &result {
+            self.fail_task_prompt_queue(error.to_string());
+        } else {
+            // Publishes an MCP change whose wake came while a manual
+            // compaction kept the catalog from being committed. Nothing is
+            // committed while the catalog still matches.
+            let _ = self.publish_mcp_catalog();
+        }
+        result
+    }
+
+    fn finish_generation_inner(
+        &mut self,
+        mut active: ActiveOperation,
+        result: Result<OperationTaskResult, tokio::task::JoinError>,
+        allow_resume: bool,
+        settle_lost_goal_turn: bool,
+    ) -> Result<(), RuntimeHostError> {
+        // Only the generation's own error can come from the mailbox a
+        // shutdown closed under it. A failure met below, after the
+        // generation returned (a durable write, the writer's finish,
+        // background work), is not the shutdown's doing and keeps its error.
+        if !result.as_ref().is_ok_and(|result| {
+            matches!(
+                result.outcome,
+                GenerationTaskOutcome::ExecutionFailed { .. }
+            )
+        }) {
+            active.mailbox_closed_under_generation = false;
+        }
+        if active
+            .surface_background_control
+            .as_ref()
+            .is_some_and(|control| control.has_pending_transfer())
+        {
+            return self.finish_surface_background_transfer(active, result, allow_resume);
+        }
+        let mut surface_usage = UsageTotals::default();
+        let mut completed_turn = None;
+        let outcome = match result {
+            Ok(mut result) => {
+                let manual_compaction = active
+                    .surface_manual_compaction_before_messages
+                    .is_some()
+                    .then(|| {
+                        result
+                            .state
+                            .thread
+                            .session_mut()
+                            .take_manual_compaction_outcome()
+                    })
+                    .flatten();
+                while active.surface_manual_compaction_before_messages.is_some()
+                    && !matches!(
+                        self.resident_surface
+                            .coordinator
+                            .state()
+                            .snapshot()
+                            .context
+                            .compaction,
+                        surface::CompactionState::Idle
+                    )
+                {
+                    let running = matches!(
+                        self.resident_surface
+                            .coordinator
+                            .state()
+                            .snapshot()
+                            .context
+                            .compaction,
+                        surface::CompactionState::Running { .. }
+                    );
+                    let completed = matches!(
+                        &result.outcome,
+                        GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                            status: RunStatus::Success | RunStatus::Cancelled,
+                            ..
+                        })
+                    );
+                    let batch = if running && completed {
+                        if manual_compaction.is_some() {
+                            active
+                                .surface_manual_compaction_prepared
+                                .take()
+                                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                                    message:
+                                        "durable manual compaction lacks its prevalidated surface batch"
+                                            .to_string(),
+                                })?
+                        } else {
+                            let after_messages =
+                                result.state.thread.session().conversation().messages.len() as u64;
+                            self.prepare_manual_compaction_completed_batch(
+                                &active,
+                                after_messages,
+                                None,
+                            )?
+                        }
+                    } else {
+                        self.prepare_manual_compaction_idle_batch(&active)?
+                    };
+                    let fence = active
+                        .surface_operation
+                        .clone()
+                        .expect("typed manual compaction keeps its generation fence");
+                    if self
+                        .resident_surface
+                        .coordinator
+                        .commit_generation_batch(fence, &batch)
+                        .is_err()
+                    {
+                        debug_assert!(self.operation_recovery.pending_manual_compaction.is_none());
+                        self.operation_recovery.pending_manual_compaction =
+                            Some(PendingManualCompactionCompletion {
+                                active,
+                                result,
+                                batch,
+                                retry_at: tokio::time::Instant::now()
+                                    + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
+                                allow_resume,
+                            });
+                        return Ok(());
+                    }
+                }
+                surface_usage = result.usage_delta;
+                self.usage_ledger.add(result.usage_delta);
+                if let Err(error) =
+                    self.publish_pending_goal_pause_event(&mut result.state, &mut active)
+                {
+                    Self::settle_goal_pause_replies(&mut active, Some(&error));
+                    return Err(error);
+                }
+                Self::settle_goal_pause_replies(&mut active, None);
+                // Terminal owner for a lost generation. The in-task settlement
+                // is skipped when the task unwinds, so settle here — outside the
+                // supervised task and before the continuation gate — to keep a
+                // panicked turn from leaving the Goal active with an in-flight
+                // outer turn.
+                //
+                // Surface-owned turns are excluded: their settlement runs
+                // through the surface mutation outbox, and the legacy store path
+                // rejects them after the actor has already dropped its active
+                // turn, which would lose the recorded surface result.
+                if settle_lost_goal_turn
+                    && !active.request.surface_goal_owned
+                    && let GenerationTaskOutcome::Panicked { message }
+                    | GenerationTaskOutcome::ExecutionFailed { message, .. } = &result.outcome
+                {
+                    let diagnostic = format!("goal outer turn lost its generation: {message}");
+                    let binding = result
+                        .state
+                        .thread
+                        .thread_extensions()
+                        .get::<crate::goal_actor::GoalRuntimeBinding>();
+                    if let Some(binding) = binding {
+                        let Some(turn) = binding.turn.clone() else {
+                            result.state.thread.clear_goal_turn_binding();
+                            return self.finish_generation_inner(
+                                active,
+                                Ok(result),
+                                allow_resume,
+                                false,
+                            );
+                        };
+                        let runtime = binding.handle.clone();
+                        result.state.thread.clear_goal_turn_binding();
+                        result.state.thread.session_mut().replace_goal_context(None);
+                        let operation_id = active.operation_id;
+                        self.spawn_goal_blocking(
+                            "lost Goal outer-turn settlement",
+                            GoalBlockingCompletionKind::FinishVerify,
+                            move || settle_lost_goal_turn_worker(runtime, turn, diagnostic),
+                            move |actor, settlement| {
+                                if let Err(error) = settlement {
+                                    eprintln!(
+                                        "deepanvil: failed to settle a lost Goal outer turn: {error}"
+                                    );
+                                }
+                                if let Err(error) = actor.finish_generation_inner(
+                                    active,
+                                    Ok(result),
+                                    allow_resume,
+                                    false,
+                                ) {
+                                    actor.goal_controller.clear_active(operation_id);
+                                    actor.operation_recovery.terminal_blocked =
+                                        Some(error.to_string());
+                                }
+                            },
+                        )?;
+                        return Ok(());
+                    }
+                }
+                if let Some(gate) = self.task_prompt_queue.as_mut() {
+                    if gate.last_operation != Some(active.operation_id) {
+                        gate.last_operation = Some(active.operation_id);
+                        gate.reply = None;
+                    }
+                    if result.reply.is_some() {
+                        gate.reply = result.reply.take();
+                    }
+                    gate.usage = gate.usage.plus(result.usage_delta);
+                }
+                let background_error = match &mut result.outcome {
+                    GenerationTaskOutcome::Executed(outcome) => {
+                        let required = outcome
+                            .background_workflow_count()
+                            .saturating_add(usize::from(outcome.suspends_provider()));
+                        if active.surface_operation.is_some() && required > 0 {
+                            let workflows = outcome.take_background_workflows();
+                            cancel_and_join_background_workflows(
+                                result.state.thread.session().task_registry(),
+                                &result.state.events,
+                                active.request.event_observer(),
+                                workflows,
+                            );
+                            if let ThreadOperationOutcome::ProviderSuspended {
+                                suspension, ..
+                            } = outcome
+                            {
+                                cancel_and_join_provider_suspension(suspension);
+                            }
+                            Some(io::Error::other(
+                                "typed foreground operation produced unmodeled background work",
+                            ))
+                        } else if let Err(error) = self.ensure_background_capacity(required) {
+                            let workflows = outcome.take_background_workflows();
+                            cancel_and_join_background_workflows(
+                                result.state.thread.session().task_registry(),
+                                &result.state.events,
+                                active.request.event_observer(),
+                                workflows,
+                            );
+                            Some(error)
+                        } else {
+                            let workflows = outcome.take_background_workflows();
+                            self.spawn_workflow_background_tasks(
+                                result.state.thread.session().task_registry().clone(),
+                                &result.state.events,
+                                active.request.event_observer(),
+                                workflows,
+                            );
+                            None
+                        }
+                    }
+                    GenerationTaskOutcome::ExecutionFailed { .. }
+                    | GenerationTaskOutcome::Panicked { .. } => None,
+                };
+                if let Some(error) = background_error {
+                    let _ = result.writer.finish_generation(true);
+                    self.state = Some(result.state);
+                    OperationOutcome::ExecutionFailed {
+                        kind: error.kind(),
+                        message: error.to_string(),
+                    }
+                } else {
+                    let queued_surface_resume = active.surface_operation.as_ref().is_some_and(
+                        |fence| {
+                            self.resident_surface
+                                .coordinator
+                                .state()
+                                .snapshot()
+                                .foreground_operation
+                                .as_ref()
+                                .filter(|operation| operation.operation_id == fence.operation_id)
+                                .is_some_and(|operation| {
+                                    matches!(
+                                        &operation.pending_control,
+                                        Some(
+                                            surface::PendingControlIntent::ResumeAfterInterruptedStop {
+                                                generation_fence,
+                                            },
+                                        ) if generation_fence == fence
+                                    )
+                                })
+                        },
+                    );
+                    let replace_surface_generation = allow_resume
+                        && queued_surface_resume
+                        && active.request.is_resumable()
+                        && matches!(
+                            &result.outcome,
+                            GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                                status: RunStatus::Cancelled,
+                                ..
+                            })
+                        );
+                    let replace_generation = active.surface_operation.is_none()
+                        && allow_resume
+                        && active.resume_queued
+                        && active.request.is_resumable()
+                        && matches!(
+                            result.outcome,
+                            GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                                status: RunStatus::Cancelled,
+                                ..
+                            })
+                        );
+                    if replace_surface_generation {
+                        if let Err(error) = result.writer.finish_generation(false) {
+                            self.state = Some(result.state);
+                            OperationOutcome::ExecutionFailed {
+                                kind: error.kind(),
+                                message: error.to_string(),
+                            }
+                        } else {
+                            match self.prepare_queued_jsonl_resume(&active, surface_usage) {
+                                Ok(QueuedJsonlResumePreparation::Started {
+                                    successor_fence,
+                                    task_id,
+                                }) => {
+                                    self.persist_pending_steer_inputs(&mut result.state, &active);
+                                    result
+                                        .state
+                                        .thread
+                                        .lifecycle_mut()
+                                        .start_task_with_id(RuntimeTaskKind::Agent, &task_id);
+                                    active.runtime_task_id = Some(task_id.clone());
+                                    active.main_session_task_id = None;
+                                    active.request.task_id = Some(task_id);
+                                    active.request.main_session_task_id = None;
+                                    let interaction_command_tx = self.handle.command_tx.clone();
+                                    let interaction_fence = successor_fence.clone();
+                                    active.request.generation_handler_factory =
+                                        Some(Arc::new(move |_, cancel| {
+                                            HostedGenerationHandlers::default()
+                                                .with_provider_response_ingress(Arc::new(
+                                                    RuntimeSurfaceProviderResponseIngress {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                    },
+                                                ))
+                                                .with_workflow_lifecycle_ingress(Arc::new(
+                                                    RuntimeSurfaceWorkflowLifecycleIngress {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                    },
+                                                ))
+                                                .with_acp_read_text_file_handler(Arc::new(
+                                                    RuntimeSurfaceReadTextFileHandler {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                    },
+                                                ))
+                                                .with_acp_write_text_file_handler(Arc::new(
+                                                    RuntimeSurfaceWriteTextFileHandler {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                    },
+                                                ))
+                                                .with_approval_handler(Arc::new(
+                                                    RuntimeSurfaceApprovalHandler {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                        cancel: cancel.clone(),
+                                                    },
+                                                ))
+                                                .with_permission_handler(Arc::new(
+                                                    RuntimeSurfacePermissionHandler {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                        cancel: cancel.clone(),
+                                                    },
+                                                ))
+                                                .with_user_input_handler(Arc::new(
+                                                    RuntimeSurfaceUserInputHandler {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                        cancel: cancel.clone(),
+                                                    },
+                                                ))
+                                                .with_mcp_elicitation_handler(Arc::new(
+                                                    RuntimeSurfaceMcpElicitationHandler {
+                                                        command_tx: interaction_command_tx.clone(),
+                                                        fence: interaction_fence.clone(),
+                                                        cancel,
+                                                    },
+                                                ))
+                                        }));
+                                    let context = GenerationContext::new(
+                                        active.generation.context.fence().next(),
+                                        active.steer_handle.clone(),
+                                        true,
+                                        HostedGenerationHandlers::default(),
+                                        active.config.clone(),
+                                        active.execution_policy.clone(),
+                                    );
+                                    active.surface_operation = Some(successor_fence);
+                                    active.generation = self.spawn_generation(
+                                        result.state,
+                                        &active.request,
+                                        self.goal_controller
+                                            .active_turn(active.operation_id)
+                                            .cloned(),
+                                        result.writer,
+                                        context,
+                                    );
+                                    self.active = Some(active);
+                                    return Ok(());
+                                }
+                                Ok(QueuedJsonlResumePreparation::RecoveryRequired { message }) => {
+                                    self.state = Some(result.state);
+                                    self.goal_controller.clear_active(active.operation_id);
+                                    let completed = active.completion.complete(OperationTerminal {
+                                        operation_id: active.operation_id,
+                                        outcome: OperationOutcome::ExecutionFailed {
+                                            kind: io::ErrorKind::Other,
+                                            message,
+                                        },
+                                    });
+                                    debug_assert!(completed);
+                                    return Ok(());
+                                }
+                                Err(error) => {
+                                    self.state = Some(result.state);
+                                    OperationOutcome::ExecutionFailed {
+                                        kind: io::ErrorKind::Other,
+                                        message: error.to_string(),
+                                    }
+                                }
+                            }
+                        }
+                    } else if replace_generation {
+                        if let Err(error) = result.writer.finish_generation(false) {
+                            self.state = Some(result.state);
+                            OperationOutcome::ExecutionFailed {
+                                kind: error.kind(),
+                                message: error.to_string(),
+                            }
+                        } else {
+                            self.persist_pending_steer_inputs(&mut result.state, &active);
+                            if let Some(task_id) = active.runtime_task_id.as_deref() {
+                                result
+                                    .state
+                                    .thread
+                                    .lifecycle_mut()
+                                    .start_task_with_id(RuntimeTaskKind::Agent, task_id);
+                            }
+                            let context = GenerationContext::new(
+                                active.generation.context.fence().next(),
+                                active.steer_handle.clone(),
+                                true,
+                                HostedGenerationHandlers::default(),
+                                active.config.clone(),
+                                active.execution_policy.clone(),
+                            );
+                            active.generation = self.spawn_generation(
+                                result.state,
+                                &active.request,
+                                self.goal_controller
+                                    .active_turn(active.operation_id)
+                                    .cloned(),
+                                result.writer,
+                                context,
+                            );
+                            active.resume_queued = false;
+                            self.active = Some(active);
+                            return Ok(());
+                        }
+                    } else {
+                        let continuation_turn = match &result.outcome {
+                            GenerationTaskOutcome::Executed(
+                                ThreadOperationOutcome::Completed {
+                                    status,
+                                    end_reason,
+                                    terminal,
+                                    verification,
+                                    ..
+                                },
+                            ) => {
+                                let completed = CompletedTurnOutcome {
+                                    status: status.clone(),
+                                    end_reason: *end_reason,
+                                    terminal: terminal.clone(),
+                                    verification: verification.clone(),
+                                };
+                                completed.permits_goal_continuation().then_some(completed)
+                            }
+                            _ => None,
+                        };
+                        if active.request.surface_goal_owned
+                            && let Some(completed_turn) = continuation_turn
+                        {
+                            return self.dispatch_surface_goal_continuation(
+                                active,
+                                result,
+                                surface_usage,
+                                completed_turn,
+                            );
+                        }
+                        if active.request.operation_kind() == &HostedOperationKind::GoalRun
+                            && !active.request.surface_goal_owned
+                            && continuation_turn.is_some()
+                        {
+                            return self.dispatch_legacy_goal_continuation(active, result);
+                        }
+                        let deferred_cancel_terminal_error = match &result.outcome {
+                            GenerationTaskOutcome::Executed(
+                                ThreadOperationOutcome::Completed {
+                                    terminal:
+                                        Some(
+                                            terminal @ deepanvil_core::budget::OperationTerminal::Cancelled {
+                                                ..
+                                            },
+                                        ),
+                                    ..
+                                },
+                            ) => crate::operation_context::OperationContext::open(
+                                active.config.budget.to_spec(),
+                                active.request.turn_id.as_str(),
+                                !matches!(active.config.history_mode, HistoryMode::Disabled),
+                            )
+                            .and_then(|mut operation| {
+                                operation.commit_terminal(
+                                    active.request.turn_id.as_str(),
+                                    terminal.clone(),
+                                )
+                            })
+                            .err(),
+                            _ => None,
+                        };
+                        let writer_error = deferred_cancel_terminal_error
+                            .or_else(|| result.writer.finish_generation(true).err());
+                        if let Some(error) = writer_error {
+                            self.state = Some(result.state);
+                            OperationOutcome::ExecutionFailed {
+                                kind: error.kind(),
+                                message: error.to_string(),
+                            }
+                        } else {
+                            match result.outcome {
+                                GenerationTaskOutcome::Executed(
+                                    ThreadOperationOutcome::Completed {
+                                        status,
+                                        end_reason,
+                                        terminal,
+                                        verification,
+                                        writes_applied,
+                                        ..
+                                    },
+                                ) => {
+                                    if active.request.operation_kind()
+                                        == &HostedOperationKind::GoalRun
+                                    {
+                                        let mut completion_event = match terminal {
+                                            Some(
+                                                deepanvil_core::budget::OperationTerminal::Stopped {
+                                                    ..
+                                                },
+                                            ) => result
+                                                .state
+                                                .events
+                                                .session_completed_terminal_with_verification(
+                                                    terminal.as_ref().expect("matched stop"),
+                                                    result.state.thread.session().session_id(),
+                                                    verification.as_ref(),
+                                                    writes_applied,
+                                                ),
+                                            _ => result
+                                                .state
+                                                .events
+                                                .session_completed_with_verification(
+                                                    status.clone(),
+                                                    result.state.thread.session().session_id(),
+                                                    verification.as_ref(),
+                                                    writes_applied,
+                                                ),
+                                        };
+                                        result.state.thread.session().apply_completion_context(
+                                            &mut completion_event.payload,
+                                        );
+                                        observe_runtime_event(
+                                            active.request.event_observer().as_deref(),
+                                            completion_event,
+                                        );
+                                    }
+                                    self.state = Some(result.state);
+                                    completed_turn = Some(CompletedTurnOutcome {
+                                        status: status.clone(),
+                                        end_reason,
+                                        terminal: terminal.clone(),
+                                        verification: verification.clone(),
+                                    });
+                                    match terminal {
+                                        Some(deepanvil_core::budget::OperationTerminal::Stopped {
+                                            ..
+                                        }) => OperationOutcome::Stopped(
+                                            terminal.expect("matched stop"),
+                                        ),
+                                        _ => OperationOutcome::Completed(status),
+                                    }
+                                }
+                                GenerationTaskOutcome::Executed(
+                                    ThreadOperationOutcome::ProviderSuspended {
+                                        suspension, ..
+                                    },
+                                ) => match self.spawn_provider_background_task(
+                                    &active,
+                                    &mut result.state,
+                                    suspension,
+                                    None,
+                                ) {
+                                    Ok(task_id) => {
+                                        self.state = Some(result.state);
+                                        OperationOutcome::Backgrounded { task_id }
+                                    }
+                                    Err(error) => {
+                                        self.state = Some(result.state);
+                                        OperationOutcome::ExecutionFailed {
+                                            kind: error.kind(),
+                                            message: error.to_string(),
+                                        }
+                                    }
+                                },
+                                GenerationTaskOutcome::ExecutionFailed { kind, message } => {
+                                    self.state = Some(result.state);
+                                    OperationOutcome::ExecutionFailed { kind, message }
+                                }
+                                GenerationTaskOutcome::Panicked { message } => {
+                                    self.state = Some(result.state);
+                                    OperationOutcome::Panicked { message }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let pause_error = self
+                    .goal_controller
+                    .take_pause_settlement(active.operation_id)
+                    .and_then(Result::err);
+                Self::settle_goal_pause_replies(&mut active, pause_error.as_ref());
+                OperationOutcome::Panicked {
+                    message: error.to_string(),
+                }
+            }
+        };
+        let mut queue_terminal_failure = None;
+        if active.surface_operation.is_some() {
+            match self.finish_surface_operation(
+                &active,
+                &outcome,
+                surface_usage,
+                completed_turn,
+                None,
+                None,
+            ) {
+                Ok(Some(terminal)) => {
+                    if matches!(outcome, OperationOutcome::Completed(RunStatus::Success))
+                        && let surface::OperationTerminal::Failed { message, .. } =
+                            terminal.terminal
+                    {
+                        queue_terminal_failure = Some(message.as_str().to_owned());
+                    }
+                }
+                Ok(None) => {
+                    self.active = Some(active);
+                    return Ok(());
+                }
+                Err(error) => {
+                    if self.task_prompt_queue.is_some() {
+                        self.complete_prompt_queue_dispatch(active.operation_id);
+                        self.requeue_unapplied_steer_inputs(&active);
+                    }
+                    let operation_id = active
+                        .surface_operation
+                        .as_ref()
+                        .map(|fence| fence.operation_id.clone())
+                        .expect("guarded surface operation");
+                    if self
+                        .resident_surface
+                        .commit
+                        .has_pending_terminal(&operation_id)
+                    {
+                        self.fail_task_prompt_queue(error.to_string());
+                        return Ok(());
+                    }
+                    if active.request.surface_goal_owned {
+                        self.dispatch_surface_goal_completion_recovery(active, error.to_string());
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if !matches!(outcome, OperationOutcome::Backgrounded { .. })
+            && let Some(fence) = active.surface_operation.as_ref()
+        {
+            self.generation_context_controller
+                .clear_operation(&fence.operation_id);
+        }
+        self.complete_prompt_queue_dispatch(active.operation_id);
+        if !matches!(outcome, OperationOutcome::Backgrounded { .. }) {
+            self.requeue_unapplied_steer_inputs(&active);
+        }
+        if let Some(gate) = self.task_prompt_queue.as_mut() {
+            gate.last_operation = Some(active.operation_id);
+            let completion_error = self
+                .state
+                .as_ref()
+                .and_then(|state| state.thread.session().completion_error());
+            let (status, error) = if let Some(message) = queue_terminal_failure {
+                (RunStatus::Failed, Some(message))
+            } else {
+                crate::agent_controller::agent_operation_result(
+                    &outcome,
+                    gate.cancel.is_cancelled(),
+                    completion_error,
+                )
+            };
+            match status {
+                RunStatus::Success => {}
+                RunStatus::Cancelled => self
+                    .close_task_prompt_queue(crate::prompt_queue::QueueCloseReason::Stopped, None),
+                _ => self.close_task_prompt_queue(
+                    crate::prompt_queue::QueueCloseReason::Failed,
+                    Some((status, error)),
+                ),
+            }
+        }
+        self.goal_controller.clear_active(active.operation_id);
+        let completed = active.completion.complete(OperationTerminal {
+            operation_id: active.operation_id,
+            outcome,
+        });
+        debug_assert!(completed, "operation terminal must complete exactly once");
+        Ok(())
+    }
+
+    fn dispatch_legacy_goal_continuation(
+        &mut self,
+        active: ActiveOperation,
+        result: OperationTaskResult,
+    ) -> Result<(), RuntimeHostError> {
+        let fence = active.generation.context.fence();
+        let (disposition, last_outer_status, last_end_reason, trigger) = match &result.outcome {
+            GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                status: RunStatus::Success,
+                end_reason,
+                terminal,
+                ..
+            }) => (
+                goal_turn_disposition(RunStatus::Success, *end_reason, terminal.as_ref()),
+                Some("success"),
+                Some(end_reason.as_str()),
+                GoalContinuationTrigger::Progress,
+            ),
+            GenerationTaskOutcome::Executed(ThreadOperationOutcome::Completed {
+                status: RunStatus::Failed,
+                end_reason,
+                terminal:
+                    Some(
+                        terminal @ deepanvil_core::budget::OperationTerminal::Stopped {
+                            resumable: true,
+                            ..
+                        },
+                    ),
+                ..
+            }) => (
+                goal_turn_disposition(RunStatus::Failed, *end_reason, Some(terminal)),
+                Some("budget_exhausted"),
+                Some("budget_stop"),
+                GoalContinuationTrigger::BudgetStop,
+            ),
+            _ => {
+                return self.finish_legacy_goal_without_continuation(active, result);
+            }
+        };
+        let conversation = result.state.thread.session().conversation();
+        let session_id = result
+            .state
+            .thread
+            .session()
+            .session_id()
