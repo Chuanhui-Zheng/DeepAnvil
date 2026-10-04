@@ -16270,3 +16270,816 @@ fn runtime_permission_overlay_from_surface(
                             }
                             surface::SurfaceAllowDeny::Deny => {
                                 deepanvil_core::config::PermissionProfileNetworkAccess::Deny
+                            }
+                        },
+                    )
+                })
+                .collect(),
+        }),
+    };
+    runtime.merge_permissions(&permissions);
+    runtime.merge_strict_auto_review(overlay.strict_auto_review);
+    runtime
+}
+
+fn permission_path_subset(
+    candidate: Option<&Vec<surface::SurfacePermissionPathLabel>>,
+    requested: Option<&Vec<surface::SurfacePermissionPathLabel>>,
+) -> bool {
+    candidate.is_none_or(|candidate| {
+        let requested = requested
+            .into_iter()
+            .flatten()
+            .map(|path| path.0.as_str())
+            .collect::<BTreeSet<_>>();
+        candidate
+            .iter()
+            .all(|path| requested.contains(path.0.as_str()))
+    })
+}
+
+fn surface_permission_profile_is_subset(
+    candidate: &surface::SurfacePermissionProfile,
+    requested: &surface::SurfacePermissionProfile,
+) -> bool {
+    let file_system_subset = candidate.file_system.as_ref().is_none_or(|candidate| {
+        requested.file_system.as_ref().is_some_and(|requested| {
+            permission_path_subset(candidate.read.as_ref(), requested.read.as_ref())
+                && permission_path_subset(candidate.write.as_ref(), requested.write.as_ref())
+        })
+    });
+    let network_subset = candidate.network.as_ref().is_none_or(|candidate| {
+        requested.network.as_ref().is_some_and(|requested| {
+            let enabled_subset = match candidate.enabled {
+                None | Some(false) => true,
+                Some(true) => requested.enabled == Some(true),
+            };
+            let requested_domains = requested
+                .domains
+                .iter()
+                .map(|(domain, access)| (domain.0.as_str(), *access))
+                .collect::<HashMap<_, _>>();
+            enabled_subset
+                && candidate.domains.iter().all(|(domain, access)| {
+                    requested_domains.get(domain.0.as_str()) == Some(access)
+                })
+        })
+    });
+    file_system_subset && network_subset
+}
+
+fn surface_session_permission_settings_delta_authorized(
+    current: &surface::SurfaceRuntimeSettings,
+    next: &surface::SurfaceRuntimeSettings,
+    requested: &surface::SurfacePermissionProfile,
+) -> bool {
+    if requested
+        .network
+        .as_ref()
+        .is_some_and(|network| network.enabled.is_some() || !network.domains.is_empty())
+    {
+        return false;
+    }
+    if requested.file_system.as_ref().is_some_and(|file_system| {
+        file_system
+            .read
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty())
+    }) {
+        return false;
+    }
+    if current.model != next.model
+        || current.reasoning_effort != next.reasoning_effort
+        || current.approval_mode != next.approval_mode
+        || current.cwd != next.cwd
+        || current.workspace_roots != next.workspace_roots
+        || current.active_permission_profile != next.active_permission_profile
+        || current.permission_rules != next.permission_rules
+    {
+        return false;
+    }
+    if current
+        .additional_working_directories
+        .iter()
+        .any(|directory| !next.additional_working_directories.contains(directory))
+    {
+        return false;
+    }
+    let requested_paths = requested
+        .file_system
+        .iter()
+        .flat_map(|file_system| file_system.write.iter().flatten())
+        .map(|path| surface::CanonicalPath::try_new(std::path::PathBuf::from(path.0.as_str())))
+        .collect::<Result<BTreeSet<_>, _>>();
+    let Ok(requested_paths) = requested_paths else {
+        return false;
+    };
+    if requested_paths
+        .iter()
+        .any(|path| deepanvil_tools::sandbox::is_protected_metadata_root(path.as_path()))
+    {
+        return false;
+    }
+    if next
+        .additional_working_directories
+        .iter()
+        .filter(|directory| !current.additional_working_directories.contains(directory))
+        .any(|directory| {
+            directory.source.as_str() != "session" || !requested_paths.contains(&directory.path)
+        })
+    {
+        return false;
+    }
+    let requested_network = requested.network.as_ref();
+    if current.network_permissions.enabled != next.network_permissions.enabled
+        && requested_network.and_then(|network| network.enabled) != next.network_permissions.enabled
+    {
+        return false;
+    }
+    let requested_domains = requested_network
+        .into_iter()
+        .flat_map(|network| network.domains.iter())
+        .map(|(domain, access)| {
+            (
+                domain.0.as_str(),
+                match access {
+                    surface::SurfaceAllowDeny::Allow => surface::SurfaceNetworkDomainAccess::Allow,
+                    surface::SurfaceAllowDeny::Deny => surface::SurfaceNetworkDomainAccess::Deny,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let current_domains = current
+        .network_permissions
+        .domains
+        .iter()
+        .map(|permission| (permission.domain.as_str(), permission.access))
+        .collect::<HashMap<_, _>>();
+    next.network_permissions.domains.iter().all(|permission| {
+        current_domains.get(permission.domain.as_str()) == Some(&permission.access)
+            || requested_domains.get(permission.domain.as_str()) == Some(&permission.access)
+    }) && current
+        .network_permissions
+        .domains
+        .iter()
+        .all(|permission| {
+            next.network_permissions
+                .domains
+                .iter()
+                .any(|next| next.domain == permission.domain)
+        })
+}
+
+const PRIVATE_INTERACTION_ANSWER_DEPTH_LIMIT: usize = 64;
+const PRIVATE_INTERACTION_ANSWER_NODE_LIMIT: usize = 16_384;
+
+struct BoundedAnswerWriter {
+    written: u64,
+}
+
+impl io::Write for BoundedAnswerWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "answer is too large"))?;
+        if next > surface::SURFACE_COMMIT_BATCH_BYTE_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "answer is too large",
+            ));
+        }
+        self.written = next;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn surface_data_within_private_limits(value: &surface::SurfaceDataValue) -> bool {
+    let mut stack = vec![(value, 1_usize)];
+    let mut nodes = 0_usize;
+    while let Some((value, depth)) = stack.pop() {
+        if depth > PRIVATE_INTERACTION_ANSWER_DEPTH_LIMIT {
+            return false;
+        }
+        nodes = nodes.saturating_add(1);
+        if nodes > PRIVATE_INTERACTION_ANSWER_NODE_LIMIT {
+            return false;
+        }
+        match value {
+            surface::SurfaceDataValue::Array(values) => {
+                stack.extend(values.iter().map(|value| (value, depth + 1)));
+            }
+            surface::SurfaceDataValue::Object(properties) => {
+                stack.extend(
+                    properties
+                        .iter()
+                        .map(|property| (property.value.as_ref(), depth + 1)),
+                );
+            }
+            surface::SurfaceDataValue::Null
+            | surface::SurfaceDataValue::Boolean(_)
+            | surface::SurfaceDataValue::Integer(_)
+            | surface::SurfaceDataValue::Unsigned(_)
+            | surface::SurfaceDataValue::Number(_)
+            | surface::SurfaceDataValue::String(_) => {}
+        }
+    }
+    true
+}
+
+fn interaction_answer_within_private_limits(
+    answer: &surface::SurfaceClientInteractionAnswer,
+) -> bool {
+    if let surface::SurfaceClientInteractionAnswer::McpElicitation {
+        decision: surface::SurfaceMcpElicitationDecision::Accept { content },
+    } = answer
+        && !surface_data_within_private_limits(content)
+    {
+        return false;
+    }
+    serde_json::to_writer(&mut BoundedAnswerWriter { written: 0 }, answer).is_ok()
+}
+
+fn interaction_answer_kind(
+    answer: &surface::SurfaceClientInteractionAnswer,
+) -> surface::SurfaceInteractionKind {
+    match answer {
+        surface::SurfaceClientInteractionAnswer::ToolApproval { .. } => {
+            surface::SurfaceInteractionKind::ToolApproval
+        }
+        surface::SurfaceClientInteractionAnswer::PermissionRequest { .. } => {
+            surface::SurfaceInteractionKind::PermissionRequest
+        }
+        surface::SurfaceClientInteractionAnswer::UserInput { .. } => {
+            surface::SurfaceInteractionKind::UserInput
+        }
+        surface::SurfaceClientInteractionAnswer::McpElicitation { .. } => {
+            surface::SurfaceInteractionKind::McpElicitation
+        }
+        surface::SurfaceClientInteractionAnswer::BackgroundApproval { .. } => {
+            surface::SurfaceInteractionKind::BackgroundApproval
+        }
+    }
+}
+
+fn interaction_answer_authority(
+    request: &surface::SurfaceInteractionRequest,
+    answer: &surface::SurfaceClientInteractionAnswer,
+) -> surface::ApplicableAuthorityFingerprint {
+    match (request, answer) {
+        (
+            surface::SurfaceInteractionRequest::ToolApproval { authority, .. },
+            surface::SurfaceClientInteractionAnswer::ToolApproval {
+                decision: surface::SurfaceAllowDeny::Allow,
+            },
+        )
+        | (
+            surface::SurfaceInteractionRequest::PermissionRequest { authority, .. },
+            surface::SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: surface::SurfacePermissionClientDecision::Allow { .. },
+            },
+        )
+        | (
+            surface::SurfaceInteractionRequest::BackgroundApproval { authority, .. },
+            surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                decision: surface::SurfaceAllowDeny::Allow,
+                ..
+            },
+        ) => surface::ApplicableAuthorityFingerprint::persisted(authority.clone()),
+        _ => surface::ApplicableAuthorityFingerprint::not_applicable(),
+    }
+}
+
+fn interaction_answer_authority_matches(
+    request: &surface::SurfaceInteractionRequest,
+    answer: &surface::SurfaceClientInteractionAnswer,
+    actual: &surface::ApplicableAuthorityFingerprint,
+) -> bool {
+    interaction_answer_authority(request, answer).authority() == actual.authority()
+}
+
+fn interaction_safe_projection(
+    answer: &surface::SurfaceClientInteractionAnswer,
+) -> surface::SurfaceInteractionSafeProjection {
+    match answer {
+        surface::SurfaceClientInteractionAnswer::ToolApproval { decision } => {
+            surface::SurfaceInteractionSafeProjection::ToolApproval {
+                allowed: *decision == surface::SurfaceAllowDeny::Allow,
+            }
+        }
+        surface::SurfaceClientInteractionAnswer::PermissionRequest { decision } => {
+            let (decision, scope, permissions, strict_auto_review) = match decision {
+                surface::SurfacePermissionClientDecision::Allow {
+                    scope,
+                    permissions,
+                    strict_auto_review,
+                } => (
+                    surface::SurfaceAllowDeny::Allow,
+                    *scope,
+                    permissions.clone(),
+                    *strict_auto_review,
+                ),
+                surface::SurfacePermissionClientDecision::Deny {
+                    permissions,
+                    strict_auto_review,
+                    ..
+                } => (
+                    surface::SurfaceAllowDeny::Deny,
+                    surface::PermissionGrantScope::Turn,
+                    permissions.clone(),
+                    *strict_auto_review,
+                ),
+            };
+            surface::SurfaceInteractionSafeProjection::PermissionRequest {
+                decision,
+                scope,
+                permissions,
+                strict_auto_review,
+            }
+        }
+        surface::SurfaceClientInteractionAnswer::UserInput { decision } => {
+            surface::SurfaceInteractionSafeProjection::UserInput {
+                answered: !matches!(decision, surface::SurfaceUserInputDecision::Cancel),
+            }
+        }
+        surface::SurfaceClientInteractionAnswer::McpElicitation { decision } => {
+            surface::SurfaceInteractionSafeProjection::McpElicitation {
+                accepted: matches!(
+                    decision,
+                    surface::SurfaceMcpElicitationDecision::Accept { .. }
+                ),
+            }
+        }
+        surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision, .. } => {
+            surface::SurfaceInteractionSafeProjection::BackgroundApproval {
+                allowed: *decision == surface::SurfaceAllowDeny::Allow,
+            }
+        }
+    }
+}
+
+fn surface_data_from_json(value: &Value) -> Result<surface::SurfaceDataValue, String> {
+    match value {
+        Value::Null => Ok(surface::SurfaceDataValue::Null),
+        Value::Bool(value) => Ok(surface::SurfaceDataValue::Boolean(*value)),
+        Value::Number(value) => {
+            if let Some(value) = value.as_u64() {
+                Ok(surface::SurfaceDataValue::Unsigned(value))
+            } else if let Some(value) = value.as_i64() {
+                surface::NegativeI64::try_new(value)
+                    .map(surface::SurfaceDataValue::Integer)
+                    .map_err(|error| format!("invalid negative integer: {error:?}"))
+            } else {
+                surface::FiniteF64::try_new(
+                    value
+                        .as_f64()
+                        .ok_or_else(|| "JSON number is not representable as f64".to_string())?,
+                )
+                .map(surface::SurfaceDataValue::Number)
+                .map_err(|error| format!("non-finite JSON number: {error:?}"))
+            }
+        }
+        Value::String(value) => Ok(surface::SurfaceDataValue::String(
+            surface::DisplayText::new(value.clone()),
+        )),
+        Value::Array(values) => values
+            .iter()
+            .map(surface_data_from_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(surface::SurfaceDataValue::Array),
+        Value::Object(properties) => properties
+            .iter()
+            .map(|(name, value)| {
+                Ok(surface::SurfaceDataProperty {
+                    name: surface::DisplayText::new(name.clone()),
+                    value: Box::new(surface_data_from_json(value)?),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map(surface::SurfaceDataValue::Object),
+    }
+}
+
+fn json_from_surface_data(value: &surface::SurfaceDataValue) -> Value {
+    match value {
+        surface::SurfaceDataValue::Null => Value::Null,
+        surface::SurfaceDataValue::Boolean(value) => Value::Bool(*value),
+        surface::SurfaceDataValue::Integer(value) => Value::Number(value.get().into()),
+        surface::SurfaceDataValue::Unsigned(value) => Value::Number((*value).into()),
+        surface::SurfaceDataValue::Number(value) => serde_json::Number::from_f64(value.get())
+            .map(Value::Number)
+            .expect("surface number is finite"),
+        surface::SurfaceDataValue::String(value) => Value::String(value.as_str().to_string()),
+        surface::SurfaceDataValue::Array(values) => {
+            Value::Array(values.iter().map(json_from_surface_data).collect())
+        }
+        surface::SurfaceDataValue::Object(properties) => Value::Object(
+            properties
+                .iter()
+                .map(|property| {
+                    (
+                        property.name.as_str().to_string(),
+                        json_from_surface_data(&property.value),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+fn exact_interaction_selector_for_test(
+    state: &ResidentSurfaceState,
+    operation_id: &surface::SurfaceOperationId,
+) -> Option<surface::InteractionSelector> {
+    state
+        .interactions
+        .values()
+        .find(|interaction| &interaction.record.fence.operation_id == operation_id)
+        .and_then(|interaction| exact_interaction_selectors(interaction).into_iter().next())
+        .map(|(_, selector)| selector)
+}
+
+#[cfg(test)]
+fn pending_capability_loss_for_test(
+    state: &ResidentSurfaceState,
+) -> Option<PendingCapabilityLossTestProbe> {
+    state
+        .interactions
+        .pending_capability_losses
+        .iter()
+        .min_by_key(|(attachment_id, _)| (*attachment_id).clone())
+        .map(|(attachment_id, pending)| PendingCapabilityLossTestProbe {
+            attachment_id: attachment_id.clone(),
+            commit_id: pending.transition.commit_id.clone(),
+            cursor_after: pending.transition.batch.cursor_after.clone(),
+            batch_digest: pending.transition.batch.batch_digest.clone(),
+        })
+}
+
+#[cfg(test)]
+fn pending_terminalization_for_test(
+    state: &ResidentSurfaceState,
+) -> Option<PendingTerminalizationTestProbe> {
+    state.commit.inspect_terminalization(|pending| {
+        let surface::CommitClass::Recorded { commit_id, .. } = &pending.batch.commit_class else {
+            unreachable!("recorded runtime surface used ephemeral commit class")
+        };
+        PendingTerminalizationTestProbe {
+            commit_id: commit_id.clone(),
+            cursor_before: pending.batch.cursor_before.clone(),
+            cursor_after: pending.batch.cursor_after.clone(),
+            batch_digest: pending.batch.batch_digest.clone(),
+        }
+    })
+}
+
+#[derive(Clone)]
+struct PendingSurfaceTerminalCommit {
+    batch: surface::SurfaceCommitBatch,
+    value: surface::OperationTerminalAtCursor,
+    failure: surface::WaitOperationTerminalResult,
+    legacy_completion: Option<OperationCompletion>,
+    legacy_terminal: Option<OperationTerminal>,
+}
+
+#[derive(Clone)]
+struct PendingSurfaceAdmissionTerminal {
+    pending: PendingSurfaceTerminalCommit,
+    goal_recovery_owned: bool,
+    retry_at: tokio::time::Instant,
+}
+
+impl ScheduledSurfaceCommit for PendingSurfaceAdmissionTerminal {
+    fn operation_id(&self) -> &surface::SurfaceOperationId {
+        &self.pending.value.operation_id
+    }
+
+    fn retry_at(&self) -> tokio::time::Instant {
+        self.retry_at
+    }
+
+    fn defer_until(&mut self, retry_at: tokio::time::Instant) {
+        self.retry_at = retry_at;
+    }
+}
+
+impl GoalRecoverySurfaceCommit for PendingSurfaceAdmissionTerminal {
+    fn owns_goal_recovery(&self) -> bool {
+        self.goal_recovery_owned
+    }
+}
+
+/// The children one relay poll reads. A child the surface has settled is
+/// never read again: its relay has nothing left to show, and re-reading every
+/// finished child's relay and registry record each poll kept a core busy for
+/// the rest of the session.
+#[derive(Default)]
+struct SubagentRelaysToDrain {
+    thread_id: Option<surface::SurfaceThreadId>,
+    running_detached: std::collections::HashSet<String>,
+    settled: std::collections::HashSet<String>,
+}
+
+impl SubagentRelaysToDrain {
+    fn drains_detached(&self, binding: &crate::tasks::DetachedSubagentBinding) -> bool {
+        self.running_detached.contains(&binding.task_id)
+            && binding
+                .parent_fence
+                .as_ref()
+                .zip(self.thread_id.as_ref())
+                .is_some_and(|(fence, thread_id)| fence.thread_id == *thread_id)
+    }
+}
+
+struct ActiveOperation {
+    operation_id: OperationId,
+    runtime_task_id: Option<String>,
+    main_session_task_id: Option<String>,
+    task_registry: TaskRegistry,
+    root_task_id: String,
+    completion: OperationCompletion,
+    request: HostedTurnRequest,
+    config: RunConfig,
+    execution_policy: RuntimeExecutionPolicyHandle,
+    steer_handle: ThreadSteerHandle,
+    pending_goal_pause_replies: Vec<(
+        SyncSender<Result<PauseGoalRunResult, RuntimeHostError>>,
+        PauseGoalRunResult,
+    )>,
+    pending_goal_interrupt_replies: Vec<(
+        SyncSender<Result<InterruptOperationResult, RuntimeHostError>>,
+        InterruptOperationResult,
+    )>,
+    resume_queued: bool,
+    goal_admitted_generation: Option<GenerationFence>,
+    generation: ActiveGeneration,
+    surface_operation: Option<surface::SurfaceOperationFence>,
+    surface_manual_compaction_before_messages: Option<u64>,
+    surface_manual_compaction_prepared: Option<surface::SurfaceCommitBatch>,
+    surface_terminalization: Option<surface::TerminalizationCause>,
+    surface_execution_failure: Option<surface::GenerationExecutionFailureClass>,
+    surface_execution_failure_diagnostic: Option<surface::SafeDiagnosticText>,
+    surface_background_control: Option<Arc<RuntimeSurfaceBackgroundControl>>,
+    /// Shutdown closed the mailbox under a running generation, or the
+    /// durable-interrupt shutdown refused one of that generation's own fenced
+    /// commands while it ran. The generation's error is then taken as
+    /// cancellation, not failure. If acknowledging its reply failed, that
+    /// failure wins over any refusal in the durable-interrupt shutdown loop.
+    ///
+    /// `finish_generation_inner` keeps the flag only when the generation
+    /// itself returned an execution failure, so a failure the actor meets
+    /// after the generation returned keeps its error.
+    /// At the ordinary close site (`!ended_before_close`), a generation error
+    /// from another cause in that window is also treated as shutdown cancellation.
+    mailbox_closed_under_generation: bool,
+}
+
+enum QueuedJsonlResumePreparation {
+    Started {
+        successor_fence: surface::SurfaceOperationFence,
+        task_id: String,
+    },
+    RecoveryRequired {
+        message: String,
+    },
+}
+
+/// What a person reads when the turn they asked to move to the background
+/// stays in the foreground because subagents it keeps in this process run.
+pub(crate) const TURN_KEPT_IN_FOREGROUND_BY_ITS_SUBAGENTS: &str =
+    "This turn cannot move to the background while its subagents are running.";
+
+/// A turn's own hand-off to the background, shared by the thread's actor,
+/// which takes the request, and the turn's generation, which suspends for
+/// it.
+///
+/// On a host that keeps its subagents in its process, the hand-off is
+/// refused, and the request dropped, while one of the turn's subagents runs
+/// there: once handed off, the turn's generation is over, so such an agent
+/// would be left running with nothing to show it or stop it. The actor
+/// refuses it when it is asked and when an agent of the turn reports; the
+/// generation's own check, where it would suspend, is the one that decides.
+#[derive(Default)]
+struct RuntimeSurfaceBackgroundControl {
+    /// Set while a hand-off waits for the generation, so the generation's
+    /// check on every provider event stays a load until one is asked for.
+    requested: AtomicBool,
+    transfer: Mutex<SurfaceBackgroundTransfer>,
+    kept_subagents: Option<KeptSubagentsOfTurn>,
+    #[cfg(test)]
+    take_delay_ms: std::sync::atomic::AtomicU64,
+}
+
+/// Where a turn's subagents kept in this process are recorded: the task
+/// registry, under the turn's main-session task.
+struct KeptSubagentsOfTurn {
+    registry: TaskRegistry,
+    root_task_id: String,
+}
+
+#[derive(Default)]
+enum SurfaceBackgroundTransfer {
+    #[default]
+    None,
+    /// Asked for; the generation has not reached a point where it can be
+    /// suspended.
+    Waiting(PendingSurfaceBackgroundTransfer),
+    /// The generation is suspending for it.
+    HandingOff(PendingSurfaceBackgroundTransfer),
+}
+
+impl std::fmt::Debug for RuntimeSurfaceBackgroundControl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never waits for the transfer's lock, so a format of the control
+        // while that lock is held, on this thread too, cannot deadlock:
+        // `pending` is then left unknown.
+        let pending = match self.transfer.try_lock() {
+            Ok(state) => Some(!matches!(*state, SurfaceBackgroundTransfer::None)),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(!matches!(
+                *poisoned.into_inner(),
+                SurfaceBackgroundTransfer::None
+            )),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        formatter
+            .debug_struct("RuntimeSurfaceBackgroundControl")
+            .field("requested", &self.requested)
+            .field("pending", &pending)
+            .field(
+                "kept_subagents_root",
+                &self
+                    .kept_subagents
+                    .as_ref()
+                    .map(|kept| kept.root_task_id.as_str()),
+            )
+            .finish()
+    }
+}
+
+impl RuntimeSurfaceBackgroundControl {
+    fn for_canonical_input(_input: &str) -> Self {
+        let control = Self::default();
+        #[cfg(test)]
+        if let Some(delay_ms) = _input
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("test_surface_suspension_delay_ms="))
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            control.take_delay_ms.store(delay_ms, Ordering::Release);
+        }
+        control
+    }
+
+    /// Refuses the hand-off while a subagent recorded under `root_task_id`
+    /// in `registry` runs in this process.
+    fn refused_while_kept_subagents_run(
+        mut self,
+        registry: TaskRegistry,
+        root_task_id: String,
+    ) -> Self {
+        self.kept_subagents = Some(KeptSubagentsOfTurn {
+            registry,
+            root_task_id,
+        });
+        self
+    }
+
+    fn transfer(&self) -> MutexGuard<'_, SurfaceBackgroundTransfer> {
+        self.transfer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn kept_subagents_run(&self) -> bool {
+        self.kept_subagents.as_ref().is_some_and(|kept| {
+            kept.registry
+                .has_unended_subagent_in_process_below(&kept.root_task_id)
+        })
+    }
+
+    /// Whether a hand-off was asked for and has not been answered.
+    fn has_pending_transfer(&self) -> bool {
+        !matches!(*self.transfer(), SurfaceBackgroundTransfer::None)
+    }
+
+    /// Asks the generation to suspend for `transfer`, or refuses it at once
+    /// while the turn's kept subagents run.
+    fn request(&self, transfer: PendingSurfaceBackgroundTransfer) {
+        let mut state = self.transfer();
+        if self.kept_subagents_run() {
+            drop(state);
+            transfer.refuse_while_kept_subagents_run();
+            return;
+        }
+        *state = SurfaceBackgroundTransfer::Waiting(transfer);
+        self.requested.store(true, Ordering::Release);
+    }
+
+    /// Refuses a hand-off that still waits for the generation if one of
+    /// the turn's kept subagents runs by now.
+    fn refuse_waiting_transfer_if_kept_subagents_run(&self) {
+        let mut state = self.transfer();
+        if !matches!(*state, SurfaceBackgroundTransfer::Waiting(_)) || !self.kept_subagents_run() {
+            return;
+        }
+        match std::mem::take(&mut *state) {
+            SurfaceBackgroundTransfer::Waiting(transfer) => {
+                self.requested.store(false, Ordering::Release);
+                drop(state);
+                transfer.refuse_while_kept_subagents_run();
+            }
+            // Not waiting after all: what was taken is put back as it was.
+            other => *state = other,
+        }
+    }
+
+    /// The hand-off the generation suspended for, or one still waiting
+    /// when it ended without suspending.
+    fn take_transfer(&self) -> Option<PendingSurfaceBackgroundTransfer> {
+        match std::mem::take(&mut *self.transfer()) {
+            SurfaceBackgroundTransfer::None => None,
+            SurfaceBackgroundTransfer::Waiting(transfer)
+            | SurfaceBackgroundTransfer::HandingOff(transfer) => Some(transfer),
+        }
+    }
+}
+
+impl RuntimeProviderSuspensionControl for RuntimeSurfaceBackgroundControl {
+    /// Called by the turn's generation, between provider events. A kept
+    /// subagent of this turn is recorded only on this same generation's
+    /// thread, while it runs a tool, and a generation that suspends here
+    /// runs no tool again. So a check that finds none running here holds
+    /// until the hand-off is done.
+    fn take_suspension_request(&self) -> bool {
+        if !self.requested.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let mut state = self.transfer();
+        let SurfaceBackgroundTransfer::Waiting(transfer) = std::mem::take(&mut *state) else {
+            return false;
+        };
+        if self.kept_subagents_run() {
+            drop(state);
+            transfer.refuse_while_kept_subagents_run();
+            return false;
+        }
+        *state = SurfaceBackgroundTransfer::HandingOff(transfer);
+        drop(state);
+        #[cfg(test)]
+        {
+            let delay_ms = self.take_delay_ms.swap(0, Ordering::AcqRel);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+        }
+        true
+    }
+}
+
+struct PendingSurfaceBackgroundTransfer {
+    request_id: surface::SurfaceRequestId,
+    fence: surface::SurfaceOperationFence,
+    client: surface::RuntimeSurfaceClientHandle,
+    reply: SyncSender<
+        Result<
+            surface::MutationReply<surface::TransferBackgroundOutput>,
+            surface::SurfaceClientCommandError,
+        >,
+    >,
+}
+
+impl PendingSurfaceBackgroundTransfer {
+    /// Answers that the turn stays in the foreground while its kept
+    /// subagents run, as an invalid request in its current state.
+    fn refuse_while_kept_subagents_run(self) {
+        let _ = self.reply.send(Ok(surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid {
+                request_id: self.request_id,
+                target: Some(surface::MutationTarget::Generation { fence: self.fence }),
+                error: surface::InvalidMutationError::new(surface::SurfaceMutationError {
+                    code: surface::SurfaceMutationErrorCode::IllegalState,
+                    message: surface::DisplayText::new(TURN_KEPT_IN_FOREGROUND_BY_ITS_SUBAGENTS),
+                    winning_request_id: None,
+                    current_revision: None,
+                }),
+            },
+        }));
+    }
+}
+
+struct ActiveGeneration {
+    context: GenerationContext,
+    user_interrupted: bool,
+    tool_images: deepanvil_core::tool_images::RetainedToolImages,
+    cancel: CancelToken,
+    join: JoinHandle<OperationTaskResult>,
+}
+
+struct OperationTaskResult {
+    state: ThreadActorState,
+    writer: Box<dyn HostedOperationWriter>,
