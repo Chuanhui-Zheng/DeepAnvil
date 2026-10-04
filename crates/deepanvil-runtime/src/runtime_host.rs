@@ -5696,3 +5696,817 @@ type McpPromptExpansionReply = SyncSender<
 >;
 
 enum ToolResultImageSource {
+    Live(Vec<ImageInput>),
+    History(Option<PathBuf>),
+}
+
+enum ThreadCommand {
+    RegisterTaskPromptQueue {
+        close: SyncSender<TaskQueueClosed>,
+        cancel: CancelToken,
+        turn: Box<DelegatedTurnStart>,
+        reply: SyncSender<Result<(), RuntimeHostError>>,
+    },
+    PromptQueue {
+        action: crate::prompt_queue::PromptQueueAction,
+        reply: SyncSender<
+            Result<
+                crate::prompt_queue::PromptQueueSnapshot,
+                crate::prompt_queue::PromptQueueMutationError,
+            >,
+        >,
+    },
+    ScheduleRunNow {
+        id: String,
+        reply: SyncSender<Result<RunNowOutcome, ScheduleError>>,
+    },
+    ScheduleControl {
+        action: ScheduleControl,
+        reply: SyncSender<Result<SchedulesView, ScheduleError>>,
+    },
+    ClearScheduleHistory {
+        id: String,
+        reply: SyncSender<Result<Cleared, ScheduleError>>,
+    },
+    AlarmControl {
+        action: AlarmControl,
+        reply: SyncSender<Result<AlarmsView, AlarmError>>,
+    },
+    SurfaceDetach {
+        client: surface::RuntimeSurfaceClientHandle,
+        request: surface::DetachRequest,
+        reply: SyncSender<surface::DetachResult>,
+    },
+    SurfaceReserveOperation {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        intent: surface::OperationRequestIntent,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::ReservedOperationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceAdmitReserved {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::AdmissionOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceAdmitReservedWithOutput {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        admission_lease_id: surface::SurfaceAdmissionLeaseId,
+        writer: Box<dyn HostedOperationWriter>,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::AdmissionOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceCancelOperation {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::CancelOperationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceCancelAcpPromptBinding {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        session_id: surface::NonEmptyText,
+        inbound_seq: surface::SequenceNumber,
+        reply: SyncSender<
+            Result<surface::CancelSessionCurrentResult, surface::SurfaceClientCommandError>,
+        >,
+    },
+    SurfaceTransferBackground {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        target: surface::BackgroundTarget,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::TransferBackgroundOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfacePauseGoalOperation {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        goal_fence: surface::SurfaceGoalFence,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::PauseGoalOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceResumeOperation {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        expected_last_generation: surface::SurfaceGenerationId,
+        resume_source: surface::ResumeSourceWitness,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::ResumeOperationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceWaitOperationTerminal {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        operation_id: surface::SurfaceOperationId,
+        caller_cancel: surface::OptionalProcessLocalCancel,
+        reply: SyncSender<
+            Result<surface::WaitOperationTerminalResult, surface::SurfaceClientCommandError>,
+        >,
+    },
+    SurfaceControlJsonlTurn {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        legacy_turn_id: surface::LegacyTurnId,
+        action: surface::JsonlTurnControlAction,
+        reply:
+            SyncSender<Result<surface::JsonlTurnControlResult, surface::SurfaceClientCommandError>>,
+    },
+    SurfaceManualCompact {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_context_revision: surface::ContextRevision,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::MaintenanceOperationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfacePrepareManualCompaction {
+        fence: surface::SurfaceOperationFence,
+        outcome: crate::session::ManualCompactionOutcome,
+        reply: SyncSender<io::Result<crate::session::ManualCompactionPersistenceIdentity>>,
+    },
+    SurfaceUpdateSettings {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        expected_thread_revision: surface::SettingsRevision,
+        patch: surface::NonEmptyVec<surface::RuntimeSettingsPatch>,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::SettingsMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceUpdateSessionMetadata {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        precondition: surface::SessionMetadataPrecondition,
+        patch: surface::SessionMetadataPatch,
+        reply: SyncSender<Result<surface::MutationReply<()>, surface::SurfaceClientCommandError>>,
+    },
+    SurfacePinnedContextMutation {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::PinnedContextAction,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::PinnedContextMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceGoalMutation {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::GoalMutationAction,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::GoalMutationOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceWorkflowControl {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::WorkflowControlAction,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::WorkflowControlOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceTaskControl {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        action: surface::TaskControlAction,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::TaskControlOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceReadTaskTranscript {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        task_id: surface::SurfaceTaskId,
+        expected_revision: surface::TaskRevision,
+        reply: SyncSender<
+            Result<
+                surface::SurfaceReadResult<surface::TaskTranscriptSnapshot>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceMcpServerControl {
+        client: surface::RuntimeSurfaceClientHandle,
+        server: surface::NonEmptyText,
+        action: surface::SurfaceMcpServerAction,
+        reply: McpServerControlReply,
+    },
+    /// A worker finished reconnecting `server` for `SurfaceMcpServerControl`;
+    /// the actor publishes the catalog and answers the caller.
+    SurfaceMcpServerReconnected {
+        server: surface::NonEmptyText,
+        result: Result<(), String>,
+        reply: McpServerControlReply,
+    },
+    SurfaceExpandMcpPrompt {
+        client: surface::RuntimeSurfaceClientHandle,
+        server: surface::NonEmptyText,
+        prompt: surface::NonEmptyText,
+        arguments: Vec<(String, String)>,
+        reply: McpPromptExpansionReply,
+    },
+    SurfaceCommitProviderResponse {
+        fence: surface::SurfaceOperationFence,
+        response: crate::model_response::RuntimeModelResponse,
+        /// Answers with the response the surface recorded, whose tool calls may
+        /// have been renamed to keep their ids unique for the session (#67).
+        reply: SyncSender<io::Result<crate::model_response::RuntimeModelResponse>>,
+    },
+    SurfaceCommitProviderFailure {
+        fence: surface::SurfaceOperationFence,
+        identity: deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        message: String,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceCommitProviderAttemptFailure {
+        fence: surface::SurfaceOperationFence,
+        identity: deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        retry: deepanvil_core::provider_types::ProviderRetry,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceCommitProviderStep {
+        fence: surface::SurfaceOperationFence,
+        identity: deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        steps: Vec<ProviderStep>,
+        reply: Option<SyncSender<io::Result<()>>>,
+    },
+    SurfaceCommitToolResults {
+        fence: surface::SurfaceOperationFence,
+        results: Vec<deepanvil_core::tool_types::ToolResult>,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceCommitToolOutput {
+        fence: surface::SurfaceOperationFence,
+        tool_call_id: String,
+        chunk: String,
+    },
+    SurfaceCommitPlanUpdate {
+        fence: surface::SurfaceOperationFence,
+        update: deepanvil_core::plan_types::UpdatePlanArgs,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceCommitWorkflowStarted {
+        fence: surface::SurfaceOperationFence,
+        started: surface::RuntimeWorkflowStarted,
+        reply: SyncSender<io::Result<surface::RuntimeWorkflowIngressReceipt>>,
+    },
+    SurfaceCommitWorkflowFinished {
+        fence: surface::SurfaceOperationFence,
+        finished: surface::RuntimeWorkflowFinished,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceCommitWorkflowProgress {
+        fence: surface::SurfaceOperationFence,
+        progress: surface::RuntimeWorkflowProgress,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceCommitSubagentActivity {
+        fence: surface::SurfaceOperationFence,
+        event: SubagentActivityEvent,
+        reply: SyncSender<io::Result<SubagentActivityReceipt>>,
+    },
+    SurfaceDrainSubagentRelay {
+        fence: surface::SurfaceOperationFence,
+        task_id: String,
+        attempt_id: String,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceRequestToolApproval {
+        fence: surface::SurfaceOperationFence,
+        approval: deepanvil_core::approval_types::ApprovalRequest,
+        request: deepanvil_core::tool_types::ToolRequest,
+        /// Fail with "nobody to confirm", recording nothing, when no attached
+        /// surface can answer.
+        only_if_answerable: bool,
+        /// The call is to an MCP tool whose definition changed since the
+        /// person last confirmed it. The approval says so to the surface
+        /// that answers it, so no earlier allowance there answers for the
+        /// person.
+        mcp_definition_changed: bool,
+        reply: SyncSender<io::Result<deepanvil_core::approval_types::ApprovalResolution>>,
+    },
+    SurfaceRequestPermission {
+        fence: surface::SurfaceOperationFence,
+        request: crate::runtime_permission::RuntimePermissionRequest,
+        retry_overlay: Option<crate::runtime_permission::TurnPermissionOverlay>,
+        reply: SyncSender<io::Result<crate::runtime_permission::RuntimePermissionResponse>>,
+    },
+    SurfaceRequestUserInput {
+        fence: surface::SurfaceOperationFence,
+        request: crate::lifecycle::RuntimeUserInputRequest,
+        reply: SyncSender<io::Result<Option<crate::lifecycle::RuntimeUserInputResponse>>>,
+    },
+    SurfaceRequestMcpElicitation {
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_mcp::McpElicitationRequest,
+        reply: SyncSender<Result<deepanvil_mcp::McpElicitationResponse, String>>,
+    },
+    SurfaceRequestAcpReadTextFile {
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        path: PathBuf,
+        line: Option<u32>,
+        limit: Option<u32>,
+        reply: SyncSender<io::Result<String>>,
+    },
+    SurfaceClaimAcpReadTextFileWrite {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpReadTextFileWritten {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpReadTextFileSettled {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpReadTextFileSettlement,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceRequestAcpWriteTextFile {
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        path: PathBuf,
+        content: String,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfacePermitAcpWriteTextFileDelivery {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpWriteTextFileWritten {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpWriteTextFileSettled {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpWriteTextFileSettlement,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceRequestAcpTerminalCreate {
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: Option<PathBuf>,
+        output_byte_limit: Option<u64>,
+        reply: SyncSender<io::Result<String>>,
+    },
+    SurfacePermitAcpTerminalCreateDelivery {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpTerminalCreateWritten {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpTerminalCreateSettled {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalCreateSettlement,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceRequestAcpTerminalObservation {
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        terminal_id: String,
+        kind: surface::SurfaceCapabilityCallKind,
+        reply: SyncSender<io::Result<RuntimeAcpTerminalObservation>>,
+    },
+    SurfaceClaimAcpTerminalObservationWrite {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpTerminalObservationWritten {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpTerminalObservationSettled {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalObservationSettlement,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceRequestAcpTerminalCleanup {
+        fence: surface::SurfaceOperationFence,
+        request: deepanvil_core::tool_types::ToolRequest,
+        terminal_id: String,
+        reply: SyncSender<io::Result<()>>,
+    },
+    SurfaceAcpTerminalCleanupWritten {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    SurfaceAcpTerminalCleanupSettled {
+        client: surface::RuntimeSurfaceClientHandle,
+        call_id: surface::SurfaceCapabilityCallId,
+        capability_revision: surface::CapabilityRevision,
+        settlement: surface::AcpTerminalCleanupSettlement,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    #[cfg(test)]
+    SurfaceRespondInteraction {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        selector: surface::InteractionSelector,
+        response: surface::BoundInteractionResponse,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::RespondInteractionOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceRespondInteractionById {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        answer: surface::SurfaceClientInteractionAnswer,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::RespondInteractionOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceProjectHeadlessInteraction {
+        client: surface::RuntimeSurfaceClientHandle,
+        interaction_id: surface::SurfaceInteractionId,
+        reply: SyncSender<
+            Result<Option<HeadlessInteractionCheckpoint>, surface::SurfaceClientCommandError>,
+        >,
+    },
+    SurfaceRespondInteractionByIdWithPolicy {
+        client: surface::RuntimeSurfaceClientHandle,
+        request_id: surface::SurfaceRequestId,
+        interaction_id: surface::SurfaceInteractionId,
+        answer: surface::SurfaceClientInteractionAnswer,
+        policy: surface::BrokerInteractionAnswerPolicy,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::RespondInteractionOutput>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    SurfaceRetryFinalization {
+        client: surface::RuntimeSurfaceClientHandle,
+        token: surface::RetryFinalizationToken,
+        reply: SyncSender<
+            Result<
+                surface::MutationReply<surface::OperationTerminalAtCursor>,
+                surface::SurfaceClientCommandError,
+            >,
+        >,
+    },
+    #[cfg(test)]
+    SurfaceSuspendOperationForTest {
+        operation_id: surface::SurfaceOperationId,
+        reply: SyncSender<Result<(), surface::SurfaceClientCommandError>>,
+    },
+    #[cfg(test)]
+    SurfaceActorTestProbe {
+        operation_id: surface::SurfaceOperationId,
+        reply: SyncSender<SurfaceActorTestProbe>,
+    },
+    StartTurn {
+        request: Box<HostedTurnRequest>,
+        writer: Box<dyn HostedOperationWriter>,
+        config: Option<Box<RunConfig>>,
+        reply: SyncSender<Result<OperationHandle, RuntimeHostError>>,
+    },
+    /// Start a delegated child turn as an operation of the child's surface.
+    /// `Err` means nothing started and the caller may start it raw.
+    StartDelegatedTurnOnSurface {
+        prompt: String,
+        typed: Option<deepanvil_core::conversation::TypedParts>,
+        started: RuntimeStartedTurn,
+        writer: Box<dyn HostedOperationWriter>,
+        reply: SyncSender<Result<OperationHandle, RuntimeHostError>>,
+    },
+    LaunchWorkflow {
+        request: Box<HostedWorkflowRequest>,
+        reply: SyncSender<Result<HostedWorkflowLaunch, RuntimeHostError>>,
+    },
+    InterruptOperation {
+        operation_id: OperationId,
+        reply: SyncSender<Result<InterruptOperationResult, RuntimeHostError>>,
+    },
+    InterruptActive {
+        expected_follow: Option<surface::SurfaceOperationId>,
+        reply: SyncSender<Result<Option<OperationCompletion>, RuntimeHostError>>,
+    },
+    PauseGoalRun {
+        operation_id: OperationId,
+        reply: SyncSender<Result<PauseGoalRunResult, RuntimeHostError>>,
+    },
+    ResumeOperation {
+        operation_id: OperationId,
+        reply: SyncSender<Result<ResumeOperationResult, RuntimeHostError>>,
+    },
+    SteerOperation {
+        operation_id: OperationId,
+        input: String,
+        reply: SyncSender<Result<SteerOperationResult, RuntimeHostError>>,
+    },
+    AdmitGeneration {
+        generation: GenerationFence,
+        reply: SyncSender<Result<GenerationAdmissionResult, RuntimeHostError>>,
+    },
+    ReadState {
+        reply: SyncSender<Result<RuntimeThreadState, RuntimeHostError>>,
+    },
+    ReadSnapshot {
+        reply: SyncSender<Result<RuntimeThreadSnapshot, RuntimeHostError>>,
+    },
+    ReadToolResultImages {
+        tool_call_id: String,
+        reply: SyncSender<Result<ToolResultImageSource, RuntimeHostError>>,
+    },
+    ForkEvents {
+        reply: SyncSender<Result<EventFactory, RuntimeHostError>>,
+    },
+    RequestRecap {
+        request: crate::recap::RecapRequest,
+        reply: SyncSender<crate::recap::RecapResult>,
+    },
+    CancelRecap {
+        request_id: crate::recap::RecapRequestId,
+        reply: SyncSender<Result<(), RuntimeHostError>>,
+    },
+    GoalRuntime {
+        reply: SyncSender<Result<GoalRuntimeHandle, RuntimeHostError>>,
+    },
+    SetGoal {
+        session_id: String,
+        objective: String,
+        at: i64,
+        reply: SyncSender<Result<deepanvil_core::goal_types::ThreadGoal, RuntimeHostError>>,
+    },
+    #[cfg(test)]
+    SetGoalForTest {
+        session_id: String,
+        objective: String,
+        at: i64,
+        started: SyncSender<()>,
+        reply: SyncSender<Result<deepanvil_core::goal_types::ThreadGoal, RuntimeHostError>>,
+    },
+    EditGoal {
+        session_id: String,
+        objective: String,
+        at: i64,
+        reply: SyncSender<Result<Option<deepanvil_core::goal_types::ThreadGoal>, RuntimeHostError>>,
+    },
+    ClearGoal {
+        session_id: String,
+        reply: SyncSender<Result<(), RuntimeHostError>>,
+    },
+    MutateIdle {
+        mutation: RuntimeThreadMutation,
+        reply: SyncSender<Result<(), RuntimeHostError>>,
+    },
+    BacktrackLastUser {
+        reply:
+            SyncSender<Result<Option<deepanvil_core::conversation::RestoredPrompt>, RuntimeHostError>>,
+    },
+    ListRewindCheckpoints {
+        reply: SyncSender<Result<Vec<deepanvil_core::rewind::RewindCheckpointView>, RuntimeHostError>>,
+    },
+    RewindCheckpoint {
+        target_message_id: String,
+        mode: deepanvil_core::rewind::RewindMode,
+        dry_run: bool,
+        reply: SyncSender<Result<deepanvil_core::rewind::RewindOutcome, RuntimeHostError>>,
+    },
+    ShutdownThread {
+        reply: Option<SyncSender<ThreadShutdownAck>>,
+        reason: surface::SurfaceShutdownReason,
+    },
+}
+
+impl ThreadCommand {
+    fn surface_operation_fence(&self) -> Option<&surface::SurfaceOperationFence> {
+        match self {
+            Self::SurfacePrepareManualCompaction { fence, .. }
+            | Self::SurfaceCommitProviderResponse { fence, .. }
+            | Self::SurfaceCommitProviderFailure { fence, .. }
+            | Self::SurfaceCommitProviderAttemptFailure { fence, .. }
+            | Self::SurfaceCommitProviderStep { fence, .. }
+            | Self::SurfaceCommitToolResults { fence, .. }
+            | Self::SurfaceCommitToolOutput { fence, .. }
+            | Self::SurfaceCommitPlanUpdate { fence, .. }
+            | Self::SurfaceCommitWorkflowStarted { fence, .. }
+            | Self::SurfaceCommitWorkflowFinished { fence, .. }
+            | Self::SurfaceCommitWorkflowProgress { fence, .. }
+            | Self::SurfaceCommitSubagentActivity { fence, .. }
+            | Self::SurfaceDrainSubagentRelay { fence, .. }
+            | Self::SurfaceRequestToolApproval { fence, .. }
+            | Self::SurfaceRequestPermission { fence, .. }
+            | Self::SurfaceRequestUserInput { fence, .. }
+            | Self::SurfaceRequestMcpElicitation { fence, .. }
+            | Self::SurfaceRequestAcpReadTextFile { fence, .. }
+            | Self::SurfaceRequestAcpWriteTextFile { fence, .. }
+            | Self::SurfaceRequestAcpTerminalCreate { fence, .. }
+            | Self::SurfaceRequestAcpTerminalObservation { fence, .. }
+            | Self::SurfaceRequestAcpTerminalCleanup { fence, .. } => Some(fence),
+            _ => None,
+        }
+    }
+}
+
+enum ThreadShutdownAck {
+    Complete,
+    Retry,
+    Failed(RuntimeHostError),
+}
+
+#[cfg(test)]
+struct SurfaceActorTestProbe {
+    waiter_count: usize,
+    legacy_completion: Option<OperationCompletion>,
+    pending_manual_compaction_completion: bool,
+    pending_workflow_completion: bool,
+    pending_admission_repair: bool,
+    exact_interaction_selector: Option<surface::InteractionSelector>,
+    cold_recovery_tool_approval_owner: bool,
+    resident_interaction_count: usize,
+    secret_bearing_interaction_count: usize,
+    pending_capability_loss: Option<PendingCapabilityLossTestProbe>,
+    pending_terminalization: Option<PendingTerminalizationTestProbe>,
+    interaction_admission_closed: bool,
+}
+
+#[cfg(test)]
+struct PendingCapabilityLossTestProbe {
+    attachment_id: surface::SurfaceAttachmentId,
+    commit_id: surface::SurfaceCommitId,
+    cursor_after: surface::SurfaceCursor,
+    batch_digest: surface::Sha256Digest,
+}
+
+#[cfg(test)]
+struct PendingTerminalizationTestProbe {
+    commit_id: surface::SurfaceCommitId,
+    cursor_before: surface::SurfaceCursor,
+    cursor_after: surface::SurfaceCursor,
+    batch_digest: surface::Sha256Digest,
+}
+
+struct ThreadActorEntry {
+    handle: RuntimeThreadHandle,
+    command_tx: tokio_mpsc::Sender<ThreadCommand>,
+    join: JoinHandle<()>,
+    /// The subagent task the thread was started for, if it was.
+    agent_task_id: Option<String>,
+}
+
+/// A live thread of the host that runs a subagent, and the task it was
+/// started for, which its task registry holds.
+struct LiveAgentThread {
+    thread: RuntimeThreadHandle,
+    task_id: String,
+}
+
+struct ThreadActorExitNotifier {
+    thread_id: String,
+    exit_tx: tokio_mpsc::UnboundedSender<String>,
+}
+
+impl Drop for ThreadActorExitNotifier {
+    fn drop(&mut self) {
+        let _ = self.exit_tx.send(self.thread_id.clone());
+    }
+}
+
+/// The MCP servers of a thread, which stop when its actor ends, even should
+/// it panic: those still connecting or reconnecting too, whoever still
+/// holds the registry, such as a reconnect's worker that the process does
+/// not wait for when it exits. A registry only lent to the thread is left
+/// to its owner.
+struct ThreadMcpServers {
+    registry: McpRegistry,
+    owned: Arc<AtomicBool>,
+}
+
+impl Drop for ThreadMcpServers {
+    fn drop(&mut self) {
+        if self.owned.load(Ordering::Acquire) {
+            self.registry.close();
+        }
+    }
+}
+
+enum HostShutdownActorState {
+    NeedsDispatch,
+    Awaiting(mpsc::Receiver<ThreadShutdownAck>),
+    Settled,
+}
+
+struct HostShutdownActor {
+    thread_id: String,
+    state: HostShutdownActorState,
+}
+
+struct PreparedStartedRuntimeThread {
+    thread: RuntimeThread,
+    /// Whether the thread started its MCP registry itself, rather than was
+    /// lent one.
+    mcp_registry_owned: bool,
+    actor_config: RunConfig,
+    actor_title: String,
+    parent_thread_id: Option<String>,
+    agent_root_thread_id: Option<String>,
+    agent_depth: u32,
+    agent_type: Option<deepanvil_core::subagent_types::SubagentType>,
+    agent_task_id: Option<String>,
+    agent_task_registry: Option<TaskRegistry>,
+    surface_owner: Option<PreparedSurfaceOwner>,
+    ephemeral_reservation_timeout: Duration,
+    #[cfg(test)]
+    ephemeral_close_commit_failures: usize,
+}
+
+fn prepare_and_start_runtime_thread(
+    request: RuntimeThreadStartRequest,
+) -> Result<PreparedStartedRuntimeThread, RuntimeHostError> {
+    let ephemeral_reservation_timeout = request.ephemeral_reservation_timeout;
+    #[cfg(test)]
+    let ephemeral_close_commit_failures = request.ephemeral_close_commit_failures;
+    let PreparedRuntimeThreadStart {
+        request,
+        surface_owner,
