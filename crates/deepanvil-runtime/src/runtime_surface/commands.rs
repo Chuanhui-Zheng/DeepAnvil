@@ -1512,3 +1512,759 @@ pub enum HostReceiptRequirementIdentity {
     Memory {
         scope: MutationMemoryScope,
         revision: MemoryRevision,
+    },
+    FolderTrust {
+        path: CanonicalPath,
+        revision: TrustRevision,
+    },
+    RuntimeSettings {
+        host_incarnation: HostIncarnation,
+        thread_id: Option<SurfaceThreadId>,
+        revision: SettingsRevision,
+    },
+    SessionCatalog {
+        thread_id: Option<SurfaceThreadId>,
+        revision: SessionCatalogRevision,
+    },
+    SessionMetadata {
+        thread_id: SurfaceThreadId,
+        revision: SessionMetadataRevision,
+    },
+    HostLifecycle {
+        host_incarnation: HostIncarnation,
+        revision: HostLifecycleRevision,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostReceiptAckRequirement {
+    pub host_incarnation: HostIncarnation,
+    pub identity: HostReceiptRequirementIdentity,
+    pub commit_id: SurfaceCommitId,
+    pub receipt_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationTerminalAckRequirement {
+    pub thread_id: SurfaceThreadId,
+    pub thread_owner_epoch: ThreadOwnerEpoch,
+    pub operation_id: SurfaceOperationId,
+    pub terminal_commit_id: SurfaceCommitId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MutationAckRequirement {
+    ThreadCursor(ThreadCursorAckRequirement),
+    ThreadRemoteOwner {
+        thread_id: SurfaceThreadId,
+        thread_owner_epoch: ThreadOwnerEpoch,
+        durable_revision: DurableRevision,
+        commit_id: SurfaceCommitId,
+    },
+    HostReceipt(HostReceiptAckRequirement),
+    GoalStoreReceipt {
+        goal_id: SurfaceGoalId,
+        store_commit_id: SurfaceCommitId,
+        receipt_digest: Sha256Digest,
+    },
+    OperationTerminal(OperationTerminalAckRequirement),
+    PolicyRevocationBarrier {
+        plan: PolicyRevocationBarrierPlan,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FolderTrustLevel {
+    Trusted,
+    Untrusted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceMemoryReceipt {
+    pub scope: MutationMemoryScope,
+    pub record_id: SurfaceCatalogEntryId,
+    pub memory_revision: MemoryRevision,
+    pub display_path: CanonicalPath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceFolderTrustReceipt {
+    pub canonical_path: CanonicalPath,
+    pub old_effective_level: FolderTrustLevel,
+    pub new_effective_level: FolderTrustLevel,
+    pub trust_revision: TrustRevision,
+    pub policy_epoch: PolicyEpoch,
+    pub reload_required: bool,
+    pub reconciliation_proof: Option<Sha256Digest>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceRuntimeSettingsReceipt {
+    pub host_revision: SettingsRevision,
+    pub thread_revision: Option<SettingsRevision>,
+    pub effective: SurfaceRuntimeSettings,
+    pub pending: Option<SurfaceRuntimeSettings>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceSessionCatalogAction {
+    Created,
+    Opened,
+    Loaded,
+    Forked,
+    Closed,
+    Removed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceSessionCatalogReceipt {
+    pub catalog_revision: SessionCatalogRevision,
+    pub thread_id: Option<SurfaceThreadId>,
+    pub action: SurfaceSessionCatalogAction,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceSessionMetadataReceipt {
+    pub thread_id: SurfaceThreadId,
+    pub metadata_revision: SessionMetadataRevision,
+    pub title: DisplayText,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHostShutdownStage {
+    Last,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceHostShutdownReceipt {
+    pub host_incarnation: HostIncarnation,
+    pub lifecycle_revision: HostLifecycleRevision,
+    pub barrier_id: SurfaceSettlementId,
+    pub shutdown_commit_id: SurfaceCommitId,
+    pub stage: SurfaceHostShutdownStage,
+    pub closed_at: UnixMillis,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostDomainReceipt {
+    Memory(SurfaceMemoryReceipt),
+    FolderTrust(SurfaceFolderTrustReceipt),
+    RuntimeSettings(SurfaceRuntimeSettingsReceipt),
+    SessionCatalog(SurfaceSessionCatalogReceipt),
+    SessionMetadata(SurfaceSessionMetadataReceipt),
+    HostLifecycle(SurfaceHostShutdownReceipt),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostReceiptIdentityPair {
+    Memory {
+        scope: MutationMemoryScope,
+        revision: MemoryRevision,
+        receipt: SurfaceMemoryReceipt,
+    },
+    FolderTrust {
+        path: CanonicalPath,
+        revision: TrustRevision,
+        receipt: SurfaceFolderTrustReceipt,
+    },
+    RuntimeSettings {
+        host_incarnation: HostIncarnation,
+        thread_id: Option<SurfaceThreadId>,
+        revision: SettingsRevision,
+        receipt: SurfaceRuntimeSettingsReceipt,
+    },
+    SessionCatalog {
+        thread_id: Option<SurfaceThreadId>,
+        revision: SessionCatalogRevision,
+        receipt: SurfaceSessionCatalogReceipt,
+    },
+    SessionMetadata {
+        thread_id: SurfaceThreadId,
+        revision: SessionMetadataRevision,
+        receipt: SurfaceSessionMetadataReceipt,
+    },
+    HostLifecycle {
+        host_incarnation: HostIncarnation,
+        revision: HostLifecycleRevision,
+        receipt: SurfaceHostShutdownReceipt,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MutationCommitAck {
+    ThreadLocalCursor {
+        cursor: SurfaceCursor,
+        family: SurfaceFactFamily,
+        event_id: SurfaceEventId,
+        commit_class: CommitClass,
+    },
+    ThreadRemoteOwnerAck {
+        thread_id: SurfaceThreadId,
+        thread_owner_epoch: ThreadOwnerEpoch,
+        durable_revision: DurableRevision,
+        commit_id: SurfaceCommitId,
+    },
+    GoalStoreCommitAck {
+        goal_id: SurfaceGoalId,
+        receipt: SurfaceGoalStoreReceipt,
+    },
+    OperationTerminalAck {
+        thread_id: SurfaceThreadId,
+        thread_owner_epoch: ThreadOwnerEpoch,
+        operation_id: SurfaceOperationId,
+        value: OperationTerminalAtCursor,
+    },
+    PolicyRevocationBarrierAck {
+        plan: PolicyRevocationBarrierPlan,
+        settled_owner_leases: Vec<UuidV7>,
+        settled_resources: Vec<NonEmptyText>,
+        proof: Sha256Digest,
+    },
+    HostCommitAck {
+        host_incarnation: HostIncarnation,
+        identity: HostReceiptIdentityPair,
+        commit_id: SurfaceCommitId,
+        receipt_digest: Sha256Digest,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PolicyRevocationSubject {
+    OwnerLease(UuidV7),
+    Resource(NonEmptyText),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownOperationSourcePhase {
+    Requested,
+    AdmittedReserved,
+    AdmittedStarted,
+    Suspended,
+    BackgroundOwned,
+    Finalizing,
+    FinalizingDegraded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownRequestCause {
+    HostShutdown,
+    ThreadClose,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownSelectedCause {
+    ExistingWinning { cause: OperationFinalizationCause },
+    Requested { cause: ShutdownRequestCause },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownOperationPlan {
+    ExistingTerminal {
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        terminal_commit_id: SurfaceCommitId,
+        requirement: OperationTerminalAckRequirement,
+    },
+    PlannedFinalization {
+        operation_id: SurfaceOperationId,
+        source_phase: ShutdownOperationSourcePhase,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        terminal_commit_id: SurfaceCommitId,
+        selected_cause: ShutdownSelectedCause,
+        expected_settlements: Vec<SurfaceSettlementId>,
+        requirement: OperationTerminalAckRequirement,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EphemeralThreadPersistence {
+    EphemeralNonCataloguedOneShot {
+        close_after: FirstOperationCompletionPolicy,
+    },
+    EphemeralAttached,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownThreadPlan {
+    Recorded {
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+        operations: Vec<ShutdownOperationPlan>,
+        session_closed: ThreadCursorAckRequirement,
+        catalog_closed: HostReceiptAckRequirement,
+    },
+    Ephemeral {
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+        persistence: EphemeralThreadPersistence,
+        operations: Vec<ShutdownOperationPlan>,
+        session_closed: ThreadCursorAckRequirement,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownBarrierPlan {
+    CloseThread {
+        request_id: SurfaceRequestId,
+        host_incarnation: HostIncarnation,
+        thread: ShutdownThreadPlan,
+        barrier_id: SurfaceSettlementId,
+        closing_commit_id: SurfaceCommitId,
+        plan_digest: Sha256Digest,
+    },
+    ShutdownHost {
+        request_id: SurfaceRequestId,
+        host_incarnation: HostIncarnation,
+        threads: Vec<ShutdownThreadPlan>,
+        barrier_id: SurfaceSettlementId,
+        closing_commit_id: SurfaceCommitId,
+        final_host_lifecycle: HostReceiptAckRequirement,
+        plan_digest: Sha256Digest,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownThreadRequirement {
+    OperationTerminal(OperationTerminalAckRequirement),
+    SessionClosed(ThreadCursorAckRequirement),
+    CatalogClosed(HostReceiptAckRequirement),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownMissing {
+    Thread {
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+        requirement: ShutdownThreadRequirement,
+    },
+    HostLifecycle {
+        requirement: HostReceiptAckRequirement,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownScope {
+    CloseThread {
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+    },
+    ShutdownHost {
+        host_incarnation: HostIncarnation,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MutationDegradedState {
+    pub settlement_id: SurfaceSettlementId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectionDegradedState {
+    pub durable_commit_id: SurfaceCommitId,
+    pub fact_family: SurfaceFactFamily,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerAckPendingState {
+    pub thread_owner_epoch: ThreadOwnerEpoch,
+    pub durable_revision: DurableRevision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StartCommitDegradedState {
+    pub generation_fence: SurfaceOperationFence,
+    pub started_commit_id: SurfaceCommitId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingFinalizationDeferredState {
+    pub operation_id: SurfaceOperationId,
+    pub finalize_intent_id: SurfaceFinalizeIntentId,
+    pub terminal_commit_id: SurfaceCommitId,
+    pub missing_settlements: NonEmptyVec<SurfaceSettlementId>,
+    pub missing_set_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminalProjectionDeferredState {
+    pub operation_id: SurfaceOperationId,
+    pub finalize_intent_id: SurfaceFinalizeIntentId,
+    pub terminal_commit_id: SurfaceCommitId,
+    pub terminal_event_id: SurfaceEventId,
+    pub durable_revision: DurableRevision,
+    pub terminal_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FinalizingDegradedState {
+    MissingFinalization(MissingFinalizationDeferredState),
+    TerminalProjectionPending(TerminalProjectionDeferredState),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemoryPinPendingState {
+    pub scope: MutationMemoryScope,
+    pub record_id: SurfaceCatalogEntryId,
+    pub memory_revision: MemoryRevision,
+    pub thread_id: SurfaceThreadId,
+    pub thread_owner_epoch: ThreadOwnerEpoch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyRevocationPendingState {
+    pub plan: PolicyRevocationBarrierPlan,
+    pub pending: NonEmptyVec<PolicyRevocationSubject>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownDeferredState {
+    pub plan: ShutdownBarrierPlan,
+    pub missing: NonEmptyVec<ShutdownMissing>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeferredMutationState {
+    MutationDegraded(MutationDegradedState),
+    ProjectionDegraded(ProjectionDegradedState),
+    OwnerAckPending(OwnerAckPendingState),
+    StartCommitDegraded(StartCommitDegradedState),
+    FinalizingDegraded(FinalizingDegradedState),
+    MemoryPinPending(MemoryPinPendingState),
+    PolicyRevocationPending(PolicyRevocationPendingState),
+    ShutdownDeferred(ShutdownDeferredState),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceMutationErrorCode {
+    InvalidRequest,
+    InvalidInput,
+    CommitBatchTooLarge,
+    InvalidContent,
+    UnsupportedContent,
+    UnsupportedOperation,
+    CapabilityDenied,
+    WrongHost,
+    WrongThread,
+    WrongAttachment,
+    WrongOwnerEpoch,
+    UnknownOperation,
+    UnknownGeneration,
+    UnknownInteraction,
+    UnknownTask,
+    UnknownWorkflow,
+    UnknownGoal,
+    NoActiveGoal,
+    UnknownSession,
+    StaleFence,
+    StaleRevision,
+    StaleLease,
+    StaleResponseRoute,
+    WrongInteractionKind,
+    WrongResponseToken,
+    WrongAuthorityFingerprint,
+    IllegalState,
+    OperationAlreadyTerminal,
+    OperationActive,
+    OperationNotInterrupted,
+    OperationNotSteerable,
+    AdmissionClosed,
+    CapacityExceeded,
+    ThreadOwnedElsewhere,
+    ThreadClosed,
+    HostShuttingDown,
+    CommitFailed,
+    StoreUnavailable,
+    RuntimeUnavailable,
+    StalePublisherPermit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SurfaceMutationRevision {
+    Thread {
+        cursor: SurfaceCursor,
+    },
+    Host {
+        host_incarnation: HostIncarnation,
+        revision: HostRevisionWitness,
+    },
+    SessionCatalog {
+        revision: SessionCatalogRevision,
+    },
+    McpCatalog {
+        thread_id: SurfaceThreadId,
+        revision: McpCatalogRevision,
+    },
+    InputCatalog {
+        revision: InputCatalogRevision,
+    },
+    WorkflowCatalog {
+        revision: WorkflowCatalogRevision,
+    },
+    SessionMetadata {
+        thread_id: SurfaceThreadId,
+        revision: SessionMetadataRevision,
+    },
+    Settings {
+        host_incarnation: HostIncarnation,
+        thread_id: Option<SurfaceThreadId>,
+        revision: SettingsRevision,
+    },
+    Trust {
+        canonical_path: CanonicalPath,
+        revision: TrustRevision,
+        policy_epoch: PolicyEpoch,
+    },
+    Memory {
+        scope: MutationMemoryScope,
+        revision: MemoryRevision,
+    },
+    ProjectRootMemory {
+        root: CanonicalPath,
+        revision: ProjectRootMemoryRevision,
+    },
+    Plan {
+        thread_id: SurfaceThreadId,
+        revision: PlanRevision,
+    },
+    Usage {
+        thread_id: SurfaceThreadId,
+        revision: UsageRevision,
+    },
+    Context {
+        thread_id: SurfaceThreadId,
+        revision: ContextRevision,
+    },
+    Goal {
+        goal_id: SurfaceGoalId,
+        revision: GoalRevision,
+        owner_epoch: GoalOwnerEpoch,
+    },
+    Task {
+        thread_id: SurfaceThreadId,
+        revision: TaskRevision,
+    },
+    Workflow {
+        thread_id: SurfaceThreadId,
+        workflow_run_id: SurfaceWorkflowRunId,
+        revision: WorkflowRevision,
+    },
+    Interaction {
+        thread_id: SurfaceThreadId,
+        interaction_id: SurfaceInteractionId,
+        revision: InteractionRevision,
+        route_epoch: ResponseRouteEpoch,
+    },
+    PinnedContext {
+        thread_id: SurfaceThreadId,
+        revision: PinnedContextRevision,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceMutationError {
+    pub code: SurfaceMutationErrorCode,
+    pub message: DisplayText,
+    pub winning_request_id: Option<SurfaceRequestId>,
+    pub current_revision: Option<SurfaceMutationRevision>,
+}
+
+macro_rules! classified_mutation_error {
+    ($name:ident) => {
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct $name(SurfaceMutationError);
+
+        #[allow(dead_code)]
+        impl $name {
+            pub(crate) const fn new(error: SurfaceMutationError) -> Self {
+                Self(error)
+            }
+
+            pub fn error(&self) -> &SurfaceMutationError {
+                &self.0
+            }
+        }
+    };
+}
+
+classified_mutation_error!(InvalidMutationError);
+classified_mutation_error!(StaleMutationError);
+classified_mutation_error!(UnavailableMutationError);
+classified_mutation_error!(CommitFailedMutationError);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedMutation {
+    pub request_id: SurfaceRequestId,
+    pub target: MutationTarget,
+    pub disposition: MutationDisposition,
+    pub acknowledgements: NonEmptyVec<MutationCommitAck>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ReconcileMutationToken {
+    request_id: SurfaceRequestId,
+    target: MutationTarget,
+    settlement_id: SurfaceSettlementId,
+    expected_commit_id: SurfaceCommitId,
+}
+
+#[allow(dead_code)]
+impl ReconcileMutationToken {
+    pub(crate) fn new(
+        request_id: SurfaceRequestId,
+        target: MutationTarget,
+        settlement_id: SurfaceSettlementId,
+        expected_commit_id: SurfaceCommitId,
+    ) -> Self {
+        Self {
+            request_id,
+            target,
+            settlement_id,
+            expected_commit_id,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetryStartCommitToken {
+    request_id: SurfaceRequestId,
+    thread_owner_epoch: ThreadOwnerEpoch,
+    fence: SurfaceOperationFence,
+    started_commit_id: SurfaceCommitId,
+}
+
+#[allow(dead_code)]
+impl RetryStartCommitToken {
+    pub(crate) fn new(
+        request_id: SurfaceRequestId,
+        thread_owner_epoch: ThreadOwnerEpoch,
+        fence: SurfaceOperationFence,
+        started_commit_id: SurfaceCommitId,
+    ) -> Self {
+        Self {
+            request_id,
+            thread_owner_epoch,
+            fence,
+            started_commit_id,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum RetryProjectionSelector {
+    Local {
+        fact_family: SurfaceFactFamily,
+        event_id: SurfaceEventId,
+    },
+    Remote {
+        durable_revision: DurableRevision,
+    },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetryProjectionToken {
+    request_id: SurfaceRequestId,
+    target: MutationTarget,
+    durable_commit_id: SurfaceCommitId,
+    expected_thread_owner_epoch: ThreadOwnerEpoch,
+    selector: RetryProjectionSelector,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetryLocalProjectionToken(RetryProjectionToken);
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetryRemoteProjectionToken(RetryProjectionToken);
+
+#[allow(dead_code)]
+impl RetryLocalProjectionToken {
+    pub(crate) fn new(
+        request_id: SurfaceRequestId,
+        target: MutationTarget,
+        durable_commit_id: SurfaceCommitId,
+        expected_thread_owner_epoch: ThreadOwnerEpoch,
+        fact_family: SurfaceFactFamily,
+        event_id: SurfaceEventId,
+    ) -> Self {
+        Self(RetryProjectionToken {
+            request_id,
+            target,
+            durable_commit_id,
+            expected_thread_owner_epoch,
+            selector: RetryProjectionSelector::Local {
+                fact_family,
+                event_id,
+            },
+        })
+    }
+
+    pub(crate) fn as_token(&self) -> RetryProjectionToken {
+        self.0.clone()
+    }
+}
+
+#[allow(dead_code)]
+impl RetryRemoteProjectionToken {
+    pub(crate) fn new(
+        request_id: SurfaceRequestId,
+        target: MutationTarget,
+        durable_commit_id: SurfaceCommitId,
+        expected_thread_owner_epoch: ThreadOwnerEpoch,
+        durable_revision: DurableRevision,
+    ) -> Self {
+        Self(RetryProjectionToken {
+            request_id,
+            target,
+            durable_commit_id,
+            expected_thread_owner_epoch,
+            selector: RetryProjectionSelector::Remote { durable_revision },
+        })
+    }
+
+    pub(crate) fn as_token(&self) -> RetryProjectionToken {
+        self.0.clone()
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetryFinalizationToken {
+    request_id: SurfaceRequestId,
+    thread_id: SurfaceThreadId,
+    operation_id: SurfaceOperationId,
+    finalize_intent_id: SurfaceFinalizeIntentId,
+    terminal_commit_id: SurfaceCommitId,
+    expected_thread_owner_epoch: ThreadOwnerEpoch,
+    missing_set_digest: Sha256Digest,
+}
+
+#[allow(dead_code)]
+impl RetryFinalizationToken {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        terminal_commit_id: SurfaceCommitId,
+        expected_thread_owner_epoch: ThreadOwnerEpoch,
+        missing_set_digest: Sha256Digest,
+    ) -> Self {
+        Self {
+            request_id,
+            thread_id,
+            operation_id,
+            finalize_intent_id,
+            terminal_commit_id,
+            expected_thread_owner_epoch,
+            missing_set_digest,
+        }
+    }
+
+    pub(crate) fn request_id(&self) -> &SurfaceRequestId {
+        &self.request_id
+    }
+
+    pub(crate) fn thread_id(&self) -> &SurfaceThreadId {
+        &self.thread_id
+    }
+
+    pub(crate) fn operation_id(&self) -> &SurfaceOperationId {
