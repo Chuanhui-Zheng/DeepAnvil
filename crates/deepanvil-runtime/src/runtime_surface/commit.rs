@@ -11016,3 +11016,790 @@ fn recovery_batch_authorized(
                 }),
             ) => {
                 background_fence.is_none()
+                    && fence == historical_fence
+                    && *reason == expected_discard_reason
+            }
+            (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Assistant(super::AssistantPatch::StreamDiscarded {
+                    reason,
+                    ..
+                }),
+            ) => {
+                background_fence == Some(fence)
+                    && &fence.operation_fence == historical_fence
+                    && *reason == expected_discard_reason
+            }
+            _ => false,
+        };
+        if stream_discard {
+            true
+        } else {
+            if matches!(
+                &event.event,
+                super::SurfaceEvent::Operation(
+                    super::OperationPatch::Suspended { .. }
+                        | super::OperationPatch::SuspensionRebasedAfterUnstartedResume { .. }
+                        | super::OperationPatch::FinalizationStarted { .. }
+                )
+            ) {
+                operation_dispositions += 1;
+            }
+            recovery_event_authorized(state, historical_fence, background_fence, event)
+        }
+    }) && operation_dispositions == 1
+}
+
+fn recovery_terminal_cleanup_ambiguity_authorized(
+    historical_fence: &super::SurfaceOperationFence,
+    events: &[super::SurfaceEventEnvelope],
+) -> bool {
+    if events.len() < 2
+        || events.iter().any(|event| {
+            !matches!(
+                &event.scope,
+                SurfaceScope::Generation { fence } if fence == historical_fence
+            )
+        })
+    {
+        return false;
+    }
+    let mut index = 0usize;
+    let mut owning_tool_call_id = None;
+    while index < events.len()
+        && !matches!(
+            &events[index].event,
+            super::SurfaceEvent::Tool(super::ToolPatch::Completed { .. })
+        )
+    {
+        let Some((consumed, sequence_tool_call_id)) =
+            recovery_terminal_cleanup_sequence_authorized(historical_fence, events, index)
+        else {
+            return false;
+        };
+        if owning_tool_call_id
+            .as_ref()
+            .is_some_and(|existing| existing != &sequence_tool_call_id)
+        {
+            return false;
+        }
+        owning_tool_call_id.get_or_insert(sequence_tool_call_id);
+        index += consumed;
+    }
+    let Some(owning_tool_call_id) = owning_tool_call_id else {
+        return false;
+    };
+    if index == events.len() {
+        return true;
+    }
+    if events.len() - index != 2 {
+        return false;
+    }
+    ambiguous_tool_completion_authorized(
+        historical_fence,
+        events,
+        index,
+        &owning_tool_call_id,
+        &mut BTreeSet::new(),
+    ) == Some(2)
+}
+
+fn recovery_terminal_cleanup_sequence_authorized(
+    historical_fence: &super::SurfaceOperationFence,
+    events: &[super::SurfaceEventEnvelope],
+    index: usize,
+) -> Option<(usize, super::SurfaceToolCallId)> {
+    let first = events.get(index)?;
+    let super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged { call: first_call }) =
+        &first.event
+    else {
+        return None;
+    };
+    let ambiguous_index = match first_call.state {
+        super::SurfaceCapabilityCallState::Prepared => {
+            let delivery = events.get(index + 1)?;
+            let ambiguous = events.get(index + 2)?;
+            let (
+                super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged {
+                    call: delivery_call,
+                }),
+                super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged {
+                    call: ambiguous_call,
+                }),
+            ) = (&delivery.event, &ambiguous.event)
+            else {
+                return None;
+            };
+            if delivery_call.state != super::SurfaceCapabilityCallState::DeliveryPossible
+                || !same_capability_call_identity(first_call, delivery_call)
+                || !same_capability_call_identity(first_call, ambiguous_call)
+            {
+                return None;
+            }
+            index + 2
+        }
+        super::SurfaceCapabilityCallState::DeliveryPossible => {
+            let ambiguous = events.get(index + 1)?;
+            let super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged {
+                call: ambiguous_call,
+            }) = &ambiguous.event
+            else {
+                return None;
+            };
+            if !same_capability_call_identity(first_call, ambiguous_call) {
+                return None;
+            }
+            index + 1
+        }
+        super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { .. } => index,
+        _ => return None,
+    };
+    let ambiguous_event = events.get(ambiguous_index)?;
+    let lease_event = events.get(ambiguous_index + 1)?;
+    let (
+        super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged { call: ambiguous }),
+        super::SurfaceEvent::Tool(super::ToolPatch::RemoteTerminalLeaseChanged { lease }),
+    ) = (&ambiguous_event.event, &lease_event.event)
+    else {
+        return None;
+    };
+    let super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { effect_kind, .. } =
+        &ambiguous.state
+    else {
+        return None;
+    };
+    let super::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+        terminal_id: Some(terminal_id),
+        owner_fence,
+    } = &lease.state
+    else {
+        return None;
+    };
+    if ambiguous.fence != *historical_fence
+        || owner_fence != historical_fence
+        || ambiguous.owning_tool_call_id != lease.owning_tool_call_id
+        || !matches!(
+            (ambiguous.kind, effect_kind),
+            (
+                super::SurfaceCapabilityCallKind::TerminalKill,
+                super::ExternalEffectKind::TerminalKill
+            ) | (
+                super::SurfaceCapabilityCallKind::TerminalRelease,
+                super::ExternalEffectKind::TerminalRelease
+            )
+        )
+        || ambiguous.arguments_digest
+            != super::Sha256Digest::new(
+                sha2::Sha256::digest(terminal_id.as_str().as_bytes()).into(),
+            )
+    {
+        return None;
+    }
+    Some((
+        ambiguous_index + 2 - index,
+        ambiguous.owning_tool_call_id.clone(),
+    ))
+}
+
+fn recovery_manual_compaction_completion_authorized(
+    historical_fence: &super::SurfaceOperationFence,
+    events: &[super::SurfaceEventEnvelope],
+) -> bool {
+    let mut completed = 0usize;
+    events.iter().all(|event| {
+        if !matches!(
+            &event.scope,
+            SurfaceScope::Generation { fence } if fence == historical_fence
+        ) {
+            return false;
+        }
+        match &event.event {
+            super::SurfaceEvent::Item(super::ItemPatch::Removed {
+                reason: super::ItemRemovalReason::Compacted,
+                ..
+            }) => true,
+            super::SurfaceEvent::Item(super::ItemPatch::Added { .. }) => true,
+            super::SurfaceEvent::Context(super::SurfaceContextSnapshot {
+                compaction:
+                    super::CompactionState::Completed {
+                        operation_id,
+                        reason: super::CompactionReason::Manual,
+                        ..
+                    },
+                ..
+            }) if operation_id == &historical_fence.operation_id => {
+                completed += 1;
+                true
+            }
+            _ => false,
+        }
+    }) && completed == 1
+}
+
+fn recovery_capability_completion_matches_state(
+    state: &SurfaceReducerState,
+    permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    let SurfacePublisherPermit::Recovery {
+        historical_fence, ..
+    } = permit
+    else {
+        return true;
+    };
+    let [completed, item] = batch.events.as_slice() else {
+        return true;
+    };
+    let (
+        SurfaceScope::Generation {
+            fence: completed_fence,
+        },
+        super::SurfaceEvent::Tool(super::ToolPatch::Completed { result }),
+        SurfaceScope::Generation { fence: item_fence },
+        super::SurfaceEvent::Item(super::ItemPatch::Added {
+            item:
+                super::SurfaceItem::ToolResultMessage {
+                    turn_id,
+                    tool_call_id,
+                    content,
+                    terminal,
+                    pinned,
+                    ..
+                },
+        }),
+    ) = (&completed.scope, &completed.event, &item.scope, &item.event)
+    else {
+        return true;
+    };
+    if !matches!(
+        result.terminal,
+        super::SurfaceToolTerminal {
+            kind: super::SurfaceToolResultKind::ExternalEffectAmbiguous,
+            source: super::ToolTerminalSource::Observed,
+            invocation_started: super::ToolInvocationStarted::Yes,
+        }
+    ) {
+        return true;
+    }
+    let Some(tool) = state
+        .snapshot()
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == result.tool_call_id)
+    else {
+        return false;
+    };
+    let Some(error) = tool.capability_calls.iter().find_map(|call| {
+        if call.fence != *historical_fence {
+            return None;
+        }
+        let super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { error, .. } = &call.state
+        else {
+            return None;
+        };
+        Some(error)
+    }) else {
+        return false;
+    };
+    let expected_content = super::DisplayText::new(error.as_str());
+    let all_capabilities_terminal = tool.capability_calls.iter().all(|call| {
+        matches!(
+            call.state,
+            super::SurfaceCapabilityCallState::Completed { .. }
+                | super::SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+                | super::SurfaceCapabilityCallState::ObservationUnavailable { .. }
+                | super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { .. }
+        )
+    });
+    completed_fence == historical_fence
+        && item_fence == historical_fence
+        && tool.result.is_none()
+        && all_capabilities_terminal
+        && result.tool_call_id == tool.request.tool_call_id
+        && result.name == tool.request.name
+        && result.output.is_none()
+        && result.error.as_ref() == Some(&expected_content)
+        && result.exit_code.is_none()
+        && !result.truncated
+        && result.file_change.is_none()
+        && turn_id == &tool.request.turn_id
+        && tool_call_id == &tool.request.tool_call_id
+        && content == &expected_content
+        && terminal == &result.terminal
+        && !pinned
+}
+
+fn recovery_manual_compaction_matches_state(
+    state: &SurfaceReducerState,
+    permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    if !matches!(permit, SurfacePublisherPermit::Recovery { .. })
+        || !batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                super::SurfaceEvent::Context(super::SurfaceContextSnapshot {
+                    compaction: super::CompactionState::Completed {
+                        reason: super::CompactionReason::Manual,
+                        ..
+                    },
+                    ..
+                })
+            )
+        })
+    {
+        return true;
+    }
+    manual_compaction_item_rebuild_paired(state.snapshot(), batch)
+}
+
+fn recovery_generation_stop_authorized(
+    historical_fence: &super::SurfaceOperationFence,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    let exact_scope = matches!(
+        (&event.scope, &event.event),
+        (
+            SurfaceScope::Generation { fence },
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                fence: patch_fence,
+                ..
+            }),
+        ) if fence == historical_fence && patch_fence == historical_fence
+    ) || matches!(
+        (&event.scope, &event.event),
+        (
+            SurfaceScope::Background { fence },
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                fence: patch_fence,
+                ..
+            }),
+        ) if &fence.operation_fence == historical_fence && patch_fence == historical_fence
+    );
+    exact_scope
+        && matches!(
+            &event.event,
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                reason: super::GenerationStopReason::RuntimeRestart
+                    | super::GenerationStopReason::NotStarted {
+                        reason: super::NotStartedReason::RuntimeRestart,
+                    } | super::GenerationStopReason::ExecutionFailed {
+                    class: super::GenerationExecutionFailureClass::ClientCapabilityUnavailable
+                        | super::GenerationExecutionFailureClass::RuntimeInvariant
+                        | super::GenerationExecutionFailureClass::ExternalEffectAmbiguous
+                        | super::GenerationExecutionFailureClass::RemoteResourceCleanupAmbiguous,
+                    ..
+                },
+                ..
+            })
+        )
+}
+
+fn recovery_event_authorized(
+    state: &SurfaceReducerState,
+    historical_fence: &super::SurfaceOperationFence,
+    background_fence: Option<&super::SurfaceBackgroundFence>,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    match (&event.scope, &event.event) {
+        (
+            SurfaceScope::Generation { fence },
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                fence: patch_fence,
+                ..
+            }),
+        ) => {
+            background_fence.is_none()
+                && fence == historical_fence
+                && patch_fence == historical_fence
+        }
+        (
+            SurfaceScope::Background { fence },
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                fence: patch_fence,
+                ..
+            }),
+        ) => {
+            background_fence == Some(fence)
+                && &fence.operation_fence == historical_fence
+                && patch_fence == historical_fence
+        }
+        (
+            SurfaceScope::Operation { operation_id },
+            super::SurfaceEvent::Operation(
+                super::OperationPatch::Suspended {
+                    operation_id: patch_operation,
+                    ..
+                }
+                | super::OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                    operation_id: patch_operation,
+                    ..
+                }
+                | super::OperationPatch::FinalizationStarted {
+                    operation_id: patch_operation,
+                    ..
+                },
+            ),
+        ) => {
+            background_fence.is_none()
+                && operation_id == &historical_fence.operation_id
+                && patch_operation == &historical_fence.operation_id
+        }
+        (
+            SurfaceScope::Generation { fence },
+            super::SurfaceEvent::Interaction(super::InteractionPatch::Cancelled { .. }),
+        ) => {
+            background_fence.is_none()
+                && generation_child_cancellation_authorized(
+                    state,
+                    historical_fence,
+                    event,
+                    &super::InteractionCancelReason::CapabilityUnavailable,
+                )
+                && fence == historical_fence
+        }
+        (SurfaceScope::Thread, super::SurfaceEvent::Interaction(_)) => {
+            background_fence.is_none()
+                && detached_child_cancellation_authorized(
+                    state,
+                    historical_fence,
+                    event,
+                    &super::InteractionCancelReason::CapabilityUnavailable,
+                )
+        }
+        (
+            SurfaceScope::Background { fence },
+            super::SurfaceEvent::Operation(
+                super::OperationPatch::Suspended {
+                    operation_id: patch_operation,
+                    ..
+                }
+                | super::OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                    operation_id: patch_operation,
+                    ..
+                }
+                | super::OperationPatch::FinalizationStarted {
+                    operation_id: patch_operation,
+                    ..
+                },
+            ),
+        ) => {
+            background_fence == Some(fence)
+                && &fence.operation_fence == historical_fence
+                && patch_operation == &historical_fence.operation_id
+        }
+        _ => false,
+    }
+}
+
+fn next_permit_id() -> super::SurfacePublisherPermitId {
+    let first = uuid::Uuid::now_v7();
+    let second = uuid::Uuid::now_v7();
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(first.as_bytes());
+    bytes[16..].copy_from_slice(second.as_bytes());
+    super::SurfacePublisherPermitId::new(bytes)
+}
+
+fn recovered_operation_usage(
+    snapshot: &super::SurfaceSnapshot,
+    operation_id: &super::SurfaceOperationId,
+) -> super::UsageTotals {
+    snapshot
+        .usage
+        .active_operation
+        .as_ref()
+        .filter(|(active, _)| active == operation_id)
+        .map(|(_, usage)| usage.clone())
+        .unwrap_or_else(zero_usage)
+}
+
+fn recovered_completion_proof(
+    snapshot: &super::SurfaceSnapshot,
+    operation: &super::OperationRecord,
+) -> super::SurfaceOperationCompletionProof {
+    let mut proof = super::SurfaceOperationCompletionProof::unverified(
+        "runtime recovery terminal has no verifier proof",
+    );
+    proof.tool_receipts = snapshot
+        .tools
+        .iter()
+        .filter(|tool| {
+            operation
+                .generations
+                .iter()
+                .any(|generation| generation.logical_turn_id == tool.request.turn_id)
+        })
+        .filter_map(|tool| tool.result.as_ref())
+        .map(super::SurfaceToolCompletionReceipt::from_result)
+        .collect();
+    proof
+}
+
+fn terminal_from_terminalization(cause: super::TerminalizationCause) -> super::OperationTerminal {
+    match cause {
+        super::TerminalizationCause::UserCancel => super::OperationTerminal::Cancelled {
+            reason: super::CancelReason::User,
+        },
+        super::TerminalizationCause::GoalPause => super::OperationTerminal::Cancelled {
+            reason: super::CancelReason::GoalPause,
+        },
+        super::TerminalizationCause::HostShutdown => super::OperationTerminal::Shutdown {
+            reason: super::SurfaceShutdownReason::HostShutdown,
+        },
+        super::TerminalizationCause::ThreadClose => super::OperationTerminal::Shutdown {
+            reason: super::SurfaceShutdownReason::ThreadClose,
+        },
+    }
+}
+
+fn terminal_failure_class(class: super::GenerationExecutionFailureClass) -> super::FailureClass {
+    match class {
+        super::GenerationExecutionFailureClass::Provider => super::FailureClass::Provider,
+        super::GenerationExecutionFailureClass::Tool => super::FailureClass::Tool,
+        super::GenerationExecutionFailureClass::Hook => super::FailureClass::Hook,
+        super::GenerationExecutionFailureClass::Workflow => super::FailureClass::Workflow,
+        super::GenerationExecutionFailureClass::InputResolution => {
+            super::FailureClass::InputResolution
+        }
+        super::GenerationExecutionFailureClass::ClientCapabilityUnavailable => {
+            super::FailureClass::ClientCapabilityUnavailable
+        }
+        super::GenerationExecutionFailureClass::LegacyApprovalRequired => {
+            super::FailureClass::LegacyApprovalRequired
+        }
+        super::GenerationExecutionFailureClass::RuntimeInvariant => {
+            super::FailureClass::RuntimeInvariant
+        }
+        super::GenerationExecutionFailureClass::ExternalEffectAmbiguous => {
+            super::FailureClass::ExternalEffectAmbiguous
+        }
+        super::GenerationExecutionFailureClass::RemoteResourceCleanupAmbiguous => {
+            super::FailureClass::RemoteResourceCleanupAmbiguous
+        }
+    }
+}
+
+pub(crate) fn terminal_from_generation_stop(
+    operation: &super::OperationRecord,
+    reason: &super::GenerationStopReason,
+    usage: &super::UsageTotals,
+) -> Result<super::OperationTerminal, SurfaceCommitError> {
+    let last_generation = || {
+        operation
+            .generations
+            .last()
+            .map(|generation| generation.fence.generation_id)
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)
+    };
+    Ok(match reason {
+        super::GenerationStopReason::Completed { status } => match status {
+            super::GenerationCompletionStatus::Success => super::OperationTerminal::Succeeded {
+                usage: usage.clone(),
+            },
+            super::GenerationCompletionStatus::VerificationFailed { message } => {
+                super::OperationTerminal::Failed {
+                    class: super::FailureClass::Verification,
+                    message: message.clone(),
+                }
+            }
+            super::GenerationCompletionStatus::BudgetExhausted { budget } => {
+                super::OperationTerminal::BudgetExhausted {
+                    budget: budget.clone(),
+                }
+            }
+            super::GenerationCompletionStatus::Blocked { blocker } => {
+                super::OperationTerminal::Blocked {
+                    blocker: blocker.clone(),
+                    usage: usage.clone(),
+                }
+            }
+        },
+        super::GenerationStopReason::Cancelled { cause } => terminal_from_terminalization(*cause),
+        super::GenerationStopReason::InterruptedResumable
+        | super::GenerationStopReason::ProviderSuspended
+        | super::GenerationStopReason::RuntimeRestart => {
+            super::OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: last_generation()?,
+            }
+        }
+        super::GenerationStopReason::ProjectionFailure { message } => {
+            super::OperationTerminal::Failed {
+                class: super::FailureClass::Persistence,
+                message: message.clone(),
+            }
+        }
+        super::GenerationStopReason::ExecutionFailed { class, message } => {
+            super::OperationTerminal::Failed {
+                class: terminal_failure_class(*class),
+                message: message.clone(),
+            }
+        }
+        super::GenerationStopReason::Panicked { message } => super::OperationTerminal::Panicked {
+            message: message.clone(),
+        },
+        super::GenerationStopReason::NotStarted { reason } => match reason {
+            super::NotStartedReason::ReservationExpired => super::OperationTerminal::NotAdmitted {
+                reason: super::NotAdmittedReason::ReservationExpired,
+            },
+            super::NotStartedReason::Cancelled { cause } => terminal_from_terminalization(*cause),
+            super::NotStartedReason::Interrupted | super::NotStartedReason::RuntimeRestart => {
+                super::OperationTerminal::AbortedByRuntimeRestart {
+                    last_generation: last_generation()?,
+                }
+            }
+            super::NotStartedReason::StartCommitFailure { message } => {
+                super::OperationTerminal::Failed {
+                    class: super::FailureClass::Persistence,
+                    message: message.clone(),
+                }
+            }
+            super::NotStartedReason::MissingLiveInputCapsule => super::OperationTerminal::Failed {
+                class: super::FailureClass::RuntimeInvariant,
+                message: super::SafeDiagnosticText::try_new(
+                    "non-replayable operation input capsule is unavailable before generation start",
+                )
+                .expect("static diagnostic is valid"),
+            },
+            super::NotStartedReason::AdmissionRejected { reason } => {
+                super::OperationTerminal::NotAdmitted {
+                    reason: match reason {
+                        super::AdmissionRejectionReason::ConfigurationConflict => {
+                            super::NotAdmittedReason::ConfigurationConflict
+                        }
+                        super::AdmissionRejectionReason::PolicyConflict => {
+                            super::NotAdmittedReason::PolicyConflict
+                        }
+                    },
+                }
+            }
+            super::NotStartedReason::Shutdown { reason } => {
+                super::OperationTerminal::Shutdown { reason: *reason }
+            }
+        },
+    })
+}
+
+fn terminal_from_finalization(
+    operation: &super::OperationRecord,
+    finalization: &super::OperationFinalizationRecord,
+    usage: &super::UsageTotals,
+) -> Result<super::OperationTerminal, SurfaceCommitError> {
+    Ok(match &finalization.selected_cause {
+        super::OperationFinalizationCause::Terminalization(cause) => {
+            terminal_from_terminalization(*cause)
+        }
+        super::OperationFinalizationCause::GenerationStop(reason) => {
+            terminal_from_generation_stop(operation, reason, usage)?
+        }
+        super::OperationFinalizationCause::Reservation(reason) => {
+            super::OperationTerminal::NotAdmitted {
+                reason: match reason {
+                    super::ReservationFinalizerReason::ReservationExpired => {
+                        super::NotAdmittedReason::ReservationExpired
+                    }
+                    super::ReservationFinalizerReason::AdmissionRejected { reason } => match reason
+                    {
+                        super::AdmissionRejectionReason::ConfigurationConflict => {
+                            super::NotAdmittedReason::ConfigurationConflict
+                        }
+                        super::AdmissionRejectionReason::PolicyConflict => {
+                            super::NotAdmittedReason::PolicyConflict
+                        }
+                    },
+                    super::ReservationFinalizerReason::CancelledBeforeAdmission => {
+                        super::NotAdmittedReason::CancelledBeforeAdmission
+                    }
+                    super::ReservationFinalizerReason::RuntimeRestart => {
+                        super::NotAdmittedReason::RuntimeRestart
+                    }
+                    super::ReservationFinalizerReason::HostShutdown => {
+                        super::NotAdmittedReason::HostShutdown
+                    }
+                    super::ReservationFinalizerReason::ThreadClose => {
+                        super::NotAdmittedReason::ThreadClose
+                    }
+                },
+            }
+        }
+        super::OperationFinalizationCause::OperationJoinSettlement(source) => {
+            super::OperationTerminal::JoinFailed {
+                message: source.message.clone(),
+            }
+        }
+        super::OperationFinalizationCause::Suspended(cause) => match cause {
+            super::SuspendedFinalizationCause::Terminalization(cause) => {
+                terminal_from_terminalization(*cause)
+            }
+            super::SuspendedFinalizationCause::ResumeStartCommitFailure { message } => {
+                super::OperationTerminal::Failed {
+                    class: super::FailureClass::Persistence,
+                    message: message.clone(),
+                }
+            }
+            super::SuspendedFinalizationCause::RecoveryAbortNonReplayable { last_generation } => {
+                super::OperationTerminal::AbortedByRuntimeRestart {
+                    last_generation: *last_generation,
+                }
+            }
+        },
+    })
+}
+
+fn prepared_identity(batch: &SurfaceCommitBatch) -> PreparedSurfaceCommit {
+    PreparedSurfaceCommit {
+        commit_id: commit_id(&batch.commit_class).clone(),
+        event_count: batch.event_count,
+        batch_digest: batch.batch_digest.clone(),
+        cursor_before: batch.cursor_before.clone(),
+        cursor_after: batch.cursor_after.clone(),
+    }
+}
+
+fn commit_id(class: &CommitClass) -> &SurfaceCommitId {
+    match class {
+        CommitClass::Recorded { commit_id, .. } | CommitClass::Ephemeral { commit_id, .. } => {
+            commit_id
+        }
+    }
+}
+
+fn zero_usage() -> super::UsageTotals {
+    super::UsageTotals::default()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryReplayability {
+    NotApplicable,
+    Replayable,
+    NonReplayableCurrent,
+    NonReplayableNotCurrent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryMaterialization {
+    SameProcessProjectionReset,
+    ColdOwnerTakeover,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryDegradedCause {
+    MissingFinalization,
+    TerminalProjectionPending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoverySourcePhase {
+    Requested,
+    Reserved,
+    StartedOrTransferred {
+        exact_terminal_interaction_unavailable: bool,
+    },
+    Suspended,
+    ResumeStartingReserved,
+    Finalizing,
+    FinalizingDegraded {
+        cause: RecoveryDegradedCause,
+    },
+    Terminal,
+}
