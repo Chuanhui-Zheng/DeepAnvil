@@ -6294,3 +6294,790 @@ fn actor_control_workflow_start_facts_authorized(
         && matches!(
             workflow.status,
             super::SurfaceWorkflowStatus::Queued | super::SurfaceWorkflowStatus::Running
+        )
+        && !state
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|existing| existing.task_id == task.task_id)
+        && !state
+            .snapshot()
+            .workflows
+            .iter()
+            .any(|existing| existing.workflow_run_id == workflow.workflow_run_id)
+        && generation_is_started
+}
+
+/// A shell command that outlived its call has ended. The actor publishes
+/// it as a new Shell task created running, as the call left it, and settled
+/// in the same batch, with nothing else. A bare actor permit creates no
+/// other task, so every field is checked: no link to an operation, task,
+/// workflow, subagent or interaction, no usage or result, and an error only
+/// as the end writes it on a failed command.
+fn actor_control_shell_task_settled_authorized(
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    let [created, settled] = batch.events.as_slice() else {
+        return false;
+    };
+    // Every field is named, so a field added to the task or the patch has to
+    // be decided on here before the actor permit may set it.
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::Upserted {
+            expected_revision: None,
+            task:
+                super::SurfaceTask {
+                    task_id,
+                    revision,
+                    task_type,
+                    status: created_status,
+                    backgrounded,
+                    // What a task row shows; any text and time will do.
+                    description: _,
+                    created_at: _,
+                    started_at,
+                    completed_at: created_completed_at,
+                    parent_operation,
+                    parent_task_id,
+                    background_fence,
+                    workflow_run_id,
+                    subagent_id,
+                    pending_interaction_id,
+                    usage,
+                    result: created_result,
+                    error: created_error,
+                    retry_count,
+                    output_truncated,
+                },
+        }),
+    ) = (&created.scope, &created.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id: settled_task_id,
+            expected_revision,
+            next_revision,
+            status,
+            completed_at,
+            result,
+            error,
+        }),
+    ) = (&settled.scope, &settled.event)
+    else {
+        return false;
+    };
+    let error_matches_status = match status {
+        super::SurfaceTaskStatus::Failed => error
+            .as_ref()
+            .is_none_or(|error| ShellEndDetail::parse(error.as_str()).is_some()),
+        super::SurfaceTaskStatus::Completed
+        | super::SurfaceTaskStatus::Stopped
+        | super::SurfaceTaskStatus::Cancelled => error.is_none(),
+        _ => false,
+    };
+    *task_type == super::SurfaceTaskType::Shell
+        && revision.get() == 1
+        && *created_status == super::SurfaceTaskStatus::Running
+        && !backgrounded
+        && started_at.is_some()
+        && created_completed_at.is_none()
+        && parent_operation.is_none()
+        && parent_task_id.is_none()
+        && background_fence.is_none()
+        && workflow_run_id.is_none()
+        && subagent_id.is_none()
+        && pending_interaction_id.is_none()
+        && usage.is_none()
+        && created_result.is_none()
+        && created_error.is_none()
+        && *retry_count == 0
+        && !output_truncated
+        && settled_task_id == task_id
+        && expected_revision.get() == 1
+        && next_revision.get() == 2
+        && completed_at.is_some()
+        && result.is_none()
+        && error_matches_status
+        && !state
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|existing| existing.task_id == *task_id)
+}
+
+fn operation_fence_is_known(
+    snapshot: &super::SurfaceSnapshot,
+    fence: &super::SurfaceOperationFence,
+) -> bool {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .any(|operation| {
+            operation
+                .generations
+                .iter()
+                .any(|generation| generation.fence == *fence)
+        })
+        || snapshot
+            .background_operations
+            .iter()
+            .any(|operation| operation.fence.operation_fence == *fence)
+}
+
+/// Child permission requests/resolutions/cancellations have a stronger
+/// owner contract than ordinary actor-controlled thread events.  Keep them
+/// out of the generic ActorControl branch so callers cannot publish an
+/// orphan interaction without the paired task transition and owner checks.
+fn actor_control_child_permission_lifecycle_event(
+    state: &SurfaceReducerState,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    match &event.event {
+        super::SurfaceEvent::Interaction(super::InteractionPatch::Requested { interaction }) => {
+            interaction_is_child_permission_for_commit(interaction)
+        }
+        super::SurfaceEvent::Interaction(
+            super::InteractionPatch::Resolved { interaction_id, .. }
+            | super::InteractionPatch::Cancelled { interaction_id, .. },
+        ) => state
+            .snapshot()
+            .interactions
+            .iter()
+            .find(|interaction| interaction.interaction_id == *interaction_id)
+            // Unknown lifecycle identities are rejected by the generic actor
+            // path as well.  Otherwise an attacker could submit an orphan
+            // Resolved/Cancelled patch and bypass the owner-aware authority
+            // simply because the state lookup returned no interaction.
+            .map_or(true, interaction_is_child_permission_for_commit),
+        _ => false,
+    }
+}
+
+fn actor_control_child_permission_task_event(
+    state: &SurfaceReducerState,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    let task_id = match &event.event {
+        super::SurfaceEvent::Task(
+            super::TaskPatch::InteractionChanged { task_id, .. }
+            | super::TaskPatch::StatusChanged { task_id, .. },
+        ) => task_id,
+        _ => return false,
+    };
+    state
+        .snapshot()
+        .tasks
+        .iter()
+        .any(|task| task.task_id == *task_id && task.task_type == super::SurfaceTaskType::Subagent)
+}
+
+/// Task ownership changes are a typed background hand-off. Keep them out of
+/// the generic Thread allow-list so a caller cannot rewrite a child task's
+/// ownership or background fence with a bare ActorControl permit.
+fn actor_control_task_ownership_authorized(
+    state: &SurfaceReducerState,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::OwnershipChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            backgrounded,
+            background_fence,
+        }),
+    ) = (&event.scope, &event.event)
+    else {
+        return false;
+    };
+    let Some(task) = state
+        .snapshot()
+        .tasks
+        .iter()
+        .find(|task| task.task_id == *task_id)
+    else {
+        return false;
+    };
+    if task.task_type == super::SurfaceTaskType::Subagent
+        || task.revision != *expected_revision
+        || expected_revision.get().checked_add(1) != Some(next_revision.get())
+        || matches!(
+            task.status,
+            super::SurfaceTaskStatus::Completed
+                | super::SurfaceTaskStatus::Failed
+                | super::SurfaceTaskStatus::Blocked
+                | super::SurfaceTaskStatus::Stopped
+                | super::SurfaceTaskStatus::Cancelled
+        )
+    {
+        return false;
+    }
+    match (
+        task.backgrounded,
+        *backgrounded,
+        &task.background_fence,
+        background_fence,
+    ) {
+        (false, true, None, Some(next)) => {
+            task.parent_operation.as_ref() == Some(&next.operation_fence.operation_id)
+        }
+        (true, false, Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Session close remains actor-owned, but is a typed lifecycle transition.
+/// Materialization and health-barrier clearing must not ride a generic permit.
+fn actor_control_session_lifecycle_authorized(
+    state: &SurfaceReducerState,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    let SurfaceScope::Thread = event.scope else {
+        return false;
+    };
+    match &event.event {
+        super::SurfaceEvent::Session(super::SessionPatch::Closing { .. }) => {
+            !state.snapshot().session_health.closing && !state.snapshot().session_health.closed
+        }
+        super::SurfaceEvent::Session(super::SessionPatch::Closed { .. }) => {
+            state.snapshot().session_health.closing && !state.snapshot().session_health.closed
+        }
+        _ => false,
+    }
+}
+
+fn actor_control_generic_event_allowed(event: &super::SurfaceEventEnvelope) -> bool {
+    !matches!(
+        &event.event,
+        super::SurfaceEvent::Task(
+            super::TaskPatch::Upserted { .. } | super::TaskPatch::OwnershipChanged { .. }
+        ) | super::SurfaceEvent::Session(super::SessionPatch::Materialized { .. })
+            | super::SurfaceEvent::Session(super::SessionPatch::HealthIssueCleared { .. })
+            | super::SurfaceEvent::Session(
+                super::SessionPatch::Closing { .. } | super::SessionPatch::Closed { .. }
+            )
+    )
+}
+
+fn permit_authorizes(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(permit) {
+        return false;
+    }
+    match permit {
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: permit_epoch,
+            ..
+        } => {
+            thread_id == &batch.cursor_before.thread_id
+                && *permit_epoch == owner_epoch
+                && batch.cursor_after.thread_id == *thread_id
+                && (batch.events.as_slice().iter().all(|event| {
+                    !matches!(
+                        &event.scope,
+                        SurfaceScope::Generation { .. }
+                            | SurfaceScope::Background { .. }
+                            | SurfaceScope::Goal { .. }
+                    ) && !matches!(&event.event, super::SurfaceEvent::Goal(_))
+                        && !matches!(
+                            &event.event,
+                            super::SurfaceEvent::Operation(
+                                super::OperationPatch::FinalizationStarted { .. }
+                                    | super::OperationPatch::FinalizationSettlementRecorded { .. }
+                                    | super::OperationPatch::FinalizationDegraded { .. }
+                                    | super::OperationPatch::Terminal { .. }
+                            )
+                        )
+                        && !matches!(
+                            &event.event,
+                            super::SurfaceEvent::Task(super::TaskPatch::Reconciled { .. })
+                        )
+                        && !matches!(&event.event, super::SurfaceEvent::Subagent(_))
+                        && !actor_control_child_permission_lifecycle_event(state, event)
+                        && !actor_control_child_permission_task_event(state, event)
+                        && actor_control_generic_event_allowed(event)
+                }) || (batch.events.as_slice().len() == 1
+                    && actor_control_task_ownership_authorized(
+                        state,
+                        &batch.events.as_slice()[0],
+                    ))
+                    || (batch.events.as_slice().len() == 1
+                        && actor_control_session_lifecycle_authorized(
+                            state,
+                            &batch.events.as_slice()[0],
+                        ))
+                    || actor_control_subagent_activity_authorized(state, batch)
+                    || actor_control_workflow_start_facts_authorized(state, batch)
+                    || actor_control_shell_task_settled_authorized(state, batch)
+                    || actor_control_workflow_launch_authorized(batch)
+                    || actor_control_main_session_transfer_authorized(batch)
+                    || actor_control_admission_pair_authorized(batch)
+                    || actor_control_resume_pair_authorized(batch))
+        }
+        SurfacePublisherPermit::Generation { fence, .. } => batch
+            .events
+            .as_slice()
+            .iter()
+            .all(|event| matches!(&event.scope, SurfaceScope::Generation { fence: scope } if scope == fence)),
+        SurfacePublisherPermit::Background { fence, .. } => batch
+            .events
+            .as_slice()
+            .iter()
+            .all(|event| matches!(&event.scope, SurfaceScope::Background { fence: scope } if scope == fence)),
+        SurfacePublisherPermit::Goal {
+            goal_fence,
+            receipt_digest,
+            ..
+        } => batch.events.as_slice().iter().all(|event| {
+            matches!(
+                (&event.scope, &event.event),
+                (
+                    SurfaceScope::Goal { goal_id, .. },
+                    super::SurfaceEvent::Goal(envelope),
+                ) if goal_id == &goal_fence.goal_id
+                    && envelope.receipt.goal_id == goal_fence.goal_id
+                    && envelope.receipt.goal_revision == goal_fence.goal_revision
+                    && envelope.receipt.goal_owner_epoch == goal_fence.goal_owner_epoch
+                    && envelope.receipt.receipt_digest == *receipt_digest
+            )
+        }),
+        SurfacePublisherPermit::Finalizer {
+            operation_id,
+            finalize_intent_id,
+            owner_epoch: permit_epoch,
+            ..
+        } => {
+            *permit_epoch == owner_epoch
+                && batch.events.as_slice().iter().all(|event| {
+                    finalizer_event_authorized(operation_id, finalize_intent_id, event)
+                })
+        }
+        SurfacePublisherPermit::Recovery {
+            current_owner_epoch,
+            historical_fence,
+            ..
+        } => {
+            *current_owner_epoch == owner_epoch
+                && historical_fence.thread_id == batch.cursor_before.thread_id
+                && batch.cursor_after.thread_id == historical_fence.thread_id
+                && recovery_batch_authorized(state, historical_fence, batch)
+        }
+    }
+}
+
+fn actor_goal_run_start_authorized(
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    goal: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor) || !issued_permits.contains(goal) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Goal {
+            goal_fence,
+            receipt_digest,
+            ..
+        },
+    ) = (actor, goal)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let events = batch.events.as_slice();
+    if let [operation_event, item_event, goal_event] = events {
+        let (
+            SurfaceScope::Goal {
+                goal_id: scoped_goal_id,
+                causative_generation: Some(causative_generation),
+            },
+            super::SurfaceEvent::Goal(goal_envelope),
+        ) = (&goal_event.scope, &goal_event.event)
+        else {
+            return false;
+        };
+        let super::GoalPatch::OuterTurnStarted { identity } = &goal_envelope.patch else {
+            return false;
+        };
+        if scoped_goal_id != &goal_fence.goal_id
+            || goal_envelope.receipt.goal_id != goal_fence.goal_id
+            || goal_envelope.receipt.goal_revision != goal_fence.goal_revision
+            || goal_envelope.receipt.goal_owner_epoch != goal_fence.goal_owner_epoch
+            || goal_envelope.receipt.receipt_digest != *receipt_digest
+            || causative_generation != &identity.operation_fence
+            || identity.goal_id != goal_fence.goal_id
+        {
+            return false;
+        }
+        let (
+            SurfaceScope::Operation {
+                operation_id: scoped_operation_id,
+            },
+            super::SurfaceEvent::Operation(super::OperationPatch::Admitted {
+                operation_id,
+                logical_turn_id,
+                input,
+                first_generation,
+            }),
+        ) = (&operation_event.scope, &operation_event.event)
+        else {
+            return false;
+        };
+        let (
+            super::AdmittedInput::PendingUser {
+                item_id: admitted_item_id,
+                presentation: admitted_presentation,
+                correlation_id: admitted_correlation,
+            },
+            super::GenerationInputState::Pending {
+                input_item_id,
+                presentation,
+                correlation_id,
+            },
+        ) = (input, &first_generation.input)
+        else {
+            return false;
+        };
+        let (
+            SurfaceScope::Generation { fence: item_fence },
+            super::SurfaceEvent::Item(super::ItemPatch::Added {
+                item:
+                    super::SurfaceItem::UserMessage {
+                        id: item_id,
+                        turn_id,
+                        input:
+                            super::SurfaceUserInputState::Pending {
+                                presentation: item_presentation,
+                                correlation_id: item_correlation,
+                            },
+                        ..
+                    },
+            }),
+        ) = (&item_event.scope, &item_event.event)
+        else {
+            return false;
+        };
+        return scoped_operation_id == operation_id
+            && operation_id == &identity.operation_fence.operation_id
+            && logical_turn_id == &identity.logical_turn_id
+            && first_generation.fence == identity.operation_fence
+            && first_generation.logical_turn_id == identity.logical_turn_id
+            && first_generation.goal_identity.as_ref() == Some(identity)
+            && item_fence == &identity.operation_fence
+            && admitted_item_id == &identity.canonical_input_item_id
+            && input_item_id == &identity.canonical_input_item_id
+            && item_id == &identity.canonical_input_item_id
+            && turn_id == &identity.logical_turn_id
+            && admitted_presentation == presentation
+            && presentation == item_presentation
+            && admitted_correlation == correlation_id
+            && correlation_id == item_correlation;
+    }
+    let [goal_event, operation_event] = events else {
+        return false;
+    };
+    let (
+        SurfaceScope::Goal {
+            goal_id: scoped_goal_id,
+            causative_generation: None,
+        },
+        super::SurfaceEvent::Goal(goal_envelope),
+    ) = (&goal_event.scope, &goal_event.event)
+    else {
+        return false;
+    };
+    if scoped_goal_id != &goal_fence.goal_id
+        || goal_envelope.receipt.goal_id != goal_fence.goal_id
+        || goal_envelope.receipt.goal_revision != goal_fence.goal_revision
+        || goal_envelope.receipt.goal_owner_epoch != goal_fence.goal_owner_epoch
+        || goal_envelope.receipt.receipt_digest != *receipt_digest
+    {
+        return false;
+    }
+    if let super::GoalPatch::Paused {
+        goal_id,
+        goal_run_id: Some(_),
+        state:
+            super::SurfaceGoalState::Paused {
+                reason: super::SurfaceGoalPauseReason::User,
+                ..
+            },
+        ..
+    } = &goal_envelope.patch
+    {
+        let (
+            SurfaceScope::Operation {
+                operation_id: scoped_operation_id,
+            },
+            super::SurfaceEvent::Operation(super::OperationPatch::ControlIntentCommitted {
+                operation_id,
+                request_id: _,
+                intent:
+                    super::PendingControlIntent::Terminalize {
+                        operation_id: intent_operation_id,
+                        cause: super::TerminalizationCause::GoalPause,
+                    },
+            }),
+        ) = (&operation_event.scope, &operation_event.event)
+        else {
+            return false;
+        };
+        return goal_id == &goal_fence.goal_id
+            && scoped_operation_id == operation_id
+            && operation_id == intent_operation_id;
+    }
+    let (run, objective_revision) = match &goal_envelope.patch {
+        super::GoalPatch::Created { goal }
+            if goal.goal_id == goal_fence.goal_id
+                && goal.goal_revision == goal_fence.goal_revision
+                && goal.current_run.is_some() =>
+        {
+            (
+                goal.current_run.as_ref().expect("guarded current run"),
+                goal.objective_revision,
+            )
+        }
+        super::GoalPatch::RunStarted { goal_id, goal_run } if goal_id == &goal_fence.goal_id => {
+            (goal_run, goal_envelope.receipt.objective_revision)
+        }
+        _ => return false,
+    };
+    let (
+        SurfaceScope::Operation {
+            operation_id: scoped_operation_id,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::Requested { operation }),
+    ) = (&operation_event.scope, &operation_event.event)
+    else {
+        return false;
+    };
+    scoped_operation_id == &run.operation_id
+        && operation.operation_id == run.operation_id
+        && operation.reservation.operation_id == run.operation_id
+        && operation.phase == super::OperationPhase::Requested
+        && matches!(
+            &operation.intent.kind,
+            super::OperationKind::GoalRun {
+                goal_id,
+                goal_run_id,
+                initial_objective_revision,
+            } if goal_id == &goal_fence.goal_id
+                && goal_run_id == &run.goal_run_id
+                && initial_objective_revision == &objective_revision
+        )
+}
+
+fn actor_goal_edit_run_authorized(
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    first_goal: &SurfacePublisherPermit,
+    second_goal: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor)
+        || !issued_permits.contains(first_goal)
+        || !issued_permits.contains(second_goal)
+    {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Goal {
+            goal_fence: first_fence,
+            receipt_digest: first_digest,
+            ..
+        },
+        SurfacePublisherPermit::Goal {
+            goal_fence: second_fence,
+            receipt_digest: second_digest,
+            ..
+        },
+    ) = (actor, first_goal, second_goal)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+        || first_fence.goal_id != second_fence.goal_id
+        || first_fence.goal_owner_epoch != second_fence.goal_owner_epoch
+        || first_fence.goal_revision.get().checked_add(1) != Some(second_fence.goal_revision.get())
+    {
+        return false;
+    }
+    let [first_event, second_event, operation_event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (super::SurfaceEvent::Goal(first_envelope), super::SurfaceEvent::Goal(second_envelope)) =
+        (&first_event.event, &second_event.event)
+    else {
+        return false;
+    };
+    let first_matches = first_envelope.receipt.goal_id == first_fence.goal_id
+        && first_envelope.receipt.goal_revision == first_fence.goal_revision
+        && first_envelope.receipt.goal_owner_epoch == first_fence.goal_owner_epoch
+        && first_envelope.receipt.receipt_digest == *first_digest
+        && matches!(
+            &first_envelope.patch,
+            super::GoalPatch::Edited {
+                goal_id,
+                goal,
+                ..
+            } if goal_id == &first_fence.goal_id
+                && goal.goal_id == first_fence.goal_id
+                && goal.current_run.is_none()
+        );
+    let run = match &second_envelope.patch {
+        super::GoalPatch::RunStarted { goal_id, goal_run } if goal_id == &second_fence.goal_id => {
+            goal_run
+        }
+        _ => return false,
+    };
+    let second_matches = second_envelope.receipt.goal_id == second_fence.goal_id
+        && second_envelope.receipt.goal_revision == second_fence.goal_revision
+        && second_envelope.receipt.goal_owner_epoch == second_fence.goal_owner_epoch
+        && second_envelope.receipt.receipt_digest == *second_digest;
+    let (
+        SurfaceScope::Operation {
+            operation_id: scoped_operation_id,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::Requested { operation }),
+    ) = (&operation_event.scope, &operation_event.event)
+    else {
+        return false;
+    };
+    first_matches
+        && second_matches
+        && scoped_operation_id == &run.operation_id
+        && operation.operation_id == run.operation_id
+        && operation.phase == super::OperationPhase::Requested
+        && matches!(
+            &operation.intent.kind,
+            super::OperationKind::GoalRun {
+                goal_id,
+                goal_run_id,
+                initial_objective_revision,
+            } if goal_id == &second_fence.goal_id
+                && goal_run_id == &run.goal_run_id
+                && initial_objective_revision == &second_envelope.receipt.objective_revision
+        )
+}
+
+fn actor_generation_permission_request_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    generation_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(generation_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_owner_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Generation { fence, .. },
+    ) = (actor_permit, generation_permit)
+    else {
+        return false;
+    };
+    if *actor_owner_epoch != owner_epoch
+        || thread_id != &fence.thread_id
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let [interaction_event, task_event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (interaction_fence, detached_scope, interaction) =
+        match (&interaction_event.scope, &interaction_event.event) {
+            (
+                SurfaceScope::Generation { fence },
+                super::SurfaceEvent::Interaction(super::InteractionPatch::Requested {
+                    interaction,
+                }),
+            ) => (fence, false, interaction),
+            (
+                SurfaceScope::Thread,
+                super::SurfaceEvent::Interaction(super::InteractionPatch::Requested {
+                    interaction,
+                }),
+            ) => (&interaction.fence, true, interaction),
+            _ => return false,
+        };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::InteractionChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status: super::SurfaceTaskStatus::ApprovalRequired,
+            pending_interaction_id: Some(pending_id),
+        }),
+    ) = (&task_event.scope, &task_event.event)
+    else {
+        return false;
+    };
+    if interaction_fence != fence
+        || pending_id != &interaction.interaction_id
+        || interaction.kind != super::SurfaceInteractionKind::PermissionRequest
+        || interaction.revision.get() != 1
+        || expected_revision.get().checked_add(1) != Some(next_revision.get())
+    {
+        return false;
+    }
+    let super::SurfaceInteractionRequest::PermissionRequest {
+        tool_call_id,
+        context,
+        ..
+    } = &interaction.request
+    else {
+        return false;
+    };
+    let super::SurfacePermissionOwnerRef::Child {
+        task_id: context_task_id,
+        task_revision: context_task_revision,
+        agent_id,
+        agent_revision,
+        activity_id,
+        turn_id,
+        tool_call_id: context_tool_call_id,
+    } = &context.owner
+    else {
