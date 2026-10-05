@@ -3933,3 +3933,790 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                         super::SurfaceEvent::Operation(
                             super::OperationPatch::GenerationStopped { fence, .. },
                         ) => Some(fence.clone()),
+                        _ => None,
+                    })
+                    .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+                SurfacePublisherPermit::Recovery {
+                    permit_id: next_permit_id(),
+                    current_owner_epoch: self.owner_epoch,
+                    historical_fence,
+                }
+            }
+            (SurfaceScope::Generation { fence }, _) => SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            },
+            (SurfaceScope::Background { fence }, _) => SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            },
+            (
+                SurfaceScope::Goal { .. },
+                super::SurfaceEvent::Goal(super::GoalPatchEnvelope { receipt, .. }),
+            ) => SurfacePublisherPermit::Goal {
+                permit_id: next_permit_id(),
+                goal_fence: super::SurfaceGoalFence {
+                    goal_id: receipt.goal_id.clone(),
+                    goal_revision: receipt.goal_revision,
+                    goal_owner_epoch: receipt.goal_owner_epoch,
+                },
+                receipt_digest: receipt.receipt_digest.clone(),
+            },
+            _ => return Err(SurfaceCommitError::StalePublisherPermit),
+        };
+        let mut issued = self.issued_permits.clone();
+        issued.push(candidate.clone());
+        if !permit_authorizes(&self.state, &issued, &candidate, batch, self.owner_epoch)
+            || !finalizer_background_scope_matches_state(&self.state, &candidate, batch)
+            || !recovery_capability_completion_matches_state(&self.state, &candidate, batch)
+            || !recovery_manual_compaction_matches_state(&self.state, &candidate, batch)
+        {
+            return Err(SurfaceCommitError::StalePublisherPermit);
+        }
+        Ok(RecoveredBatchAuthority::Single(
+            self.register_permit(candidate),
+        ))
+    }
+
+    fn recovery_generation<'a>(
+        &self,
+        operation: &'a super::OperationRecord,
+    ) -> Option<&'a super::GenerationRecord> {
+        operation.generations.last()
+    }
+
+    fn recovery_stop_and_finalize_batch(
+        &self,
+        operation_id: &super::SurfaceOperationId,
+        fence: super::SurfaceOperationFence,
+        stop_reason: super::GenerationStopReason,
+        selected_cause: super::OperationFinalizationCause,
+        suspended_cause: Option<super::SuspendedFinalizationCause>,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let discard_reason = match &stop_reason {
+            super::GenerationStopReason::Cancelled { .. } => {
+                super::AssistantDiscardReason::GenerationCancelled
+            }
+            super::GenerationStopReason::InterruptedResumable => {
+                super::AssistantDiscardReason::GenerationInterrupted
+            }
+            super::GenerationStopReason::RuntimeRestart
+            | super::GenerationStopReason::NotStarted {
+                reason: super::NotStartedReason::RuntimeRestart,
+            } => super::AssistantDiscardReason::RuntimeRestart,
+            super::GenerationStopReason::ProjectionFailure { .. } => {
+                super::AssistantDiscardReason::ProjectionRepair
+            }
+            _ => super::AssistantDiscardReason::ProviderFailed,
+        };
+        let open_streams = self
+            .state
+            .snapshot()
+            .assistant_streams
+            .iter()
+            .filter(|stream| {
+                stream.fence == fence && stream.state == super::SurfaceAssistantStreamState::Open
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut patches = vec![super::OperationPatch::GenerationStopped {
+            fence: fence.clone(),
+            reason: stop_reason,
+            usage_delta: zero_usage(),
+        }];
+        let finalization =
+            self.recovery_finalization_patch(operation_id, selected_cause, suspended_cause);
+        patches.push(finalization);
+        let mut batch = self.operation_recovery_batch(
+            operation_id,
+            super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            patches,
+        )?;
+        if open_streams.is_empty() {
+            return Ok(batch);
+        }
+
+        let background_scope = self
+            .state
+            .snapshot()
+            .background_operations
+            .iter()
+            .find(|operation| &operation.operation_id == operation_id)
+            .map(|operation| SurfaceScope::Background {
+                fence: operation.fence.clone(),
+            });
+        let stream_scope = background_scope.unwrap_or_else(|| SurfaceScope::Generation { fence });
+        let mut events = open_streams
+            .into_iter()
+            .map(|stream| super::SurfaceEventEnvelope {
+                ordinal: 0,
+                event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7"),
+                commit_class: batch.commit_class.clone(),
+                scope: stream_scope.clone(),
+                event: super::SurfaceEvent::Assistant(super::AssistantPatch::StreamDiscarded {
+                    stream_id: stream.stream_id,
+                    reason: discard_reason,
+                }),
+            })
+            .collect::<Vec<_>>();
+        events.extend(batch.events.as_slice().iter().cloned());
+        for (ordinal, event) in events.iter_mut().enumerate() {
+            event.ordinal = ordinal as u32;
+        }
+        batch.event_count = u32::try_from(events.len())
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        batch.cursor_after.next_seq = super::SequenceNumber::new(
+            batch
+                .cursor_before
+                .next_seq
+                .get()
+                .checked_add(batch.event_count as u64)
+                .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        );
+        batch.events = super::NonEmptyVec::try_new(events)
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    fn recovery_finalization_batch(
+        &self,
+        operation_id: &super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        selected_cause: super::OperationFinalizationCause,
+        suspended_cause: Option<super::SuspendedFinalizationCause>,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        self.operation_recovery_batch(
+            operation_id,
+            super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            vec![self.recovery_finalization_patch_with_intent(
+                operation_id,
+                finalize_intent_id,
+                selected_cause,
+                suspended_cause,
+            )],
+        )
+    }
+
+    fn recovery_finalization_patch(
+        &self,
+        operation_id: &super::SurfaceOperationId,
+        selected_cause: super::OperationFinalizationCause,
+        suspended_cause: Option<super::SuspendedFinalizationCause>,
+    ) -> super::OperationPatch {
+        self.recovery_finalization_patch_with_intent(
+            operation_id,
+            super::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            selected_cause,
+            suspended_cause,
+        )
+    }
+
+    fn recovery_finalization_patch_with_intent(
+        &self,
+        operation_id: &super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        selected_cause: super::OperationFinalizationCause,
+        suspended_cause: Option<super::SuspendedFinalizationCause>,
+    ) -> super::OperationPatch {
+        super::OperationPatch::FinalizationStarted {
+            operation_id: operation_id.clone(),
+            finalize_intent_id,
+            terminal_commit_id: super::SurfaceCommitId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("generated UUID is v7"),
+            selected_cause,
+            suspended_cause,
+            expected_settlements: Vec::new(),
+        }
+    }
+
+    fn operation_recovery_batch(
+        &self,
+        operation_id: &super::SurfaceOperationId,
+        commit_id: super::SurfaceCommitId,
+        patches: Vec<super::OperationPatch>,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let cursor_before = self.state.snapshot().cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: self.owner_epoch,
+            durable_revision,
+            commit_id,
+        };
+        let events = patches
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, patch)| {
+                let background_scope = self
+                    .state
+                    .snapshot()
+                    .background_operations
+                    .iter()
+                    .find(|operation| &operation.operation_id == operation_id)
+                    .map(|operation| SurfaceScope::Background {
+                        fence: operation.fence.clone(),
+                    });
+                let scope = match &patch {
+                    super::OperationPatch::GenerationStopped { fence, .. } => background_scope
+                        .unwrap_or_else(|| SurfaceScope::Generation {
+                            fence: fence.clone(),
+                        }),
+                    _ => background_scope.unwrap_or_else(|| SurfaceScope::Operation {
+                        operation_id: operation_id.clone(),
+                    }),
+                };
+                super::SurfaceEventEnvelope {
+                    ordinal: ordinal as u32,
+                    event_id: super::SurfaceEventId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .expect("generated UUID is v7"),
+                    commit_class: commit_class.clone(),
+                    scope,
+                    event: super::SurfaceEvent::Operation(patch),
+                }
+            })
+            .collect::<Vec<_>>();
+        let event_count = u32::try_from(events.len())
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        let events = super::NonEmptyVec::try_new(events)
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(event_count as u64)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    fn thread_context_recovery_batch(
+        &self,
+        context: super::SurfaceContextSnapshot,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let cursor_before = self.state.snapshot().cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: self.owner_epoch,
+            durable_revision,
+            commit_id: super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+        };
+        let event = super::SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: super::SurfaceEvent::Context(context),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events: super::NonEmptyVec::try_new(vec![event])
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    fn tool_invocation_started_batch(
+        &self,
+        scope: SurfaceScope,
+        receipt: super::ToolInvocationStartedReceiptV1,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let cursor_before = self.state.snapshot().cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: self.owner_epoch,
+            durable_revision,
+            commit_id: super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+        };
+        let event = super::SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            commit_class: commit_class.clone(),
+            scope,
+            event: super::SurfaceEvent::Tool(super::ToolPatch::InvocationStartedV1 { receipt }),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events: super::NonEmptyVec::try_new(vec![event])
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    fn interaction_recovery_batch(
+        &self,
+        fence: super::SurfaceOperationFence,
+        patch: super::InteractionPatch,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let cursor_before = self.state.snapshot().cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: self.owner_epoch,
+            durable_revision,
+            commit_id: super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+        };
+        let scope = match &patch {
+            super::InteractionPatch::Cancelled { interaction_id, .. }
+                if self
+                    .state
+                    .snapshot()
+                    .interactions
+                    .iter()
+                    .find(|interaction| &interaction.interaction_id == interaction_id)
+                    .is_some_and(|interaction| {
+                        super::reducer::detached_child_permission_interaction_matches(
+                            self.state.snapshot(),
+                            interaction,
+                            true,
+                            false,
+                        ) || super::reducer::detached_child_permission_interaction_terminal_matches(
+                            self.state.snapshot(),
+                            interaction,
+                        )
+                    }) =>
+            {
+                SurfaceScope::Thread
+            }
+            _ => SurfaceScope::Generation { fence },
+        };
+        let event = super::SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            commit_class: commit_class.clone(),
+            scope,
+            event: super::SurfaceEvent::Interaction(patch),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events: super::NonEmptyVec::try_new(vec![event])
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    fn capability_recovery_batch(
+        &self,
+        call: super::SurfaceCapabilityCall,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let cursor_before = self.state.snapshot().cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: self.owner_epoch,
+            durable_revision,
+            commit_id: super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+        };
+        let scope = SurfaceScope::Generation {
+            fence: call.fence.clone(),
+        };
+        let mut patches = vec![super::SurfaceEvent::Tool(
+            super::ToolPatch::CapabilityCallChanged { call: call.clone() },
+        )];
+        if let super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+            effect_kind:
+                super::ExternalEffectKind::FileWrite | super::ExternalEffectKind::TerminalCreate,
+            ..
+        } = &call.state
+        {
+            if matches!(
+                call.state,
+                super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind: super::ExternalEffectKind::TerminalCreate,
+                    ..
+                }
+            ) {
+                patches.push(super::SurfaceEvent::Tool(
+                    super::ToolPatch::RemoteTerminalLeaseChanged {
+                        lease: super::SurfaceRemoteTerminalLease {
+                            lease_id: super::UuidV7::try_from_bytes(*call.call_id.as_bytes())
+                                .expect("capability call id is a UUIDv7"),
+                            owning_tool_call_id: call.owning_tool_call_id.clone(),
+                            state: super::SurfaceRemoteTerminalLeaseState::IdentityUnknown {
+                                create_call_id: call.call_id.clone(),
+                            },
+                        },
+                    },
+                ));
+            }
+        }
+        let events = patches
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, event)| super::SurfaceEventEnvelope {
+                ordinal: ordinal as u32,
+                event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7"),
+                commit_class: commit_class.clone(),
+                scope: scope.clone(),
+                event,
+            })
+            .collect::<Vec<_>>();
+        let event_count = u32::try_from(events.len())
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(u64::from(event_count))
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events: super::NonEmptyVec::try_new(events)
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    fn ambiguous_capability_tool_recovery_patches(
+        &self,
+        call: &super::SurfaceCapabilityCall,
+    ) -> Result<Vec<super::SurfaceEvent>, SurfaceCommitError> {
+        let super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { error, .. } = &call.state
+        else {
+            return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+        };
+        let tool = self
+            .state
+            .snapshot()
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == call.owning_tool_call_id)
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        if tool.result.is_some() {
+            return Ok(Vec::new());
+        }
+        let terminal = super::SurfaceToolTerminal {
+            kind: super::SurfaceToolResultKind::ExternalEffectAmbiguous,
+            source: super::ToolTerminalSource::Observed,
+            invocation_started: super::ToolInvocationStarted::Yes,
+        };
+        let content = super::DisplayText::new(error.as_str());
+        Ok(vec![
+            super::SurfaceEvent::Tool(super::ToolPatch::Completed {
+                result: super::SurfaceToolResult {
+                    tool_call_id: call.owning_tool_call_id.clone(),
+                    name: tool.request.name.clone(),
+                    terminal: terminal.clone(),
+                    output: None,
+                    error: Some(content.clone()),
+                    exit_code: None,
+                    truncated: false,
+                    file_change: None,
+                },
+            }),
+            super::SurfaceEvent::Item(super::ItemPatch::Added {
+                item: super::SurfaceItem::ToolResultMessage {
+                    id: super::SurfaceItemId::new(),
+                    turn_id: tool.request.turn_id.clone(),
+                    tool_call_id: tool.request.tool_call_id.clone(),
+                    content,
+                    terminal,
+                    pinned: false,
+                },
+            }),
+        ])
+    }
+
+    fn terminal_cleanup_recovery_batch(
+        &self,
+        fence: super::SurfaceOperationFence,
+        patches: Vec<super::SurfaceEvent>,
+    ) -> Result<SurfaceCommitBatch, SurfaceCommitError> {
+        let cursor_before = self.state.snapshot().cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: self.owner_epoch,
+            durable_revision,
+            commit_id: super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+        };
+        let scope = SurfaceScope::Generation { fence };
+        let events = patches
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, event)| super::SurfaceEventEnvelope {
+                ordinal: ordinal as u32,
+                event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .expect("generated UUID is v7"),
+                commit_class: commit_class.clone(),
+                scope: scope.clone(),
+                event,
+            })
+            .collect::<Vec<_>>();
+        let event_count = u32::try_from(events.len())
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(u64::from(event_count))
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events: super::NonEmptyVec::try_new(events)
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        Ok(batch)
+    }
+
+    pub fn commit_batch(
+        &mut self,
+        permit: &SurfacePublisherPermit,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        self.commit_batch_inner(permit, batch, None)
+    }
+
+    pub fn commit_batch_for_projection(
+        &mut self,
+        permit: &SurfacePublisherPermit,
+        context: &SurfaceProjectionContext,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        self.commit_batch_inner(permit, batch, Some(context))
+    }
+
+    fn commit_batch_inner(
+        &mut self,
+        permit: &SurfacePublisherPermit,
+        batch: &SurfaceCommitBatch,
+        projection_context: Option<&SurfaceProjectionContext>,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::Single(permit),
+            batch,
+            projection_context,
+        )
+    }
+
+    fn commit_batch_with_authority(
+        &mut self,
+        authority: BatchCommitAuthority<'_>,
+        batch: &SurfaceCommitBatch,
+        projection_context: Option<&SurfaceProjectionContext>,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let extends_cold_recovery = matches!(
+            &authority,
+            BatchCommitAuthority::ActiveTaskAdoption { .. }
+                | BatchCommitAuthority::RecoveredActiveTaskAdoption { .. }
+        );
+        if !self
+            .owner_lease
+            .lease()
+            .authorizes_thread(&self.state.snapshot().thread.thread_id)
+        {
+            return Err(SurfaceCommitError::StaleOwnerEpoch);
+        }
+        if let Some((token, pending_batch)) = &self.pending_projection {
+            return if prepared_identity(pending_batch) == prepared_identity(batch) {
+                Err(SurfaceCommitError::ProjectionPending {
+                    token: token.clone(),
+                })
+            } else {
+                Err(SurfaceCommitError::CursorRangeAlreadyConsumed)
+            };
+        }
+        let authorized = match authority {
+            BatchCommitAuthority::Single(permit) => {
+                permit_authorizes(
+                    &self.state,
+                    &self.issued_permits,
+                    permit,
+                    batch,
+                    self.owner_epoch,
+                ) && finalizer_background_scope_matches_state(&self.state, permit, batch)
+                    && recovery_stream_dispositions_match_state(&self.state, permit, batch)
+                    && recovery_capability_completion_matches_state(&self.state, permit, batch)
+                    && recovery_manual_compaction_matches_state(&self.state, permit, batch)
+            }
+            BatchCommitAuthority::ActiveTaskAdoption { actor, receipt } => {
+                active_task_adoption_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    receipt,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::RecoveredActiveTaskAdoption { actor } => {
+                recovered_active_task_adoption_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::TaskReconciliation { actor, receipt } => {
+                terminal_task_reconciliation_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    receipt,
