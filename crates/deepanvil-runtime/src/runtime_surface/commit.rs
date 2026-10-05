@@ -8655,3 +8655,790 @@ fn workflow_background_stop_authorized(
         SurfaceScope::Background {
             fence: finalization_scope,
         },
+        super::SurfaceEvent::Operation(super::OperationPatch::FinalizationStarted {
+            operation_id: patch_operation,
+            finalize_intent_id: patch_intent,
+            selected_cause: super::OperationFinalizationCause::GenerationStop(selected_reason),
+            suspended_cause: None,
+            ..
+        }),
+    ) = (&finalization_event.scope, &finalization_event.event)
+    else {
+        return false;
+    };
+    let snapshot = state.snapshot();
+    let Some(task) = snapshot.tasks.iter().find(|task| &task.task_id == task_id) else {
+        return false;
+    };
+    let Some(workflow) = snapshot
+        .workflows
+        .iter()
+        .find(|workflow| workflow.workflow_run_id == workflow_fence.workflow_run_id)
+    else {
+        return false;
+    };
+    matches!(
+        task_status,
+        super::SurfaceTaskStatus::Stopped
+            | super::SurfaceTaskStatus::Completed
+            | super::SurfaceTaskStatus::Failed
+            | super::SurfaceTaskStatus::Blocked
+            | super::SurfaceTaskStatus::Cancelled
+    ) && task.revision == *task_expected
+        && task_expected.get().checked_add(1) == Some(task_next.get())
+        && task.background_fence.as_ref() == Some(background_fence)
+        && workflow.task_id == *task_id
+        && workflow.revision == workflow_fence.workflow_revision
+        && terminal_workflow_revision.get().checked_add(1) == Some(result_next.get())
+        && result_fence.workflow_run_id == workflow_fence.workflow_run_id
+        && result_fence.workflow_revision == terminal_workflow_revision
+        && result_fence.parent == workflow_fence.parent
+        && result.acknowledged_by_operation.is_none()
+        && stop_scope == background_fence
+        && finalization_scope == background_fence
+        && stop_fence == &background_fence.operation_fence
+        && patch_operation == operation_id
+        && patch_intent == finalize_intent_id
+        && selected_reason == stop_reason
+}
+
+#[allow(clippy::too_many_arguments)]
+fn provider_background_stop_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    background_permit: &SurfacePublisherPermit,
+    finalizer_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit)
+        || !issued_permits.contains(background_permit)
+        || !issued_permits.contains(finalizer_permit)
+    {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Background {
+            fence: background_fence,
+            ..
+        },
+        SurfacePublisherPermit::Finalizer {
+            operation_id,
+            finalize_intent_id,
+            owner_epoch: finalizer_epoch,
+            ..
+        },
+    ) = (actor_permit, background_permit, finalizer_permit)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || *finalizer_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+        || operation_id != &background_fence.operation_fence.operation_id
+    {
+        return false;
+    }
+    let events = batch.events.as_slice();
+    if events.len() < 3 {
+        return false;
+    }
+    let (response_events, terminalization_events) = events.split_at(events.len() - 3);
+    let [task_event, stop_event, finalization_event] = terminalization_events else {
+        return false;
+    };
+    let mut completed_response = None;
+    let mut tool_requests = Vec::new();
+    for event in response_events {
+        let SurfaceScope::Background {
+            fence: response_scope,
+        } = &event.scope
+        else {
+            return false;
+        };
+        if response_scope != background_fence {
+            return false;
+        }
+        match &event.event {
+            super::SurfaceEvent::Assistant(
+                super::AssistantPatch::Delta { .. } | super::AssistantPatch::StreamDiscarded { .. },
+            ) if completed_response.is_none() => {}
+            super::SurfaceEvent::Assistant(
+                super::AssistantPatch::ResponseCompleted { response }
+                | super::AssistantPatch::ResponseKept { response, .. },
+            ) if completed_response.is_none() => {
+                completed_response = Some(response);
+            }
+            super::SurfaceEvent::Tool(super::ToolPatch::Requested { request })
+                if completed_response.is_some() =>
+            {
+                tool_requests.push(request);
+            }
+            _ => return false,
+        }
+    }
+    if !response_events.is_empty() && completed_response.is_none() {
+        return false;
+    }
+    if let Some(response) = completed_response
+        && (response.tool_calls.len() != tool_requests.len()
+            || response
+                .tool_calls
+                .iter()
+                .zip(tool_requests.iter())
+                .any(|(raw, request)| {
+                    raw.id != request.tool_call_id
+                        || raw.name != request.name
+                        || raw.raw_arguments != request.raw_arguments
+                        || raw.arguments_digest != request.arguments_digest
+                        || request.source_response_id.as_ref() != Some(&response.response_id)
+                        || request.turn_id != response.turn_id
+                }))
+    {
+        return false;
+    }
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status,
+            ..
+        }),
+    ) = (&task_event.scope, &task_event.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background { fence: stop_scope },
+        super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+            fence: stop_fence,
+            reason,
+            ..
+        }),
+    ) = (&stop_event.scope, &stop_event.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background {
+            fence: finalization_scope,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::FinalizationStarted {
+            operation_id: patch_operation,
+            finalize_intent_id: patch_intent,
+            selected_cause: super::OperationFinalizationCause::GenerationStop(selected_reason),
+            suspended_cause: None,
+            ..
+        }),
+    ) = (&finalization_event.scope, &finalization_event.event)
+    else {
+        return false;
+    };
+    let snapshot = state.snapshot();
+    let Some(background) = snapshot
+        .background_operations
+        .iter()
+        .find(|background| background.fence == *background_fence)
+    else {
+        return false;
+    };
+    let Some(task) = snapshot.tasks.iter().find(|task| &task.task_id == task_id) else {
+        return false;
+    };
+    background.operation_id == *operation_id
+        && background.task_id.as_ref() == Some(task_id)
+        && task.task_type == super::SurfaceTaskType::MainSession
+        && task.revision == *expected_revision
+        && expected_revision.get().checked_add(1) == Some(next_revision.get())
+        && matches!(
+            status,
+            super::SurfaceTaskStatus::Stopped
+                | super::SurfaceTaskStatus::Completed
+                | super::SurfaceTaskStatus::Failed
+                | super::SurfaceTaskStatus::Blocked
+                | super::SurfaceTaskStatus::ApprovalRequired
+                | super::SurfaceTaskStatus::Cancelled
+        )
+        && (*status != super::SurfaceTaskStatus::ApprovalRequired
+            || matches!(
+                reason,
+                super::GenerationStopReason::ExecutionFailed {
+                    class: super::GenerationExecutionFailureClass::LegacyApprovalRequired,
+                    ..
+                }
+            ))
+        && (task.background_fence.as_ref() == Some(background_fence)
+            || (!task.backgrounded && task.background_fence.is_none()))
+        && stop_scope == background_fence
+        && finalization_scope == background_fence
+        && stop_fence == &background_fence.operation_fence
+        && patch_operation == operation_id
+        && patch_intent == finalize_intent_id
+        && selected_reason == reason
+}
+
+fn provider_background_suspend_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    background_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(background_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Background {
+            fence: background_fence,
+            ..
+        },
+    ) = (actor_permit, background_permit)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let events = batch.events.as_slice();
+    if events.len() < 4 {
+        return false;
+    }
+    let (response_events, tail) = events.split_at(events.len() - 4);
+    let [task_event, stop_event, interaction_event, suspended_event] = tail else {
+        return false;
+    };
+    let mut completed_response = None;
+    let mut tool_requests = Vec::new();
+    for event in response_events {
+        let SurfaceScope::Background {
+            fence: response_scope,
+        } = &event.scope
+        else {
+            return false;
+        };
+        if response_scope != background_fence {
+            return false;
+        }
+        match &event.event {
+            super::SurfaceEvent::Assistant(
+                super::AssistantPatch::Delta { .. } | super::AssistantPatch::StreamDiscarded { .. },
+            ) if completed_response.is_none() => {}
+            super::SurfaceEvent::Assistant(super::AssistantPatch::ResponseCompleted {
+                response,
+            }) if completed_response.is_none() => {
+                completed_response = Some(response);
+            }
+            super::SurfaceEvent::Tool(super::ToolPatch::Requested { request })
+                if completed_response.is_some() =>
+            {
+                tool_requests.push(request);
+            }
+            _ => return false,
+        }
+    }
+    let Some(response) = completed_response else {
+        return false;
+    };
+    if response.tool_calls.len() != tool_requests.len()
+        || response
+            .tool_calls
+            .iter()
+            .zip(tool_requests.iter())
+            .any(|(raw, request)| {
+                raw.id != request.tool_call_id
+                    || raw.name != request.name
+                    || raw.raw_arguments != request.raw_arguments
+                    || raw.arguments_digest != request.arguments_digest
+                    || request.source_response_id.as_ref() != Some(&response.response_id)
+                    || request.turn_id != response.turn_id
+            })
+    {
+        return false;
+    }
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status: super::SurfaceTaskStatus::ApprovalRequired,
+            ..
+        }),
+    ) = (&task_event.scope, &task_event.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background { fence: stop_scope },
+        super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+            fence: stop_fence,
+            reason: super::GenerationStopReason::ProviderSuspended,
+            ..
+        }),
+    ) = (&stop_event.scope, &stop_event.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background {
+            fence: interaction_scope,
+        },
+        super::SurfaceEvent::Interaction(super::InteractionPatch::Requested { interaction }),
+    ) = (&interaction_event.scope, &interaction_event.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background {
+            fence: suspended_scope,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::Suspended {
+            operation_id: suspended_operation,
+            cause: super::SuspensionCause::ProviderSuspended { generation_id },
+        }),
+    ) = (&suspended_event.scope, &suspended_event.event)
+    else {
+        return false;
+    };
+    let snapshot = state.snapshot();
+    let Some(background) = snapshot
+        .background_operations
+        .iter()
+        .find(|background| background.fence == *background_fence)
+    else {
+        return false;
+    };
+    let Some(task) = snapshot.tasks.iter().find(|task| &task.task_id == task_id) else {
+        return false;
+    };
+    let super::SurfaceInteractionRequest::BackgroundApproval {
+        task: task_fence,
+        tool,
+        ..
+    } = &interaction.request
+    else {
+        return false;
+    };
+    background.task_id.as_ref() == Some(task_id)
+        && background.operation_id == background_fence.operation_fence.operation_id
+        && task.task_type == super::SurfaceTaskType::MainSession
+        && task.revision == *expected_revision
+        && expected_revision.get().checked_add(1) == Some(next_revision.get())
+        // A turn brought back to the foreground before the model answered
+        // parks too, and goes on in the conversation.
+        && (task.background_fence.as_ref() == Some(background_fence)
+            || (!task.backgrounded && task.background_fence.is_none()))
+        && task_fence.task_id == *task_id
+        && task_fence.task_revision == *next_revision
+        && task_fence.background_owner == task.background_fence
+        && interaction.kind == super::SurfaceInteractionKind::BackgroundApproval
+        && interaction.fence == background_fence.operation_fence
+        && matches!(
+            interaction.route,
+            super::SurfaceInteractionRoute::Unassigned { .. }
+        )
+        && matches!(
+            interaction.recovery_disposition,
+            super::InteractionUnavailableDisposition::AwaitCapableAttachment { .. }
+        )
+        && interaction_scope == background_fence
+        // A reply may hold several calls: the request names the first, and
+        // the others meet the usual gate when the turn goes on.
+        && tool_requests.first() == Some(&tool)
+        && stop_scope == background_fence
+        && stop_fence == &background_fence.operation_fence
+        && suspended_scope == background_fence
+        && suspended_operation == &background_fence.operation_fence.operation_id
+        && generation_id == &background_fence.operation_fence.generation_id
+}
+
+fn provider_background_interaction_route_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    background_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(background_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Background {
+            fence: background_fence,
+            ..
+        },
+    ) = (actor_permit, background_permit)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let [event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background { fence: scope },
+        super::SurfaceEvent::Interaction(super::InteractionPatch::RouteChanged {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            route,
+        }),
+    ) = (&event.scope, &event.event)
+    else {
+        return false;
+    };
+    let Some(interaction) = state
+        .snapshot()
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)
+    else {
+        return false;
+    };
+    scope == background_fence
+        && interaction.fence == background_fence.operation_fence
+        && interaction.kind == super::SurfaceInteractionKind::BackgroundApproval
+        && interaction.revision == *expected_revision
+        && expected_revision.get().checked_add(1) == Some(next_revision.get())
+        && match (&interaction.route, route) {
+            (
+                super::SurfaceInteractionRoute::Unassigned { epoch: current },
+                super::SurfaceInteractionRoute::Exclusive { epoch: next, .. }
+                | super::SurfaceInteractionRoute::SharedFirstCommitWins { epoch: next, .. },
+            ) => current.get().checked_add(1) == Some(next.get()),
+            (
+                super::SurfaceInteractionRoute::Exclusive { epoch: current, .. }
+                | super::SurfaceInteractionRoute::SharedFirstCommitWins { epoch: current, .. },
+                super::SurfaceInteractionRoute::Unassigned { epoch: next },
+            ) => current.get().checked_add(1) == Some(next.get()),
+            _ => false,
+        }
+}
+
+fn provider_background_interaction_resolution_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    background_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+    expected_safe_projection: Option<&super::SurfaceInteractionSafeProjection>,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(background_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Background {
+            fence: background_fence,
+            ..
+        },
+    ) = (actor_permit, background_permit)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let [event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background { fence: scope },
+        super::SurfaceEvent::Interaction(super::InteractionPatch::Resolved {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            receipt,
+            ..
+        }),
+    ) = (&event.scope, &event.event)
+    else {
+        return false;
+    };
+    let Some(interaction) = state
+        .snapshot()
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)
+    else {
+        return false;
+    };
+    scope == background_fence
+        && interaction.fence == background_fence.operation_fence
+        && interaction.kind == super::SurfaceInteractionKind::BackgroundApproval
+        && receipt.kind == super::SurfaceInteractionKind::BackgroundApproval
+        && expected_safe_projection.is_none_or(|expected| &receipt.safe_projection == expected)
+        && interaction.revision == *expected_revision
+        && expected_revision.get().checked_add(1) == Some(next_revision.get())
+        && matches!(
+            interaction.lifecycle,
+            super::SurfaceInteractionLifecycle::Requested
+        )
+}
+
+fn provider_background_resume_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    background_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(background_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Background {
+            fence: background_fence,
+            ..
+        },
+    ) = (actor_permit, background_permit)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let [reservation, control, status_event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Background {
+            fence: reservation_scope,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::GenerationReserved { generation }),
+    ) = (&reservation.scope, &reservation.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Operation {
+            operation_id: control_scope,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::ControlIntentCommitted {
+            operation_id,
+            request_id,
+            intent: super::PendingControlIntent::ResumeStarting { generation_fence },
+        }),
+    ) = (&control.scope, &control.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status: super::SurfaceTaskStatus::Running,
+            completed_at: None,
+            result: None,
+            error: None,
+        }),
+    ) = (&status_event.scope, &status_event.event)
+    else {
+        return false;
+    };
+    let snapshot = state.snapshot();
+    let Some(operation) = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == background_fence.operation_fence.operation_id)
+    else {
+        return false;
+    };
+    let Some(background) = snapshot
+        .background_operations
+        .iter()
+        .find(|background| background.fence == *background_fence)
+    else {
+        return false;
+    };
+    let Some(task) = snapshot.tasks.iter().find(|task| &task.task_id == task_id) else {
+        return false;
+    };
+    reservation_scope == background_fence
+        && generation.predecessor.as_ref() == Some(&background_fence.operation_fence)
+        && generation.fence.operation_id == background_fence.operation_fence.operation_id
+        && generation.fence.generation_id.get()
+            == background_fence
+                .operation_fence
+                .generation_id
+                .get()
+                .saturating_add(1)
+        && generation.phase == super::GenerationPhase::Reserved
+        && control_scope == &operation.operation_id
+        && operation_id == &operation.operation_id
+        && request_id == &operation.request_id
+        && generation_fence == &generation.fence
+        && matches!(
+            operation.phase,
+            super::OperationPhase::Suspended {
+                cause: super::SuspensionCause::ProviderSuspended { .. }
+            }
+        )
+        && background.task_id.as_ref() == Some(task_id)
+        && task.revision == *expected_revision
+        && expected_revision.get().checked_add(1) == Some(next_revision.get())
+        && !task.backgrounded
+        && task.background_fence.is_none()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn goal_generation_stop_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    finished_goal_permit: &SurfacePublisherPermit,
+    verification_goal_permit: Option<&SurfacePublisherPermit>,
+    decision_goal_permit: &SurfacePublisherPermit,
+    generation_permit: &SurfacePublisherPermit,
+    finalizer_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(finished_goal_permit)
+        || verification_goal_permit.is_some_and(|permit| !issued_permits.contains(permit))
+        || !issued_permits.contains(decision_goal_permit)
+        || !issued_permits.contains(generation_permit)
+        || !issued_permits.contains(finalizer_permit)
+    {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::Goal {
+            goal_fence: finished_fence,
+            receipt_digest: finished_digest,
+            ..
+        },
+        SurfacePublisherPermit::Goal {
+            goal_fence: decision_fence,
+            receipt_digest: decision_digest,
+            ..
+        },
+        SurfacePublisherPermit::Generation { fence, .. },
+        SurfacePublisherPermit::Finalizer {
+            operation_id,
+            finalize_intent_id,
+            owner_epoch: finalizer_owner_epoch,
+            ..
+        },
+    ) = (
+        finished_goal_permit,
+        decision_goal_permit,
+        generation_permit,
+        finalizer_permit,
+    )
+    else {
+        return false;
+    };
+    let verification_parts = verification_goal_permit.and_then(|permit| match permit {
+        SurfacePublisherPermit::Goal {
+            goal_fence,
+            receipt_digest,
+            ..
+        } => Some((goal_fence, receipt_digest)),
+        _ => None,
+    });
+    if verification_goal_permit.is_some() != verification_parts.is_some()
+        || *finalizer_owner_epoch != owner_epoch
+        || operation_id != &fence.operation_id
+        || finished_fence.goal_id != decision_fence.goal_id
+        || match verification_parts {
+            Some((verification_fence, _)) => {
+                finished_fence.goal_id != verification_fence.goal_id
+                    || finished_fence.goal_revision.get().checked_add(1)
+                        != Some(verification_fence.goal_revision.get())
+                    || verification_fence.goal_revision.get().checked_add(1)
+                        != Some(decision_fence.goal_revision.get())
+            }
+            None => {
+                finished_fence.goal_revision.get().checked_add(1)
+                    != Some(decision_fence.goal_revision.get())
+            }
+        }
+    {
+        return false;
+    }
+    let events = batch.events.as_slice();
+    if events.len() < 4 {
+        return false;
+    }
+    let goal_event_count = if verification_parts.is_some() { 3 } else { 2 };
+    let (core_events, goal_events) = events.split_at(events.len() - goal_event_count);
+    let (finished_event, verification_event, decision_event) = match goal_events {
+        [finished, decision] => (finished, None, decision),
+        [finished, verification, decision] => (finished, Some(verification), decision),
+        _ => return false,
+    };
+    let goal_event_matches = |event: &super::SurfaceEventEnvelope,
+                              goal_fence: &super::SurfaceGoalFence,
+                              digest: &super::Sha256Digest| {
+        matches!(
+            (&event.scope, &event.event),
+            (
+                SurfaceScope::Goal {
+                    goal_id,
+                    causative_generation: Some(causative),
+                },
+                super::SurfaceEvent::Goal(envelope),
+            ) if goal_id == &goal_fence.goal_id
+                && causative == fence
+                && envelope.receipt.goal_id == goal_fence.goal_id
+                && envelope.receipt.goal_revision == goal_fence.goal_revision
+                && envelope.receipt.goal_owner_epoch == goal_fence.goal_owner_epoch
+                && envelope.receipt.receipt_digest == *digest
+        )
+    };
+    if !goal_event_matches(finished_event, finished_fence, finished_digest)
+        || match (verification_event, verification_parts) {
+            (Some(event), Some((verification_fence, verification_digest))) => {
+                !goal_event_matches(event, verification_fence, verification_digest)
+            }
+            (None, None) => false,
+            _ => true,
+        }
