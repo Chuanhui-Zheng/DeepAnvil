@@ -755,3 +755,760 @@ impl RuntimeSurfaceClientHandle {
     pub(crate) fn settle_acp_write_text_file(
         &self,
         call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+        settlement: AcpWriteTextFileSettlement,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .settle_acp_write_text_file(self.clone(), call_id, capability_revision, settlement)
+    }
+
+    pub(crate) fn permit_acp_terminal_create_delivery(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .permit_acp_terminal_create_delivery(self.clone(), call_id, capability_revision)
+    }
+
+    pub(crate) fn mark_acp_terminal_create_written(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .mark_acp_terminal_create_written(self.clone(), call_id, capability_revision)
+    }
+
+    pub(crate) fn settle_acp_terminal_create(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+        settlement: AcpTerminalCreateSettlement,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .settle_acp_terminal_create(self.clone(), call_id, capability_revision, settlement)
+    }
+
+    pub(crate) fn claim_acp_terminal_observation_write(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .claim_acp_terminal_observation_write(self.clone(), call_id, capability_revision)
+    }
+
+    pub(crate) fn mark_acp_terminal_observation_written(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .mark_acp_terminal_observation_written(self.clone(), call_id, capability_revision)
+    }
+
+    pub(crate) fn settle_acp_terminal_observation(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+        settlement: AcpTerminalObservationSettlement,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .settle_acp_terminal_observation(self.clone(), call_id, capability_revision, settlement)
+    }
+
+    pub(crate) fn mark_acp_terminal_cleanup_written(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .mark_acp_terminal_cleanup_written(self.clone(), call_id, capability_revision)
+    }
+
+    pub(crate) fn settle_acp_terminal_cleanup(
+        &self,
+        call_id: SurfaceCapabilityCallId,
+        capability_revision: CapabilityRevision,
+        settlement: AcpTerminalCleanupSettlement,
+    ) -> Result<(), SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .settle_acp_terminal_cleanup(self.clone(), call_id, capability_revision, settlement)
+    }
+
+    pub fn reserve_operation(
+        &self,
+        request_id: SurfaceRequestId,
+        intent: OperationRequestIntent,
+    ) -> Result<MutationReply<ReservedOperationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .reserve_operation(self.clone(), request_id, intent)
+    }
+
+    pub fn admit_reserved(
+        &self,
+        request_id: SurfaceRequestId,
+        operation_id: SurfaceOperationId,
+        admission_lease_id: SurfaceAdmissionLeaseId,
+    ) -> Result<MutationReply<AdmissionOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .admit_reserved(self.clone(), request_id, operation_id, admission_lease_id)
+    }
+
+    pub fn admit_reserved_with_output<W>(
+        &self,
+        request_id: SurfaceRequestId,
+        operation_id: SurfaceOperationId,
+        admission_lease_id: SurfaceAdmissionLeaseId,
+        writer: W,
+    ) -> Result<MutationReply<AdmissionOutput>, SurfaceClientCommandError>
+    where
+        W: crate::runtime_host::HostedOperationWriter,
+    {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .admit_reserved_with_output(
+                self.clone(),
+                request_id,
+                operation_id,
+                admission_lease_id,
+                Box::new(writer),
+            )
+    }
+
+    pub fn cancel_operation(
+        &self,
+        request_id: SurfaceRequestId,
+        operation_id: SurfaceOperationId,
+    ) -> Result<MutationReply<CancelOperationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .cancel_operation(self.clone(), request_id, operation_id)
+    }
+
+    pub(crate) fn cancel_acp_prompt_binding(
+        &self,
+        request_id: SurfaceRequestId,
+        session_id: NonEmptyText,
+        inbound_seq: SequenceNumber,
+    ) -> Result<CancelSessionCurrentResult, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .cancel_acp_prompt_binding(self.clone(), request_id, session_id, inbound_seq)
+    }
+
+    pub fn transfer_background(
+        &self,
+        request_id: SurfaceRequestId,
+        target: BackgroundTarget,
+    ) -> Result<MutationReply<TransferBackgroundOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .transfer_background(self.clone(), request_id, target)
+    }
+
+    pub fn pause_goal_operation(
+        &self,
+        request_id: SurfaceRequestId,
+        goal_fence: SurfaceGoalFence,
+    ) -> Result<MutationReply<PauseGoalOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .pause_goal_operation(self.clone(), request_id, goal_fence)
+    }
+
+    pub fn resume_operation(
+        &self,
+        request_id: SurfaceRequestId,
+        operation_id: SurfaceOperationId,
+        expected_last_generation: SurfaceGenerationId,
+        resume_source: ResumeSourceWitness,
+    ) -> Result<MutationReply<ResumeOperationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .resume_operation(
+                self.clone(),
+                request_id,
+                operation_id,
+                expected_last_generation,
+                resume_source,
+            )
+    }
+
+    pub fn resume_recoverable(
+        &self,
+        request_id: SurfaceRequestId,
+        recovery: SurfaceRecoverableOperation,
+    ) -> Result<MutationReply<ResumeOperationOutput>, SurfaceClientCommandError> {
+        self.resume_operation(
+            request_id,
+            recovery.operation_id,
+            recovery.expected_last_generation,
+            recovery.resume_source,
+        )
+    }
+
+    pub fn wait_operation_terminal(
+        &self,
+        request_id: SurfaceRequestId,
+        operation_id: SurfaceOperationId,
+    ) -> Result<WaitOperationTerminalResult, SurfaceClientCommandError> {
+        self.wait_operation_terminal_with_cancel(
+            request_id,
+            operation_id,
+            OptionalProcessLocalCancel::new(),
+        )
+    }
+
+    pub fn wait_operation_terminal_with_cancel(
+        &self,
+        request_id: SurfaceRequestId,
+        operation_id: SurfaceOperationId,
+        caller_cancel: OptionalProcessLocalCancel,
+    ) -> Result<WaitOperationTerminalResult, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .wait_operation_terminal_with_cancel(
+                self.clone(),
+                request_id,
+                operation_id,
+                caller_cancel,
+            )
+    }
+
+    pub fn manual_compact(
+        &self,
+        request_id: SurfaceRequestId,
+        expected_context_revision: ContextRevision,
+    ) -> Result<MutationReply<MaintenanceOperationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .manual_compact(self.clone(), request_id, expected_context_revision)
+    }
+
+    pub fn update_settings(
+        &self,
+        request_id: SurfaceRequestId,
+        expected_thread_revision: SettingsRevision,
+        patch: NonEmptyVec<RuntimeSettingsPatch>,
+    ) -> Result<MutationReply<SettingsMutationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .update_settings(self.clone(), request_id, expected_thread_revision, patch)
+    }
+
+    pub fn update_session_metadata(
+        &self,
+        request_id: SurfaceRequestId,
+        precondition: SessionMetadataPrecondition,
+        patch: SessionMetadataPatch,
+    ) -> Result<MutationReply<()>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .update_session_metadata(self.clone(), request_id, precondition, patch)
+    }
+
+    pub fn pinned_context_mutation(
+        &self,
+        request_id: SurfaceRequestId,
+        action: PinnedContextAction,
+    ) -> Result<MutationReply<PinnedContextMutationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .pinned_context_mutation(self.clone(), request_id, action)
+    }
+
+    pub fn goal_mutation(
+        &self,
+        request_id: SurfaceRequestId,
+        action: GoalMutationAction,
+    ) -> Result<MutationReply<GoalMutationOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .goal_mutation(self.clone(), request_id, action)
+    }
+
+    pub fn workflow_control(
+        &self,
+        request_id: SurfaceRequestId,
+        action: WorkflowControlAction,
+    ) -> Result<MutationReply<WorkflowControlOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .workflow_control(self.clone(), request_id, action)
+    }
+
+    pub fn task_control(
+        &self,
+        request_id: SurfaceRequestId,
+        action: TaskControlAction,
+    ) -> Result<MutationReply<TaskControlOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .task_control(self.clone(), request_id, action)
+    }
+
+    /// Reads a child transcript through the actor-owned typed surface.
+    ///
+    /// The request is fenced by the actor-owned surface task revision; callers must
+    /// treat a stale result as a signal to refresh the projected task list.
+    pub fn read_task_transcript(
+        &self,
+        request_id: SurfaceRequestId,
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+    ) -> Result<SurfaceReadResult<TaskTranscriptSnapshot>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .read_task_transcript(self.clone(), request_id, task_id, expected_revision)
+    }
+
+    /// Acts on one of the thread's MCP servers and answers with the status
+    /// it has after that. Reconnecting publishes the new MCP catalog. It
+    /// takes the same right as changing the thread's settings.
+    pub fn mcp_server_control(
+        &self,
+        request_id: SurfaceRequestId,
+        server: NonEmptyText,
+        action: SurfaceMcpServerAction,
+    ) -> Result<SurfaceMcpServerStatus, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .mcp_server_control(self.clone(), request_id, server, action)
+    }
+
+    /// Has one of the thread's MCP servers expand one of its catalog prompts
+    /// with `arguments` (name, value). What the server answers comes back
+    /// as the text and images to send as the user's input; nothing is sent
+    /// or committed. A server that cannot expand the prompt is answered
+    /// with why. It takes the same right as reading a task transcript.
+    pub fn expand_mcp_prompt(
+        &self,
+        request_id: SurfaceRequestId,
+        server: NonEmptyText,
+        prompt: NonEmptyText,
+        arguments: Vec<(String, String)>,
+    ) -> Result<Result<SurfaceMcpPromptExpansion, DisplayText>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .expand_mcp_prompt(self.clone(), request_id, server, prompt, arguments)
+    }
+
+    pub fn respond_interaction(
+        &self,
+        _request_id: SurfaceRequestId,
+        _opaque_request_id: NonEmptyText,
+        _expected_kind: SurfaceInteractionKind,
+        _answer: SurfaceClientInteractionAnswer,
+    ) -> Result<MutationReply<RespondInteractionOutput>, SurfaceClientCommandError> {
+        Err(SurfaceClientCommandError::Unauthorized)
+    }
+
+    pub fn respond_interaction_by_id(
+        &self,
+        request_id: SurfaceRequestId,
+        interaction_id: SurfaceInteractionId,
+        answer: SurfaceClientInteractionAnswer,
+    ) -> Result<MutationReply<RespondInteractionOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .respond_interaction_by_id(self.clone(), request_id, interaction_id, answer)
+    }
+
+    pub(crate) fn respond_interaction_by_id_with_policy(
+        &self,
+        request_id: SurfaceRequestId,
+        interaction_id: SurfaceInteractionId,
+        answer: SurfaceClientInteractionAnswer,
+        policy: BrokerInteractionAnswerPolicy,
+    ) -> Result<MutationReply<RespondInteractionOutput>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .respond_interaction_by_id_with_policy(
+                self.clone(),
+                request_id,
+                interaction_id,
+                answer,
+                policy,
+            )
+    }
+
+    pub fn retry_finalization(
+        &self,
+        token: RetryFinalizationToken,
+    ) -> Result<MutationReply<OperationTerminalAtCursor>, SurfaceClientCommandError> {
+        self.dispatcher
+            .as_ref()
+            .ok_or(SurfaceClientCommandError::RuntimeUnavailable)?
+            .retry_finalization(self.clone(), token)
+    }
+
+    pub(crate) fn attachment_id(&self) -> &SurfaceAttachmentId {
+        &self.attachment_id
+    }
+
+    pub(crate) fn connection_id(&self) -> Option<&SurfaceConnectionId> {
+        self.connection_id.as_ref()
+    }
+
+    pub(crate) fn thread_id(&self) -> &SurfaceThreadId {
+        &self.thread_id
+    }
+
+    pub(crate) fn grant(&self) -> &SurfaceAttachmentGrant {
+        &self.capabilities
+    }
+
+    pub(crate) fn belongs_to(
+        &self,
+        hub_scope: &Arc<()>,
+        thread_id: &SurfaceThreadId,
+        host_incarnation: &HostIncarnation,
+    ) -> bool {
+        Arc::ptr_eq(&self.hub_scope, hub_scope)
+            && &self.thread_id == thread_id
+            && &self.host_incarnation == host_incarnation
+            && self.attachment_id == self.capabilities.attachment_id
+    }
+
+    pub(crate) fn detached_receipt(&self) -> Option<DetachRevocationReceipt> {
+        self.detached_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn remember_detached(
+        &self,
+        receipt: DetachRevocationReceipt,
+    ) -> Result<(), DetachRevocationReceipt> {
+        let mut detached = self
+            .detached_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = detached.as_ref() {
+            return Err(existing.clone());
+        }
+        *detached = Some(receipt);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct FreshSurfaceAttachment {
+    pub attachment_id: SurfaceAttachmentId,
+    pub client: RuntimeSurfaceClientHandle,
+    pub baseline: SnapshotAtCursor,
+    pub subscription: SurfaceSubscriptionHandle,
+    pub capabilities: SurfaceAttachmentCapabilities,
+}
+
+#[derive(Clone)]
+pub struct CursorSurfaceAttachment {
+    pub attachment_id: SurfaceAttachmentId,
+    pub client: RuntimeSurfaceClientHandle,
+    pub from: SurfaceCursor,
+    pub head: SurfaceCursor,
+    pub replay: Vec<SurfaceCommitBatch>,
+    pub subscription: SurfaceSubscriptionHandle,
+    pub capabilities: SurfaceAttachmentCapabilities,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FreshAttachRequest {
+    pub request_id: SurfaceRequestId,
+    pub role: SurfaceAttachmentRole,
+    pub requested_capabilities: Set<SurfaceCapability>,
+    pub interaction_capabilities: Set<SurfaceInteractionKind>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CursorAttachRequest {
+    pub request_id: SurfaceRequestId,
+    pub cursor: SurfaceCursor,
+    pub role: SurfaceAttachmentRole,
+    pub requested_capabilities: Set<SurfaceCapability>,
+    pub interaction_capabilities: Set<SurfaceInteractionKind>,
+}
+
+#[derive(Clone)]
+pub enum AttachResult {
+    FreshAttached { attachment: FreshSurfaceAttachment },
+    CursorAttached { attachment: CursorSurfaceAttachment },
+    Denied { reason: AttachDeniedReason },
+    SnapshotRequired { required: SnapshotRequired },
+    InvalidCursor { error: InvalidCursor },
+    ThreadClosed { thread_id: SurfaceThreadId },
+    Unavailable { reason: SurfaceUnavailableReason },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotRequiredReason {
+    StaleIncarnation,
+    ExpiredSuffix,
+    ReplayHole,
+    SlowSubscriber,
+    ProjectionReset,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotRequired {
+    pub reason: SnapshotRequiredReason,
+    pub retained_from: Option<SurfaceCursor>,
+    pub head: SurfaceCursor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidCursorReason {
+    WrongThread,
+    FutureSequence,
+    ImpossibleSourceRevision,
+    NotBatchBoundary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvalidCursor {
+    pub reason: InvalidCursorReason,
+    pub supplied: SurfaceCursor,
+    pub expected_thread: SurfaceThreadId,
+    pub head: SurfaceCursor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceSubscriptionSealReason {
+    ThreadClosed,
+    HostShutdown,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum SurfaceSubscriptionItem {
+    Batch {
+        batch: SurfaceCommitBatch,
+    },
+    ProviderRetry {
+        operation_id: SurfaceOperationId,
+        retry: Option<deepanvil_core::provider_types::ProviderRetry>,
+    },
+    Gap {
+        required: SnapshotRequired,
+    },
+    Sealed {
+        reason: SurfaceSubscriptionSealReason,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DetachRequest {
+    pub request_id: SurfaceRequestId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DetachRevocationReceipt {
+    pub request_id: SurfaceRequestId,
+    pub attachment_id: SurfaceAttachmentId,
+    pub revoked_grant_digest: Sha256Digest,
+    pub affected_route_epochs: Vec<(SurfaceInteractionId, ResponseRouteEpoch)>,
+    pub route_commit_id: Option<SurfaceCommitId>,
+    pub route_cursor: Option<SurfaceCursor>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum DetachResult {
+    Detached {
+        receipt: DetachRevocationReceipt,
+    },
+    AlreadyDetached {
+        receipt: DetachRevocationReceipt,
+    },
+    Deferred {
+        receipt: DetachRevocationReceipt,
+        mutation: DeferredMutation,
+    },
+    StaleAttachment {
+        request_id: SurfaceRequestId,
+        attachment_id: SurfaceAttachmentId,
+    },
+}
+
+#[derive(Clone)]
+pub struct WaitOperationTerminalRequest {
+    pub request_id: SurfaceRequestId,
+    pub operation_id: SurfaceOperationId,
+    pub caller_cancel: OptionalProcessLocalCancel,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationTerminalAtCursor {
+    pub operation_id: SurfaceOperationId,
+    pub terminal: OperationTerminal,
+    pub completion_proof: super::projection::SurfaceOperationCompletionProof,
+    pub cursor: SurfaceCursor,
+    pub commit_class: CommitClass,
+    pub batch_digest: Sha256Digest,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum WaitOperationTerminalResult {
+    Terminal {
+        value: OperationTerminalAtCursor,
+    },
+    TerminalCommitFailure {
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        commit_id: SurfaceCommitId,
+        repair: RetryFinalizationToken,
+    },
+    TerminalProjectionFailure {
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        terminal_commit_id: SurfaceCommitId,
+        terminal_event_id: SurfaceEventId,
+        repair: RetryProjectionToken,
+    },
+    UnknownOperation {
+        operation_id: SurfaceOperationId,
+    },
+    WrongThread {
+        operation_id: SurfaceOperationId,
+    },
+    WaitCancelled {
+        operation_id: SurfaceOperationId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MutationMemoryScope {
+    User,
+    Project { root: CanonicalPath },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MutationTarget {
+    Host {
+        host_incarnation: HostIncarnation,
+    },
+    Thread {
+        thread_id: SurfaceThreadId,
+    },
+    Operation {
+        thread_id: SurfaceThreadId,
+        operation_id: SurfaceOperationId,
+    },
+    Generation {
+        fence: SurfaceOperationFence,
+    },
+    Interaction {
+        thread_id: SurfaceThreadId,
+        interaction_id: SurfaceInteractionId,
+    },
+    Goal {
+        goal_id: SurfaceGoalId,
+    },
+    Task {
+        thread_id: SurfaceThreadId,
+        task_id: SurfaceTaskId,
+    },
+    Workflow {
+        thread_id: SurfaceThreadId,
+        workflow_run_id: SurfaceWorkflowRunId,
+    },
+    Memory {
+        scope: MutationMemoryScope,
+    },
+    FolderTrust {
+        path: CanonicalPath,
+    },
+    RuntimeSettings {
+        host_incarnation: HostIncarnation,
+        thread_id: Option<SurfaceThreadId>,
+    },
+    SessionCatalog {
+        thread_id: Option<SurfaceThreadId>,
+    },
+    SessionMetadata {
+        thread_id: SurfaceThreadId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MutationDisposition {
+    Accepted,
+    Queued,
+    AlreadyApplied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostDomainKind {
+    Memory,
+    FolderTrust,
+    RuntimeSettings,
+    SessionCatalog,
+    SessionMetadata,
+    HostLifecycle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyRevocationBarrierPlan {
+    pub canonical_path: CanonicalPath,
+    pub trust_revision: TrustRevision,
+    pub policy_epoch: PolicyEpoch,
+    pub expected_owner_leases: Vec<UuidV7>,
+    pub expected_resources: Vec<NonEmptyText>,
+    pub plan_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThreadCursorAckRequirement {
+    pub thread_id: SurfaceThreadId,
+    pub family: SurfaceFactFamily,
+    pub event_id: SurfaceEventId,
+    pub commit_id: SurfaceCommitId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostReceiptRequirementIdentity {
+    Memory {
+        scope: MutationMemoryScope,
+        revision: MemoryRevision,
