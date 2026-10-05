@@ -785,3 +785,790 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
             coordinator.recovered_prepared = Some(batch.clone());
             if let Err(error) = coordinator.retry_incomplete_batch() {
                 let refused = match &error {
+                    SurfaceCommitError::OversizedBatch
+                    | SurfaceCommitError::InvalidBatch(_)
+                    | SurfaceCommitError::StalePublisherPermit
+                    | SurfaceCommitError::CursorRangeAlreadyConsumed => true,
+                    SurfaceCommitError::StaleOwnerEpoch => {
+                        !coordinator.authorizes_batch_owner_epoch(&batch)
+                            && coordinator
+                                .owner_lease
+                                .lease()
+                                .authorizes_thread(&coordinator.state.snapshot().thread.thread_id)
+                    }
+                    SurfaceCommitError::Ledger(error) => match error {
+                        SurfaceLedgerError::CommitIdentityConflict => true,
+                        SurfaceLedgerError::AppendFailed
+                        | SurfaceLedgerError::PartialAppend
+                        | SurfaceLedgerError::CheckpointFailed
+                        | SurfaceLedgerError::CheckpointIo(_) => false,
+                    },
+                    SurfaceCommitError::Settlement(_)
+                    | SurfaceCommitError::ProjectionPending { .. } => false,
+                };
+                if !refused {
+                    return Err(match error {
+                        SurfaceCommitError::Ledger(SurfaceLedgerError::CheckpointFailed) => {
+                            coordinator.ledger.take_checkpoint_write_error().map_or(
+                                error,
+                                |cause| {
+                                    SurfaceCommitError::Ledger(SurfaceLedgerError::CheckpointIo(
+                                        cause,
+                                    ))
+                                },
+                            )
+                        }
+                        _ => error,
+                    });
+                }
+                if coordinator
+                    .ledger
+                    .drop_prepared_on_cold_open()
+                    .map_err(SurfaceCommitError::Ledger)?
+                {
+                    coordinator.retry_incomplete_batch()?;
+                } else {
+                    if let Some(state) = before_first_prepare {
+                        coordinator.state = state;
+                    }
+                    coordinator.incomplete = None;
+                    coordinator.recovered_prepared = None;
+                    coordinator.next_sequence = coordinator.state.snapshot().cursor.next_seq.get();
+                    coordinator.issued_permits.truncate(permit_count);
+                }
+            }
+        } else if coordinator.ledger.has_prepared_line() {
+            coordinator
+                .ledger
+                .drop_prepared_on_cold_open()
+                .map_err(SurfaceCommitError::Ledger)?;
+        }
+        coordinator.cold_takeover_authority = recovered_cold_takeover_authority(
+            &coordinator.state,
+            current_owner_epoch,
+            coordinator.cold_takeover_authority.take(),
+        );
+        Ok(coordinator)
+    }
+}
+
+impl RuntimeCommitCoordinator<'static, JsonlSurfaceCommitLedger> {
+    pub fn recover_with_owned_lease(
+        ledger: JsonlSurfaceCommitLedger,
+        state: SurfaceReducerState,
+        owner_lease: ExclusiveOwnerLease,
+    ) -> Result<Self, SurfaceCommitError> {
+        Self::recover_with_authority(ledger, state, OwnerLeaseAuthority::Owned(owner_lease))
+    }
+}
+
+impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
+    pub(crate) fn has_incomplete_batch(&self) -> bool {
+        self.incomplete.is_some()
+    }
+
+    pub(crate) fn incomplete_batch(&self) -> Option<&SurfaceCommitBatch> {
+        self.incomplete.as_ref()
+    }
+
+    pub(crate) fn incomplete_batch_is(&self, batch: &SurfaceCommitBatch) -> bool {
+        self.incomplete
+            .as_ref()
+            .is_some_and(|incomplete| incomplete == batch)
+    }
+
+    pub(crate) fn retry_incomplete_batch(
+        &mut self,
+    ) -> Result<Option<SurfaceCommitApplied>, SurfaceCommitError> {
+        let Some(batch) = self.incomplete.clone() else {
+            return Ok(None);
+        };
+        let authority = self.issue_exact_recovered_authority(&batch)?;
+        let applied = self.commit_batch_with_authority(authority.as_borrowed(), &batch, None)?;
+        Ok(Some(applied))
+    }
+
+    pub fn commit_actor_batch(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        self.commit_batch(&self.actor_control_permit.clone(), batch)
+    }
+
+    pub(crate) fn commit_terminal_task_reconciliation_batch(
+        &mut self,
+        receipt: &LegacyTerminalTaskReconciliationReceipt,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::TaskReconciliation {
+                actor: &actor,
+                receipt,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_active_task_adoption_batch(
+        &mut self,
+        receipt: &LegacyActiveTaskAdoptionReceipt,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActiveTaskAdoption {
+                actor: &actor,
+                receipt,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub fn commit_actor_batch_for_projection(
+        &mut self,
+        context: &SurfaceProjectionContext,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        self.commit_batch_inner(&self.actor_control_permit.clone(), batch, Some(context))
+    }
+
+    pub fn commit_generation_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let permit = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch(&permit, batch)
+    }
+
+    /// Commits the only supported cross-scope permission transition: a
+    /// session-scoped permission resolution paired with the settings delta
+    /// that realizes that grant. The specialized authority rejects every
+    /// other Thread + Generation batch shape.
+    pub(crate) fn commit_actor_generation_permission_resolution_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorGenerationPermissionResolution {
+                actor: &actor,
+                generation: &generation,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_actor_generation_permission_request_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorGenerationPermissionRequest {
+                actor: &actor,
+                generation: &generation,
+            },
+            batch,
+            None,
+        )
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: an unforgeable cold-owner authority bound to one historical
+    ///   generation, one stable invocation id, its durable start receipt, and
+    ///   the projection revision observed by the recovery owner.
+    /// - Output: commits exactly the completed tool result and its paired
+    ///   terminal item for that invocation.
+    /// - Errors: rejects live-owner, stale-fence, wrong-invocation, stale
+    ///   revision, missing-receipt, and non-terminal batch shapes before any
+    ///   durable append.
+    /// - State changes and external calls: appends one recorded surface batch;
+    ///   it never creates an active operation and never invokes a provider or
+    ///   tool.
+    pub(crate) fn commit_historical_tool_result_batch(
+        &mut self,
+        authority: &HistoricalToolResultCommitAuthority,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::HistoricalToolResult { authority },
+            batch,
+            None,
+        )
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: the exact stable tool-call identity and owning
+    ///   operation/generation fence that are about to be externally invoked.
+    /// - Output: a version-1 durable start receipt only after its recorded
+    ///   surface event has been appended, checkpointed, and projected.
+    /// - Errors: rejects missing, mismatched, already-started, executing, or
+    ///   non-recorded invocations through the normal commit/reducer errors.
+    /// - State changes and external calls: commits one durable surface patch;
+    ///   it never invokes the tool. Callers must not perform any external tool
+    ///   side effect unless this function returns `Ok`.
+    pub fn commit_tool_invocation_started(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        invocation_id: super::SurfaceToolCallId,
+    ) -> Result<super::ToolInvocationStartedReceiptV1, SurfaceCommitError> {
+        let receipt = super::ToolInvocationStartedReceiptV1::new(
+            invocation_id,
+            fence.clone(),
+            super::ToolInvocationRevision::try_new(1)
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        );
+        let background_fence = self
+            .state
+            .snapshot()
+            .background_operations
+            .iter()
+            .find(|operation| operation.fence.operation_fence == fence)
+            .map(|operation| operation.fence.clone());
+        let scope = background_fence.as_ref().map_or_else(
+            || SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            |background| SurfaceScope::Background {
+                fence: background.clone(),
+            },
+        );
+        let batch = self.tool_invocation_started_batch(scope, receipt.clone())?;
+        if let Some(background_fence) = background_fence {
+            self.commit_background_batch(background_fence, &batch)?;
+        } else {
+            self.commit_generation_batch(fence, &batch)?;
+        }
+        Ok(receipt)
+    }
+
+    pub(crate) fn commit_background_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let permit = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch(&permit, batch)
+    }
+
+    pub(crate) fn commit_goal_batch(
+        &mut self,
+        goal_fence: super::SurfaceGoalFence,
+        receipt_digest: super::Sha256Digest,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let permit = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence,
+            receipt_digest,
+        });
+        self.commit_batch(&permit, batch)
+    }
+
+    pub(crate) fn commit_actor_goal_batch(
+        &mut self,
+        goal_fence: super::SurfaceGoalFence,
+        receipt_digest: super::Sha256Digest,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence,
+            receipt_digest,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorGoal {
+                actor: &actor,
+                goal: &goal,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_actor_two_goal_batch(
+        &mut self,
+        first_goal_fence: super::SurfaceGoalFence,
+        first_receipt_digest: super::Sha256Digest,
+        second_goal_fence: super::SurfaceGoalFence,
+        second_receipt_digest: super::Sha256Digest,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let first_goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence: first_goal_fence,
+            receipt_digest: first_receipt_digest,
+        });
+        let second_goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence: second_goal_fence,
+            receipt_digest: second_receipt_digest,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorGoals {
+                actor: &actor,
+                first_goal: &first_goal,
+                second_goal: &second_goal,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_actor_background_control_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorBackgroundControl {
+                actor: &actor,
+                background: &background,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_live_generation_stop_disposition_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        let finalizer = self.issue_finalizer_permit(operation_id, finalize_intent_id);
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::LiveGenerationStop {
+                generation: &generation,
+                finalizer: &finalizer,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_workflow_background_stop_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        let finalizer = self.issue_finalizer_permit(operation_id, finalize_intent_id);
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::WorkflowBackgroundStop {
+                actor: &actor,
+                background: &background,
+                finalizer: &finalizer,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_provider_background_stop_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        let finalizer = self.issue_finalizer_permit(operation_id, finalize_intent_id);
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::WorkflowBackgroundStop {
+                actor: &actor,
+                background: &background,
+                finalizer: &finalizer,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_provider_background_suspend_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ProviderBackgroundSuspend {
+                actor: &actor,
+                background: &background,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_provider_background_interaction_route_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ProviderBackgroundInteractionRoute {
+                actor: &actor,
+                background: &background,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_provider_background_interaction_resolution_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        expected_safe_projection: &super::SurfaceInteractionSafeProjection,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ProviderBackgroundInteractionResolution {
+                actor: &actor,
+                background: &background,
+                expected_safe_projection: Some(expected_safe_projection),
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_provider_background_resume_batch(
+        &mut self,
+        fence: super::SurfaceBackgroundFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let background = self.register_permit(SurfacePublisherPermit::Background {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ProviderBackgroundResume {
+                actor: &actor,
+                background: &background,
+            },
+            batch,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_goal_generation_stop_batch(
+        &mut self,
+        finished_goal_fence: super::SurfaceGoalFence,
+        finished_receipt_digest: super::Sha256Digest,
+        verification: Option<(super::SurfaceGoalFence, super::Sha256Digest)>,
+        decision_goal_fence: super::SurfaceGoalFence,
+        decision_receipt_digest: super::Sha256Digest,
+        fence: super::SurfaceOperationFence,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let finished_goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence: finished_goal_fence,
+            receipt_digest: finished_receipt_digest,
+        });
+        let decision_goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence: decision_goal_fence,
+            receipt_digest: decision_receipt_digest,
+        });
+        let verification_goal = verification.map(|(goal_fence, receipt_digest)| {
+            self.register_permit(SurfacePublisherPermit::Goal {
+                permit_id: next_permit_id(),
+                goal_fence,
+                receipt_digest,
+            })
+        });
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        let finalizer = self.issue_finalizer_permit(operation_id, finalize_intent_id);
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::GoalGenerationStop {
+                finished_goal: &finished_goal,
+                verification_goal: verification_goal.as_ref(),
+                decision_goal: &decision_goal,
+                generation: &generation,
+                finalizer: &finalizer,
+            },
+            batch,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_goal_generation_continue_batch(
+        &mut self,
+        finished_goal_fence: super::SurfaceGoalFence,
+        finished_receipt_digest: super::Sha256Digest,
+        verification: Option<(super::SurfaceGoalFence, super::Sha256Digest)>,
+        decision_goal_fence: super::SurfaceGoalFence,
+        decision_receipt_digest: super::Sha256Digest,
+        predecessor_fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let finished_goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence: finished_goal_fence,
+            receipt_digest: finished_receipt_digest,
+        });
+        let verification_goal = verification.map(|(goal_fence, receipt_digest)| {
+            self.register_permit(SurfacePublisherPermit::Goal {
+                permit_id: next_permit_id(),
+                goal_fence,
+                receipt_digest,
+            })
+        });
+        let decision_goal = self.register_permit(SurfacePublisherPermit::Goal {
+            permit_id: next_permit_id(),
+            goal_fence: decision_goal_fence,
+            receipt_digest: decision_receipt_digest,
+        });
+        let predecessor = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence: predecessor_fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::GoalGenerationContinue {
+                actor: &actor,
+                finished_goal: &finished_goal,
+                verification_goal: verification_goal.as_ref(),
+                decision_goal: &decision_goal,
+                predecessor: &predecessor,
+            },
+            batch,
+            None,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn commit_live_generation_suspend_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::LiveGenerationSuspend {
+                actor: &self.actor_control_permit.clone(),
+                generation: &generation,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_resume_abort_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let recovery = self.issue_recovery_permit(fence);
+        self.commit_batch_inner(&recovery, batch, None)
+    }
+
+    pub(crate) fn commit_actor_generation_terminalization_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorGenerationTerminalization {
+                actor: &actor,
+                generation: &generation,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub(crate) fn commit_actor_generation_interrupt_batch(
+        &mut self,
+        fence: super::SurfaceOperationFence,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let generation = self.register_permit(SurfacePublisherPermit::Generation {
+            permit_id: next_permit_id(),
+            fence,
+        });
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorGenerationInterrupt {
+                actor: &actor,
+                generation: &generation,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub fn commit_finalizer_batch(
+        &mut self,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let permit = self.issue_finalizer_permit(operation_id, finalize_intent_id);
+        self.commit_batch(&permit, batch)
+    }
+
+    pub(crate) fn commit_actor_finalizer_task_terminal_batch(
+        &mut self,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        let finalizer = self.issue_finalizer_permit(operation_id, finalize_intent_id);
+        self.commit_batch_with_authority(
+            BatchCommitAuthority::ActorFinalizerTaskTerminal {
+                actor: &actor,
+                finalizer: &finalizer,
+            },
+            batch,
+            None,
+        )
+    }
+
+    pub fn ledger(&self) -> &L {
+        &self.ledger
+    }
+
+    pub fn ledger_mut(&mut self) -> &mut L {
+        &mut self.ledger
+    }
+
+    /// Look up a previously committed batch by id for idempotent command
+    /// retries after the caller lost the original reply.
+    pub fn lookup_commit(
+        &self,
+        commit_id: &super::SurfaceCommitId,
+    ) -> Option<super::SurfaceBatchReceipt> {
+        self.ledger.lookup_commit(commit_id)
+    }
+
+    /// Looks up the source digest carried by a committed subagent event.
+    /// Unlike the process-local activity cache this remains available after a
+    /// runtime restart and therefore closes same-commit-id replay conflicts.
+    pub fn lookup_subagent_source_digest(
+        &self,
+        commit_id: &super::SurfaceCommitId,
+    ) -> Option<super::Sha256Digest> {
+        self.ledger.lookup_subagent_source_digest(commit_id)
+    }
+
+    pub(crate) fn map_ledger<M>(
+        self,
+        map: impl FnOnce(L) -> M,
+    ) -> RuntimeCommitCoordinator<'owner, M> {
+        RuntimeCommitCoordinator {
+            ledger: map(self.ledger),
+            state: self.state,
+            surface_hub: self.surface_hub,
+            recovered_publications: self.recovered_publications,
+            owner_lease: self.owner_lease,
+            owner_epoch: self.owner_epoch,
+            actor_control_permit: self.actor_control_permit,
+            issued_permits: self.issued_permits,
+            next_sequence: self.next_sequence,
+            incomplete: self.incomplete,
+            recovered_prepared: self.recovered_prepared,
+            cold_takeover_authority: self.cold_takeover_authority,
+            pending_projection: self.pending_projection,
+            #[cfg(test)]
+            projection_failure_injected: self.projection_failure_injected,
+        }
+    }
+
+    pub fn state(&self) -> &SurfaceReducerState {
+        &self.state
+    }
+
+    pub fn bind_surface_hub(
+        &mut self,
+        hub: super::SurfaceHub,
+    ) -> Result<(), super::SurfaceHubBindError> {
+        if self.surface_hub.is_some() {
+            return Err(super::SurfaceHubBindError::AlreadyBound);
+        }
+        if hub.thread_id() != self.state.snapshot().thread.thread_id {
+            return Err(super::SurfaceHubBindError::WrongThread);
+        }
+        let snapshot = std::sync::Arc::new(self.state.snapshot().clone());
+        let publications = self.recovered_publications.make_contiguous();
+        hub.repair_committed(snapshot, publications);
+        self.surface_hub = Some(hub);
+        self.recovered_publications.clear();
