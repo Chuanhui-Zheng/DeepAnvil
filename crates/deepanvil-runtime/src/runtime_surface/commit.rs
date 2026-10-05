@@ -4720,3 +4720,790 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                     &self.issued_permits,
                     actor,
                     receipt,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::RecoveredTaskReconciliation { actor } => {
+                recovered_terminal_task_reconciliation_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ActorGoal { actor, goal } => actor_goal_run_start_authorized(
+                &self.issued_permits,
+                actor,
+                goal,
+                batch,
+                self.owner_epoch,
+            ),
+            BatchCommitAuthority::ActorGoals {
+                actor,
+                first_goal,
+                second_goal,
+            } => actor_goal_edit_run_authorized(
+                &self.issued_permits,
+                actor,
+                first_goal,
+                second_goal,
+                batch,
+                self.owner_epoch,
+            ),
+            BatchCommitAuthority::ActorGenerationTerminalization { actor, generation } => {
+                actor_generation_terminalization_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    generation,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ActorGenerationInterrupt { actor, generation } => {
+                actor_generation_interrupt_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    generation,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ActorGenerationPermissionResolution { actor, generation } => {
+                actor_generation_permission_resolution_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    generation,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ActorGenerationPermissionRequest { actor, generation } => {
+                actor_generation_permission_request_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    generation,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ActorFinalizerTaskTerminal { actor, finalizer } => {
+                actor_finalizer_task_terminal_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    finalizer,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ActorBackgroundControl { actor, background } => {
+                actor_background_control_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    background,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ProviderBackgroundSuspend { actor, background } => {
+                provider_background_suspend_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    background,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ProviderBackgroundInteractionRoute { actor, background } => {
+                provider_background_interaction_route_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    background,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::ProviderBackgroundInteractionResolution {
+                actor,
+                background,
+                expected_safe_projection,
+            } => provider_background_interaction_resolution_authorized(
+                &self.state,
+                &self.issued_permits,
+                actor,
+                background,
+                batch,
+                self.owner_epoch,
+                expected_safe_projection,
+            ),
+            BatchCommitAuthority::ProviderBackgroundResume { actor, background } => {
+                provider_background_resume_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    background,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::WorkflowBackgroundStop {
+                actor,
+                background,
+                finalizer,
+            } => workflow_background_stop_authorized(
+                &self.state,
+                &self.issued_permits,
+                actor,
+                background,
+                finalizer,
+                batch,
+                self.owner_epoch,
+            ),
+            BatchCommitAuthority::LiveGenerationSuspend { actor, generation } => {
+                live_generation_suspend_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    actor,
+                    generation,
+                    batch,
+                    self.owner_epoch,
+                )
+            }
+            BatchCommitAuthority::LiveGenerationStop {
+                generation,
+                finalizer,
+            } => {
+                live_generation_stop_disposition_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    generation,
+                    finalizer,
+                    batch,
+                    self.owner_epoch,
+                ) && finalizer_background_scope_matches_state(&self.state, finalizer, batch)
+            }
+            BatchCommitAuthority::GoalGenerationStop {
+                finished_goal,
+                verification_goal,
+                decision_goal,
+                generation,
+                finalizer,
+            } => {
+                goal_generation_stop_authorized(
+                    &self.state,
+                    &self.issued_permits,
+                    finished_goal,
+                    verification_goal,
+                    decision_goal,
+                    generation,
+                    finalizer,
+                    batch,
+                    self.owner_epoch,
+                ) && finalizer_background_scope_matches_state(&self.state, finalizer, batch)
+            }
+            BatchCommitAuthority::GoalGenerationContinue {
+                actor,
+                finished_goal,
+                verification_goal,
+                decision_goal,
+                predecessor,
+            } => goal_generation_continue_authorized(
+                &self.state,
+                &self.issued_permits,
+                actor,
+                finished_goal,
+                verification_goal,
+                decision_goal,
+                predecessor,
+                batch,
+                self.owner_epoch,
+            ),
+            BatchCommitAuthority::HistoricalToolResult { authority } => {
+                (authority.current_owner_epoch == self.owner_epoch
+                    || self.recovered_prepared_authorizes_owner_transition(
+                        batch,
+                        &authority.current_owner_epoch,
+                    ))
+                    && historical_tool_result_commit_authorized(
+                        &self.state,
+                        self.cold_takeover_authority.as_ref(),
+                        authority,
+                        batch,
+                        authority.current_owner_epoch,
+                    )
+            }
+        };
+        if !authorized {
+            return Err(SurfaceCommitError::StalePublisherPermit);
+        }
+        if matches!(
+            preflight_batch(batch),
+            SurfaceCommitBatchPreflightResult::Rejected { .. }
+        ) {
+            return Err(SurfaceCommitError::OversizedBatch);
+        }
+        if !self.authorizes_batch_owner_epoch(batch) {
+            return Err(SurfaceCommitError::StaleOwnerEpoch);
+        }
+        match &self.incomplete {
+            Some(incomplete) if incomplete != batch => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+            Some(_) => {}
+            None if batch.cursor_before.next_seq.get() != self.next_sequence => {
+                return match self
+                    .ledger
+                    .probe_commit(commit_id(&batch.commit_class), &batch.batch_digest)
+                {
+                    CommitProbe::Present(receipt) => Ok(SurfaceCommitApplied { receipt }),
+                    _ => Err(SurfaceCommitError::CursorRangeAlreadyConsumed),
+                };
+            }
+            None => {}
+        }
+
+        let candidate = match reduce_batch(SurfaceReduceMode::Live, &self.state, batch) {
+            SurfaceReduceResult::Applied { state } => state,
+            SurfaceReduceResult::AlreadyApplied { .. } => {
+                let commit_id = commit_id(&batch.commit_class);
+                return match self.ledger.probe_commit(commit_id, &batch.batch_digest) {
+                    CommitProbe::Present(receipt) => Ok(SurfaceCommitApplied { receipt }),
+                    _ => Err(SurfaceCommitError::CursorRangeAlreadyConsumed),
+                };
+            }
+            SurfaceReduceResult::Rejected { error } => {
+                return Err(SurfaceCommitError::InvalidBatch(error));
+            }
+        };
+
+        let receipt = match self.ledger.append_complete_batch(batch) {
+            Ok(receipt) => {
+                self.next_sequence = batch.cursor_after.next_seq.get();
+                self.incomplete = Some(batch.clone());
+                receipt
+            }
+            Err(SurfaceLedgerError::PartialAppend) => {
+                self.next_sequence = batch.cursor_after.next_seq.get();
+                self.incomplete = Some(batch.clone());
+                return Err(SurfaceCommitError::Ledger(
+                    SurfaceLedgerError::PartialAppend,
+                ));
+            }
+            Err(error) => return Err(SurfaceCommitError::Ledger(error)),
+        };
+        self.ledger
+            .checkpoint(&receipt)
+            .map_err(SurfaceCommitError::Ledger)?;
+        let materialized = if projection_context.is_some() {
+            self.materialize_projection(candidate)
+        } else {
+            Ok(candidate)
+        };
+        let materialized = match materialized {
+            Ok(state) => state,
+            Err(_) => {
+                let context = projection_context.expect("projection context exists");
+                let token = RetryLocalProjectionToken::new(
+                    context.request_id.clone(),
+                    context.target.clone(),
+                    commit_id(&batch.commit_class).clone(),
+                    self.owner_epoch,
+                    context.fact_family,
+                    batch.events.as_slice()[0].event_id.clone(),
+                )
+                .as_token();
+                self.pending_projection = Some((token.clone(), batch.clone()));
+                return Err(SurfaceCommitError::ProjectionPending { token });
+            }
+        };
+        self.state = materialized;
+        self.incomplete = None;
+        if self.recovered_prepared.as_ref() == Some(batch) {
+            self.recovered_prepared = None;
+        }
+        if let Some(hub) = &self.surface_hub {
+            hub.apply_committed(std::sync::Arc::new(self.state.snapshot().clone()), batch);
+        } else {
+            self.recovered_publications.push(batch);
+        }
+        if extends_cold_recovery && let Some(authority) = self.cold_takeover_authority.as_mut() {
+            for operation_id in batch.events.as_slice().iter().filter_map(|event| {
+                let super::SurfaceEvent::Operation(super::OperationPatch::Requested { operation }) =
+                    &event.event
+                else {
+                    return None;
+                };
+                Some(operation.operation_id.clone())
+            }) {
+                if !authority.recoverable_operations.contains(&operation_id) {
+                    authority.recoverable_operations.push(operation_id);
+                }
+            }
+        }
+        Ok(SurfaceCommitApplied { receipt })
+    }
+
+    fn authorizes_batch_owner_epoch(&self, batch: &SurfaceCommitBatch) -> bool {
+        match &batch.commit_class {
+            CommitClass::Recorded {
+                thread_owner_epoch, ..
+            } => {
+                *thread_owner_epoch == self.owner_epoch
+                    || self
+                        .recovered_prepared_authorizes_owner_transition(batch, thread_owner_epoch)
+            }
+            CommitClass::Ephemeral { .. } => true,
+        }
+    }
+
+    fn recovered_prepared_authorizes_owner_transition(
+        &self,
+        batch: &SurfaceCommitBatch,
+        historical_epoch: &ThreadOwnerEpoch,
+    ) -> bool {
+        self.recovered_prepared.as_ref() == Some(batch)
+            && *historical_epoch < self.owner_epoch
+            && (self.state.snapshot().thread.owner_epoch == *historical_epoch
+                || materialized_takeover_authority(&self.state, batch)
+                    .is_some_and(|transition| transition.current_owner_epoch == *historical_epoch))
+    }
+
+    pub fn retry_projection(
+        &mut self,
+        token: &RetryProjectionToken,
+    ) -> Result<SurfaceCommitApplied, SurfaceCommitError> {
+        if !self
+            .owner_lease
+            .lease()
+            .authorizes_thread(&self.state.snapshot().thread.thread_id)
+        {
+            return Err(SurfaceCommitError::StaleOwnerEpoch);
+        }
+        let Some((expected, batch)) = self.pending_projection.clone() else {
+            return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+        };
+        if &expected != token {
+            return Err(SurfaceCommitError::StaleOwnerEpoch);
+        }
+        let state = self.materialize_projection_batch(&batch).map_err(|_| {
+            SurfaceCommitError::ProjectionPending {
+                token: token.clone(),
+            }
+        })?;
+        let receipt = match self
+            .ledger
+            .probe_commit(commit_id(&batch.commit_class), &batch.batch_digest)
+        {
+            CommitProbe::Present(receipt) => receipt,
+            _ => {
+                return Err(SurfaceCommitError::Ledger(
+                    SurfaceLedgerError::CommitIdentityConflict,
+                ));
+            }
+        };
+        self.state = state;
+        self.pending_projection = None;
+        self.incomplete = None;
+        if let Some(hub) = &self.surface_hub {
+            hub.apply_committed(std::sync::Arc::new(self.state.snapshot().clone()), &batch);
+        } else {
+            self.recovered_publications.push(&batch);
+        }
+        Ok(SurfaceCommitApplied { receipt })
+    }
+
+    fn materialize_projection(
+        &self,
+        candidate: SurfaceReducerState,
+    ) -> Result<SurfaceReducerState, ()> {
+        #[cfg(test)]
+        if self.projection_failure_injected {
+            return Err(());
+        }
+        Ok(candidate)
+    }
+
+    fn materialize_projection_batch(
+        &self,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceReducerState, ()> {
+        let candidate = match reduce_batch(SurfaceReduceMode::Live, &self.state, batch) {
+            SurfaceReduceResult::Applied { state } => state,
+            _ => return Err(()),
+        };
+        self.materialize_projection(candidate)
+    }
+
+    #[cfg(test)]
+    fn inject_projection_failure(&mut self, fail: bool) {
+        self.projection_failure_injected = fail;
+    }
+}
+
+fn task_reconciliation_payload(
+    batch: &SurfaceCommitBatch,
+) -> Option<(super::TaskRevision, &[super::SurfaceTask])> {
+    let [event] = batch.events.as_slice() else {
+        return None;
+    };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::Reconciled {
+            source_revision,
+            tasks,
+        }),
+    ) = (&event.scope, &event.event)
+    else {
+        return None;
+    };
+    Some((*source_revision, tasks))
+}
+
+fn actor_identity_authorizes_thread_batch(
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    matches!(
+        actor,
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: permit_epoch,
+            ..
+        } if issued_permits.contains(actor)
+            && *permit_epoch == owner_epoch
+            && thread_id == &batch.cursor_before.thread_id
+            && thread_id == &batch.cursor_after.thread_id
+    )
+}
+
+fn historical_terminal_task_is_non_actionable(task: &super::SurfaceTask) -> bool {
+    task.revision.get() == 1
+        && task.task_type == super::SurfaceTaskType::MainSession
+        && matches!(
+            task.status,
+            super::SurfaceTaskStatus::Completed
+                | super::SurfaceTaskStatus::Stopped
+                | super::SurfaceTaskStatus::Cancelled
+        )
+        && task.completed_at.is_some()
+        && !task.backgrounded
+        && task.parent_operation.is_none()
+        && task.background_fence.is_none()
+        && task.workflow_run_id.is_none()
+        && task.subagent_id.is_none()
+        && task.pending_interaction_id.is_none()
+}
+
+pub(crate) fn legacy_active_task_adoption_capability_fingerprint() -> super::Sha256Digest {
+    super::Sha256Digest::digest(b"deepanvil.runtime.legacy-active-task-adoption.v1")
+}
+
+fn active_task_adoption_record_matches_task(
+    record: &LegacyActiveTaskAdoptionRecord,
+    task: &super::SurfaceTask,
+) -> bool {
+    let expected_usage = record.usage().copied().map(super::UsageTotals::from_core);
+    task.task_id.as_str() == record.id()
+        && task.description == super::DisplayText::new(record.description())
+        && task.created_at == super::UnixMillis::new(record.created_at_ms())
+        && task.started_at == record.started_at_ms().map(super::UnixMillis::new)
+        && task.usage == expected_usage
+        && task.retry_count == record.retry_count()
+        && task.output_truncated == record.output_truncated()
+}
+
+fn active_task_adoption_shape(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> Option<Vec<super::SurfaceTask>> {
+    let snapshot = state.snapshot();
+    if !actor_identity_authorizes_thread_batch(issued_permits, actor, batch, owner_epoch)
+        || !matches!(
+            batch.commit_class,
+            CommitClass::Recorded {
+                thread_owner_epoch,
+                ..
+            } if thread_owner_epoch == snapshot.thread.owner_epoch
+        )
+        || !matches!(
+            snapshot.thread.persistence,
+            super::ThreadPersistence::RecordedCatalogued
+        )
+        || snapshot.foreground_operation.is_some()
+        || !snapshot.queued_operations.is_empty()
+        || !snapshot.operation_history.is_empty()
+        || !snapshot.background_operations.is_empty()
+    {
+        return None;
+    }
+
+    let events = batch.events.as_slice();
+    if events.is_empty() || events.len() % 5 != 0 || batch.event_count as usize != events.len() {
+        return None;
+    }
+
+    let existing_operations = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .collect::<Vec<_>>();
+    let mut operation_ids = existing_operations
+        .iter()
+        .map(|operation| operation.operation_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut request_ids = existing_operations
+        .iter()
+        .map(|operation| operation.request_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut last_reservation_sequence = existing_operations
+        .iter()
+        .map(|operation| operation.reservation.reservation_sequence.get())
+        .max()
+        .unwrap_or(0);
+    let mut task_ids = snapshot
+        .tasks
+        .iter()
+        .map(|task| task.task_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut background_fences = snapshot
+        .background_operations
+        .iter()
+        .map(|operation| operation.fence.clone())
+        .collect::<Vec<_>>();
+    let mut tasks = Vec::with_capacity(events.len() / 5);
+    let mut previous_task_id: Option<super::SurfaceTaskId> = None;
+    let canonical_fingerprint = legacy_active_task_adoption_capability_fingerprint();
+    let canonical_replayability = super::Replayability::NonReplayable {
+        reason: super::NonReplayableReason::Missing,
+        live_capsule: super::LiveOperationCapsule::Unavailable,
+    };
+    let expected_replayability_digest =
+        super::canonical_replayability_digest(&canonical_replayability);
+    let started_commit_id = commit_id(&batch.commit_class);
+
+    for group in events.chunks_exact(5) {
+        let [
+            requested_event,
+            admitted_event,
+            started_event,
+            task_event,
+            transferred_event,
+        ] = group
+        else {
+            return None;
+        };
+        let (
+            SurfaceScope::Operation {
+                operation_id: requested_scope_id,
+            },
+            super::SurfaceEvent::Operation(super::OperationPatch::Requested { operation }),
+        ) = (&requested_event.scope, &requested_event.event)
+        else {
+            return None;
+        };
+        let (
+            SurfaceScope::Operation {
+                operation_id: admitted_scope_id,
+            },
+            super::SurfaceEvent::Operation(super::OperationPatch::Admitted {
+                operation_id: admitted_operation_id,
+                logical_turn_id,
+                input,
+                first_generation,
+            }),
+        ) = (&admitted_event.scope, &admitted_event.event)
+        else {
+            return None;
+        };
+        let (
+            SurfaceScope::Generation {
+                fence: started_scope_fence,
+            },
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationStarted {
+                fence: started_fence,
+                witness,
+            }),
+        ) = (&started_event.scope, &started_event.event)
+        else {
+            return None;
+        };
+        let (
+            SurfaceScope::Thread,
+            super::SurfaceEvent::Task(super::TaskPatch::Upserted {
+                expected_revision,
+                task,
+            }),
+        ) = (&task_event.scope, &task_event.event)
+        else {
+            return None;
+        };
+        let (
+            SurfaceScope::Generation {
+                fence: transferred_scope_fence,
+            },
+            super::SurfaceEvent::Operation(super::OperationPatch::GenerationTransferred {
+                fence: transferred_fence,
+                background_fence,
+                task_id: transferred_task_id,
+            }),
+        ) = (&transferred_event.scope, &transferred_event.event)
+        else {
+            return None;
+        };
+
+        let next_reservation_sequence = last_reservation_sequence.checked_add(1)?;
+        let settings_match = matches!(
+            &operation.intent.settings_receipt,
+            super::OperationSettingsPreparationReceipt::Current {
+                settings_revision,
+                policy_epoch,
+            } if *settings_revision == snapshot.settings.thread_revision
+                && *policy_epoch == snapshot.settings.effective.policy_epoch
+        );
+        let canonical_operation = requested_scope_id == &operation.operation_id
+            && admitted_scope_id == &operation.operation_id
+            && admitted_operation_id == &operation.operation_id
+            && operation.reservation.operation_id == operation.operation_id
+            && operation.reservation.reservation_sequence.get() == next_reservation_sequence
+            && matches!(operation.phase, super::OperationPhase::Requested)
+            && !operation.ready_for_admission
+            && operation.initial_logical_turn_id.is_none()
+            && operation.initial_input_item_id.is_none()
+            && operation.generations.is_empty()
+            && operation.agent_loop_turns.is_empty()
+            && operation.pending_control.is_none()
+            && operation.finalization.is_none()
+            && operation.terminal.is_none()
+            && matches!(operation.intent.origin, super::OperationOrigin::TuiUser)
+            && matches!(operation.intent.kind, super::OperationKind::UserTurn)
+            && operation.intent.initial_replayability == canonical_replayability
+            && matches!(
+                operation.intent.busy_disposition,
+                super::BusyDisposition::Queue
+            )
+            && matches!(
+                operation.intent.interrupt_settlement,
+                super::InterruptSettlement::SuspendUntilExplicitControl
+            )
+            && matches!(
+                operation.intent.legacy_visibility,
+                super::LegacyVisibility::PublishAfterAdmitted
+            )
+            && operation.intent.settings_revision == snapshot.settings.thread_revision
+            && operation.intent.policy_epoch == snapshot.settings.effective.policy_epoch
+            && operation.intent.required_capabilities.is_empty()
+            && operation.intent.capability_fingerprint == canonical_fingerprint
+            && settings_match;
+        let canonical_generation = matches!(input, super::AdmittedInput::NotApplicable)
+            && first_generation.fence.thread_id == snapshot.thread.thread_id
+            && first_generation.fence.thread_owner_epoch == snapshot.thread.owner_epoch
+            && first_generation.fence.operation_id == operation.operation_id
+            && first_generation.fence.generation_id.get() == 0
+            && first_generation.logical_turn_id == *logical_turn_id
+            && matches!(
+                first_generation.input,
+                super::GenerationInputState::NotApplicable
+            )
+            && first_generation.predecessor.is_none()
+            && matches!(first_generation.attempt, super::GenerationAttempt::Initial)
+            && first_generation.goal_identity.is_none()
+            && first_generation.replayability == canonical_replayability
+            && first_generation.required_capabilities.is_empty()
+            && first_generation.capability_fingerprint == canonical_fingerprint
+            && matches!(first_generation.phase, super::GenerationPhase::Reserved)
+            && first_generation.started_witness.is_none()
+            && first_generation.stop_reason.is_none();
+        let canonical_start = started_scope_fence == &first_generation.fence
+            && started_fence == &first_generation.fence
+            && witness.started_commit_id == *started_commit_id
+            && witness.settings_revision == snapshot.settings.thread_revision
+            && witness.policy_epoch == snapshot.settings.effective.policy_epoch
+            && witness.durable_replayability_digest == expected_replayability_digest
+            && witness.capability_fingerprint == canonical_fingerprint;
+        let canonical_task = expected_revision.is_none()
+            && task.revision.get() == 1
+            && matches!(task.task_type, super::SurfaceTaskType::MainSession)
+            && matches!(task.status, super::SurfaceTaskStatus::Running)
+            && task.backgrounded
+            && task.started_at.is_some()
+            && task.completed_at.is_none()
+            && task.parent_operation.as_ref() == Some(&operation.operation_id)
+            && task.background_fence.as_ref() == Some(background_fence)
+            && task.workflow_run_id.is_none()
+            && task.subagent_id.is_none()
+            && task.pending_interaction_id.is_none()
+            && task.result.is_none()
+            && task.error.is_none();
+        let canonical_transfer = transferred_scope_fence == &first_generation.fence
+            && transferred_fence == &first_generation.fence
+            && background_fence.operation_fence == first_generation.fence
+            && transferred_task_id.as_ref() == Some(&task.task_id);
+        let identities_are_fresh = operation_ids.insert(operation.operation_id.clone())
+            && request_ids.insert(operation.request_id.clone())
+            && task_ids.insert(task.task_id.clone())
+            && !background_fences.contains(background_fence)
+            && previous_task_id
+                .as_ref()
+                .is_none_or(|previous| previous < &task.task_id);
+        if !canonical_operation
+            || !canonical_generation
+            || !canonical_start
+            || !canonical_task
+            || !canonical_transfer
+            || !identities_are_fresh
+        {
+            return None;
+        }
+
+        last_reservation_sequence = next_reservation_sequence;
+        previous_task_id = Some(task.task_id.clone());
+        background_fences.push(background_fence.clone());
+        tasks.push(task.clone());
+    }
+    Some(tasks)
+}
+
+fn recovered_active_task_adoption_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    active_task_adoption_shape(state, issued_permits, actor, batch, owner_epoch).is_some()
+}
+
+fn active_task_adoption_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    receipt: &LegacyActiveTaskAdoptionReceipt,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !receipt.is_valid()
+        || receipt.session_id()
+            != uuid::Uuid::from_bytes(*state.snapshot().thread.thread_id.as_bytes()).to_string()
+        || receipt
+            .records()
+            .windows(2)
+            .any(|records| records[0].id() >= records[1].id())
+        || receipt.records().iter().any(|record| {
+            record.publication_revision() == 0
+                || record.publication_revision() >= receipt.publication_horizon()
+        })
