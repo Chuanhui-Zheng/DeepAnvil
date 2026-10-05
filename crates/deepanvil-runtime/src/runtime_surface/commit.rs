@@ -2359,3 +2359,790 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
         self.materialize_cold_owner_takeover(materialization)?;
         let operation = self
+            .state
+            .snapshot()
+            .foreground_operation
+            .iter()
+            .chain(self.state.snapshot().queued_operations.iter())
+            .chain(self.state.snapshot().operation_history.iter())
+            .find(|operation| &operation.operation_id == operation_id)
+            .cloned()
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        match action {
+            RecoveryAction::FinalizeRequested => {
+                let finalize_intent_id = super::SurfaceFinalizeIntentId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7");
+                let terminal_commit_id =
+                    super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                        .expect("generated UUID is v7");
+                let finalizing = self.operation_recovery_batch(
+                    operation_id,
+                    super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                        .expect("generated UUID is v7"),
+                    vec![super::OperationPatch::FinalizationStarted {
+                        operation_id: operation_id.clone(),
+                        finalize_intent_id: finalize_intent_id.clone(),
+                        terminal_commit_id: terminal_commit_id.clone(),
+                        selected_cause: super::OperationFinalizationCause::Reservation(
+                            super::ReservationFinalizerReason::RuntimeRestart,
+                        ),
+                        suspended_cause: None,
+                        expected_settlements: Vec::new(),
+                    }],
+                )?;
+                let finalizer_permit =
+                    self.issue_finalizer_permit(operation_id.clone(), finalize_intent_id.clone());
+                self.commit_batch(&finalizer_permit, &finalizing)?;
+
+                let terminal = self.operation_recovery_batch(
+                    operation_id,
+                    terminal_commit_id,
+                    vec![super::OperationPatch::Terminal {
+                        record: super::OperationTerminalRecord {
+                            operation_id: operation_id.clone(),
+                            finalize_intent_id,
+                            terminal: super::OperationTerminal::NotAdmitted {
+                                reason: super::NotAdmittedReason::RuntimeRestart,
+                            },
+                            usage: super::UsageTotals::default(),
+                            source_diagnostic_digest: None,
+                            settlement_receipts: Vec::new(),
+                            completion_proof: recovered_completion_proof(
+                                self.state.snapshot(),
+                                &operation,
+                            ),
+                            committed_at: super::UnixMillis::new(0),
+                        },
+                    }],
+                )?;
+                self.commit_batch(&finalizer_permit, &terminal)?;
+                Ok(action)
+            }
+            RecoveryAction::StopAndSuspend => {
+                let generation = self
+                    .recovery_generation(&operation)
+                    .cloned()
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                let batch = self.operation_recovery_batch(
+                    operation_id,
+                    super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                        .expect("generated UUID is v7"),
+                    vec![
+                        super::OperationPatch::GenerationStopped {
+                            fence: generation.fence.clone(),
+                            reason: super::GenerationStopReason::NotStarted {
+                                reason: super::NotStartedReason::RuntimeRestart,
+                            },
+                            usage_delta: super::UsageTotals::default(),
+                        },
+                        super::OperationPatch::Suspended {
+                            operation_id: operation_id.clone(),
+                            cause: super::SuspensionCause::RecoveryRequired {
+                                generation_id: generation.fence.generation_id,
+                            },
+                        },
+                    ],
+                )?;
+                let recovery_permit = self.issue_recovery_permit(generation.fence);
+                self.commit_batch(&recovery_permit, &batch)?;
+                Ok(action)
+            }
+            RecoveryAction::StopAndFinalizeRuntimeRestart
+            | RecoveryAction::StopAndFinalizeClientCapabilityUnavailable
+            | RecoveryAction::StopAndFinalizeRecoveryAbort => {
+                let generation = self
+                    .recovery_generation(&operation)
+                    .cloned()
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                let has_external_effect_ambiguity =
+                    self.state.snapshot().tools.iter().any(|tool| {
+                        tool.capability_calls.iter().any(|call| {
+                            call.fence == generation.fence
+                                && matches!(
+                                    &call.state,
+                                    super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                        ..
+                                    }
+                                )
+                        })
+                    });
+                let has_remote_cleanup_ambiguity = self.state.snapshot().tools.iter().any(|tool| {
+                    tool.terminal_leases.iter().any(|lease| {
+                        matches!(
+                            lease.state,
+                            super::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous { .. }
+                        )
+                    })
+                });
+                let stop_reason = match action {
+                    RecoveryAction::StopAndFinalizeRuntimeRestart
+                        if has_remote_cleanup_ambiguity =>
+                    {
+                        super::GenerationStopReason::ExecutionFailed {
+                            class:
+                                super::GenerationExecutionFailureClass::RemoteResourceCleanupAmbiguous,
+                            message: super::SafeDiagnosticText::try_new(
+                                "remote terminal cleanup is ambiguous after runtime restart",
+                            )
+                            .expect("static diagnostic is bounded"),
+                        }
+                    }
+                    RecoveryAction::StopAndFinalizeRuntimeRestart
+                        if has_external_effect_ambiguity =>
+                    {
+                        super::GenerationStopReason::ExecutionFailed {
+                            class: super::GenerationExecutionFailureClass::ExternalEffectAmbiguous,
+                            message: super::SafeDiagnosticText::try_new(
+                                "external file write effect is ambiguous after runtime restart",
+                            )
+                            .expect("static diagnostic is bounded"),
+                        }
+                    }
+                    RecoveryAction::StopAndFinalizeRuntimeRestart => {
+                        super::GenerationStopReason::RuntimeRestart
+                    }
+                    RecoveryAction::StopAndFinalizeClientCapabilityUnavailable => {
+                        super::GenerationStopReason::ExecutionFailed {
+                            class:
+                                super::GenerationExecutionFailureClass::ClientCapabilityUnavailable,
+                            message: super::SafeDiagnosticText::try_new(
+                                "required client capability became unavailable",
+                            )
+                            .expect("static diagnostic is bounded"),
+                        }
+                    }
+                    RecoveryAction::StopAndFinalizeRecoveryAbort => {
+                        super::GenerationStopReason::NotStarted {
+                            reason: super::NotStartedReason::RuntimeRestart,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let recovery_abort =
+                    super::SuspendedFinalizationCause::RecoveryAbortNonReplayable {
+                        last_generation: generation.fence.generation_id,
+                    };
+                let (selected_cause, suspended_cause) =
+                    if matches!(operation.phase, super::OperationPhase::Suspended { .. }) {
+                        (
+                            super::OperationFinalizationCause::Suspended(recovery_abort.clone()),
+                            Some(recovery_abort),
+                        )
+                    } else if action == RecoveryAction::StopAndFinalizeRecoveryAbort
+                        && matches!(
+                            materialization,
+                            super::MaterializationCause::ColdOwnerTakeover { .. }
+                        )
+                    {
+                        (
+                            super::OperationFinalizationCause::Reservation(
+                                super::ReservationFinalizerReason::RuntimeRestart,
+                            ),
+                            None,
+                        )
+                    } else {
+                        (
+                            super::OperationFinalizationCause::GenerationStop(stop_reason.clone()),
+                            None,
+                        )
+                    };
+                let batch = self.recovery_stop_and_finalize_batch(
+                    operation_id,
+                    generation.fence.clone(),
+                    stop_reason,
+                    selected_cause,
+                    suspended_cause,
+                )?;
+                let recovery_permit = self.issue_recovery_permit(generation.fence);
+                self.commit_batch(&recovery_permit, &batch)?;
+                Ok(action)
+            }
+            RecoveryAction::FinalizeRecoveryAbort => {
+                let generation = self
+                    .recovery_generation(&operation)
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                let finalize_intent_id = super::SurfaceFinalizeIntentId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .expect("generated UUID is v7");
+                let suspended_cause =
+                    super::SuspendedFinalizationCause::RecoveryAbortNonReplayable {
+                        last_generation: generation.fence.generation_id,
+                    };
+                let batch = self.recovery_finalization_batch(
+                    operation_id,
+                    finalize_intent_id.clone(),
+                    super::OperationFinalizationCause::Suspended(suspended_cause.clone()),
+                    Some(suspended_cause),
+                )?;
+                let finalizer_permit =
+                    self.issue_finalizer_permit(operation_id.clone(), finalize_intent_id);
+                self.commit_batch(&finalizer_permit, &batch)?;
+                Ok(action)
+            }
+            RecoveryAction::StopAndRebaseSuspension => {
+                let generation = self
+                    .recovery_generation(&operation)
+                    .cloned()
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                let super::OperationPhase::Suspended { cause } = operation.phase else {
+                    return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+                };
+                let batch = self.operation_recovery_batch(
+                    operation_id,
+                    super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                        .expect("generated UUID is v7"),
+                    vec![
+                        super::OperationPatch::GenerationStopped {
+                            fence: generation.fence.clone(),
+                            reason: super::GenerationStopReason::NotStarted {
+                                reason: super::NotStartedReason::RuntimeRestart,
+                            },
+                            usage_delta: zero_usage(),
+                        },
+                        super::OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                            operation_id: operation_id.clone(),
+                            previous_cause: cause,
+                            replacement_fence: generation.fence.clone(),
+                            rebased_cause: super::SuspensionCause::RecoveryRequired {
+                                generation_id: generation.fence.generation_id,
+                            },
+                        },
+                    ],
+                )?;
+                let recovery_permit = self.issue_recovery_permit(generation.fence);
+                self.commit_batch(&recovery_permit, &batch)?;
+                Ok(action)
+            }
+            RecoveryAction::ReconcileOriginalFinalizer => {
+                let finalization = operation
+                    .finalization
+                    .as_ref()
+                    .cloned()
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                if !finalization.expected_settlements.is_empty() {
+                    let store =
+                        settlement_store
+                            .as_deref_mut()
+                            .ok_or(SurfaceCommitError::Settlement(
+                                super::SettlementError::StoreUnavailable,
+                            ))?;
+                    let intent = super::DurableFinalizeIntent::new(
+                        finalization.finalize_intent_id.clone(),
+                        finalization.expected_settlements.clone(),
+                    )
+                    .map_err(SurfaceCommitError::Settlement)?;
+                    let receipts = super::reconcile_finalize_intent(&intent, store)
+                        .map_err(SurfaceCommitError::Settlement)?;
+                    let missing = receipts
+                        .into_iter()
+                        .filter(|receipt| {
+                            !finalization
+                                .settled
+                                .iter()
+                                .any(|settled| settled.settlement_id == receipt.settlement_id)
+                        })
+                        .map(
+                            |receipt| super::OperationPatch::FinalizationSettlementRecorded {
+                                operation_id: operation_id.clone(),
+                                finalize_intent_id: finalization.finalize_intent_id.clone(),
+                                receipt,
+                            },
+                        )
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        let settlement_batch = self.operation_recovery_batch(
+                            operation_id,
+                            super::SurfaceCommitId::try_from_bytes(
+                                *uuid::Uuid::now_v7().as_bytes(),
+                            )
+                            .expect("generated UUID is v7"),
+                            missing,
+                        )?;
+                        let finalizer_permit = self.issue_finalizer_permit(
+                            operation_id.clone(),
+                            finalization.finalize_intent_id.clone(),
+                        );
+                        self.commit_batch(&finalizer_permit, &settlement_batch)?;
+                    }
+                }
+                let operation = self
+                    .state
+                    .snapshot()
+                    .foreground_operation
+                    .iter()
+                    .chain(self.state.snapshot().queued_operations.iter())
+                    .chain(self.state.snapshot().operation_history.iter())
+                    .find(|operation| &operation.operation_id == operation_id)
+                    .cloned()
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                let finalization = operation
+                    .finalization
+                    .as_ref()
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                let usage = recovered_operation_usage(self.state.snapshot(), operation_id);
+                let terminal = terminal_from_finalization(&operation, finalization, &usage)?;
+                let batch = self.operation_recovery_batch(
+                    operation_id,
+                    finalization.terminal_commit_id.clone(),
+                    vec![super::OperationPatch::Terminal {
+                        record: super::OperationTerminalRecord {
+                            operation_id: operation_id.clone(),
+                            finalize_intent_id: finalization.finalize_intent_id.clone(),
+                            terminal,
+                            usage,
+                            source_diagnostic_digest: None,
+                            settlement_receipts: finalization.settled.clone(),
+                            completion_proof: recovered_completion_proof(
+                                self.state.snapshot(),
+                                &operation,
+                            ),
+                            committed_at: super::UnixMillis::new(0),
+                        },
+                    }],
+                )?;
+                let finalizer_permit = self.issue_finalizer_permit(
+                    operation_id.clone(),
+                    finalization.finalize_intent_id.clone(),
+                );
+                self.commit_batch(&finalizer_permit, &batch)?;
+                Ok(action)
+            }
+            RecoveryAction::ExposeRecoveryRequired
+            | RecoveryAction::ExposeRetryFinalization
+            | RecoveryAction::ExposeRetryProjection
+            | RecoveryAction::NoOp => Ok(action),
+        }
+    }
+
+    pub(crate) fn materialize_cold_owner_takeover(
+        &mut self,
+        materialization: &super::MaterializationCause,
+    ) -> Result<(), SurfaceCommitError> {
+        let super::MaterializationCause::ColdOwnerTakeover {
+            new_incarnation,
+            new_owner_epoch,
+        } = materialization
+        else {
+            return Ok(());
+        };
+        let snapshot = self.state.snapshot();
+        if snapshot.cursor.incarnation == *new_incarnation
+            && snapshot.thread.owner_epoch == *new_owner_epoch
+        {
+            return if self
+                .cold_takeover_authority
+                .as_ref()
+                .is_some_and(|authority| {
+                    authority.authorizes_transition(snapshot, new_incarnation, new_owner_epoch)
+                }) {
+                Ok(())
+            } else {
+                Err(SurfaceCommitError::StaleOwnerEpoch)
+            };
+        }
+        if !self
+            .cold_takeover_authority
+            .as_ref()
+            .is_some_and(|authority| {
+                authority.authorizes_transition(snapshot, new_incarnation, new_owner_epoch)
+            })
+            || new_owner_epoch != &self.owner_epoch
+            || snapshot.thread.owner_epoch >= *new_owner_epoch
+            || snapshot.cursor.incarnation == *new_incarnation
+        {
+            return Err(SurfaceCommitError::StaleOwnerEpoch);
+        }
+
+        let cursor_before = snapshot.cursor.clone();
+        let durable_revision = match cursor_before.source_revision {
+            super::CursorSourceRevision::Recorded { durable_revision } => {
+                super::DurableRevision::try_new(
+                    durable_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                )
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?
+            }
+            super::CursorSourceRevision::Ephemeral { .. } => {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+        };
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: *new_owner_epoch,
+            durable_revision,
+            commit_id: super::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+        };
+        let event = super::SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: super::SurfaceEventId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: super::SurfaceEvent::Session(super::SessionPatch::OwnerEpochChanged {
+                previous: snapshot.thread.owner_epoch,
+                next: *new_owner_epoch,
+            }),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: cursor_before.clone(),
+            cursor_after: super::SurfaceCursor {
+                incarnation: new_incarnation.clone(),
+                next_seq: super::SequenceNumber::new(
+                    cursor_before
+                        .next_seq
+                        .get()
+                        .checked_add(1)
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                ),
+                source_revision: super::CursorSourceRevision::Recorded { durable_revision },
+                ..cursor_before
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: super::Sha256Digest::new([0; 32]),
+            events: super::NonEmptyVec::try_new(vec![event])
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+        };
+        batch.batch_digest = super::canonical_batch_digest(&batch);
+        self.commit_actor_batch(&batch)?;
+        if let Some(authority) = self.cold_takeover_authority.as_mut() {
+            authority.new_incarnation = Some(new_incarnation.clone());
+        }
+        Ok(())
+    }
+
+    fn issue_finalizer_permit(
+        &mut self,
+        operation_id: super::SurfaceOperationId,
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+    ) -> SurfacePublisherPermit {
+        self.register_permit(SurfacePublisherPermit::Finalizer {
+            permit_id: next_permit_id(),
+            operation_id,
+            finalize_intent_id,
+            owner_epoch: self.owner_epoch,
+        })
+    }
+
+    fn issue_recovery_permit(
+        &mut self,
+        historical_fence: super::SurfaceOperationFence,
+    ) -> SurfacePublisherPermit {
+        self.register_permit(SurfacePublisherPermit::Recovery {
+            permit_id: next_permit_id(),
+            current_owner_epoch: self.owner_epoch,
+            historical_fence,
+        })
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: the exact historical operation/generation fence, stable tool
+    ///   invocation id, and projected invocation revision observed by a cold
+    ///   recovery owner.
+    /// - Output: an explicit commit authority only when the materialized cold
+    ///   owner still owns that historical operation and the projected durable
+    ///   `InvocationStarted` receipt matches every supplied identity.
+    /// - Errors: stale owner/fence/revision, missing generation/tool/receipt,
+    ///   or a non-running/non-completed tool projection are rejected without
+    ///   changing durable state.
+    /// - State changes and external calls: none; issuance is a read-only
+    ///   authorization step and does not dispatch or commit anything.
+    pub(crate) fn issue_historical_tool_result_commit_authority(
+        &self,
+        historical_fence: super::SurfaceOperationFence,
+        invocation_id: super::SurfaceToolCallId,
+        expected_projection_revision: super::ToolInvocationRevision,
+    ) -> Result<HistoricalToolResultCommitAuthority, SurfaceCommitError> {
+        let cold_owner = self
+            .cold_takeover_authority
+            .as_ref()
+            .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+        self.historical_tool_result_authority(
+            cold_owner,
+            self.owner_epoch,
+            historical_fence,
+            invocation_id,
+            expected_projection_revision,
+        )
+    }
+
+    fn historical_tool_result_authority(
+        &self,
+        cold_owner: &ColdOwnerTakeoverAuthority,
+        owner_epoch: ThreadOwnerEpoch,
+        historical_fence: super::SurfaceOperationFence,
+        invocation_id: super::SurfaceToolCallId,
+        expected_projection_revision: super::ToolInvocationRevision,
+    ) -> Result<HistoricalToolResultCommitAuthority, SurfaceCommitError> {
+        let snapshot = self.state.snapshot();
+        if !cold_owner.authorizes_historical_commit(
+            &historical_fence,
+            snapshot,
+            &snapshot.cursor.incarnation,
+            owner_epoch,
+        ) {
+            return Err(SurfaceCommitError::StalePublisherPermit);
+        }
+        let generation = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| operation.operation_id == historical_fence.operation_id)
+            .and_then(|operation| {
+                operation
+                    .generations
+                    .iter()
+                    .find(|generation| generation.fence == historical_fence)
+            })
+            .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+        let tool = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == invocation_id)
+            .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+        let invocation_started = tool
+            .invocation_started
+            .as_ref()
+            .filter(|receipt| {
+                receipt.invocation_id() == &invocation_id
+                    && receipt.fence() == &historical_fence
+                    && receipt.revision() == expected_projection_revision
+            })
+            .cloned()
+            .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+        if tool.request.turn_id != generation.logical_turn_id
+            || !matches!(
+                tool.state,
+                super::SurfaceToolViewState::Running | super::SurfaceToolViewState::Completed
+            )
+        {
+            return Err(SurfaceCommitError::StalePublisherPermit);
+        }
+        Ok(HistoricalToolResultCommitAuthority {
+            current_owner_epoch: owner_epoch,
+            current_incarnation: snapshot.cursor.incarnation.clone(),
+            historical_fence,
+            invocation_id,
+            invocation_started,
+            expected_projection_revision,
+        })
+    }
+
+    fn register_permit(&mut self, permit: SurfacePublisherPermit) -> SurfacePublisherPermit {
+        self.issued_permits.push(permit.clone());
+        permit
+    }
+
+    fn issue_exact_recovered_authority(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<RecoveredBatchAuthority, SurfaceCommitError> {
+        let actor = self.actor_control_permit.clone();
+        if permit_authorizes(
+            &self.state,
+            &self.issued_permits,
+            &actor,
+            batch,
+            self.owner_epoch,
+        ) && finalizer_background_scope_matches_state(&self.state, &actor, batch)
+            && recovery_capability_completion_matches_state(&self.state, &actor, batch)
+            && recovery_manual_compaction_matches_state(&self.state, &actor, batch)
+        {
+            return Ok(RecoveredBatchAuthority::Single(actor));
+        }
+        if recovered_terminal_task_reconciliation_authorized(
+            &self.state,
+            &self.issued_permits,
+            &actor,
+            batch,
+            self.owner_epoch,
+        ) {
+            return Ok(RecoveredBatchAuthority::RecoveredTaskReconciliation { actor });
+        }
+        if recovered_active_task_adoption_authorized(
+            &self.state,
+            &self.issued_permits,
+            &actor,
+            batch,
+            self.owner_epoch,
+        ) {
+            return Ok(RecoveredBatchAuthority::RecoveredActiveTaskAdoption { actor });
+        }
+
+        let events = batch.events.as_slice();
+        if let [completed, ..] = events
+            && let (
+                SurfaceScope::Generation { fence },
+                super::SurfaceEvent::Tool(super::ToolPatch::Completed { result }),
+                CommitClass::Recorded {
+                    thread_owner_epoch, ..
+                },
+            ) = (&completed.scope, &completed.event, &batch.commit_class)
+            && fence.thread_owner_epoch < *thread_owner_epoch
+            && result.terminal.source == super::ToolTerminalSource::Observed
+            && result.terminal.invocation_started == super::ToolInvocationStarted::Yes
+            && !matches!(
+                result.terminal.kind,
+                super::SurfaceToolResultKind::ExternalEffectAmbiguous
+                    | super::SurfaceToolResultKind::ObservationUnavailable
+                    | super::SurfaceToolResultKind::CleanupAmbiguous
+            )
+        {
+            let cold_owner = self
+                .cold_takeover_authority
+                .as_ref()
+                .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+            let receipt = self
+                .state
+                .snapshot()
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == result.tool_call_id)
+                .and_then(|tool| tool.invocation_started.as_ref())
+                .ok_or(SurfaceCommitError::StalePublisherPermit)?;
+            let authority = self.historical_tool_result_authority(
+                cold_owner,
+                *thread_owner_epoch,
+                fence.clone(),
+                result.tool_call_id.clone(),
+                receipt.revision(),
+            )?;
+            if !historical_tool_result_commit_authorized(
+                &self.state,
+                Some(cold_owner),
+                &authority,
+                batch,
+                *thread_owner_epoch,
+            ) {
+                return Err(SurfaceCommitError::StalePublisherPermit);
+            }
+            return Ok(RecoveredBatchAuthority::HistoricalToolResult { authority });
+        }
+        if let [task_event, terminal_event] = events
+            && matches!(
+                (&task_event.scope, &task_event.event),
+                (
+                    SurfaceScope::Thread,
+                    super::SurfaceEvent::Task(super::TaskPatch::StatusChanged { .. })
+                )
+            )
+            && let super::SurfaceEvent::Operation(super::OperationPatch::Terminal { record }) =
+                &terminal_event.event
+        {
+            let finalizer = SurfacePublisherPermit::Finalizer {
+                permit_id: next_permit_id(),
+                operation_id: record.operation_id.clone(),
+                finalize_intent_id: record.finalize_intent_id.clone(),
+                owner_epoch: self.owner_epoch,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(finalizer.clone());
+            if actor_finalizer_task_terminal_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &finalizer,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::ActorFinalizerTaskTerminal {
+                    actor,
+                    finalizer: self.register_permit(finalizer),
+                });
+            }
+        }
+        if let [control, ..] = events
+            && let (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Operation(super::OperationPatch::ControlIntentCommitted {
+                    ..
+                }),
+            ) = (&control.scope, &control.event)
+        {
+            let background = SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(background.clone());
+            if actor_background_control_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &background,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::ActorBackgroundControl {
+                    actor,
+                    background: self.register_permit(background),
+                });
+            }
+        }
+        if events.len() >= 4
+            && let [.., stop, _, suspended] = events
+            && let (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                    reason: super::GenerationStopReason::ProviderSuspended,
+                    ..
+                }),
+            ) = (&stop.scope, &stop.event)
+            && matches!(
+                &suspended.event,
+                super::SurfaceEvent::Operation(super::OperationPatch::Suspended { .. })
+            )
+        {
+            let background = SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(background.clone());
+            if provider_background_suspend_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &background,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::ProviderBackgroundSuspend {
+                    actor,
+                    background: self.register_permit(background),
+                });
+            }
+        }
+        if let [route_event] = events
+            && let (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Interaction(super::InteractionPatch::RouteChanged { .. }),
+            ) = (&route_event.scope, &route_event.event)
+        {
+            let background = SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(background.clone());
+            if provider_background_interaction_route_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &background,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(
+                    RecoveredBatchAuthority::ProviderBackgroundInteractionRoute {
+                        actor,
+                        background: self.register_permit(background),
+                    },
+                );
