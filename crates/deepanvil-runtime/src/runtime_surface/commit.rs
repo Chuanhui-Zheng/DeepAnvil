@@ -1572,3 +1572,790 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
         hub.repair_committed(snapshot, publications);
         self.surface_hub = Some(hub);
         self.recovered_publications.clear();
+        Ok(())
+    }
+
+    pub fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    pub fn recovery_action(
+        &self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+    ) -> Option<RecoveryAction> {
+        let snapshot = self.state.snapshot();
+        let materialization_class = match materialization {
+            super::MaterializationCause::SameProcessProjectionReset {
+                retained_incarnation,
+            } if retained_incarnation == &snapshot.cursor.incarnation => {
+                RecoveryMaterialization::SameProcessProjectionReset
+            }
+            super::MaterializationCause::ColdOwnerTakeover {
+                new_incarnation,
+                new_owner_epoch,
+            } if self
+                .cold_takeover_authority
+                .as_ref()
+                .is_some_and(|authority| {
+                    authority.authorizes(operation_id, snapshot, new_incarnation, new_owner_epoch)
+                }) =>
+            {
+                RecoveryMaterialization::ColdOwnerTakeover
+            }
+            _ => return None,
+        };
+        let operation = snapshot
+            .foreground_operation
+            .iter()
+            .chain(snapshot.queued_operations.iter())
+            .chain(snapshot.operation_history.iter())
+            .find(|operation| &operation.operation_id == operation_id)?;
+        let phase = match &operation.phase {
+            super::OperationPhase::Requested => RecoverySourcePhase::Requested,
+            super::OperationPhase::Admitted => {
+                let generation = operation.generations.last()?;
+                match generation.phase {
+                    super::GenerationPhase::Reserved => RecoverySourcePhase::Reserved,
+                    super::GenerationPhase::Started | super::GenerationPhase::Transferred => {
+                        RecoverySourcePhase::StartedOrTransferred {
+                            exact_terminal_interaction_unavailable: snapshot
+                                .interactions
+                                .iter()
+                                .any(|interaction| {
+                                    interaction.fence == generation.fence
+                                        && (matches!(
+                                            &interaction.lifecycle,
+                                            super::SurfaceInteractionLifecycle::Expired { .. }
+                                                | super::SurfaceInteractionLifecycle::Cancelled {
+                                                    reason:
+                                                        super::InteractionCancelReason::CapabilityUnavailable
+                                                        | super::InteractionCancelReason::ExpiryAuthorityUnavailable { .. },
+                                                }
+                                        ) || (matches!(
+                                            materialization_class,
+                                            RecoveryMaterialization::ColdOwnerTakeover
+                                        ) && matches!(
+                                            interaction.lifecycle,
+                                            super::SurfaceInteractionLifecycle::Resolved { .. }
+                                        ) && matches!(
+                                            interaction.kind,
+                                            super::SurfaceInteractionKind::ToolApproval
+                                                | super::SurfaceInteractionKind::PermissionRequest
+                                                | super::SurfaceInteractionKind::UserInput
+                                                | super::SurfaceInteractionKind::McpElicitation
+                                        ) && matches!(
+                                            interaction.recovery_disposition,
+                                            super::InteractionUnavailableDisposition::FailOperation
+                                        )))
+                                }),
+                        }
+                    }
+                    super::GenerationPhase::Stopped => return None,
+                }
+            }
+            super::OperationPhase::Suspended { .. } => {
+                let resume_starting = matches!(
+                    (&operation.pending_control, operation.generations.last()),
+                    (
+                        Some(super::PendingControlIntent::ResumeStarting { generation_fence }),
+                        Some(generation),
+                    ) if generation.phase == super::GenerationPhase::Reserved
+                        && generation_fence == &generation.fence
+                );
+                // Earlier versions left a suspension in the foreground when recovery
+                // found an admission whose worker had never started.
+                if !resume_starting
+                    && materialization_class == RecoveryMaterialization::ColdOwnerTakeover
+                    && matches!(
+                        (&operation.phase, operation.generations.last()),
+                        (
+                            super::OperationPhase::Suspended {
+                                cause: super::SuspensionCause::RecoveryRequired { generation_id },
+                            },
+                            Some(generation),
+                        ) if generation.attempt == super::GenerationAttempt::Initial
+                            && generation.fence.generation_id == *generation_id
+                            && generation.stop_reason == Some(super::GenerationStopReason::NotStarted {
+                                reason: super::NotStartedReason::RuntimeRestart,
+                            })
+                    )
+                {
+                    return Some(RecoveryAction::FinalizeRecoveryAbort);
+                }
+                if resume_starting {
+                    RecoverySourcePhase::ResumeStartingReserved
+                } else {
+                    RecoverySourcePhase::Suspended
+                }
+            }
+            super::OperationPhase::Finalizing { .. } => RecoverySourcePhase::Finalizing,
+            super::OperationPhase::FinalizingDegraded { .. } => {
+                let cause = match self.state.finalization_degraded_cause(operation_id)? {
+                    super::FinalizationDegradedCause::MissingFinalization { .. } => {
+                        RecoveryDegradedCause::MissingFinalization
+                    }
+                    super::FinalizationDegradedCause::TerminalProjectionPending { .. } => {
+                        RecoveryDegradedCause::TerminalProjectionPending
+                    }
+                };
+                RecoverySourcePhase::FinalizingDegraded { cause }
+            }
+            super::OperationPhase::Terminal => RecoverySourcePhase::Terminal,
+        };
+        let replayability = match phase {
+            RecoverySourcePhase::Requested
+            | RecoverySourcePhase::StartedOrTransferred { .. }
+            | RecoverySourcePhase::Finalizing
+            | RecoverySourcePhase::FinalizingDegraded { .. }
+            | RecoverySourcePhase::Terminal => RecoveryReplayability::NotApplicable,
+            RecoverySourcePhase::Reserved
+            | RecoverySourcePhase::Suspended
+            | RecoverySourcePhase::ResumeStartingReserved => {
+                let replayability = &operation.generations.last()?.replayability;
+                match replayability {
+                    super::Replayability::Replayable { .. } => RecoveryReplayability::Replayable,
+                    super::Replayability::NonReplayable { live_capsule, .. } => {
+                        let current = matches!(
+                            (live_capsule, materialization_class),
+                            (
+                                super::LiveOperationCapsule::Available { incarnation },
+                                RecoveryMaterialization::SameProcessProjectionReset,
+                            ) if incarnation == &snapshot.cursor.incarnation
+                        );
+                        if current {
+                            RecoveryReplayability::NonReplayableCurrent
+                        } else {
+                            RecoveryReplayability::NonReplayableNotCurrent
+                        }
+                    }
+                }
+            }
+        };
+        Some(decide_post_materialization_recovery(
+            phase,
+            replayability,
+            materialization_class,
+        ))
+    }
+
+    pub fn recover_operation(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+    ) -> Result<RecoveryAction, SurfaceCommitError> {
+        self.recover_operation_inner(operation_id, materialization, None)
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: one interrupted operation, its cold-owner materialization,
+    ///   and a bounded safe diagnostic classifying why a persisted
+    ///   interaction checkpoint cannot be restarted.
+    /// - Output: begins the normal durable stop/finalize sequence with that
+    ///   exact failure reason when the operation still owns a live generation;
+    ///   otherwise preserves the ordinary recovery action.
+    /// - Errors: rejects stale/missing operation state or any unauthorized
+    ///   recovery batch before append.
+    /// - State changes and external calls: may append generation-stop and
+    ///   finalization facts; it never reconstructs a waiter, resumes a call
+    ///   stack, dispatches a provider, or invokes a tool.
+    pub(crate) fn recover_operation_checkpoint_rejection(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+        class: super::GenerationExecutionFailureClass,
+        message: super::SafeDiagnosticText,
+    ) -> Result<RecoveryAction, SurfaceCommitError> {
+        let action = self
+            .recovery_action(operation_id, materialization)
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        if !matches!(
+            action,
+            RecoveryAction::StopAndFinalizeRuntimeRestart
+                | RecoveryAction::StopAndFinalizeClientCapabilityUnavailable
+                | RecoveryAction::StopAndFinalizeRecoveryAbort
+        ) {
+            return self.recover_operation_inner(operation_id, materialization, None);
+        }
+        self.materialize_cold_owner_takeover(materialization)?;
+        let operation = self
+            .state
+            .snapshot()
+            .foreground_operation
+            .iter()
+            .chain(self.state.snapshot().queued_operations.iter())
+            .chain(self.state.snapshot().operation_history.iter())
+            .find(|operation| &operation.operation_id == operation_id)
+            .cloned()
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        let generation = self
+            .recovery_generation(&operation)
+            .cloned()
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        let stop_reason = super::GenerationStopReason::ExecutionFailed { class, message };
+        let mut batch = self.recovery_stop_and_finalize_batch(
+            operation_id,
+            generation.fence.clone(),
+            stop_reason.clone(),
+            super::OperationFinalizationCause::GenerationStop(stop_reason),
+            None,
+        )?;
+        let pending_interactions = self
+            .state
+            .snapshot()
+            .interactions
+            .iter()
+            .filter(|interaction| {
+                interaction.fence == generation.fence
+                    && matches!(
+                        interaction.lifecycle,
+                        super::SurfaceInteractionLifecycle::Requested
+                    )
+                    && matches!(
+                        interaction.recovery_disposition,
+                        super::InteractionUnavailableDisposition::FailOperation
+                            | super::InteractionUnavailableDisposition::RestartableToolApproval {
+                                ..
+                            }
+                            | super::InteractionUnavailableDisposition::RestartablePermissionRequest {
+                                ..
+                            }
+                            | super::InteractionUnavailableDisposition::RestartableUserInput {
+                                ..
+                            }
+                            | super::InteractionUnavailableDisposition::RestartableMcpElicitation {
+                                ..
+                            }
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !pending_interactions.is_empty() {
+            let mut events = pending_interactions
+                .into_iter()
+                .map(
+                    |interaction| -> Result<super::SurfaceEventEnvelope, SurfaceCommitError> {
+                        let next_revision = super::InteractionRevision::try_new(
+                            interaction
+                                .revision
+                                .get()
+                                .checked_add(1)
+                                .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                        )
+                        .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                        Ok(super::SurfaceEventEnvelope {
+                            ordinal: 0,
+                            event_id: super::SurfaceEventId::try_from_bytes(
+                                *uuid::Uuid::now_v7().as_bytes(),
+                            )
+                            .expect("generated UUID is v7"),
+                            commit_class: batch.commit_class.clone(),
+                            scope: if super::reducer::detached_child_permission_interaction_matches(
+                                self.state.snapshot(),
+                                &interaction,
+                                true,
+                                false,
+                            ) || super::reducer::detached_child_permission_interaction_terminal_matches(
+                                self.state.snapshot(),
+                                &interaction,
+                            ) {
+                                SurfaceScope::Thread
+                            } else {
+                                SurfaceScope::Generation {
+                                    fence: interaction.fence.clone(),
+                                }
+                            },
+                            event: super::SurfaceEvent::Interaction(
+                                super::InteractionPatch::Cancelled {
+                                    interaction_id: interaction.interaction_id,
+                                    expected_revision: interaction.revision,
+                                    next_revision,
+                                    reason: super::InteractionCancelReason::CapabilityUnavailable,
+                                },
+                            ),
+                        })
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()?;
+            events.extend(batch.events.as_slice().iter().cloned());
+            if events.len() as u64 > super::SURFACE_COMMIT_BATCH_EVENT_LIMIT {
+                return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+            }
+            for (ordinal, event) in events.iter_mut().enumerate() {
+                event.ordinal = ordinal as u32;
+            }
+            let event_count = u32::try_from(events.len())
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+            batch.cursor_after.next_seq = super::SequenceNumber::new(
+                batch
+                    .cursor_before
+                    .next_seq
+                    .get()
+                    .checked_add(u64::from(event_count))
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+            );
+            batch.event_count = event_count;
+            batch.events = super::NonEmptyVec::try_new(events)
+                .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+            batch.batch_digest = super::canonical_batch_digest(&batch);
+        }
+        let recovery_permit = self.issue_recovery_permit(generation.fence);
+        self.commit_batch(&recovery_permit, &batch)?;
+        Ok(action)
+    }
+
+    pub fn recover_unavailable_interactions(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+    ) -> Result<(), SurfaceCommitError> {
+        self.recover_unavailable_interactions_except(operation_id, materialization, &[])
+    }
+
+    pub(crate) fn recover_unavailable_interactions_except(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+        retained_interactions: &[super::SurfaceInteractionId],
+    ) -> Result<(), SurfaceCommitError> {
+        if self
+            .recovery_action(operation_id, materialization)
+            .is_none()
+        {
+            return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+        }
+        self.materialize_cold_owner_takeover(materialization)?;
+        let interactions = self
+            .state
+            .snapshot()
+            .interactions
+            .iter()
+            .filter(|interaction| {
+                interaction.fence.operation_id == *operation_id
+                    && !retained_interactions.contains(&interaction.interaction_id)
+                    && matches!(
+                        interaction.lifecycle,
+                        super::SurfaceInteractionLifecycle::Requested
+                    )
+                    && matches!(
+                        interaction.recovery_disposition,
+                        super::InteractionUnavailableDisposition::FailOperation
+                            | super::InteractionUnavailableDisposition::RestartableToolApproval { .. }
+                            | super::InteractionUnavailableDisposition::RestartablePermissionRequest { .. }
+                            | super::InteractionUnavailableDisposition::RestartableUserInput { .. }
+                            | super::InteractionUnavailableDisposition::RestartableMcpElicitation { .. }
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for interaction in interactions {
+            let next_revision = super::InteractionRevision::try_new(
+                interaction
+                    .revision
+                    .get()
+                    .checked_add(1)
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+            )
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+            let batch = self.interaction_recovery_batch(
+                interaction.fence.clone(),
+                super::InteractionPatch::Cancelled {
+                    interaction_id: interaction.interaction_id,
+                    expected_revision: interaction.revision,
+                    next_revision,
+                    reason: super::InteractionCancelReason::CapabilityUnavailable,
+                },
+            )?;
+            let permit = self.issue_recovery_permit(interaction.fence);
+            self.commit_batch(&permit, &batch)?;
+        }
+        Ok(())
+    }
+
+    pub fn recover_interrupted_capability_calls(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+    ) -> Result<(), SurfaceCommitError> {
+        if self
+            .recovery_action(operation_id, materialization)
+            .is_none()
+        {
+            return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+        }
+        self.materialize_cold_owner_takeover(materialization)?;
+        let calls = self
+            .state
+            .snapshot()
+            .tools
+            .iter()
+            .flat_map(|tool| tool.capability_calls.iter())
+            .filter(|call| {
+                call.fence.operation_id == *operation_id
+                    && matches!(
+                        (call.kind, &call.state),
+                        (
+                            super::SurfaceCapabilityCallKind::ReadTextFile,
+                            super::SurfaceCapabilityCallState::Prepared
+                                | super::SurfaceCapabilityCallState::WrittenAwaitingResponse
+                        ) | (
+                            super::SurfaceCapabilityCallKind::TerminalOutput
+                                | super::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                            super::SurfaceCapabilityCallState::Prepared
+                                | super::SurfaceCapabilityCallState::WrittenAwaitingResponse
+                        ) | (
+                            super::SurfaceCapabilityCallKind::WriteTextFile,
+                            super::SurfaceCapabilityCallState::Prepared
+                                | super::SurfaceCapabilityCallState::DeliveryPossible
+                                | super::SurfaceCapabilityCallState::WrittenAwaitingResponse
+                        ) | (
+                            super::SurfaceCapabilityCallKind::TerminalCreate,
+                            super::SurfaceCapabilityCallState::Prepared
+                                | super::SurfaceCapabilityCallState::DeliveryPossible
+                                | super::SurfaceCapabilityCallState::WrittenAwaitingResponse
+                        )
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for mut call in calls {
+            let message = match (call.kind, call.state) {
+                (
+                    super::SurfaceCapabilityCallKind::ReadTextFile
+                    | super::SurfaceCapabilityCallKind::TerminalOutput
+                    | super::SurfaceCapabilityCallKind::TerminalWaitForExit
+                    | super::SurfaceCapabilityCallKind::WriteTextFile
+                    | super::SurfaceCapabilityCallKind::TerminalCreate,
+                    super::SurfaceCapabilityCallState::Prepared,
+                ) => {
+                    call.state = super::SurfaceCapabilityCallState::FailedBeforeWrite {
+                        error: super::SafeDiagnosticText::try_new(
+                            "runtime restarted before ACP capability request write",
+                        )
+                        .expect("fixed recovery diagnostic is bounded"),
+                    };
+                    "prepared"
+                }
+                (
+                    super::SurfaceCapabilityCallKind::ReadTextFile
+                    | super::SurfaceCapabilityCallKind::TerminalOutput
+                    | super::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                    super::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => {
+                    call.state = super::SurfaceCapabilityCallState::ObservationUnavailable {
+                        error: super::SafeDiagnosticText::try_new(
+                            "runtime restarted before ACP capability response",
+                        )
+                        .expect("fixed recovery diagnostic is bounded"),
+                    };
+                    "written"
+                }
+                (
+                    super::SurfaceCapabilityCallKind::WriteTextFile,
+                    super::SurfaceCapabilityCallState::DeliveryPossible
+                    | super::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => {
+                    call.state = super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                        effect_kind: super::ExternalEffectKind::FileWrite,
+                        error: super::SafeDiagnosticText::try_new(
+                            "runtime restarted after ACP file write delivery became possible",
+                        )
+                        .expect("fixed recovery diagnostic is bounded"),
+                    };
+                    "write-delivery-possible"
+                }
+                (
+                    super::SurfaceCapabilityCallKind::TerminalCreate,
+                    super::SurfaceCapabilityCallState::DeliveryPossible
+                    | super::SurfaceCapabilityCallState::WrittenAwaitingResponse,
+                ) => {
+                    call.state = super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                        effect_kind: super::ExternalEffectKind::TerminalCreate,
+                        error: super::SafeDiagnosticText::try_new(
+                            "runtime restarted after ACP terminal create delivery became possible",
+                        )
+                        .expect("fixed recovery diagnostic is bounded"),
+                    };
+                    "terminal-create-delivery-possible"
+                }
+                _ => continue,
+            };
+            let fence = call.fence.clone();
+            let batch = self.capability_recovery_batch(call)?;
+            let permit = self.issue_recovery_permit(fence);
+            self.commit_batch(&permit, &batch).map_err(|error| {
+                eprintln!("deepanvil: failed to settle {message} capability call: {error:?}");
+                error
+            })?;
+        }
+        let cleanup_leases = self
+            .state
+            .snapshot()
+            .tools
+            .iter()
+            .flat_map(|tool| {
+                tool.terminal_leases
+                    .iter()
+                    .filter_map(|lease| match &lease.state {
+                        super::SurfaceRemoteTerminalLeaseState::Live {
+                            terminal_id,
+                            owner_fence,
+                        }
+                        | super::SurfaceRemoteTerminalLeaseState::KillPending {
+                            terminal_id,
+                            owner_fence,
+                        }
+                        | super::SurfaceRemoteTerminalLeaseState::ReleasePending {
+                            terminal_id,
+                            owner_fence,
+                        } if owner_fence.operation_id == *operation_id => Some((
+                            tool.request.tool_call_id.clone(),
+                            lease.clone(),
+                            terminal_id.clone(),
+                            owner_fence.clone(),
+                        )),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut cleanup_leases_by_tool = BTreeMap::new();
+        for (tool_call_id, lease, terminal_id, fence) in cleanup_leases {
+            cleanup_leases_by_tool
+                .entry(tool_call_id)
+                .or_insert_with(Vec::new)
+                .push((lease, terminal_id, fence));
+        }
+        for (tool_call_id, cleanup_leases) in cleanup_leases_by_tool {
+            let snapshot = self.state.snapshot().clone();
+            let mut patches = Vec::new();
+            let mut recovery_fence = None;
+            for (lease, terminal_id, fence) in cleanup_leases {
+                if recovery_fence
+                    .as_ref()
+                    .is_some_and(|existing| existing != &fence)
+                {
+                    return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+                }
+                recovery_fence.get_or_insert_with(|| fence.clone());
+                let terminal_digest = super::Sha256Digest::new(
+                    sha2::Sha256::digest(terminal_id.as_str().as_bytes()).into(),
+                );
+                let existing = snapshot
+                    .tools
+                    .iter()
+                    .find(|tool| tool.request.tool_call_id == tool_call_id)
+                    .and_then(|tool| {
+                        tool.capability_calls.iter().rev().find(|call| {
+                            matches!(
+                                call.kind,
+                                super::SurfaceCapabilityCallKind::TerminalKill
+                                    | super::SurfaceCapabilityCallKind::TerminalRelease
+                            ) && call.fence == fence
+                                && call.arguments_digest == terminal_digest
+                                && !matches!(
+                                call.state,
+                                super::SurfaceCapabilityCallState::Completed { .. }
+                                    | super::SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+                                    | super::SurfaceCapabilityCallState::ObservationUnavailable { .. }
+                                    | super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { .. }
+                            )
+                        })
+                    })
+                    .cloned();
+                let existing_was_none = existing.is_none();
+                let mut call = if let Some(call) = existing {
+                    call
+                } else {
+                    let template = snapshot
+                        .tools
+                        .iter()
+                        .find(|tool| tool.request.tool_call_id == tool_call_id)
+                        .and_then(|tool| tool.capability_calls.last())
+                        .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+                    let kind = match lease.state {
+                        super::SurfaceRemoteTerminalLeaseState::ReleasePending { .. } => {
+                            super::SurfaceCapabilityCallKind::TerminalRelease
+                        }
+                        _ => super::SurfaceCapabilityCallKind::TerminalKill,
+                    };
+                    super::SurfaceCapabilityCall {
+                        call_id: super::SurfaceCapabilityCallId::try_from_bytes(
+                            *uuid::Uuid::now_v7().as_bytes(),
+                        )
+                        .expect("generated UUID is v7"),
+                        acp_session_id: template.acp_session_id.clone(),
+                        fence: fence.clone(),
+                        capability_revision: template.capability_revision,
+                        policy_epoch: template.policy_epoch,
+                        kind,
+                        arguments_digest: terminal_digest,
+                        owning_tool_call_id: tool_call_id.clone(),
+                        state: super::SurfaceCapabilityCallState::Prepared,
+                    }
+                };
+                if existing_was_none {
+                    patches.push(super::SurfaceEvent::Tool(
+                        super::ToolPatch::CapabilityCallChanged { call: call.clone() },
+                    ));
+                }
+                if call.state == super::SurfaceCapabilityCallState::Prepared {
+                    call.state = super::SurfaceCapabilityCallState::DeliveryPossible;
+                    patches.push(super::SurfaceEvent::Tool(
+                        super::ToolPatch::CapabilityCallChanged { call: call.clone() },
+                    ));
+                }
+                let effect_kind = match call.kind {
+                    super::SurfaceCapabilityCallKind::TerminalKill => {
+                        super::ExternalEffectKind::TerminalKill
+                    }
+                    super::SurfaceCapabilityCallKind::TerminalRelease => {
+                        super::ExternalEffectKind::TerminalRelease
+                    }
+                    _ => return Err(SurfaceCommitError::CursorRangeAlreadyConsumed),
+                };
+                call.state = super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                    effect_kind,
+                    error: super::SafeDiagnosticText::try_new(
+                        "runtime restarted before remote terminal cleanup completed",
+                    )
+                    .expect("fixed recovery diagnostic is bounded"),
+                };
+                patches.push(super::SurfaceEvent::Tool(
+                    super::ToolPatch::CapabilityCallChanged { call: call.clone() },
+                ));
+                patches.push(super::SurfaceEvent::Tool(
+                    super::ToolPatch::RemoteTerminalLeaseChanged {
+                        lease: super::SurfaceRemoteTerminalLease {
+                            lease_id: lease.lease_id,
+                            owning_tool_call_id: tool_call_id.clone(),
+                            state: super::SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                terminal_id: Some(terminal_id),
+                                owner_fence: fence,
+                            },
+                        },
+                    },
+                ));
+            }
+            let fence = recovery_fence.ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+            let batch = self.terminal_cleanup_recovery_batch(fence.clone(), patches)?;
+            let permit = self.issue_recovery_permit(fence);
+            self.commit_batch(&permit, &batch)?;
+        }
+        let unsettled_ambiguous_tools = self
+            .state
+            .snapshot()
+            .tools
+            .iter()
+            .filter(|tool| tool.result.is_none())
+            .filter_map(|tool| {
+                tool.capability_calls
+                    .iter()
+                    .find(|call| {
+                        call.fence.operation_id == *operation_id
+                            && matches!(
+                                call.state,
+                                super::SurfaceCapabilityCallState::ExternalEffectAmbiguous { .. }
+                            )
+                    })
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        for call in unsettled_ambiguous_tools {
+            let patches = self.ambiguous_capability_tool_recovery_patches(&call)?;
+            let batch = self.terminal_cleanup_recovery_batch(call.fence.clone(), patches)?;
+            let permit = self.issue_recovery_permit(call.fence);
+            self.commit_batch(&permit, &batch)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recover_interrupted_manual_compaction(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        durable_snapshot: Option<&crate::thread_store::ManualCompactionDurableSnapshot>,
+    ) -> Result<bool, SurfaceCommitError> {
+        let mut recovered = false;
+        loop {
+            let mut context = self.state.snapshot().context.clone();
+            context.compaction = match &context.compaction {
+                super::CompactionState::Running {
+                    operation_id: running,
+                    reason: super::CompactionReason::Manual,
+                    before_messages,
+                } if running == operation_id => {
+                    if let Some(durable_snapshot) = durable_snapshot {
+                        if durable_snapshot.operation_id != *operation_id
+                            || durable_snapshot.before_messages as u64 != *before_messages
+                        {
+                            return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
+                        }
+                        let after_messages = durable_snapshot.conversation.messages.len() as u64;
+                        context.window_id = super::ContextWindowId::for_compaction(
+                            &context.window_id,
+                            operation_id,
+                        );
+                        super::CompactionState::Completed {
+                            operation_id: operation_id.clone(),
+                            reason: super::CompactionReason::Automatic,
+                            strategy: super::NonEmptyText::try_new(
+                                durable_snapshot.strategy.clone(),
+                            )
+                            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+                            before_messages: *before_messages,
+                            after_messages,
+                            collapsed_messages: before_messages.saturating_sub(after_messages),
+                            status_text: super::DisplayText::new("compacted context manually"),
+                        }
+                    } else {
+                        super::CompactionState::Idle
+                    }
+                }
+                // The owner may have stopped after publishing the receipt.
+                super::CompactionState::Completed {
+                    operation_id: completed,
+                    reason: super::CompactionReason::Automatic,
+                    status_text,
+                    ..
+                } if completed == operation_id
+                    && status_text.as_str() == "compacted context manually" =>
+                {
+                    super::CompactionState::Idle
+                }
+                _ => return Ok(recovered),
+            };
+            context.revision = super::ContextRevision::try_new(
+                context
+                    .revision
+                    .get()
+                    .checked_add(1)
+                    .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?,
+            )
+            .map_err(|_| SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+            let batch = self.thread_context_recovery_batch(context)?;
+            self.commit_actor_batch(&batch)?;
+            recovered = true;
+        }
+    }
+
+    pub fn recover_operation_with_settlement_store<S: super::ExternalSettlementStore>(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+        settlement_store: &mut S,
+    ) -> Result<RecoveryAction, SurfaceCommitError> {
+        self.recover_operation_inner(operation_id, materialization, Some(settlement_store))
+    }
+
+    fn recover_operation_inner(
+        &mut self,
+        operation_id: &super::SurfaceOperationId,
+        materialization: &super::MaterializationCause,
+        mut settlement_store: Option<&mut dyn super::ExternalSettlementStore>,
+    ) -> Result<RecoveryAction, SurfaceCommitError> {
+        let action = self
+            .recovery_action(operation_id, materialization)
+            .ok_or(SurfaceCommitError::CursorRangeAlreadyConsumed)?;
+        self.materialize_cold_owner_takeover(materialization)?;
+        let operation = self
