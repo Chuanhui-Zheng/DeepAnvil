@@ -3376,3 +3376,847 @@ fn finish_child_output(
             RuntimeSubagentCallOutput {
                 result: ToolResult::completed(
                     &tool_request,
+                    format!("Subagent status: success\n\n{output}"),
+                    false,
+                ),
+                tool_request,
+                description,
+                task: Some(completed_task),
+                status: RunStatus::Success,
+                event_output: Some(output),
+                event_error: None,
+                cost_tracker,
+                child_budget_usage: child.budget_usage,
+            }
+        }
+        RunStatus::Cancelled => {
+            let mut error = child
+                .error
+                .unwrap_or_else(|| "subagent ended with status Cancelled".to_string());
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            RuntimeSubagentCallOutput {
+                result: ToolResult::cancelled(
+                    &tool_request,
+                    format!("Subagent status: Cancelled\n\n{error}"),
+                    None,
+                ),
+                tool_request,
+                description,
+                task: Some(completed_task),
+                status: RunStatus::Cancelled,
+                event_output: child.final_message,
+                event_error: Some(error),
+                cost_tracker,
+                child_budget_usage: child.budget_usage,
+            }
+        }
+        RunStatus::Blocked { blocker } => {
+            let mut error = blocked_subagent_output(&blocker);
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            let output = error.clone();
+            let mut result = ToolResult::failed_after_start(&tool_request, output.clone(), None);
+            result.output = Some(output.clone());
+            RuntimeSubagentCallOutput {
+                result,
+                tool_request,
+                description,
+                task: Some(completed_task),
+                status: RunStatus::Blocked { blocker },
+                event_output: Some(output),
+                event_error: Some(error),
+                cost_tracker,
+                child_budget_usage: child.budget_usage,
+            }
+        }
+        status => {
+            let mut error = child
+                .error
+                .unwrap_or_else(|| format!("subagent ended with status {status:?}"));
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            RuntimeSubagentCallOutput {
+                result: ToolResult::failed_after_start(
+                    &tool_request,
+                    format!("Subagent status: {status:?}\n\n{error}"),
+                    None,
+                ),
+                tool_request,
+                description,
+                task: Some(completed_task),
+                status: RunStatus::Failed,
+                event_output: child.final_message,
+                event_error: Some(error),
+                cost_tracker,
+                child_budget_usage: child.budget_usage,
+            }
+        }
+    }
+}
+
+fn cancelled_before_start(invocation: RuntimeSubagentInvocation) -> RuntimeSubagentCallOutput {
+    let result = ToolResult::cancelled_before_start(
+        &invocation.tool_request,
+        "the subagent invocation was cancelled before dispatch",
+    );
+    RuntimeSubagentCallOutput {
+        tool_request: invocation.tool_request,
+        description: invocation.request.description,
+        task: None,
+        status: RunStatus::Cancelled,
+        result,
+        event_output: None,
+        event_error: None,
+        cost_tracker: CostTracker::new(invocation.config.model.as_deref()),
+        child_budget_usage: None,
+    }
+}
+
+fn failed_before_start(
+    invocation: RuntimeSubagentInvocation,
+    error: impl Into<String>,
+) -> RuntimeSubagentCallOutput {
+    let error = error.into();
+    let result = ToolResult::failed_before_start(&invocation.tool_request, &error, None);
+    RuntimeSubagentCallOutput {
+        tool_request: invocation.tool_request,
+        description: invocation.request.description,
+        task: None,
+        status: RunStatus::Failed,
+        result,
+        event_output: None,
+        event_error: Some(error),
+        cost_tracker: CostTracker::new(invocation.config.model.as_deref()),
+        child_budget_usage: None,
+    }
+}
+
+pub(crate) fn append_worktree_outcome(output: &mut String, outcome: Option<&WorktreeOutcome>) {
+    if let Some(outcome) = outcome {
+        let status = if outcome.preserved {
+            "preserved"
+        } else {
+            "cleaned"
+        };
+        output.push_str(&format!(
+            "\n\nWorktree {status}: {}",
+            outcome.path.display()
+        ));
+    }
+}
+
+pub(crate) fn validate_subagent_output_schema(
+    description: &str,
+    schema: Option<&Value>,
+    output: &str,
+) -> Result<String, String> {
+    let Some(schema) = schema else {
+        return Ok(output.to_string());
+    };
+    let value = serde_json::from_str(output).unwrap_or_else(|_| Value::String(output.to_string()));
+    match validate_json_schema_subset(schema, &value, "$") {
+        Ok(()) => Ok(output.to_string()),
+        Err(outer_error) => {
+            // Some providers occasionally serialize a structured response one
+            // extra time, yielding a JSON string whose contents are the object
+            // requested by the schema. Accept exactly that lossless transport
+            // variation, but only when the decoded value itself validates.
+            let Value::String(encoded) = value else {
+                return Err(format!(
+                    "subagent output schema validation failed for {description}: {outer_error}"
+                ));
+            };
+            let Ok(decoded) = serde_json::from_str::<Value>(&encoded) else {
+                return Err(format!(
+                    "subagent output schema validation failed for {description}: {outer_error}"
+                ));
+            };
+            validate_json_schema_subset(schema, &decoded, "$").map_err(|error| {
+                format!("subagent output schema validation failed for {description}: {error}")
+            })?;
+            serde_json::to_string(&decoded).map_err(|error| {
+                format!("subagent output schema normalization failed for {description}: {error}")
+            })
+        }
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "unknown panic payload".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ui_continuation_survives_sync_worker_cleanup_after_completion() {
+        use crate::agent_controller::{AgentThreadPolicy, AgentTurnAdmission};
+        use deepanvil_core::task_types::TaskStatus;
+
+        let registry = TaskRegistry::new("sync-worker-cleanup".into());
+        let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+        let original = registry
+            .execution_scope(&limits)
+            .submit_subagent("first".into(), None, None, 1)
+            .unwrap();
+        let task_id = original.task_id;
+        let task_cancel = registry.get(&task_id).unwrap().control.cancel;
+        let worker_cancel = CancelToken::new();
+        registry
+            .complete_with_usage(&task_id, "done".into(), None)
+            .unwrap();
+        assert!(!task_cancel.is_cancelled());
+        worker_cancel.cancel();
+        relay_threaded_agent_cancellation(&registry, &task_id, &worker_cancel, &task_cancel);
+        let completed = registry.get(&task_id).unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert!(!completed.stop_requested);
+        assert!(completed.control.cancel.is_cancelled());
+
+        let policy = AgentThreadPolicy {
+            subagent_type: SubagentType::General,
+            depth: 1,
+            task_id: Some(task_id.clone()),
+            continued_task: Default::default(),
+            task_gated: false,
+        };
+        let admitted = AgentTurnAdmission::acquire(
+            &policy,
+            &registry,
+            limits,
+            "continue",
+            None,
+            &CancelToken::new(),
+        )
+        .expect("the finished worker's cleanup must not veto the next attempt");
+        assert_ne!(admitted.task_id, task_id);
+    }
+
+    fn plain_request() -> SubagentRequest {
+        SubagentRequest {
+            budget_reservation: None,
+            description: "d".to_string(),
+            prompt: "p".to_string(),
+            subagent_type: SubagentType::Explorer,
+            model: None,
+            reasoning_effort: None,
+            context: deepanvil_core::subagent_types::RoleContextPolicy::Fresh,
+            fork_prefix_ref: None,
+            captured_fork_prefix: None,
+            mode: crate::subagent::SubagentMode::Async,
+            isolation: SubagentIsolation::None,
+            schema: None,
+            resume_from: None,
+            deadline_ms: None,
+            delegation: None,
+            frozen_agent: None,
+        }
+    }
+
+    #[test]
+    fn a_plain_child_with_a_controller_qualifies_for_a_thread() {
+        assert!(child_qualifies_for_thread(&plain_request(), true, true));
+    }
+
+    #[test]
+    fn isolation_a_custom_type_or_a_resume_do_not_qualify() {
+        let isolated = SubagentRequest {
+            isolation: SubagentIsolation::Worktree,
+            ..plain_request()
+        };
+        let custom = SubagentRequest {
+            subagent_type: SubagentType::Custom("mine".to_string()),
+            ..plain_request()
+        };
+        let resumed = SubagentRequest {
+            resume_from: Some("checkpoint".to_string()),
+            ..plain_request()
+        };
+        for request in [isolated, custom, resumed] {
+            assert!(
+                !child_qualifies_for_thread(&request, true, true),
+                "{request:?}"
+            );
+        }
+        assert!(!child_qualifies_for_thread(&plain_request(), false, true));
+    }
+
+    #[test]
+    fn an_immediate_resume_and_a_queued_resume_take_the_same_route() {
+        let request = SubagentRequest {
+            resume_from: Some("checkpoint".to_string()),
+            ..plain_request()
+        };
+
+        let immediate_route = request_runs_through_the_controller(&request, true, false);
+        let queued_route = request_runs_through_the_controller(&request, false, false);
+
+        assert_eq!(immediate_route, queued_route);
+        assert!(!immediate_route);
+    }
+
+    #[test]
+    fn a_child_with_a_finite_budget_does_not_qualify() {
+        assert!(!child_qualifies_for_thread(&plain_request(), true, false));
+    }
+
+    #[test]
+    fn report_blocker_subagent_output_includes_optional_question() {
+        for question in [None, Some("Use port 8080?")] {
+            let blocker = serde_json::from_value(serde_json::json!({
+                "kind": "user_decision", "summary": "need a port",
+                "fingerprint": "port", "evidence": [], "question": question
+            }))
+            .unwrap();
+            let output = super::blocked_subagent_output(&blocker);
+            let expected = if question.is_some() {
+                "Subagent status: Blocked\nkind: user_decision\nsummary: need a port\nquestion: Use port 8080?"
+            } else {
+                "Subagent status: Blocked\nkind: user_decision\nsummary: need a port"
+            };
+            assert_eq!(output, expected);
+        }
+    }
+
+    use super::*;
+    use crate::agent_child::ChildAgentResult;
+    use crate::agent_continuation::{AgentAttemptId, ToolBoundary};
+    use crate::runtime_surface::RuntimeSubagentActivityIngress;
+    use crate::runtime_surface::TaskRevision;
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::tool_types::ToolName;
+
+    fn run_sync_child_for_lease_test(
+        cwd: &Path,
+        registry: &TaskRegistry,
+        cancel: &CancelToken,
+        resume_from: Option<&str>,
+        executor: ChildAgentExecutor<io::Sink>,
+    ) -> RuntimeSubagentCallOutput {
+        let tool_request = ToolRequest {
+            id: "sync-lease".into(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({
+                    "description": "Inspect", "prompt": "Inspect", "mode": "sync",
+                    "resume_from": resume_from,
+                })
+                .to_string(),
+            ),
+        };
+        let request = crate::subagent::create_subagent_request(&tool_request);
+        let config = crate::runtime_tool_call::tests::test_config();
+        let invocation = RuntimeSubagentInvocation::snapshot(
+            tool_request,
+            request,
+            &config,
+            cwd,
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &McpRegistry::default(),
+            &HookRunner::default(),
+            None,
+            1,
+            executor,
+            None,
+            None,
+            registry,
+            None,
+            None,
+            "sync-lease".into(),
+            1,
+        );
+        RuntimeToolCallRuntime::for_normal_execution()
+            .execute_subagent(invocation, cancel, |_| Ok(()))
+            .output
+    }
+
+    #[test]
+    fn a_synchronous_child_does_not_start_on_an_expired_lease() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut registry = TaskRegistry::new("sync-expired-lease".into());
+        registry.continuation_lease_duration_ms = Some(0);
+        let output = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &CancelToken::new(),
+            None,
+            |_, _, runtime, _| {
+                std::fs::write(runtime.cwd.join("child-started"), [])?;
+                Err(io::Error::other("child started on an expired lease"))
+            },
+        );
+
+        assert!(!cwd.path().join("child-started").exists());
+        assert_eq!(output.status, RunStatus::Failed);
+        assert!(
+            output
+                .result
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("lease has expired")
+        );
+    }
+
+    #[test]
+    fn a_child_refused_before_start_can_be_resumed() {
+        use crate::child_agent_types::ChildAgentCheckpointObservation;
+        use deepanvil_core::conversation::Conversation;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut registry = TaskRegistry::new("sync-resume-after-refusal".into());
+        let cancel = CancelToken::new();
+        let original = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &cancel,
+            None,
+            |_, _, runtime, _| {
+                let mut conversation = Conversation::new();
+                conversation.add_user("Inspect the workspace.".into());
+                conversation.add_assistant(Some("Inspection complete.".into()), None, vec![]);
+                runtime
+                    .checkpoint_observer
+                    .unwrap()
+                    .checkpoint(ChildAgentCheckpointObservation {
+                        conversation: &conversation,
+                        turn: 1,
+                        usage: Default::default(),
+                        last_tool_boundary: None,
+                    })
+                    .unwrap();
+                Ok(ChildAgentResult {
+                    status: RunStatus::Success,
+                    final_message: Some("Inspection complete.".into()),
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+        );
+        assert_eq!(
+            original.status,
+            RunStatus::Success,
+            "{:?}",
+            original.event_error
+        );
+        let task = &registry.list()[0];
+        let source = registry.continuation_projection(&task.id).unwrap().unwrap();
+        let selector = source.continuation_id.as_str();
+        let checkpoint_id = source.checkpoint_id.unwrap();
+
+        registry.continuation_lease_duration_ms = Some(0);
+        let refused = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &cancel,
+            Some(selector),
+            |_, _, runtime, _| {
+                std::fs::write(runtime.cwd.join("child-started"), [])?;
+                Err(io::Error::other("child started on an expired lease"))
+            },
+        );
+        assert_eq!(refused.status, RunStatus::Failed);
+        assert!(refused.event_error.unwrap().contains("lease has expired"));
+        assert!(!cwd.path().join("child-started").exists());
+
+        registry.continuation_lease_duration_ms = None;
+        let resumed = run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &cancel,
+            Some(selector),
+            |_, request, _, _| {
+                assert_eq!(request.continuation.as_ref().unwrap().checkpoint().turn, 1);
+                Ok(ChildAgentResult {
+                    status: RunStatus::Success,
+                    final_message: Some("Inspection resumed.".into()),
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+        );
+        assert_eq!(
+            resumed.status,
+            RunStatus::Success,
+            "{:?}",
+            resumed.event_error
+        );
+        let projection = ChildAgentCoordinator::new(registry)
+            .unwrap()
+            .projection(selector)
+            .unwrap();
+        assert_eq!(projection.checkpoint_id, Some(checkpoint_id));
+    }
+
+    #[test]
+    fn a_synchronous_child_stops_when_it_loses_its_lease() {
+        use std::time::{Duration, Instant};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("sync-lost-lease".into());
+        let parent_cancel = CancelToken::new();
+        run_sync_child_for_lease_test(
+            cwd.path(),
+            &registry,
+            &parent_cancel,
+            None,
+            |_, _, runtime, _| {
+                let registry = runtime.task_registry.unwrap();
+                let task_id = runtime.child_task_id.unwrap();
+                let store = registry.continuation_store().unwrap();
+                let id = registry
+                    .continuation_projection(task_id)
+                    .unwrap()
+                    .unwrap()
+                    .continuation_id;
+                assert!(!runtime.cancel.is_cancelled());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let record = store.load_record(&id).unwrap().unwrap();
+                    match store.mutate_record(&id, record.revision, |record| {
+                        record.current_attempt.lease_expires_at_ms = Some(0);
+                        Ok(())
+                    }) {
+                        Ok(_) => break,
+                        Err(AgentContinuationError::RevisionConflict { .. }) => {
+                            assert!(
+                                Instant::now() < deadline,
+                                "could not expire the child's lease"
+                            );
+                        }
+                        Err(error) => panic!("could not expire the child's lease: {error}"),
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !runtime.cancel.is_cancelled() {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other(
+                            "child did not stop after losing its lease",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::write(runtime.cwd.join("child-stopped"), [])?;
+                Ok(ChildAgentResult {
+                    status: RunStatus::Cancelled,
+                    final_message: None,
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+        );
+
+        assert!(
+            cwd.path().join("child-stopped").exists(),
+            "child did not stop after losing its lease"
+        );
+        assert!(!parent_cancel.is_cancelled());
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingActivityIngress {
+        events: Mutex<Vec<SubagentActivityEvent>>,
+    }
+
+    impl RuntimeSubagentActivityIngress for RecordingActivityIngress {
+        fn owner(&self) -> SubagentActivityOwner {
+            SubagentActivityOwner::DetachedTask {
+                task_id: SurfaceTaskId::try_new("task-sync-activity").expect("task id"),
+                task_revision: TaskRevision::try_new(1).expect("revision"),
+                authority_digest: crate::runtime_surface::Sha256Digest::new([9; 32]),
+            }
+        }
+
+        fn commit_activity(
+            &self,
+            event: SubagentActivityEvent,
+        ) -> io::Result<SubagentActivityReceipt> {
+            self.events
+                .lock()
+                .expect("recording ingress lock")
+                .push(event);
+            Ok(SubagentActivityReceipt::Committed)
+        }
+    }
+
+    #[test]
+    fn output_schema_normalizes_one_extra_json_string_layer() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["file"],
+            "properties": {"file": {"type": "string"}}
+        });
+        let value = serde_json::json!({"file": "src/lib.rs"});
+        let encoded = serde_json::to_string(&value.to_string()).expect("encode transport string");
+
+        let normalized = validate_subagent_output_schema("inspect", Some(&schema), &encoded)
+            .expect("valid encoded object");
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&normalized).expect("normalized json"),
+            value
+        );
+    }
+
+    #[test]
+    fn output_schema_preserves_a_valid_json_string() {
+        let schema = serde_json::json!({"type": "string"});
+        let output = r#""already valid""#;
+
+        assert_eq!(
+            validate_subagent_output_schema("inspect", Some(&schema), output)
+                .expect("valid string"),
+            output
+        );
+    }
+
+    #[test]
+    fn runtime_activity_sink_acknowledges_the_original_source_event() {
+        let ingress = Arc::new(RecordingActivityIngress::default());
+        let sink = RuntimeSubagentActivitySink {
+            ingress: ingress.clone(),
+        };
+        let event = SubagentActivityEvent::new(
+            SurfaceTaskId::try_new("task-sync-activity").expect("task id"),
+            SurfaceSubagentId::try_new("subagent-sync-activity").expect("subagent id"),
+            AgentAttemptId::new(),
+            TurnId::new(),
+            1,
+            SubagentActivityOwner::DetachedTask {
+                task_id: SurfaceTaskId::try_new("task-sync-activity").expect("task id"),
+                task_revision: TaskRevision::try_new(1).expect("revision"),
+                authority_digest: crate::runtime_surface::Sha256Digest::new([9; 32]),
+            },
+            SubagentActivityPayload::Started {
+                description: DisplayText::new("inspect the runtime"),
+                batch_id: "batch-runtime".to_string(),
+                batch_size: 1,
+            },
+        );
+
+        sink.publish(event.clone())
+            .expect("ingress acknowledgement");
+
+        assert_eq!(
+            ingress.events.lock().expect("recorded events").as_slice(),
+            &[event]
+        );
+    }
+
+    #[test]
+    fn threaded_sync_surface_and_permission_use_the_registry_task_identity() {
+        let ingress = Arc::new(RecordingActivityIngress::default());
+        let task_registry = TaskRegistry::new("threaded-sync-canonical-identity".to_string());
+        let task = task_registry.create_subagent("inspect identity".to_string(), None);
+        let activity = threaded_sync_surface_activity(
+            &task.id,
+            &task.id,
+            "inspect identity",
+            "batch-identity",
+            1,
+            Some(ingress.clone()),
+            false,
+        )
+        .expect("threaded activity");
+        activity
+            .surface_activity
+            .emitter
+            .publish_payload(SubagentActivityPayload::Started {
+                description: DisplayText::new("inspect identity"),
+                batch_id: "batch-identity".to_string(),
+                batch_size: 1,
+            })
+            .expect("publish started activity");
+
+        let events = ingress.events.lock().expect("recorded activity");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].task_id.as_str(), task.id);
+        assert_eq!(events[0].subagent_id.as_str(), task.id);
+        assert_eq!(
+            activity
+                .permission_identity
+                .task_id
+                .as_ref()
+                .expect("permission task identity")
+                .as_str(),
+            task.id
+        );
+        assert_eq!(
+            activity
+                .permission_identity
+                .agent_id
+                .as_ref()
+                .expect("permission agent identity")
+                .as_str(),
+            task.id
+        );
+    }
+
+    #[test]
+    fn inherited_sync_worktree_is_preserved_on_finish() {
+        let execution = SyncWorktreeExecution::Inherited(WorktreeBinding {
+            repo_root: "/missing/repo".to_string(),
+            path: "/missing/inherited-worktree".to_string(),
+        });
+
+        let outcome = execution
+            .finish()
+            .expect("inherited worktree finish")
+            .expect("worktree outcome");
+
+        assert!(outcome.preserved);
+        assert_eq!(outcome.path, PathBuf::from("/missing/inherited-worktree"));
+    }
+
+    #[test]
+    fn continuation_write_retry_refreshes_revision_conflicts() {
+        let registry = TaskRegistry::new("revision-retry".to_string());
+        let task = registry.create_subagent("revision retry".to_string(), None);
+        let coordinator =
+            ChildAgentCoordinator::with_owner_id(registry, "revision-retry-owner".to_string())
+                .expect("coordinator");
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: Some(AgentContinuationId::new()),
+                parent_task_id: None,
+                task_id: task.id,
+                prompt_id: AgentPromptId::new(),
+                compatibility: ContinuationCompatibility {
+                    subagent_type: "general".to_string(),
+                    frozen_agent: None,
+                    reasoning_effort: None,
+                    model: None,
+                    isolation: SubagentIsolation::None,
+                    effective_cwd: std::env::temp_dir().display().to_string(),
+                    worktree: None,
+                    compatibility_hash: crate::runtime_surface::Sha256Digest::new([3; 32]),
+                },
+            })
+            .expect("prepared continuation");
+        let lease = coordinator.acquire(&prepared).expect("continuation lease");
+        let first_boundary = ToolBoundary::SafeToRetry {
+            tool_call_id: Some("tool-1".to_string()),
+        };
+        let first = coordinator
+            .commit_tool_boundary(&lease, lease.revision, first_boundary.clone())
+            .expect("first boundary");
+        let duplicate = coordinator
+            .commit_tool_boundary(&lease, lease.revision, first_boundary)
+            .expect("idempotent boundary retry");
+        assert_eq!(duplicate.revision, first.revision);
+
+        let second = commit_continuation_write_with_retry(
+            &coordinator,
+            &lease,
+            lease.revision,
+            |revision| {
+                coordinator.commit_tool_boundary(
+                    &lease,
+                    revision,
+                    ToolBoundary::SafeToRetry {
+                        tool_call_id: Some("tool-2".to_string()),
+                    },
+                )
+            },
+        )
+        .expect("revision conflict retry");
+
+        assert!(second.revision > first.revision);
+    }
+
+    #[test]
+    fn resume_model_compatibility_treats_retired_flash_alias_as_canonical() {
+        let registry = TaskRegistry::new("legacy-model-resume".to_string());
+        let task = registry.create_subagent("resume legacy model".to_string(), None);
+        let coordinator =
+            ChildAgentCoordinator::with_owner_id(registry, "legacy-model-owner".to_string())
+                .expect("coordinator");
+        let source = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: Some(AgentContinuationId::new()),
+                parent_task_id: None,
+                task_id: task.id,
+                prompt_id: AgentPromptId::new(),
+                compatibility: ContinuationCompatibility {
+                    subagent_type: "general".to_string(),
+                    frozen_agent: None,
+                    reasoning_effort: None,
+                    model: Some(deepanvil_core::model::LEGACY_FLASH_MODEL.to_string()),
+                    isolation: SubagentIsolation::None,
+                    effective_cwd: std::env::temp_dir().display().to_string(),
+                    worktree: None,
+                    compatibility_hash: crate::runtime_surface::Sha256Digest::new([4; 32]),
+                },
+            })
+            .expect("prepared continuation");
+        let tool_request = ToolRequest {
+            id: "resume-legacy-model".to_string(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({ "model": deepanvil_core::model::FLASH_MODEL }).to_string(),
+            ),
+        };
+
+        assert!(
+            validate_resume_overrides(
+                &tool_request,
+                &SubagentType::General,
+                Some(deepanvil_core::model::FLASH_MODEL),
+                SubagentIsolation::None,
+                &source,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_resume_overrides(
+                &tool_request,
+                &SubagentType::General,
+                Some(deepanvil_core::model::PRO_MODEL),
+                SubagentIsolation::None,
+                &source,
+            )
+            .unwrap_err()
+            .contains("explicit model conflicts")
+        );
+    }
+
+    #[test]
+    fn queued_launch_policy_revalidation_rejects_revocation_and_expansion() {
+        let original = crate::runtime_tool_call::tests::test_config();
+        let snapshot = DelegationSnapshot::from_config(&original);
+        let tool_request = ToolRequest {
+            id: "queued-policy".into(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({"description":"queued","prompt":"inspect"}).to_string(),
+            ),
+        };
+        let mut request = crate::subagent::create_subagent_request(&tool_request);
+        request.delegation = Some(snapshot.clone());
+        assert!(queued_policy_is_unchanged(&request, &snapshot));
+
+        let mut revoked = original.clone();
+        revoked.subagents.delegation = deepanvil_core::subagent_config::DelegationPolicy::Off;
+        assert!(!queued_policy_is_unchanged(
+            &request,
+            &DelegationSnapshot::from_config(&revoked)
+        ));
+
+        let mut expanded = original;
+        expanded.subagents.delegation = deepanvil_core::subagent_config::DelegationPolicy::Explicit;
+        assert!(!queued_policy_is_unchanged(
+            &request,
+            &DelegationSnapshot::from_config(&expanded)
+        ));
+    }
+}
