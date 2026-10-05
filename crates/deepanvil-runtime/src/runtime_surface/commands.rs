@@ -5292,3 +5292,759 @@ mod closed_command_domain_tests {
                 },
             },
             SurfaceCommand::RespondInteraction {
+                request_id: request_id(10),
+                caller: bound_caller(10),
+                selector: InteractionSelector::OpaqueRequestId {
+                    opaque_request_id: NonEmptyText::try_new("opaque-request").unwrap(),
+                    expected_kind: SurfaceInteractionKind::UserInput,
+                },
+                response: BoundInteractionResponse::new(
+                    SurfaceResponseId::try_from_bytes(uuid_v7_bytes(10)).unwrap(),
+                    SurfaceClientInteractionAnswer::UserInput {
+                        decision: SurfaceUserInputDecision::Cancel,
+                    },
+                    BrokerInteractionAnswerPolicy::NativeStrict,
+                    ApplicableAuthorityFingerprint::not_applicable(),
+                ),
+            },
+            SurfaceCommand::ReconcileMutation {
+                token: ReconcileMutationToken::new(
+                    request_id(11),
+                    MutationTarget::Thread {
+                        thread_id: thread_id(11),
+                    },
+                    SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(11)).unwrap(),
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(11)).unwrap(),
+                ),
+            },
+            SurfaceCommand::RetryStartCommit {
+                token: RetryStartCommitToken::new(
+                    request_id(12),
+                    ThreadOwnerEpoch::new(1),
+                    operation_fence(12),
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(12)).unwrap(),
+                ),
+            },
+            SurfaceCommand::RetryProjection {
+                token: RetryLocalProjectionToken::new(
+                    request_id(13),
+                    MutationTarget::Thread {
+                        thread_id: thread_id(13),
+                    },
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(13)).unwrap(),
+                    ThreadOwnerEpoch::new(1),
+                    SurfaceFactFamily::Session,
+                    SurfaceEventId::try_from_bytes(uuid_v7_bytes(13)).unwrap(),
+                )
+                .as_token(),
+            },
+            SurfaceCommand::RetryFinalization {
+                token: RetryFinalizationToken::new(
+                    request_id(14),
+                    thread_id(14),
+                    operation_id(14),
+                    SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(14)).unwrap(),
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(14)).unwrap(),
+                    ThreadOwnerEpoch::new(1),
+                    digest(14),
+                ),
+            },
+            SurfaceCommand::ManualCompact {
+                request_id: request_id(15),
+                caller: bound_caller(15),
+                expected_context_revision: ContextRevision::try_new(1).unwrap(),
+            },
+            SurfaceCommand::Backtrack {
+                request_id: request_id(16),
+                caller: bound_caller(16),
+                expected_cursor: cursor(16),
+                target: LastUserTurn::MostRecent,
+            },
+            SurfaceCommand::TaskControl {
+                request_id: request_id(17),
+                caller: bound_caller(17),
+                action: TaskControlAction::Stop {
+                    fence: SurfaceTaskFence {
+                        task_id: SurfaceTaskId::try_new("task-17").unwrap(),
+                        task_revision: TaskRevision::try_new(1).unwrap(),
+                        background_owner: None,
+                    },
+                },
+            },
+            SurfaceCommand::WorkflowControl {
+                request_id: request_id(18),
+                caller: bound_caller(18),
+                action: WorkflowControlAction::Launch {
+                    catalog_entry_id: SurfaceCatalogEntryId::try_new("workflow-18").unwrap(),
+                    observed_catalog_revision: WorkflowCatalogRevision::try_new(1).unwrap(),
+                    args: vec![(
+                        NonEmptyText::try_new("key").unwrap(),
+                        DisplayText::new("value"),
+                    )],
+                    parent: Some(operation_fence(18)),
+                },
+            },
+            SurfaceCommand::GoalMutation {
+                request_id: request_id(19),
+                caller: bound_caller(19),
+                action: GoalMutationAction::SetAndRun {
+                    expected_goal: ExpectedGoal::None,
+                    objective: NonEmptyText::try_new("prove the contract").unwrap(),
+                    token_budget: Some(10_000),
+                    input: GoalRunInput::Supplied {
+                        request: input_request(),
+                    },
+                },
+            },
+            SurfaceCommand::SettingsMutation {
+                request_id: request_id(20),
+                caller: host_caller(20),
+                host_incarnation: host_incarnation(20),
+                expected_thread_revision: SettingsRevision::try_new(1).unwrap(),
+                patch: RuntimeSettingsPatch::SetModel {
+                    model: NonEmptyText::try_new("deepseek-v4-pro").unwrap(),
+                },
+            },
+            SurfaceCommand::McpCatalogQuery {
+                request_id: request_id(21),
+                caller: bound_caller(21),
+                expected_revision: Some(McpCatalogRevision::try_new(1).unwrap()),
+                query: McpCatalogQuery::Lookup {
+                    id: SurfaceCatalogEntryId::try_new("mcp-entry").unwrap(),
+                },
+            },
+            SurfaceCommand::PinnedContextMutation {
+                request_id: request_id(22),
+                caller: bound_caller(22),
+                action: PinnedContextAction::Clear {
+                    expected_revision: PinnedContextRevision::try_new(1).unwrap(),
+                },
+            },
+        ];
+        assert_eq!(thread_commands.len(), 22);
+
+        let host_commands = [
+            SurfaceHostCommand::ListSessions {
+                request_id: request_id(31),
+                page: SessionPageRequest {
+                    filters: SessionListFilter {
+                        cwd: vec![canonical_path()],
+                        providers: SessionSetFilter::Any,
+                        models: SessionSetFilter::Any,
+                        relation: None,
+                        archived: SessionListArchiveFilter::ActiveOnly,
+                    },
+                    search_term: None,
+                    sort_key: SessionSortKey::UpdatedAt,
+                    direction: SortDirection::Descending,
+                    cursor: None,
+                    limit: SurfacePageLimit::try_session_catalog(10).unwrap(),
+                },
+            },
+            SurfaceHostCommand::SearchSessions {
+                request_id: request_id(32),
+                search: SessionSearchRequest {
+                    query: NonEmptyText::try_new("surface").unwrap(),
+                    archived: SessionSearchArchiveFilter::ActiveAndArchived,
+                    sort_key: SessionSortKey::RecencyAt,
+                    direction: SortDirection::Descending,
+                    cursor: None,
+                    limit: SurfacePageLimit::try_session_catalog(10).unwrap(),
+                },
+            },
+            SurfaceHostCommand::ReadSessionMetadata {
+                request_id: request_id(33),
+                thread_id: thread_id(33),
+            },
+            SurfaceHostCommand::ReadSession {
+                request_id: request_id(34),
+                thread_id: thread_id(34),
+                include_messages: true,
+                include_turns: true,
+            },
+            SurfaceHostCommand::ReadThreadPage {
+                request_id: request_id(35),
+                thread_id: thread_id(35),
+                query: ThreadPageQuery::Messages {
+                    direction: SortDirection::Ascending,
+                },
+                read_token: Some(session_read_token(35)),
+                cursor: None,
+                limit: SurfacePageLimit::try_thread_page(20).unwrap(),
+            },
+            SurfaceHostCommand::CreateThread {
+                request_id: request_id(36),
+                spec: SurfaceThreadCreateSpec {
+                    title: DisplayText::new("typed thread"),
+                    persistence: ThreadPersistence::RecordedCatalogued,
+                    settings_overrides: Vec::new(),
+                    mcp_servers: Vec::new(),
+                    parent_thread_id: None,
+                },
+            },
+            SurfaceHostCommand::OpenThread {
+                request_id: request_id(37),
+                thread_id: thread_id(37),
+                mode: OpenThreadMode::LiveOrMaterialize,
+                expected_settings_digest: Some(digest(37)),
+            },
+            SurfaceHostCommand::LoadThread {
+                request_id: request_id(38),
+                thread_id: thread_id(38),
+                expected_settings_digest: Some(digest(38)),
+                settings_overrides: Vec::new(),
+                mcp_servers: Vec::new(),
+            },
+            SurfaceHostCommand::ForkThread {
+                request_id: request_id(39),
+                source_thread_id: thread_id(39),
+                source_read_token: session_read_token(39),
+                title: Some(DisplayText::new("fork")),
+                settings_overrides: Vec::new(),
+            },
+            SurfaceHostCommand::ResolveRunningThread {
+                request_id: request_id(40),
+                thread_id: thread_id(40),
+                mode: LiveOnly::LiveOnly,
+            },
+            SurfaceHostCommand::ResumeLatestActiveGoal {
+                request_id: request_id(41),
+                expected_goal_store_revision: Some(GoalCatalogRevision::try_new(1).unwrap()),
+            },
+            SurfaceHostCommand::UpdateSessionMetadata {
+                request_id: request_id(42),
+                thread_id: thread_id(42),
+                precondition: SessionMetadataPrecondition::Exact {
+                    revision: SessionMetadataRevision::try_new(1).unwrap(),
+                },
+                patch: SessionMetadataPatch::SetTitle {
+                    title: DisplayText::new("renamed"),
+                },
+            },
+            SurfaceHostCommand::QueryInputCatalog {
+                request_id: request_id(43),
+                context: InputCatalogContext::HostDefaults {
+                    host_incarnation: host_incarnation(43),
+                    settings_revision: SettingsRevision::try_new(1).unwrap(),
+                },
+                expected_revision: Some(InputCatalogRevision::try_new(1).unwrap()),
+                query: InputCatalogQuery::Lookup {
+                    id: SurfaceCatalogEntryId::try_new("input-entry").unwrap(),
+                },
+            },
+            SurfaceHostCommand::ControlJsonlTurn {
+                request_id: request_id(44),
+                expected_thread_id: Some(thread_id(44)),
+                legacy_turn_id: LegacyTurnId(DisplayText::new("legacy-turn")),
+                action: JsonlTurnControlAction::Interrupt,
+            },
+            SurfaceHostCommand::RememberMemory {
+                request_id: request_id(45),
+                scope: MemoryScope::User {
+                    expected_memory_revision: Some(MemoryRevision::try_new(1).unwrap()),
+                },
+                note: NonEmptyText::try_new("remember typed surface").unwrap(),
+                pin_to_thread: Some(thread_id(45)),
+            },
+            SurfaceHostCommand::ReconcileMemoryMutation {
+                token: ReconcileMemoryMutationToken::new(
+                    request_id(46),
+                    MutationMemoryScope::User,
+                    MemoryRevision::try_new(2).unwrap(),
+                    SurfaceCatalogEntryId::try_new("memory-record").unwrap(),
+                    thread_id(46),
+                    ThreadOwnerEpoch::new(1),
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(46)).unwrap(),
+                ),
+            },
+            SurfaceHostCommand::ReadFolderTrust {
+                request_id: request_id(47),
+                path: canonical_path(),
+            },
+            SurfaceHostCommand::SetFolderTrust {
+                request_id: request_id(48),
+                path: canonical_path(),
+                expected_trust_revision: TrustRevision::try_new(1).unwrap(),
+                level: FolderTrustLevel::Trusted,
+            },
+            SurfaceHostCommand::ReconcileFolderTrustRevocation {
+                token: ReconcileFolderTrustRevocationToken::new(
+                    request_id(49),
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(49)).unwrap(),
+                    policy_plan(),
+                ),
+            },
+            SurfaceHostCommand::ReadRuntimeSettings {
+                request_id: request_id(50),
+                thread_id: Some(thread_id(50)),
+            },
+            SurfaceHostCommand::UpdateRuntimeSettings {
+                request_id: request_id(51),
+                target: RuntimeSettingsTarget::Thread {
+                    thread_id: thread_id(51),
+                },
+                expected: RuntimeSettingsExpectedRevision {
+                    host: SettingsRevision::try_new(1).unwrap(),
+                    thread: Some(SettingsRevision::try_new(1).unwrap()),
+                },
+                patch: NonEmptyVec::try_new(vec![RuntimeSettingsPatch::SetReasoning {
+                    effort: SurfaceReasoningEffort::High,
+                }])
+                .unwrap(),
+            },
+            SurfaceHostCommand::ReconcileHostMutation {
+                token: ReconcileHostSettlementToken::new(
+                    request_id(52),
+                    MutationTarget::RuntimeSettings {
+                        host_incarnation: host_incarnation(52),
+                        thread_id: Some(thread_id(52)),
+                    },
+                    SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(52)).unwrap(),
+                    host_incarnation(52),
+                    SurfaceCommitId::try_from_bytes(uuid_v7_bytes(52)).unwrap(),
+                )
+                .as_token(),
+            },
+            SurfaceHostCommand::CloseThread {
+                request_id: request_id(53),
+                thread_id: thread_id(53),
+                expected_owner_epoch: Some(ThreadOwnerEpoch::new(1)),
+            },
+            SurfaceHostCommand::ShutdownHost {
+                request_id: request_id(54),
+                host_incarnation: host_incarnation(54),
+            },
+        ];
+        assert_eq!(host_commands.len(), 24);
+
+        let mut unique_kinds = HashSet::new();
+        for command in &thread_commands {
+            unique_kinds.insert(std::mem::discriminant(command));
+        }
+        assert_eq!(unique_kinds.len(), 22);
+        let mut unique_host_kinds = HashSet::new();
+        for command in &host_commands {
+            unique_host_kinds.insert(std::mem::discriminant(command));
+        }
+        assert_eq!(unique_host_kinds.len(), 24);
+    }
+
+    #[test]
+    fn every_command_result_type_has_a_valid_closed_constructor() {
+        let lease = ReservationLease::new(
+            SurfaceAdmissionLeaseId::try_from_bytes(uuid_v7_bytes(81)).unwrap(),
+            operation_id(81),
+            SequenceNumber::new(1),
+            host_incarnation(81),
+            MonotonicInstant {
+                clock_id: HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(81)).unwrap(),
+                tick: MonotonicTick::new(1),
+            },
+        );
+        let reserved_output = ReservedOperationOutput {
+            operation_id: operation_id(81),
+            lease: lease.clone(),
+            requested_cursor: cursor(81),
+            waiter: OperationWaiterHandle::new(),
+        };
+        let admission_output = AdmissionOutput::Queued {
+            operation_id: operation_id(82),
+            queue_position: 1,
+            lease,
+            waiter: OperationWaiterHandle::new(),
+        };
+        let cancel_output = CancelOperationOutput::Accepted {
+            operation_id: operation_id(83),
+            accepted_cursor: cursor(83),
+            waiter: OperationWaiterHandle::new(),
+        };
+        let cancel_current = CancelSessionCurrentResult::NoCurrentOperation {
+            request_id: request_id(84),
+            thread_id: thread_id(84),
+        };
+        let interrupt_output = InterruptOutput {
+            fence: operation_fence(85),
+            accepted_cursor: cursor(85),
+            settlement: InterruptSettlement::SuspendUntilExplicitControl,
+            waiter: OperationWaiterHandle::new(),
+        };
+        let pause_output = PauseGoalOutput {
+            goal: goal(86),
+            goal_receipt: goal_receipt(86),
+            goal_cursor: cursor(86),
+            operation: PauseGoalOperationOutput::None,
+        };
+        let transition_receipt = |seed| ResumeTransitionReceipt {
+            role: ResumeTransitionRole::ResumeStarting,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            cursor: cursor(seed),
+            commit_class: commit_class(seed),
+        };
+        let resume_output = ResumeOperationOutput {
+            operation_id: operation_id(87),
+            generation: operation_fence(87),
+            resume_starting: transition_receipt(87),
+            generation_reserved: ResumeTransitionReceipt {
+                role: ResumeTransitionRole::GenerationReserved,
+                ..transition_receipt(88)
+            },
+            generation_started: ResumeTransitionReceipt {
+                role: ResumeTransitionRole::GenerationStarted,
+                ..transition_receipt(89)
+            },
+            waiter: OperationWaiterHandle::new(),
+        };
+        let steer_output = SteerOutput {
+            fence: operation_fence(90),
+            input_item_id: SurfaceItemId::new(),
+            committed_cursor: cursor(90),
+        };
+        let transfer_output = TransferBackgroundOutput::QueuedOnStart {
+            operation_id: operation_id(91),
+            intent_cursor: cursor(91),
+        };
+        let interaction_receipt = SurfaceInteractionResolutionReceipt {
+            response_id: SurfaceResponseId::try_from_bytes(uuid_v7_bytes(92)).unwrap(),
+            receipt_id: SurfaceResponseReceiptId::try_from_bytes(uuid_v7_bytes(92)).unwrap(),
+            kind: SurfaceInteractionKind::UserInput,
+            safe_projection: SurfaceInteractionSafeProjection::UserInput { answered: false },
+        };
+        let respond_output = RespondInteractionOutput {
+            interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(92)).unwrap(),
+            attempted_response_id: SurfaceResponseId::try_from_bytes(uuid_v7_bytes(93)).unwrap(),
+            disposition: RespondInteractionDisposition::Resolved {
+                receipt: interaction_receipt,
+            },
+            projected_cursor: Some(cursor(92)),
+        };
+        let terminal_output = operation_terminal(94);
+        let maintenance_output = MaintenanceOperationOutput {
+            operation_id: operation_id(95),
+            admitted_cursor: cursor(95),
+            waiter: OperationWaiterHandle::new(),
+        };
+        let task_output = TaskControlOutput {
+            task: task(96),
+            cursor: cursor(96),
+        };
+        let workflow_output = WorkflowControlOutput {
+            workflow: workflow(97),
+            operation_id: Some(operation_id(97)),
+            cursor: cursor(97),
+            waiter: Some(OperationWaiterHandle::new()),
+        };
+        let goal_output = GoalMutationOutput {
+            goal: Some(goal(98)),
+            goal_receipt: goal_receipt(98),
+            change_cursor: cursor(98),
+            operation_id: Some(operation_id(98)),
+            waiter: Some(OperationWaiterHandle::new()),
+        };
+        let settings_output = SettingsMutationOutput {
+            settings: settings_snapshot(),
+            cursor: cursor(99),
+        };
+        let mcp_output = McpCatalogPage {
+            revision: McpCatalogRevision::try_new(1).unwrap(),
+            values: McpCatalogPageValues::Tools(Vec::new()),
+            next_cursor: None,
+        };
+        let pinned_output = PinnedContextMutationOutput {
+            snapshot: SurfacePinnedContextSnapshot {
+                revision: PinnedContextRevision::try_new(1).unwrap(),
+                entries: Vec::new(),
+            },
+            cursor: cursor(100),
+        };
+        let runtime_mutation = RuntimeSurfaceMutationResult::Uncommitted(invalid_mutation(101));
+
+        let _: MutationReply<ReservedOperationOutput> = uncommitted_reply(81);
+        let _: MutationReply<AdmissionOutput> = uncommitted_reply(82);
+        let _: MutationReply<CancelOperationOutput> = uncommitted_reply(83);
+        let _: MutationReply<InterruptOutput> = uncommitted_reply(85);
+        let _: MutationReply<PauseGoalOutput> = uncommitted_reply(86);
+        let _: MutationReply<ResumeOperationOutput> = uncommitted_reply(87);
+        let _: MutationReply<SteerOutput> = uncommitted_reply(90);
+        let _: MutationReply<TransferBackgroundOutput> = uncommitted_reply(91);
+        let _: MutationReply<RespondInteractionOutput> = uncommitted_reply(92);
+        let _: MutationReply<OperationTerminalAtCursor> = uncommitted_reply(94);
+        let _: MutationReply<MaintenanceOperationOutput> = uncommitted_reply(95);
+        let _: MutationReply<TaskControlOutput> = uncommitted_reply(96);
+        let _: MutationReply<WorkflowControlOutput> = uncommitted_reply(97);
+        let _: MutationReply<GoalMutationOutput> = uncommitted_reply(98);
+        let _: MutationReply<SettingsMutationOutput> = uncommitted_reply(99);
+        let _: SurfaceReadResult<McpCatalogPage> = read_not_found(99);
+        let _: MutationReply<PinnedContextMutationOutput> = uncommitted_reply(100);
+
+        let session_page = SurfaceSessionSummaryPage {
+            catalog_revision: SessionCatalogRevision::try_new(1).unwrap(),
+            data: vec![session_summary(111)],
+            next_cursor: None,
+            backwards_cursor: None,
+        };
+        let search_page = SurfaceSessionSearchPage {
+            catalog_revision: SessionCatalogRevision::try_new(1).unwrap(),
+            data: vec![SurfaceSessionSearchHit {
+                thread: session_summary(112),
+                snippet: DisplayText::new("typed surface"),
+            }],
+            next_cursor: None,
+            backwards_cursor: None,
+        };
+        let metadata_output = ReadSessionMetadataOutput {
+            metadata: session_metadata(113),
+            read_token: session_read_token(113),
+        };
+        let session_output = SurfaceSessionReadBundle {
+            metadata: session_metadata(114),
+            read_token: session_read_token(114),
+            messages: Vec::new(),
+            turns: Vec::new(),
+        };
+        let thread_page = SurfaceThreadPage::Messages {
+            read_token: session_read_token(115),
+            data: Vec::new(),
+            next_cursor: None,
+            backwards_cursor: None,
+        };
+        let create_output = CreateThreadOutput::Ephemeral {
+            surface: surface_handle(116),
+            thread: thread_snapshot(116),
+            materialization: CreateThreadMaterialization::Created,
+            settings_receipt: thread_settings_receipt(),
+        };
+        let open_output = OpenThreadOutput {
+            surface: surface_handle(117),
+            thread: thread_snapshot(117),
+            materialization: OpenThreadMaterialization::AttachedLive,
+            catalog_receipt: session_catalog_receipt(117),
+            settings_receipt: thread_settings_receipt(),
+        };
+        let load_output = LoadThreadOutput {
+            surface: surface_handle(118),
+            thread: thread_snapshot(118),
+            materialization: LoadThreadMaterialization::LoadedCold {
+                recovery: LoadThreadRecovery::Clean,
+            },
+            catalog_receipt: session_catalog_receipt(118),
+            settings_receipt: thread_settings_receipt(),
+        };
+        let fork_output = ForkThreadOutput {
+            surface: surface_handle(119),
+            thread: thread_snapshot(119),
+            materialization: ForkThreadMaterialization::Forked {
+                source_thread_id: thread_id(118),
+            },
+            catalog_receipt: session_catalog_receipt(119),
+            settings_receipt: thread_settings_receipt(),
+        };
+        let resolve_output = ResolveRunningThreadOutput {
+            surface: surface_handle(120),
+            thread: thread_snapshot(120),
+        };
+        let resume_goal_output = ResumeLatestGoalOutput {
+            surface: surface_handle(121),
+            goal: goal(121),
+            goal_receipt: goal_receipt(121),
+            goal_cursor: cursor(121),
+            operation_id: operation_id(121),
+            operation_cursor: cursor(121),
+            waiter: OperationWaiterHandle::new(),
+            catalog_receipt: session_catalog_receipt(121),
+        };
+        let session_metadata_output = SessionMetadataMutationOutput {
+            metadata: session_metadata(122),
+            receipt: SurfaceSessionMetadataReceipt {
+                thread_id: thread_id(122),
+                metadata_revision: SessionMetadataRevision::try_new(2).unwrap(),
+                title: DisplayText::new("updated"),
+            },
+            thread_cursor: Some(cursor(122)),
+        };
+        let input_catalog_output = SurfaceInputCatalogPage {
+            revision: InputCatalogRevision::try_new(1).unwrap(),
+            data: Vec::new(),
+            next_cursor: None,
+        };
+        let jsonl_controlled_output = JsonlTurnControlledOutput {
+            operation_id: operation_id(123),
+            echo: JsonlResolvedTurnControlWireEcho {
+                legacy_turn_id: LegacyTurnId(DisplayText::new("legacy-turn")),
+                action: JsonlTurnControlWireAction::Interrupt,
+                status: JsonlResolvedTurnControlStatus::Interrupted,
+                legacy_input: None,
+            },
+            committed_cursor: cursor(123),
+            input_item_id: None,
+        };
+        let jsonl_result = JsonlTurnControlResult::Idle {
+            request_id: request_id(123),
+            echo: JsonlIdleTurnControlWireEcho {
+                legacy_turn_id: LegacyTurnId(DisplayText::new("missing-turn")),
+                action: JsonlTurnControlWireAction::Interrupt,
+                status: JsonlIdleTurnControlStatus::Idle,
+                legacy_input: None,
+            },
+        };
+        let memory_output = MemoryMutationOutput {
+            memory_receipt: SurfaceMemoryReceipt {
+                scope: MutationMemoryScope::User,
+                record_id: SurfaceCatalogEntryId::try_new("memory-record").unwrap(),
+                memory_revision: MemoryRevision::try_new(2).unwrap(),
+                display_path: canonical_path(),
+            },
+            pin: MemoryPinResult::NotRequested,
+        };
+        let folder_read = FolderTrustRead {
+            canonical_path: canonical_path(),
+            matched_ancestor: canonical_path(),
+            effective_level: FolderTrustLevel::Trusted,
+            trust_revision: TrustRevision::try_new(1).unwrap(),
+            policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+        };
+        let folder_output = FolderTrustMutationOutput {
+            receipt: SurfaceFolderTrustReceipt {
+                canonical_path: canonical_path(),
+                old_effective_level: FolderTrustLevel::Untrusted,
+                new_effective_level: FolderTrustLevel::Trusted,
+                trust_revision: TrustRevision::try_new(2).unwrap(),
+                policy_epoch: PolicyEpoch::try_new(2).unwrap(),
+                reload_required: true,
+                reconciliation_proof: None,
+            },
+            barrier_plan: policy_plan(),
+            pending: Vec::new(),
+        };
+        let settings_receipt = SurfaceRuntimeSettingsReceipt {
+            host_revision: SettingsRevision::try_new(2).unwrap(),
+            thread_revision: Some(SettingsRevision::try_new(2).unwrap()),
+            effective: runtime_settings(),
+            pending: None,
+        };
+        let settings_read = RuntimeSettingsRead {
+            host_revision: SettingsRevision::try_new(2).unwrap(),
+            thread_revision: Some(SettingsRevision::try_new(2).unwrap()),
+            effective: runtime_settings(),
+            pending: None,
+        };
+        let runtime_settings_output = RuntimeSettingsMutationOutput {
+            receipt: settings_receipt,
+            thread_cursor: Some(cursor(124)),
+        };
+        let reconcile_host_output = ReconcileHostMutationOutput::Settlement {
+            result: RuntimeSurfaceMutationResult::Uncommitted(invalid_mutation(125)),
+        };
+        let close_output = ClosedThreadReceipt::Ephemeral {
+            thread_id: thread_id(126),
+            persistence: EphemeralThreadPersistence::EphemeralAttached,
+            operation_terminals: vec![operation_terminal(126)],
+            closed_cursor: cursor(126),
+        };
+        let shutdown_output = ShutdownHostOutput {
+            host_incarnation: host_incarnation(127),
+            host_receipt: SurfaceHostShutdownReceipt {
+                host_incarnation: host_incarnation(127),
+                lifecycle_revision: HostLifecycleRevision::try_new(2).unwrap(),
+                barrier_id: SurfaceSettlementId::try_from_bytes(uuid_v7_bytes(127)).unwrap(),
+                shutdown_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(127)).unwrap(),
+                stage: SurfaceHostShutdownStage::Last,
+                closed_at: UnixMillis::new(10),
+            },
+            closed_threads: Vec::new(),
+        };
+
+        let _: SurfaceReadResult<SurfaceSessionSummaryPage> = read_not_found(111);
+        let _: SurfaceReadResult<SurfaceSessionSearchPage> = read_not_found(112);
+        let _: SurfaceReadResult<ReadSessionMetadataOutput> = read_not_found(113);
+        let _: SurfaceReadResult<SurfaceSessionReadBundle> = read_not_found(114);
+        let _: SurfaceReadResult<SurfaceThreadPage> = read_not_found(115);
+        let _: MutationReply<CreateThreadOutput> = uncommitted_reply(116);
+        let _: MutationReply<OpenThreadOutput> = uncommitted_reply(117);
+        let _: MutationReply<LoadThreadOutput> = uncommitted_reply(118);
+        let _: MutationReply<ForkThreadOutput> = uncommitted_reply(119);
+        let _: SurfaceReadResult<ResolveRunningThreadOutput> = read_not_found(120);
+        let _: MutationReply<ResumeLatestGoalOutput> = uncommitted_reply(121);
+        let _: MutationReply<SessionMetadataMutationOutput> = uncommitted_reply(122);
+        let _: SurfaceReadResult<SurfaceInputCatalogPage> = read_not_found(123);
+        let _: MutationReply<JsonlTurnControlledOutput> = uncommitted_reply(123);
+        let _: MutationReply<MemoryMutationOutput> = uncommitted_reply(124);
+        let _: SurfaceReadResult<FolderTrustRead> = read_not_found(124);
+        let _: MutationReply<FolderTrustMutationOutput> = uncommitted_reply(124);
+        let _: SurfaceReadResult<RuntimeSettingsRead> = read_not_found(124);
+        let _: MutationReply<RuntimeSettingsMutationOutput> = uncommitted_reply(124);
+        let _: MutationReply<CloseThreadOutput> = uncommitted_reply(126);
+        let _: MutationReply<ShutdownHostOutput> = uncommitted_reply(127);
+
+        admission_output_is_closed(&admission_output);
+        cancel_output_is_closed(&cancel_output);
+        cancel_current_result_is_closed(&cancel_current);
+        pause_operation_output_is_closed(&pause_output.operation);
+        transfer_output_is_closed(&transfer_output);
+        respond_disposition_is_closed(&respond_output.disposition);
+        mcp_values_are_closed(&mcp_output.values);
+        thread_page_is_closed(&thread_page);
+        create_output_is_closed(&create_output);
+        memory_pin_is_closed(&memory_output.pin);
+        jsonl_result_is_closed(&jsonl_result);
+        closed_thread_is_closed(&close_output);
+        reconcile_host_output_is_closed(&reconcile_host_output);
+
+        let _all_values = (
+            reserved_output,
+            admission_output,
+            cancel_output,
+            cancel_current,
+            interrupt_output,
+            pause_output,
+            resume_output,
+            steer_output,
+            transfer_output,
+            respond_output,
+            terminal_output,
+            maintenance_output,
+            task_output,
+            workflow_output,
+            goal_output,
+            settings_output,
+            mcp_output,
+            pinned_output,
+            runtime_mutation,
+            session_page,
+            search_page,
+            metadata_output,
+            session_output,
+            thread_page,
+            create_output,
+            open_output,
+            load_output,
+            fork_output,
+            resolve_output,
+            resume_goal_output,
+            session_metadata_output,
+            input_catalog_output,
+            jsonl_controlled_output,
+            jsonl_result,
+            memory_output,
+            folder_read,
+            folder_output,
+            settings_read,
+            runtime_settings_output,
+            reconcile_host_output,
+            close_output,
+            shutdown_output,
+        );
+    }
+
+    #[test]
+    fn task_transcript_query_is_exposed_as_a_typed_surface_read() {
+        let _query: fn(
+            &RuntimeSurfaceClientHandle,
+            SurfaceRequestId,
+            SurfaceTaskId,
+            TaskRevision,
+        ) -> Result<
+            SurfaceReadResult<TaskTranscriptSnapshot>,
+            SurfaceClientCommandError,
+        > = RuntimeSurfaceClientHandle::read_task_transcript;
+    }
+}
