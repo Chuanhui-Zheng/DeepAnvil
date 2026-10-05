@@ -5507,3 +5507,790 @@ fn active_task_adoption_authorized(
             record.publication_revision() == 0
                 || record.publication_revision() >= receipt.publication_horizon()
         })
+    {
+        return false;
+    }
+    let Some(tasks) = active_task_adoption_shape(state, issued_permits, actor, batch, owner_epoch)
+    else {
+        return false;
+    };
+    let missing_records = receipt
+        .records()
+        .iter()
+        .filter(|record| {
+            !state
+                .snapshot()
+                .tasks
+                .iter()
+                .any(|task| task.task_id.as_str() == record.id())
+        })
+        .collect::<Vec<_>>();
+    !missing_records.is_empty()
+        && tasks.len() == missing_records.len()
+        && missing_records
+            .into_iter()
+            .zip(tasks.iter())
+            .all(|(record, task)| active_task_adoption_record_matches_task(record, task))
+}
+
+fn recovered_terminal_task_reconciliation_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !actor_identity_authorizes_thread_batch(issued_permits, actor, batch, owner_epoch)
+        || !matches!(batch.commit_class, CommitClass::Recorded { .. })
+        || !matches!(
+            state.snapshot().thread.persistence,
+            super::ThreadPersistence::RecordedCatalogued
+        )
+    {
+        return false;
+    }
+    let Some((source_revision, tasks)) = task_reconciliation_payload(batch) else {
+        return false;
+    };
+    let unique_ids = tasks
+        .iter()
+        .map(|task| &task.task_id)
+        .collect::<BTreeSet<_>>()
+        .len()
+        == tasks.len();
+    if !unique_ids
+        || tasks.iter().any(|task| task.revision > source_revision)
+        || state.snapshot().tasks.iter().any(|current| {
+            tasks.iter().find(|task| task.task_id == current.task_id) != Some(current)
+        })
+    {
+        return false;
+    }
+    let additions = tasks
+        .iter()
+        .filter(|task| {
+            !state
+                .snapshot()
+                .tasks
+                .iter()
+                .any(|current| current.task_id == task.task_id)
+        })
+        .collect::<Vec<_>>();
+    !additions.is_empty()
+        && additions
+            .into_iter()
+            .all(historical_terminal_task_is_non_actionable)
+}
+
+fn terminal_task_reconciliation_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor: &SurfacePublisherPermit,
+    receipt: &LegacyTerminalTaskReconciliationReceipt,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !receipt.is_valid()
+        || receipt.session_id()
+            != uuid::Uuid::from_bytes(*state.snapshot().thread.thread_id.as_bytes()).to_string()
+        || !recovered_terminal_task_reconciliation_authorized(
+            state,
+            issued_permits,
+            actor,
+            batch,
+            owner_epoch,
+        )
+    {
+        return false;
+    }
+    let Some((source_revision, tasks)) = task_reconciliation_payload(batch) else {
+        return false;
+    };
+    if source_revision.get() < receipt.publication_horizon() {
+        return false;
+    }
+    let mut expected = state.snapshot().tasks.clone();
+    expected.extend(
+        receipt
+            .reconciled_surface_tasks()
+            .into_iter()
+            .filter(|candidate| {
+                !state
+                    .snapshot()
+                    .tasks
+                    .iter()
+                    .any(|current| current.task_id == candidate.task_id)
+            }),
+    );
+    tasks == expected
+}
+
+fn historical_tool_result_commit_authorized(
+    state: &SurfaceReducerState,
+    cold_owner: Option<&ColdOwnerTakeoverAuthority>,
+    authority: &HistoricalToolResultCommitAuthority,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    let snapshot = state.snapshot();
+    let Some(cold_owner) = cold_owner else {
+        return false;
+    };
+    if authority.current_owner_epoch != owner_epoch
+        || authority.current_incarnation != snapshot.cursor.incarnation
+        || authority.historical_fence.thread_id != snapshot.thread.thread_id
+        || authority.invocation_started.invocation_id() != &authority.invocation_id
+        || authority.invocation_started.fence() != &authority.historical_fence
+        || authority.invocation_started.revision() != authority.expected_projection_revision
+        || !cold_owner.authorizes_historical_commit(
+            &authority.historical_fence,
+            snapshot,
+            &authority.current_incarnation,
+            owner_epoch,
+        )
+        || !matches!(
+            &batch.commit_class,
+            CommitClass::Recorded {
+                thread_owner_epoch,
+                ..
+            } if *thread_owner_epoch == owner_epoch
+        )
+    {
+        return false;
+    }
+    let Some(generation) = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == authority.historical_fence.operation_id)
+        .and_then(|operation| {
+            operation
+                .generations
+                .iter()
+                .find(|generation| generation.fence == authority.historical_fence)
+        })
+    else {
+        return false;
+    };
+    let Some(tool) = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.tool_call_id == authority.invocation_id)
+    else {
+        return false;
+    };
+    if tool.request.turn_id != generation.logical_turn_id
+        || tool.state != super::SurfaceToolViewState::Running
+        || tool.result.is_some()
+        || tool.invocation_started.as_ref() != Some(&authority.invocation_started)
+    {
+        return false;
+    }
+    let [completed, item] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Generation {
+            fence: completed_fence,
+        },
+        super::SurfaceEvent::Tool(super::ToolPatch::Completed { result }),
+    ) = (&completed.scope, &completed.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Generation { fence: item_fence },
+        super::SurfaceEvent::Item(super::ItemPatch::Added {
+            item:
+                super::SurfaceItem::ToolResultMessage {
+                    turn_id,
+                    tool_call_id,
+                    content,
+                    terminal,
+                    pinned,
+                    ..
+                },
+        }),
+    ) = (&item.scope, &item.event)
+    else {
+        return false;
+    };
+    completed_fence == &authority.historical_fence
+        && item_fence == &authority.historical_fence
+        && result.tool_call_id == authority.invocation_id
+        && result.name == tool.request.name
+        && matches!(
+            &result.terminal,
+            super::SurfaceToolTerminal {
+                source: super::ToolTerminalSource::Observed,
+                invocation_started: super::ToolInvocationStarted::Yes,
+                ..
+            }
+        )
+        && turn_id == &tool.request.turn_id
+        && tool_call_id == &authority.invocation_id
+        && terminal == &result.terminal
+        && result.output.as_ref().or(result.error.as_ref()) == Some(content)
+        && !pinned
+}
+
+/// Actor-controlled child activity commits are intentionally narrow: one
+/// Thread-scoped task projection paired with one child subagent patch.  A
+/// foreground child uses a matching Generation scope; a detached child uses
+/// Thread for transport but carries an explicit durable owner identity.
+///
+/// The actor is the only component that can issue the capability, but the
+/// capability itself is not enough: the projected task/subagent state is an
+/// independent durable fence.  Re-checking that fence here keeps a malformed
+/// or replayed batch from relying solely on validation in the runtime actor.
+fn actor_control_subagent_activity_authorized(
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    // A continuation command has already admitted the new child through its
+    // Started relay batch. The actor emits one fenced Running -> Running task
+    // refresh only to acknowledge that launch to the caller. Keep this
+    // single-event form narrow so an actor permit cannot mutate arbitrary
+    // task state without a matching subagent projection.
+    if let [task_event] = batch.events.as_slice() {
+        if !matches!(&task_event.scope, SurfaceScope::Thread) {
+            return false;
+        }
+        let super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status: super::SurfaceTaskStatus::Running,
+            completed_at: None,
+            result: None,
+            error: None,
+        }) = &task_event.event
+        else {
+            return false;
+        };
+        let Some(task) = state
+            .snapshot()
+            .tasks
+            .iter()
+            .find(|task| task.task_id == *task_id)
+        else {
+            return false;
+        };
+        return task.task_type == super::SurfaceTaskType::Subagent
+            && task.status == super::SurfaceTaskStatus::Running
+            && task.completed_at.is_none()
+            && task.subagent_id.as_ref().is_some_and(|subagent_id| {
+                state.snapshot().subagents.iter().any(|subagent| {
+                    subagent.subagent_id == *subagent_id
+                        && subagent.task_id == *task_id
+                        && subagent.status == super::SurfaceSubagentStatus::Running
+                })
+            })
+            && task.revision == *expected_revision
+            && expected_revision
+                .get()
+                .checked_add(1)
+                .is_some_and(|expected| next_revision.get() == expected);
+    }
+    let [task_event, subagent_event] = batch.events.as_slice() else {
+        return false;
+    };
+    if !matches!(&task_event.scope, SurfaceScope::Thread) {
+        return false;
+    }
+    let (expected_task_revision, task) = match &task_event.event {
+        super::SurfaceEvent::Task(super::TaskPatch::Upserted {
+            expected_revision,
+            task,
+        }) => (*expected_revision, task.clone()),
+        super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status,
+            completed_at,
+            result,
+            error,
+        }) => {
+            let Some(current) = state
+                .snapshot()
+                .tasks
+                .iter()
+                .find(|candidate| candidate.task_id == *task_id)
+            else {
+                return false;
+            };
+            let mut next = current.clone();
+            next.revision = *next_revision;
+            next.status = *status;
+            next.completed_at = *completed_at;
+            next.result = result.clone();
+            next.error = error.clone();
+            (Some(*expected_revision), next)
+        }
+        _ => return false,
+    };
+    let (
+        subagent_id,
+        owner,
+        source,
+        expected_generation,
+        expected_subagent_revision,
+        next_subagent_revision,
+    ) = match &subagent_event.event {
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Started { subagent, .. }) => {
+            let value = subagent.as_subagent();
+            let expected_generation = match &subagent_event.scope {
+                SurfaceScope::Generation { fence } => Some(fence),
+                SurfaceScope::Thread => None,
+                _ => return false,
+            };
+            (
+                &value.subagent_id,
+                &value.owner,
+                Some(&value.source),
+                expected_generation,
+                None,
+                Some(value.revision),
+            )
+        }
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Progress {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            source,
+            ..
+        })
+        | super::SurfaceEvent::Subagent(super::SubagentPatch::ChildThreadBound {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            source,
+            ..
+        })
+        | super::SurfaceEvent::Subagent(super::SubagentPatch::Completed {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            source,
+            ..
+        }) => {
+            let expected_generation = match &subagent_event.scope {
+                SurfaceScope::Generation { fence } => Some(fence),
+                SurfaceScope::Thread => None,
+                _ => return false,
+            };
+            (
+                subagent_id,
+                owner,
+                Some(source),
+                expected_generation,
+                Some(*expected_revision),
+                Some(*next_revision),
+            )
+        }
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Stopped {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            ..
+        })
+        | super::SurfaceEvent::Subagent(super::SubagentPatch::Settled {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            ..
+        }) => {
+            let expected_generation = match (&subagent_event.scope, &subagent_event.event) {
+                (SurfaceScope::Thread, _) => None,
+                (
+                    SurfaceScope::Generation { fence },
+                    super::SurfaceEvent::Subagent(super::SubagentPatch::Settled { .. }),
+                ) => Some(fence),
+                _ => return false,
+            };
+            (
+                subagent_id,
+                owner,
+                None,
+                expected_generation,
+                Some(*expected_revision),
+                Some(*next_revision),
+            )
+        }
+        _ => return false,
+    };
+    let snapshot = state.snapshot();
+    let task_id = &task.task_id;
+    let existing_task = snapshot
+        .tasks
+        .iter()
+        .find(|candidate| candidate.task_id == *task_id);
+
+    // A Started patch must create both projections atomically.  If either
+    // identity is already present, accepting the batch would turn an actor
+    // control permit into a replacement authority.
+    let started = matches!(
+        &subagent_event.event,
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Started { .. })
+    );
+    let status_pair_is_valid = match &subagent_event.event {
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Started { .. })
+        | super::SurfaceEvent::Subagent(super::SubagentPatch::Progress { .. })
+        | super::SurfaceEvent::Subagent(super::SubagentPatch::ChildThreadBound { .. }) => {
+            task.status == super::SurfaceTaskStatus::Running && task.completed_at.is_none()
+        }
+        // A kept child a person stopped ends cancelled from inside its own
+        // turn, and its task is the stop, so cancelled pairs with Stopped too.
+        // Only a kept child's does: a detached child's stop is the actor's.
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Completed {
+            status, owner, ..
+        }) => {
+            task.completed_at.is_some()
+                && match (status, task.status) {
+                    (
+                        super::SurfaceSubagentTerminalStatus::Completed,
+                        super::SurfaceTaskStatus::Completed,
+                    )
+                    | (
+                        super::SurfaceSubagentTerminalStatus::Blocked,
+                        super::SurfaceTaskStatus::Blocked,
+                    )
+                    | (
+                        super::SurfaceSubagentTerminalStatus::Failed,
+                        super::SurfaceTaskStatus::Failed,
+                    )
+                    | (
+                        super::SurfaceSubagentTerminalStatus::Cancelled,
+                        super::SurfaceTaskStatus::Cancelled,
+                    ) => true,
+                    (
+                        super::SurfaceSubagentTerminalStatus::Cancelled,
+                        super::SurfaceTaskStatus::Stopped,
+                    ) => matches!(owner, super::SurfaceSubagentOwner::Generation { .. }),
+                    _ => false,
+                }
+        }
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Stopped { .. }) => {
+            task.status == super::SurfaceTaskStatus::Stopped && task.completed_at.is_some()
+        }
+        // The registry may have settled a stopped child the user did not stop
+        // from this surface, so a cancelled subagent may pair with Stopped.
+        super::SurfaceEvent::Subagent(super::SubagentPatch::Settled { status, .. }) => {
+            task.completed_at.is_some()
+                && matches!(
+                    (status, task.status),
+                    (
+                        super::SurfaceSubagentTerminalStatus::Completed,
+                        super::SurfaceTaskStatus::Completed
+                    ) | (
+                        super::SurfaceSubagentTerminalStatus::Blocked,
+                        super::SurfaceTaskStatus::Blocked
+                    ) | (
+                        super::SurfaceSubagentTerminalStatus::Failed,
+                        super::SurfaceTaskStatus::Failed
+                    ) | (
+                        super::SurfaceSubagentTerminalStatus::Cancelled,
+                        super::SurfaceTaskStatus::Cancelled | super::SurfaceTaskStatus::Stopped
+                    )
+                )
+        }
+        _ => false,
+    };
+    if !status_pair_is_valid {
+        return false;
+    }
+    if started
+        && (existing_task.is_some()
+            || snapshot
+                .subagents
+                .iter()
+                .any(|candidate| candidate.subagent_id == *subagent_id))
+    {
+        return false;
+    }
+    if !started
+        && (existing_task.is_none()
+            || !snapshot
+                .subagents
+                .iter()
+                .any(|candidate| candidate.subagent_id == *subagent_id))
+    {
+        return false;
+    }
+
+    // Keep the actor permit tied to the same revision transition the reducer
+    // will apply. This is important for retries: a stale batch must not be
+    // accepted merely because its owner identity still looks valid.
+    let revision_shape_is_valid = if started {
+        expected_task_revision.is_none()
+            && task.revision.get() == 1
+            && expected_subagent_revision.is_none()
+            && next_subagent_revision.is_some_and(|revision| revision.get() == 1)
+            && source.is_some_and(|source| source.source_sequence == 1)
+    } else {
+        let Some(current_task) = existing_task else {
+            return false;
+        };
+        let Some(current_subagent) = snapshot
+            .subagents
+            .iter()
+            .find(|candidate| candidate.subagent_id == *subagent_id)
+        else {
+            return false;
+        };
+        expected_task_revision == Some(current_task.revision)
+            && task.revision.get() == current_task.revision.get().saturating_add(1)
+            && expected_subagent_revision == Some(current_subagent.revision)
+            && next_subagent_revision.is_some_and(|revision| {
+                current_subagent
+                    .revision
+                    .get()
+                    .checked_add(1)
+                    .is_some_and(|expected| revision.get() == expected)
+            })
+            && source.is_none_or(|source| {
+                current_subagent
+                    .source
+                    .source_sequence
+                    .checked_add(1)
+                    .is_some_and(|expected| source.source_sequence == expected)
+                    && source.turn_id == current_subagent.source.turn_id
+            })
+    };
+    if !revision_shape_is_valid {
+        return false;
+    }
+
+    match (owner, expected_generation) {
+        (super::SurfaceSubagentOwner::Generation { fence: owner }, Some(scope_fence)) => {
+            let Some(source) = source else {
+                return matches!(
+                    task_event.event,
+                    super::SurfaceEvent::Task(super::TaskPatch::StatusChanged { .. })
+                ) && task.task_type == super::SurfaceTaskType::Subagent
+                    && task.subagent_id.as_ref() == Some(subagent_id)
+                    && task.parent_operation.as_ref() == Some(&owner.operation_id)
+                    && snapshot.subagents.iter().any(|current| {
+                        current.subagent_id == *subagent_id && current.task_id == *task_id
+                    })
+                    && stopped_generation_admits_subagent_end(
+                        snapshot,
+                        &subagent_event.event,
+                        subagent_id,
+                        owner,
+                        scope_fence,
+                    );
+            };
+            operation_fence_is_known(snapshot, scope_fence)
+                && (matches!(
+                    generation_phase(snapshot, scope_fence),
+                    Some(super::GenerationPhase::Started | super::GenerationPhase::Transferred)
+                ) || stopped_generation_admits_subagent_end(
+                    snapshot,
+                    &subagent_event.event,
+                    subagent_id,
+                    owner,
+                    scope_fence,
+                ))
+                && task.task_type == super::SurfaceTaskType::Subagent
+                && task.subagent_id.as_ref() == Some(subagent_id)
+                && task.parent_operation.as_ref() == Some(&scope_fence.operation_id)
+                && owner == scope_fence
+                && source.source_sequence > 0
+                && existing_task
+                    .map(|current| {
+                        current.task_type == super::SurfaceTaskType::Subagent
+                            && current.subagent_id.as_ref() == Some(subagent_id)
+                            && current.parent_operation == task.parent_operation
+                    })
+                    .unwrap_or(true)
+                && snapshot
+                    .subagents
+                    .iter()
+                    .find(|current| current.subagent_id == *subagent_id)
+                    .map(|current| {
+                        current.owner
+                            == super::SurfaceSubagentOwner::Generation {
+                                fence: owner.clone(),
+                            }
+                    })
+                    .unwrap_or(true)
+        }
+        (super::SurfaceSubagentOwner::DetachedTask { owner }, None) => {
+            let parent_operation_is_known = match task.parent_operation.as_ref() {
+                Some(operation_id) => {
+                    snapshot
+                        .foreground_operation
+                        .iter()
+                        .chain(snapshot.queued_operations.iter())
+                        .chain(snapshot.operation_history.iter())
+                        .any(|operation| &operation.operation_id == operation_id)
+                        || snapshot
+                            .background_operations
+                            .iter()
+                            .any(|operation| &operation.operation_id == operation_id)
+                }
+                // A detached task with no parent task is a valid root child
+                // and therefore has no parent operation fence.  Once a task
+                // is nested under another task, omission of the parent
+                // operation is an invalid owner projection.
+                None => task.parent_task_id.is_none(),
+            };
+            task.task_type == super::SurfaceTaskType::Subagent
+                && task.task_id == owner.task_id
+                && task.subagent_id.as_ref() == Some(subagent_id)
+                && owner.task_revision.get() <= task.revision.get()
+                && source.is_none_or(|source| {
+                    source.attempt_id == owner.attempt_id && source.source_sequence > 0
+                })
+                // A detached owner is still subordinate to the operation
+                // that admitted it.  Keep the operation id in the durable
+                // task row and require it to resolve to known operation
+                // history (or the current/queued operation).
+                && parent_operation_is_known
+                && existing_task
+                    .map(|current| {
+                        current.task_type == super::SurfaceTaskType::Subagent
+                            && current.subagent_id.as_ref() == Some(subagent_id)
+                            && current.parent_operation == task.parent_operation
+                    })
+                    .unwrap_or(true)
+                // For progress/completion, the projected owner is the
+                // durable authority witness.  Started has no prior row, so
+                // the actor-side binding check remains the admission fence.
+                && snapshot
+                    .subagents
+                    .iter()
+                    .find(|current| current.subagent_id == *subagent_id)
+                    .map(|current| {
+                        current.task_id == *task_id
+                            && current.owner
+                                == super::SurfaceSubagentOwner::DetachedTask {
+                                    owner: owner.clone(),
+                                }
+                            && current.source.attempt_id == owner.attempt_id
+                    })
+                    .unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
+/// The phase of the generation `fence` names, among this snapshot's
+/// foreground, queued and past operations.
+pub(crate) fn generation_phase(
+    snapshot: &super::SurfaceSnapshot,
+    fence: &super::SurfaceOperationFence,
+) -> Option<super::GenerationPhase> {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .flat_map(|operation| operation.generations.iter())
+        .find(|generation| generation.fence == *fence)
+        .map(|generation| generation.phase)
+}
+
+/// A turn that is interrupted stops the children it keeps in the process
+/// and does not wait for them, so a child's end can arrive after the
+/// generation that owned it has stopped. That end, and nothing else of the
+/// child, is admitted at that generation's own scope: the generation must
+/// be this thread's and stopped, it must own the child, and the child's row
+/// must still be running under it. A late progress report is not admitted,
+/// and neither is a second end.
+fn stopped_generation_admits_subagent_end(
+    snapshot: &super::SurfaceSnapshot,
+    event: &super::SurfaceEvent,
+    subagent_id: &super::SurfaceSubagentId,
+    owner: &super::SurfaceOperationFence,
+    scope_fence: &super::SurfaceOperationFence,
+) -> bool {
+    matches!(
+        event,
+        super::SurfaceEvent::Subagent(
+            super::SubagentPatch::Completed { .. } | super::SubagentPatch::Settled { .. }
+        )
+    ) && owner == scope_fence
+        && scope_fence.thread_id == snapshot.thread.thread_id
+        && generation_phase(snapshot, scope_fence) == Some(super::GenerationPhase::Stopped)
+        && snapshot
+            .subagents
+            .iter()
+            .find(|current| current.subagent_id == *subagent_id)
+            .is_some_and(|current| {
+                current.status == super::SurfaceSubagentStatus::Running
+                    && current.owner
+                        == super::SurfaceSubagentOwner::Generation {
+                            fence: owner.clone(),
+                        }
+            })
+}
+
+/// Workflow execution publishes its durable task/workflow rows immediately
+/// after the provider tool has been admitted. This is a separate, narrow
+/// actor-owned transition from the seven-event standalone workflow launch
+/// batch: it must be tied to a started generation and can only create fresh
+/// revision-one rows with the same task/run identity.
+fn actor_control_workflow_start_facts_authorized(
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    let [task_event, workflow_event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::Upserted {
+            expected_revision: None,
+            task,
+        }),
+    ) = (&task_event.scope, &task_event.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Workflow(super::WorkflowPatch::Started { workflow }),
+    ) = (&workflow_event.scope, &workflow_event.event)
+    else {
+        return false;
+    };
+    let Some(parent_fence) = workflow.parent.as_ref() else {
+        return false;
+    };
+    let generation_is_started = state
+        .snapshot()
+        .foreground_operation
+        .iter()
+        .chain(state.snapshot().queued_operations.iter())
+        .chain(state.snapshot().operation_history.iter())
+        .flat_map(|operation| operation.generations.iter())
+        .find(|generation| generation.fence == *parent_fence)
+        .is_some_and(|generation| {
+            matches!(
+                generation.phase,
+                super::GenerationPhase::Started | super::GenerationPhase::Transferred
+            )
+        });
+    task.task_type == super::SurfaceTaskType::Workflow
+        && task.revision.get() == 1
+        && task.status == super::SurfaceTaskStatus::Running
+        && task.started_at.is_some()
+        && task.completed_at.is_none()
+        && task.parent_operation.as_ref() == Some(&parent_fence.operation_id)
+        && task.parent_task_id.is_none()
+        && task.background_fence.is_none()
+        && task.workflow_run_id.as_ref() == Some(&workflow.workflow_run_id)
+        && workflow.task_id == task.task_id
+        && workflow.revision.get() == 1
+        && matches!(
+            workflow.status,
+            super::SurfaceWorkflowStatus::Queued | super::SurfaceWorkflowStatus::Running
