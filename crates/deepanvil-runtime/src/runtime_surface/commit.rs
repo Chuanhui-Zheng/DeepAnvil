@@ -10229,3 +10229,790 @@ fn actor_control_admission_pair_authorized(batch: &SurfaceCommitBatch) -> bool {
             input:
                 super::AdmittedInput::PendingUser {
                     item_id,
+                    presentation,
+                    correlation_id,
+                },
+            first_generation,
+        }),
+    ) = (&admission.scope, &admission.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Generation { fence },
+        super::SurfaceEvent::Item(super::ItemPatch::Added {
+            item:
+                super::SurfaceItem::UserMessage {
+                    id,
+                    turn_id,
+                    input:
+                        super::SurfaceUserInputState::Pending {
+                            presentation: item_presentation,
+                            correlation_id: item_correlation,
+                        },
+                    pinned: _,
+                    origin: super::SurfaceItemOrigin::UserInput,
+                },
+        }),
+    ) = (&item.scope, &item.event)
+    else {
+        return false;
+    };
+    scoped_operation == operation_id
+        && fence == &first_generation.fence
+        && id == item_id
+        && turn_id == logical_turn_id
+        && item_presentation == presentation
+        && item_correlation == correlation_id
+}
+
+fn actor_control_resume_pair_authorized(batch: &SurfaceCommitBatch) -> bool {
+    let [reserved, resume] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Generation { fence },
+        super::SurfaceEvent::Operation(super::OperationPatch::GenerationReserved { generation }),
+    ) = (&reserved.scope, &reserved.event)
+    else {
+        return false;
+    };
+    let (
+        SurfaceScope::Operation {
+            operation_id: scoped_operation,
+        },
+        super::SurfaceEvent::Operation(super::OperationPatch::ControlIntentCommitted {
+            operation_id,
+            intent: super::PendingControlIntent::ResumeStarting { generation_fence },
+            ..
+        }),
+    ) = (&resume.scope, &resume.event)
+    else {
+        return false;
+    };
+    fence == &generation.fence
+        && scoped_operation == operation_id
+        && operation_id == &fence.operation_id
+        && generation_fence == fence
+}
+
+fn finalizer_event_authorized(
+    operation_id: &super::SurfaceOperationId,
+    finalize_intent_id: &super::SurfaceFinalizeIntentId,
+    event: &super::SurfaceEventEnvelope,
+) -> bool {
+    let scope_matches = match &event.scope {
+        SurfaceScope::Operation {
+            operation_id: scope,
+        } => scope == operation_id,
+        SurfaceScope::Background { fence } => fence.operation_fence.operation_id == *operation_id,
+        _ => false,
+    };
+    scope_matches
+        && matches!(
+            &event.event,
+            super::SurfaceEvent::Operation(
+                super::OperationPatch::FinalizationStarted {
+                    operation_id: patch_operation,
+                    finalize_intent_id: patch_intent,
+                    ..
+                }
+                    | super::OperationPatch::FinalizationSettlementRecorded {
+                        operation_id: patch_operation,
+                        finalize_intent_id: patch_intent,
+                        ..
+                    }
+                    | super::OperationPatch::FinalizationDegraded {
+                        operation_id: patch_operation,
+                        finalize_intent_id: patch_intent,
+                        ..
+                    }
+                    | super::OperationPatch::Terminal {
+                        record: super::OperationTerminalRecord {
+                            operation_id: patch_operation,
+                            finalize_intent_id: patch_intent,
+                            ..
+                        },
+                    }
+            ) if patch_operation == operation_id && patch_intent == finalize_intent_id
+        )
+}
+
+fn actor_generation_interrupt_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    generation_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(generation_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_owner_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Generation { fence, .. },
+    ) = (actor_permit, generation_permit)
+    else {
+        return false;
+    };
+    if *actor_owner_epoch != owner_epoch
+        || thread_id != &fence.thread_id
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let Some((intent, cancellations)) = batch.events.as_slice().split_first() else {
+        return false;
+    };
+    if !matches!(
+        (&intent.scope, &intent.event),
+        (
+            SurfaceScope::Operation {
+                operation_id: scoped_operation_id,
+            },
+            super::SurfaceEvent::Operation(
+                super::OperationPatch::ControlIntentCommitted {
+                    operation_id,
+                    intent:
+                        super::PendingControlIntent::Interrupt {
+                            generation_fence,
+                        },
+                    ..
+                },
+            ),
+        ) if scoped_operation_id == &fence.operation_id
+            && operation_id == &fence.operation_id
+            && generation_fence == fence
+    ) {
+        return false;
+    }
+    cancellations
+        .iter()
+        .all(|event| match (&event.scope, &event.event) {
+            (
+                SurfaceScope::Generation {
+                    fence: scoped_fence,
+                },
+                super::SurfaceEvent::Interaction(super::InteractionPatch::Cancelled { .. }),
+            ) => {
+                generation_child_cancellation_authorized(
+                    state,
+                    fence,
+                    event,
+                    &super::InteractionCancelReason::OperationCancelled {
+                        reason: super::CancelReason::User,
+                    },
+                ) && scoped_fence == fence
+            }
+            (
+                SurfaceScope::Thread,
+                super::SurfaceEvent::Interaction(super::InteractionPatch::Cancelled { .. }),
+            ) => detached_child_cancellation_authorized(
+                state,
+                fence,
+                event,
+                &super::InteractionCancelReason::OperationCancelled {
+                    reason: super::CancelReason::User,
+                },
+            ),
+            _ => false,
+        })
+}
+
+fn actor_finalizer_task_terminal_authorized(
+    state: &SurfaceReducerState,
+    issued_permits: &[SurfacePublisherPermit],
+    actor_permit: &SurfacePublisherPermit,
+    finalizer_permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+    owner_epoch: ThreadOwnerEpoch,
+) -> bool {
+    if !issued_permits.contains(actor_permit) || !issued_permits.contains(finalizer_permit) {
+        return false;
+    }
+    let (
+        SurfacePublisherPermit::ActorControl {
+            thread_id,
+            owner_epoch: actor_epoch,
+            ..
+        },
+        SurfacePublisherPermit::Finalizer {
+            operation_id,
+            finalize_intent_id,
+            owner_epoch: finalizer_epoch,
+            ..
+        },
+    ) = (actor_permit, finalizer_permit)
+    else {
+        return false;
+    };
+    if *actor_epoch != owner_epoch
+        || *finalizer_epoch != owner_epoch
+        || thread_id != &batch.cursor_before.thread_id
+        || thread_id != &batch.cursor_after.thread_id
+    {
+        return false;
+    }
+    let [task_event, terminal_event] = batch.events.as_slice() else {
+        return false;
+    };
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Task(super::TaskPatch::StatusChanged {
+            task_id,
+            status,
+            completed_at: Some(_),
+            ..
+        }),
+    ) = (&task_event.scope, &task_event.event)
+    else {
+        return false;
+    };
+    let super::SurfaceEvent::Operation(super::OperationPatch::Terminal { record }) =
+        &terminal_event.event
+    else {
+        return false;
+    };
+    let Some(task) = state
+        .snapshot()
+        .tasks
+        .iter()
+        .find(|task| &task.task_id == task_id)
+    else {
+        return false;
+    };
+    let expected_status = match record.terminal {
+        super::OperationTerminal::Succeeded { .. } => super::SurfaceTaskStatus::Completed,
+        super::OperationTerminal::Cancelled { .. }
+        | super::OperationTerminal::NotAdmitted { .. } => super::SurfaceTaskStatus::Cancelled,
+        super::OperationTerminal::Shutdown { .. }
+        | super::OperationTerminal::AbortedByRuntimeRestart { .. } => {
+            super::SurfaceTaskStatus::Stopped
+        }
+        super::OperationTerminal::Failed { .. }
+        | super::OperationTerminal::Panicked { .. }
+        | super::OperationTerminal::JoinFailed { .. }
+        | super::OperationTerminal::BudgetExhausted { .. } => super::SurfaceTaskStatus::Failed,
+        super::OperationTerminal::Blocked { .. } => super::SurfaceTaskStatus::Blocked,
+    };
+    task.task_type == super::SurfaceTaskType::MainSession
+        && task.parent_operation.as_ref() == Some(operation_id)
+        && record.operation_id == *operation_id
+        && record.finalize_intent_id == *finalize_intent_id
+        && *status == expected_status
+        && finalizer_event_authorized(operation_id, finalize_intent_id, terminal_event)
+        && finalizer_background_scope_matches_state(state, finalizer_permit, batch)
+}
+
+fn finalizer_background_scope_matches_state(
+    state: &SurfaceReducerState,
+    permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    let SurfacePublisherPermit::Finalizer { operation_id, .. } = permit else {
+        return true;
+    };
+    let expected = state
+        .snapshot()
+        .background_operations
+        .iter()
+        .find(|operation| &operation.operation_id == operation_id)
+        .map(|operation| &operation.fence);
+    batch
+        .events
+        .as_slice()
+        .iter()
+        .all(|event| match &event.scope {
+            SurfaceScope::Background { fence } => expected == Some(fence),
+            _ => true,
+        })
+}
+
+fn stream_discards_cover_open_streams<'a>(
+    state: &SurfaceReducerState,
+    fence: &super::SurfaceOperationFence,
+    expected_scope: &SurfaceScope,
+    expected_reason: super::AssistantDiscardReason,
+    events: impl IntoIterator<Item = &'a super::SurfaceEventEnvelope>,
+) -> bool {
+    let expected = state
+        .snapshot()
+        .assistant_streams
+        .iter()
+        .filter(|stream| {
+            stream.fence == *fence && stream.state == super::SurfaceAssistantStreamState::Open
+        })
+        .map(|stream| &stream.stream_id)
+        .collect::<Vec<_>>();
+    let actual = events.into_iter().collect::<Vec<_>>();
+    actual.len() == expected.len()
+        && actual.iter().zip(expected).all(|(event, stream_id)| {
+            event.scope == *expected_scope
+                && matches!(
+                    &event.event,
+                    super::SurfaceEvent::Assistant(super::AssistantPatch::StreamDiscarded {
+                        stream_id: discarded,
+                        reason,
+                    }) if discarded == stream_id && *reason == expected_reason
+                )
+        })
+}
+
+fn recovery_stream_dispositions_match_state(
+    state: &SurfaceReducerState,
+    permit: &SurfacePublisherPermit,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    let SurfacePublisherPermit::Recovery {
+        historical_fence, ..
+    } = permit
+    else {
+        return true;
+    };
+    let Some(stop) = batch
+        .events
+        .as_slice()
+        .iter()
+        .find(|event| recovery_generation_stop_authorized(historical_fence, event))
+    else {
+        return true;
+    };
+    let stop_reason = match &stop.event {
+        super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+            reason, ..
+        }) => reason,
+        _ => return false,
+    };
+    let expected_reason = match stop_reason {
+        super::GenerationStopReason::Cancelled { .. } => {
+            super::AssistantDiscardReason::GenerationCancelled
+        }
+        super::GenerationStopReason::InterruptedResumable => {
+            super::AssistantDiscardReason::GenerationInterrupted
+        }
+        super::GenerationStopReason::RuntimeRestart
+        | super::GenerationStopReason::NotStarted {
+            reason: super::NotStartedReason::RuntimeRestart,
+        } => super::AssistantDiscardReason::RuntimeRestart,
+        super::GenerationStopReason::ProjectionFailure { .. } => {
+            super::AssistantDiscardReason::ProjectionRepair
+        }
+        _ => super::AssistantDiscardReason::ProviderFailed,
+    };
+    let expected_scope = stop.scope.clone();
+    stream_discards_cover_open_streams(
+        state,
+        historical_fence,
+        &expected_scope,
+        expected_reason,
+        batch.events.as_slice().iter().filter(|event| {
+            matches!(
+                event.event,
+                super::SurfaceEvent::Assistant(super::AssistantPatch::StreamDiscarded { .. })
+            )
+        }),
+    )
+}
+
+fn detached_child_cancellation_authorized(
+    state: &SurfaceReducerState,
+    historical_fence: &super::SurfaceOperationFence,
+    event: &super::SurfaceEventEnvelope,
+    expected_reason: &super::InteractionCancelReason,
+) -> bool {
+    let (
+        SurfaceScope::Thread,
+        super::SurfaceEvent::Interaction(super::InteractionPatch::Cancelled {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            reason,
+        }),
+    ) = (&event.scope, &event.event)
+    else {
+        return false;
+    };
+    if reason != expected_reason {
+        return false;
+    }
+    let Some(interaction) = state
+        .snapshot()
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)
+    else {
+        return false;
+    };
+    let Some(expected_next_revision) = expected_revision
+        .get()
+        .checked_add(1)
+        .and_then(|value| super::InteractionRevision::try_new(value).ok())
+    else {
+        return false;
+    };
+    if interaction.fence != *historical_fence
+        || interaction.revision != *expected_revision
+        || interaction.lifecycle != super::SurfaceInteractionLifecycle::Requested
+        || *next_revision != expected_next_revision
+    {
+        return false;
+    }
+    // This delegates the full child owner tuple check (task, subagent,
+    // attempt, source turn/revision, authority, and ApprovalRequired marker)
+    // to the same predicate used by reducer scope validation.
+    super::reducer::detached_child_permission_interaction_matches(
+        state.snapshot(),
+        interaction,
+        true,
+        false,
+    ) || super::reducer::detached_child_permission_interaction_terminal_matches(
+        state.snapshot(),
+        interaction,
+    )
+}
+
+/// Authorize a Generation-scoped interaction cancellation while preserving
+/// the owner split enforced by the reducer. Ordinary foreground interactions
+/// are still accepted here; child permission interactions must prove that
+/// their durable owner is Generation rather than DetachedTask.
+fn generation_child_cancellation_authorized(
+    state: &SurfaceReducerState,
+    historical_fence: &super::SurfaceOperationFence,
+    event: &super::SurfaceEventEnvelope,
+    expected_reason: &super::InteractionCancelReason,
+) -> bool {
+    let (
+        SurfaceScope::Generation { fence },
+        super::SurfaceEvent::Interaction(super::InteractionPatch::Cancelled {
+            interaction_id,
+            reason,
+            ..
+        }),
+    ) = (&event.scope, &event.event)
+    else {
+        return false;
+    };
+    if fence != historical_fence || reason != expected_reason {
+        return false;
+    }
+    let Some(interaction) = state
+        .snapshot()
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)
+    else {
+        // Preserve the reducer's historical missing-identity behavior. The
+        // cancellation patch carries no request payload from which an owner
+        // type could be inferred; reducer application still reports a
+        // missing interaction identity when appropriate.
+        return true;
+    };
+    if interaction_is_child_permission_for_commit(interaction) {
+        return super::reducer::generation_child_permission_interaction_matches(
+            state.snapshot(),
+            interaction,
+            true,
+            false,
+        );
+    }
+    true
+}
+
+fn recovery_batch_authorized(
+    state: &SurfaceReducerState,
+    historical_fence: &super::SurfaceOperationFence,
+    batch: &SurfaceCommitBatch,
+) -> bool {
+    let events = batch.events.as_slice();
+    if recovery_terminal_cleanup_ambiguity_authorized(historical_fence, events) {
+        return true;
+    }
+    if recovery_manual_compaction_completion_authorized(historical_fence, events) {
+        return true;
+    }
+    if let [completed, item] = events
+        && let (
+            SurfaceScope::Generation {
+                fence: completed_fence,
+            },
+            super::SurfaceEvent::Tool(super::ToolPatch::Completed { result }),
+        ) = (&completed.scope, &completed.event)
+        && ambiguous_tool_completion_authorized(
+            historical_fence,
+            events,
+            0,
+            &result.tool_call_id,
+            &mut BTreeSet::new(),
+        ) == Some(2)
+        && completed_fence == historical_fence
+    {
+        let _ = item;
+        return true;
+    }
+    if let [capability, lease_event] = events
+        && let (
+            SurfaceScope::Generation {
+                fence: capability_fence,
+            },
+            super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged {
+                call:
+                    super::SurfaceCapabilityCall {
+                        call_id,
+                        fence: call_fence,
+                        kind: super::SurfaceCapabilityCallKind::TerminalCreate,
+                        owning_tool_call_id,
+                        state:
+                            super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                effect_kind: super::ExternalEffectKind::TerminalCreate,
+                                ..
+                            },
+                        ..
+                    },
+            }),
+        ) = (&capability.scope, &capability.event)
+        && let (
+            SurfaceScope::Generation { fence: lease_fence },
+            super::SurfaceEvent::Tool(super::ToolPatch::RemoteTerminalLeaseChanged {
+                lease:
+                    super::SurfaceRemoteTerminalLease {
+                        owning_tool_call_id: lease_tool_call_id,
+                        state:
+                            super::SurfaceRemoteTerminalLeaseState::IdentityUnknown { create_call_id },
+                        ..
+                    },
+            }),
+        ) = (&lease_event.scope, &lease_event.event)
+        && capability_fence == historical_fence
+        && call_fence == historical_fence
+        && lease_fence == historical_fence
+        && create_call_id == call_id
+        && lease_tool_call_id == owning_tool_call_id
+    {
+        return true;
+    }
+    if let [capability, lease_event, completed, item] = events
+        && let (
+            SurfaceScope::Generation {
+                fence: capability_fence,
+            },
+            super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged {
+                call:
+                    super::SurfaceCapabilityCall {
+                        call_id,
+                        kind: super::SurfaceCapabilityCallKind::TerminalCreate,
+                        owning_tool_call_id,
+                        state:
+                            super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                effect_kind: super::ExternalEffectKind::TerminalCreate,
+                                ..
+                            },
+                        ..
+                    },
+            }),
+        ) = (&capability.scope, &capability.event)
+        && let (
+            SurfaceScope::Generation { fence: lease_fence },
+            super::SurfaceEvent::Tool(super::ToolPatch::RemoteTerminalLeaseChanged {
+                lease:
+                    super::SurfaceRemoteTerminalLease {
+                        owning_tool_call_id: lease_tool_call_id,
+                        state:
+                            super::SurfaceRemoteTerminalLeaseState::IdentityUnknown { create_call_id },
+                        ..
+                    },
+            }),
+        ) = (&lease_event.scope, &lease_event.event)
+        && let (
+            SurfaceScope::Generation {
+                fence: completed_fence,
+            },
+            super::SurfaceEvent::Tool(super::ToolPatch::Completed { result }),
+        ) = (&completed.scope, &completed.event)
+        && let (
+            SurfaceScope::Generation { fence: item_fence },
+            super::SurfaceEvent::Item(super::ItemPatch::Added {
+                item:
+                    super::SurfaceItem::ToolResultMessage {
+                        tool_call_id,
+                        terminal,
+                        ..
+                    },
+            }),
+        ) = (&item.scope, &item.event)
+        && capability_fence == historical_fence
+        && lease_fence == historical_fence
+        && completed_fence == historical_fence
+        && item_fence == historical_fence
+        && create_call_id == call_id
+        && lease_tool_call_id == owning_tool_call_id
+        && &result.tool_call_id == owning_tool_call_id
+        && tool_call_id == owning_tool_call_id
+        && result.terminal == *terminal
+        && matches!(
+            result.terminal,
+            super::SurfaceToolTerminal {
+                kind: super::SurfaceToolResultKind::ExternalEffectAmbiguous,
+                source: super::ToolTerminalSource::Observed,
+                invocation_started: super::ToolInvocationStarted::Yes,
+            }
+        )
+    {
+        return true;
+    }
+    if let [capability, completed, item] = events
+        && let (
+            SurfaceScope::Generation {
+                fence: capability_fence,
+            },
+            super::SurfaceEvent::Tool(super::ToolPatch::CapabilityCallChanged {
+                call:
+                    super::SurfaceCapabilityCall {
+                        kind: super::SurfaceCapabilityCallKind::WriteTextFile,
+                        owning_tool_call_id,
+                        state:
+                            super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                effect_kind: super::ExternalEffectKind::FileWrite,
+                                ..
+                            },
+                        ..
+                    },
+            }),
+        ) = (&capability.scope, &capability.event)
+        && let (
+            SurfaceScope::Generation {
+                fence: completed_fence,
+            },
+            super::SurfaceEvent::Tool(super::ToolPatch::Completed { result }),
+        ) = (&completed.scope, &completed.event)
+        && let (
+            SurfaceScope::Generation { fence: item_fence },
+            super::SurfaceEvent::Item(super::ItemPatch::Added {
+                item:
+                    super::SurfaceItem::ToolResultMessage {
+                        tool_call_id,
+                        terminal,
+                        ..
+                    },
+            }),
+        ) = (&item.scope, &item.event)
+        && capability_fence == historical_fence
+        && completed_fence == historical_fence
+        && item_fence == historical_fence
+        && &result.tool_call_id == owning_tool_call_id
+        && tool_call_id == owning_tool_call_id
+        && result.terminal == *terminal
+        && matches!(
+            result.terminal,
+            super::SurfaceToolTerminal {
+                kind: super::SurfaceToolResultKind::ExternalEffectAmbiguous,
+                source: super::ToolTerminalSource::Observed,
+                invocation_started: super::ToolInvocationStarted::Yes,
+            }
+        )
+    {
+        return true;
+    }
+    if let [event] = events {
+        if detached_child_cancellation_authorized(
+            state,
+            historical_fence,
+            event,
+            &super::InteractionCancelReason::CapabilityUnavailable,
+        ) {
+            return true;
+        }
+        return generation_child_cancellation_authorized(
+            state,
+            historical_fence,
+            event,
+            &super::InteractionCancelReason::CapabilityUnavailable,
+        ) || matches!(
+            (&event.scope, &event.event),
+            (
+                SurfaceScope::Generation { fence },
+                super::SurfaceEvent::Tool(
+                    super::ToolPatch::CapabilityCallChanged {
+                        call: super::SurfaceCapabilityCall {
+                            kind:
+                                super::SurfaceCapabilityCallKind::ReadTextFile
+                                | super::SurfaceCapabilityCallKind::TerminalOutput
+                                | super::SurfaceCapabilityCallKind::TerminalWaitForExit,
+                            state:
+                                super::SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+                                | super::SurfaceCapabilityCallState::ObservationUnavailable { .. },
+                            ..
+                        }
+                        | super::SurfaceCapabilityCall {
+                            kind: super::SurfaceCapabilityCallKind::WriteTextFile,
+                            state:
+                                super::SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+                                | super::SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                    effect_kind: super::ExternalEffectKind::FileWrite,
+                                    ..
+                                },
+                            ..
+                        }
+                        | super::SurfaceCapabilityCall {
+                            kind: super::SurfaceCapabilityCallKind::TerminalCreate,
+                            state: super::SurfaceCapabilityCallState::FailedBeforeWrite { .. },
+                            ..
+                        },
+                    },
+                ),
+            ) if fence == historical_fence
+        );
+    }
+    let stops = events
+        .iter()
+        .filter(|event| recovery_generation_stop_authorized(historical_fence, event))
+        .collect::<Vec<_>>();
+    if stops.len() != 1 {
+        return false;
+    }
+    let background_fence = match &stops[0].scope {
+        SurfaceScope::Background { fence } => Some(fence),
+        _ => None,
+    };
+    let stop_reason = match &stops[0].event {
+        super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+            reason, ..
+        }) => reason,
+        _ => return false,
+    };
+    let expected_discard_reason = match stop_reason {
+        super::GenerationStopReason::Cancelled { .. } => {
+            super::AssistantDiscardReason::GenerationCancelled
+        }
+        super::GenerationStopReason::InterruptedResumable => {
+            super::AssistantDiscardReason::GenerationInterrupted
+        }
+        super::GenerationStopReason::RuntimeRestart
+        | super::GenerationStopReason::NotStarted {
+            reason: super::NotStartedReason::RuntimeRestart,
+        } => super::AssistantDiscardReason::RuntimeRestart,
+        super::GenerationStopReason::ProjectionFailure { .. } => {
+            super::AssistantDiscardReason::ProjectionRepair
+        }
+        _ => super::AssistantDiscardReason::ProviderFailed,
+    };
+    let dispositions = events
+        .iter()
+        .filter(|event| !recovery_generation_stop_authorized(historical_fence, event))
+        .collect::<Vec<_>>();
+    let mut operation_dispositions = 0usize;
+    dispositions.iter().all(|event| {
+        let stream_discard = match (&event.scope, &event.event) {
+            (
+                SurfaceScope::Generation { fence },
+                super::SurfaceEvent::Assistant(super::AssistantPatch::StreamDiscarded {
+                    reason,
+                    ..
+                }),
+            ) => {
+                background_fence.is_none()
