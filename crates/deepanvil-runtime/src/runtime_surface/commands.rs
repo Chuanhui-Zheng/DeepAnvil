@@ -3024,3 +3024,759 @@ pub enum RespondInteractionDisposition {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RespondInteractionOutput {
+    pub interaction_id: SurfaceInteractionId,
+    pub attempted_response_id: SurfaceResponseId,
+    pub disposition: RespondInteractionDisposition,
+    pub projected_cursor: Option<SurfaceCursor>,
+}
+
+#[derive(Clone)]
+pub struct MaintenanceOperationOutput {
+    pub operation_id: SurfaceOperationId,
+    pub admitted_cursor: SurfaceCursor,
+    pub waiter: OperationWaiterHandle,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct TaskControlOutput {
+    pub task: SurfaceTask,
+    pub cursor: SurfaceCursor,
+}
+
+#[derive(Clone)]
+pub struct WorkflowControlOutput {
+    pub workflow: SurfaceWorkflow,
+    pub operation_id: Option<SurfaceOperationId>,
+    pub cursor: SurfaceCursor,
+    pub waiter: Option<OperationWaiterHandle>,
+}
+
+#[derive(Clone)]
+pub struct GoalMutationOutput {
+    pub goal: Option<SurfaceGoal>,
+    pub goal_receipt: SurfaceGoalStoreReceipt,
+    pub change_cursor: SurfaceCursor,
+    pub operation_id: Option<SurfaceOperationId>,
+    pub waiter: Option<OperationWaiterHandle>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsMutationOutput {
+    pub settings: SurfaceSettingsSnapshot,
+    pub cursor: SurfaceCursor,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SurfaceCatalogEntry {
+    McpTool(SurfaceMcpTool),
+    McpResource(SurfaceMcpResource),
+    McpResourceTemplate(SurfaceMcpResourceTemplate),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum McpCatalogPageValues {
+    Tools(Vec<SurfaceMcpTool>),
+    Resources(Vec<SurfaceMcpResource>),
+    ResourceTemplates(Vec<SurfaceMcpResourceTemplate>),
+    Entry(SurfaceCatalogEntry),
+}
+
+#[derive(Clone, PartialEq)]
+pub struct McpCatalogPage {
+    pub revision: McpCatalogRevision,
+    pub values: McpCatalogPageValues,
+    pub next_cursor: Option<McpCatalogCursor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedContextMutationOutput {
+    pub snapshot: SurfacePinnedContextSnapshot,
+    pub cursor: SurfaceCursor,
+}
+
+/// Bounded, user-visible content from the latest durable child checkpoint.
+///
+/// This is deliberately a separate projection from [`SurfaceHistoryMessage`].
+/// The latter is a compatibility view and can contain provider reasoning,
+/// raw tool arguments, and filesystem metadata.  A task transcript query must
+/// never make those private fields available to a surface client.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskTranscriptSnapshot {
+    /// The task whose checkpoint was read.
+    pub task_id: SurfaceTaskId,
+    /// Surface task revision used to fence the task lookup.
+    pub task_revision: TaskRevision,
+    /// CAS revision of the continuation record that supplied this checkpoint.
+    pub checkpoint_revision: u64,
+    /// Number of completed child turns represented by the checkpoint.
+    pub turn: u32,
+    /// Cumulative child budget usage at the checkpoint.
+    pub usage: BudgetUsage,
+    /// Whether the continuation has reached a durable terminal state.
+    pub complete: bool,
+    /// User-visible conversation and tool boundary items.
+    pub items: Vec<TaskTranscriptItem>,
+}
+
+/// Safe transcript item projection.  Hidden reasoning, raw tool arguments,
+/// image payloads, continuation paths, and working-directory metadata are
+/// intentionally absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskTranscriptItem {
+    User {
+        content: DisplayText,
+    },
+    Assistant {
+        content: DisplayText,
+    },
+    ToolCall {
+        id: SurfaceHistoryId,
+        name: NonEmptyText,
+    },
+    ToolResult {
+        id: SurfaceHistoryId,
+        content: DisplayText,
+        status: TaskTranscriptToolStatus,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskTranscriptToolStatus {
+    Completed,
+    Failed,
+    Denied,
+    NotImplemented,
+    Cancelled,
+    Indeterminate,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfaceReadRevision {
+    Host {
+        host_incarnation: HostIncarnation,
+        revision: HostRevisionWitness,
+    },
+    SessionCatalog {
+        revision: SessionCatalogRevision,
+    },
+    McpCatalog {
+        thread_id: SurfaceThreadId,
+        revision: McpCatalogRevision,
+    },
+    InputCatalog {
+        revision: InputCatalogRevision,
+    },
+    WorkflowCatalog {
+        revision: WorkflowCatalogRevision,
+    },
+    Thread {
+        cursor: SurfaceCursor,
+    },
+    Session {
+        token: SessionReadToken,
+    },
+    Task {
+        task_id: SurfaceTaskId,
+        revision: TaskRevision,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceReadErrorCode {
+    InvalidRequest,
+    InvalidCursor,
+    CapabilityDenied,
+    NotFound,
+    StaleRevision,
+    BindingMismatch,
+    ThreadOwnedElsewhere,
+    ThreadClosed,
+    StoreUnavailable,
+    RuntimeUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceReadErrorClass {
+    NotFound,
+    Invalid,
+    Stale,
+    Unavailable,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SurfaceReadError {
+    pub class: SurfaceReadErrorClass,
+    pub code: SurfaceReadErrorCode,
+    pub message: DisplayText,
+    pub current_revision: Option<SurfaceReadRevision>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfaceReadResult<T> {
+    Found {
+        request_id: SurfaceRequestId,
+        revision: SurfaceReadRevision,
+        value: T,
+    },
+    NotFound {
+        request_id: SurfaceRequestId,
+        error: SurfaceReadError,
+    },
+    Invalid {
+        request_id: SurfaceRequestId,
+        error: SurfaceReadError,
+    },
+    Stale {
+        request_id: SurfaceRequestId,
+        error: SurfaceReadError,
+    },
+    Unavailable {
+        request_id: SurfaceRequestId,
+        error: SurfaceReadError,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionSortKey {
+    CreatedAt,
+    UpdatedAt,
+    RecencyAt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionListArchiveFilter {
+    ActiveOnly,
+    ArchivedOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionSearchArchiveFilter {
+    ActiveOnly,
+    ActiveAndArchived,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionRelationFilter {
+    DirectChildrenOf { parent_thread_id: SurfaceThreadId },
+    DescendantsOf { ancestor_thread_id: SurfaceThreadId },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionSetFilter<T: Ord> {
+    Any,
+    Match(NonEmptySet<T>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfacePageLimit {
+    ClientBounded {
+        value: u32,
+    },
+    LegacyJsonl {
+        wire_value: u64,
+        effective: NonZeroU64,
+    },
+}
+
+impl SurfacePageLimit {
+    pub fn try_session_catalog(value: u32) -> Result<Self, SurfaceValueError> {
+        Self::try_client_bounded(value, 100)
+    }
+
+    pub fn try_thread_page(value: u32) -> Result<Self, SurfaceValueError> {
+        Self::try_client_bounded(value, 500)
+    }
+
+    pub fn legacy_jsonl(wire_value: u64) -> Self {
+        Self::LegacyJsonl {
+            wire_value,
+            effective: NonZeroU64::new(wire_value).unwrap_or(NonZeroU64::MIN),
+        }
+    }
+
+    fn try_client_bounded(value: u32, maximum: u32) -> Result<Self, SurfaceValueError> {
+        if value == 0 {
+            return Err(SurfaceValueError::Zero);
+        }
+        if value > maximum {
+            return Err(SurfaceValueError::TooLong {
+                maximum: maximum as usize,
+                observed: value as usize,
+            });
+        }
+        Ok(Self::ClientBounded { value })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionListFilter {
+    pub cwd: Vec<CanonicalPath>,
+    pub providers: SessionSetFilter<NonEmptyText>,
+    pub models: SessionSetFilter<NonEmptyText>,
+    pub relation: Option<SessionRelationFilter>,
+    pub archived: SessionListArchiveFilter,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SessionCatalogCursor {
+    pub catalog_revision: SessionCatalogRevision,
+    pub sort_key: SessionSortKey,
+    pub direction: SortDirection,
+    pub query_digest: Sha256Digest,
+    pub last_value_digest: Sha256Digest,
+    pub last_thread_id: SurfaceThreadId,
+    pub cursor_authenticator: OpaqueToken,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacyJsonlPageCursor {
+    pub wire_value: DisplayText,
+    pub effective_offset: u64,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfaceSessionPageCursor {
+    Typed(SessionCatalogCursor),
+    LegacyJsonl(LegacyJsonlPageCursor),
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SessionPageRequest {
+    pub filters: SessionListFilter,
+    pub search_term: Option<NonEmptyText>,
+    pub sort_key: SessionSortKey,
+    pub direction: SortDirection,
+    pub cursor: Option<SurfaceSessionPageCursor>,
+    pub limit: SurfacePageLimit,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SessionSearchRequest {
+    pub query: NonEmptyText,
+    pub archived: SessionSearchArchiveFilter,
+    pub sort_key: SessionSortKey,
+    pub direction: SortDirection,
+    pub cursor: Option<SurfaceSessionPageCursor>,
+    pub limit: SurfacePageLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceSessionSummary {
+    pub thread_id: SurfaceThreadId,
+    pub title: DisplayText,
+    pub cwd: CanonicalPath,
+    pub provider: NonEmptyText,
+    pub model: Option<NonEmptyText>,
+    pub created_at: Rfc3339Timestamp,
+    pub updated_at: Rfc3339Timestamp,
+    pub parent_thread_id: Option<SurfaceThreadId>,
+    pub forked: bool,
+    pub archived: bool,
+    pub approval_mode: Option<SurfaceApprovalMode>,
+    pub active_permission_profile: Option<SurfaceActivePermissionProfile>,
+    pub permission_rule_count: u64,
+    pub runtime_workspace_roots: Vec<CanonicalPath>,
+    pub additional_working_directories: Vec<SurfaceAdditionalWorkingDirectory>,
+    pub network_permissions: SurfaceNetworkPermissions,
+    pub message_count: u64,
+    pub turn_count: u64,
+    pub metadata_revision: SessionMetadataRevision,
+    pub running: bool,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SurfaceSessionSummaryPage {
+    pub catalog_revision: SessionCatalogRevision,
+    pub data: Vec<SurfaceSessionSummary>,
+    pub next_cursor: Option<SurfaceSessionPageCursor>,
+    pub backwards_cursor: Option<SurfaceSessionPageCursor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceSessionSearchHit {
+    pub thread: SurfaceSessionSummary,
+    pub snippet: DisplayText,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SurfaceSessionSearchPage {
+    pub catalog_revision: SessionCatalogRevision,
+    pub data: Vec<SurfaceSessionSearchHit>,
+    pub next_cursor: Option<SurfaceSessionPageCursor>,
+    pub backwards_cursor: Option<SurfaceSessionPageCursor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionReadToken {
+    pub thread_id: SurfaceThreadId,
+    pub durable_revision: DurableRevision,
+    pub metadata_revision: SessionMetadataRevision,
+    pub snapshot_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceSessionMetadata {
+    pub summary: SurfaceSessionSummary,
+    pub runtime_workspace_roots: Vec<CanonicalPath>,
+    pub active_permission_profile: Option<SurfaceActivePermissionProfile>,
+    pub permission_rules: SurfacePermissionRuleSet,
+    pub additional_working_directories: Vec<SurfaceAdditionalWorkingDirectory>,
+    pub network_permissions: SurfaceNetworkPermissions,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SurfaceHistoryId(NonEmptyText);
+
+impl SurfaceHistoryId {
+    pub fn try_new(value: impl Into<String>) -> Result<Self, SurfaceValueError> {
+        NonEmptyText::try_new(value).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistorySystemRole {
+    System,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryUserRole {
+    User,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryAssistantRole {
+    Assistant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryToolRole {
+    Tool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryStatus {
+    InProgressSnakeCase,
+    InProgressCamelCase,
+    Running,
+    Completed,
+    Failed,
+    NotImplementedSnakeCase,
+    Cancelled,
+    Indeterminate,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryTerminalStatus {
+    Completed,
+    Failed,
+    NotImplementedSnakeCase,
+    Cancelled,
+    Indeterminate,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryRunningStatus {
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceHistoryToolKind {
+    Success,
+    Empty,
+    NoMatches,
+    Truncated,
+    PermissionDenied,
+    InvalidInput,
+    RuntimeError,
+    Cancelled,
+    Indeterminate,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SurfaceHistoryMessage {
+    System {
+        role: SurfaceHistorySystemRole,
+        content: DisplayText,
+    },
+    User {
+        role: SurfaceHistoryUserRole,
+        content: DisplayText,
+    },
+    Assistant {
+        role: SurfaceHistoryAssistantRole,
+        content: Option<DisplayText>,
+        reasoning_content: Option<DisplayText>,
+        tool_calls: Vec<SurfaceDataValue>,
+    },
+    Tool {
+        role: SurfaceHistoryToolRole,
+        tool_call_id: SurfaceHistoryId,
+        content: DisplayText,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileChangeKind {
+    Edit,
+    Write,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceHistoryFileChange {
+    pub path: Option<DisplayText>,
+    pub kind: FileChangeKind,
+    pub diff: SurfaceDataValue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SurfaceHistoryItem {
+    PersistedMessage {
+        message: SurfaceHistoryMessage,
+    },
+    UserMessage {
+        content: DisplayText,
+    },
+    AgentMessage {
+        id: SurfaceHistoryId,
+        text: DisplayText,
+    },
+    Plan {
+        id: SurfaceHistoryId,
+        text: DisplayText,
+    },
+    Reasoning {
+        id: SurfaceHistoryId,
+        summary: DisplayText,
+        content: DisplayText,
+    },
+    CommandExecution {
+        id: SurfaceHistoryId,
+        tool: NonEmptyText,
+        command: Option<DisplayText>,
+        cwd: Option<CanonicalPath>,
+        process_id: Option<SurfaceHistoryId>,
+        source: Option<NonEmptyText>,
+        status: SurfaceHistoryStatus,
+        command_actions: Vec<SurfaceDataValue>,
+        aggregated_output: Option<DisplayText>,
+        error: Option<SurfaceDataValue>,
+        exit_code: Option<i32>,
+        truncated: Option<bool>,
+        duration_ms: Option<u64>,
+        kind: Option<SurfaceHistoryToolKind>,
+        terminal_source: Option<ToolTerminalSource>,
+        invocation_started: Option<ToolInvocationStarted>,
+    },
+    ToolResult {
+        tool_call_id: SurfaceHistoryId,
+        content: DisplayText,
+        status: Option<SurfaceHistoryStatus>,
+        error: Option<SurfaceDataValue>,
+        exit_code: Option<i32>,
+        truncated: Option<bool>,
+        kind: Option<SurfaceHistoryToolKind>,
+        terminal_source: Option<ToolTerminalSource>,
+        invocation_started: Option<ToolInvocationStarted>,
+    },
+    McpToolCall {
+        id: SurfaceHistoryId,
+        server: NonEmptyText,
+        tool: NonEmptyText,
+        status: SurfaceHistoryStatus,
+        arguments: SurfaceDataValue,
+        result: SurfaceDataValue,
+        error: SurfaceDataValue,
+        truncated: Option<bool>,
+        kind: Option<SurfaceHistoryToolKind>,
+        terminal_source: Option<ToolTerminalSource>,
+        invocation_started: Option<ToolInvocationStarted>,
+    },
+    DynamicToolCall {
+        id: SurfaceHistoryId,
+        namespace: Option<NonEmptyText>,
+        tool: NonEmptyText,
+        status: SurfaceHistoryStatus,
+        arguments: SurfaceDataValue,
+        content_items: Option<Vec<SurfaceDataValue>>,
+        success: Option<bool>,
+        error: Option<SurfaceDataValue>,
+        truncated: Option<bool>,
+        kind: Option<SurfaceHistoryToolKind>,
+        terminal_source: Option<ToolTerminalSource>,
+        invocation_started: Option<ToolInvocationStarted>,
+    },
+    FileChange {
+        id: SurfaceHistoryId,
+        status: SurfaceHistoryStatus,
+        changes: NonEmptyVec<SurfaceHistoryFileChange>,
+        error: Option<SurfaceDataValue>,
+        kind: Option<SurfaceHistoryToolKind>,
+        terminal_source: Option<ToolTerminalSource>,
+        invocation_started: Option<ToolInvocationStarted>,
+    },
+    WorkflowStarted {
+        id: SurfaceHistoryId,
+        workflow_name: NonEmptyText,
+        task_id: SurfaceHistoryId,
+        status: SurfaceHistoryRunningStatus,
+        task: SurfaceDataValue,
+    },
+    WorkflowTerminal {
+        id: SurfaceHistoryId,
+        workflow_name: NonEmptyText,
+        task_id: SurfaceHistoryId,
+        status: SurfaceHistoryTerminalStatus,
+        result: SurfaceDataValue,
+        error: SurfaceDataValue,
+        task: SurfaceDataValue,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnItemsView {
+    NotLoaded,
+    Summary,
+    Full,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThreadItemTurnFilter {
+    Any,
+    Exact(SurfaceHistoryId),
+    MatchNone,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThreadPageQuery {
+    Messages {
+        direction: SortDirection,
+    },
+    Turns {
+        direction: SortDirection,
+        items_view: TurnItemsView,
+    },
+    Items {
+        turn: ThreadItemTurnFilter,
+        direction: SortDirection,
+    },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ThreadPageCursor {
+    pub read_token: SessionReadToken,
+    pub query_digest: Sha256Digest,
+    pub next_ordinal: u64,
+    pub cursor_authenticator: OpaqueToken,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfaceThreadPageCursor {
+    Typed(ThreadPageCursor),
+    LegacyJsonl(LegacyJsonlPageCursor),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceHistoryTurn {
+    pub thread_id: SurfaceHistoryId,
+    pub turn_id: SurfaceHistoryId,
+    pub index: u64,
+    pub role: SurfaceHistoryRole,
+    pub items_view: TurnItemsView,
+    pub items: Vec<SurfaceHistoryItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceHistoryItemEntry {
+    pub thread_id: SurfaceHistoryId,
+    pub turn_id: SurfaceHistoryId,
+    pub item_id: SurfaceHistoryId,
+    pub index: u64,
+    pub item: SurfaceHistoryItem,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum SurfaceThreadPage {
+    Messages {
+        read_token: SessionReadToken,
+        data: Vec<SurfaceHistoryMessage>,
+        next_cursor: Option<SurfaceThreadPageCursor>,
+        backwards_cursor: Option<SurfaceThreadPageCursor>,
+    },
+    Turns {
+        read_token: SessionReadToken,
+        data: Vec<SurfaceHistoryTurn>,
+        next_cursor: Option<SurfaceThreadPageCursor>,
+        backwards_cursor: Option<SurfaceThreadPageCursor>,
+    },
+    Items {
+        read_token: SessionReadToken,
+        data: Vec<SurfaceHistoryItemEntry>,
+        next_cursor: Option<SurfaceThreadPageCursor>,
+        backwards_cursor: Option<SurfaceThreadPageCursor>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceSessionReadBundle {
+    pub metadata: SurfaceSessionMetadata,
+    pub read_token: SessionReadToken,
+    pub messages: Vec<SurfaceHistoryMessage>,
+    pub turns: Vec<SurfaceHistoryTurn>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadSessionMetadataOutput {
+    pub metadata: SurfaceSessionMetadata,
+    pub read_token: SessionReadToken,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SecretReference {
+    Environment { name: NonEmptyText },
+    HostSecretStore { key: NonEmptyText },
+}
+
+pub enum SurfaceMcpValue {
+    LiteralNonSecret { value: DisplayText },
+    Secret { reference: SecretReference },
+    EphemeralSecret { value: ZeroizingProcessLocalSecret },
+}
+
+pub enum SurfaceMcpTransport {
+    Stdio {
+        command: NonEmptyText,
+        args: Vec<SurfaceMcpValue>,
+        env: Vec<(NonEmptyText, SurfaceMcpValue)>,
+    },
+    Sse {
+        url: CanonicalUri,
+        headers: Vec<(NonEmptyText, SurfaceMcpValue)>,
+    },
+    Http {
+        url: CanonicalUri,
+        headers: Vec<(NonEmptyText, SurfaceMcpValue)>,
+    },
+}
+
+pub struct SurfaceMcpServerDeclaration {
+    pub name: NonEmptyText,
