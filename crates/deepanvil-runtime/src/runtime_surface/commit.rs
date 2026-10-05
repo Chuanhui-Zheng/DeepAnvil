@@ -3146,3 +3146,790 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                         background: self.register_permit(background),
                     },
                 );
+            }
+        }
+        if let [resolution_event] = events
+            && let (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Interaction(super::InteractionPatch::Resolved { .. }),
+            ) = (&resolution_event.scope, &resolution_event.event)
+        {
+            let background = SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(background.clone());
+            if provider_background_interaction_resolution_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &background,
+                batch,
+                self.owner_epoch,
+                None,
+            ) {
+                return Ok(
+                    RecoveredBatchAuthority::ProviderBackgroundInteractionResolution {
+                        actor,
+                        background: self.register_permit(background),
+                        expected_safe_projection: None,
+                    },
+                );
+            }
+        }
+        if let [reservation, _, _] = events
+            && let (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Operation(super::OperationPatch::GenerationReserved {
+                    ..
+                }),
+            ) = (&reservation.scope, &reservation.event)
+        {
+            let background = SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(background.clone());
+            if provider_background_resume_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &background,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::ProviderBackgroundResume {
+                    actor,
+                    background: self.register_permit(background),
+                });
+            }
+        }
+        if events.len() >= 3
+            && let [.., stop, finalization] = events
+            && let (
+                SurfaceScope::Background { fence },
+                super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped { .. }),
+            ) = (&stop.scope, &stop.event)
+            && let super::SurfaceEvent::Operation(super::OperationPatch::FinalizationStarted {
+                operation_id,
+                finalize_intent_id,
+                ..
+            }) = &finalization.event
+        {
+            let background = SurfacePublisherPermit::Background {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let finalizer = SurfacePublisherPermit::Finalizer {
+                permit_id: next_permit_id(),
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                owner_epoch: self.owner_epoch,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.extend([background.clone(), finalizer.clone()]);
+            if workflow_background_stop_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &background,
+                &finalizer,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::WorkflowBackgroundStop {
+                    actor,
+                    background: self.register_permit(background),
+                    finalizer: self.register_permit(finalizer),
+                });
+            }
+        }
+        let admitted_goal_event_count = if events.len() >= 5
+            && matches!(
+                &events[events.len() - 3..],
+                [finished, verification, decision]
+                    if matches!(
+                        &finished.event,
+                        super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                            patch: super::GoalPatch::OuterTurnFinished { .. },
+                            ..
+                        })
+                    ) && matches!(
+                        &verification.event,
+                        super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                            patch: super::GoalPatch::VerificationCompleted { .. },
+                            ..
+                        })
+                    ) && matches!(
+                        &decision.event,
+                        super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                            patch: super::GoalPatch::ContinuationDecided {
+                                decision: super::GoalContinuationDecision::Admitted { .. },
+                                ..
+                            },
+                            ..
+                        })
+                    )
+            ) {
+            Some(3)
+        } else if events.len() >= 4
+            && matches!(
+                &events[events.len() - 2..],
+                [finished, decision]
+                    if matches!(
+                        &finished.event,
+                        super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                            patch: super::GoalPatch::OuterTurnFinished { .. },
+                            ..
+                        })
+                    ) && matches!(
+                        &decision.event,
+                        super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                            patch: super::GoalPatch::ContinuationDecided {
+                                decision: super::GoalContinuationDecision::Admitted { .. },
+                                ..
+                            },
+                            ..
+                        })
+                    )
+            )
+        {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(goal_event_count) = admitted_goal_event_count {
+            let goal_events = &events[events.len() - goal_event_count..];
+            let receipts = goal_events
+                .iter()
+                .map(|event| match &event.event {
+                    super::SurfaceEvent::Goal(envelope) => Some(envelope.receipt.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .expect("admitted Goal suffix contains Goal events");
+            let (finished_receipt, verification_receipt, decision_receipt) =
+                match receipts.as_slice() {
+                    [finished, decision] => (finished, None, decision),
+                    [finished, verification, decision] => (finished, Some(verification), decision),
+                    _ => unreachable!("admitted Goal suffix is closed"),
+                };
+            let predecessor_fence = goal_events.last().and_then(|event| match &event.event {
+                super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                    patch:
+                        super::GoalPatch::ContinuationDecided {
+                            predecessor,
+                            decision: super::GoalContinuationDecision::Admitted { .. },
+                            ..
+                        },
+                    ..
+                }) => Some(predecessor.operation_fence.clone()),
+                _ => None,
+            });
+            if let Some(predecessor_fence) = predecessor_fence {
+                let goal_permit =
+                    |receipt: &super::SurfaceGoalStoreReceipt| SurfacePublisherPermit::Goal {
+                        permit_id: next_permit_id(),
+                        goal_fence: super::SurfaceGoalFence {
+                            goal_id: receipt.goal_id.clone(),
+                            goal_revision: receipt.goal_revision,
+                            goal_owner_epoch: receipt.goal_owner_epoch,
+                        },
+                        receipt_digest: receipt.receipt_digest.clone(),
+                    };
+                let finished_goal = goal_permit(finished_receipt);
+                let verification_goal = verification_receipt.map(goal_permit);
+                let decision_goal = goal_permit(decision_receipt);
+                let predecessor = SurfacePublisherPermit::Generation {
+                    permit_id: next_permit_id(),
+                    fence: predecessor_fence,
+                };
+                let mut issued = self.issued_permits.clone();
+                issued.push(finished_goal.clone());
+                if let Some(verification_goal) = &verification_goal {
+                    issued.push(verification_goal.clone());
+                }
+                issued.extend([decision_goal.clone(), predecessor.clone()]);
+                if goal_generation_continue_authorized(
+                    &self.state,
+                    &issued,
+                    &actor,
+                    &finished_goal,
+                    verification_goal.as_ref(),
+                    &decision_goal,
+                    &predecessor,
+                    batch,
+                    self.owner_epoch,
+                ) {
+                    return Ok(RecoveredBatchAuthority::GoalGenerationContinue {
+                        actor,
+                        finished_goal: self.register_permit(finished_goal),
+                        verification_goal: verification_goal
+                            .map(|permit| self.register_permit(permit)),
+                        decision_goal: self.register_permit(decision_goal),
+                        predecessor: self.register_permit(predecessor),
+                    });
+                }
+            }
+        }
+        if events.len() >= 4 {
+            let goal_event_count = if events.len() >= 5
+                && matches!(
+                    &events[events.len() - 3..],
+                    [finished, verification, decision]
+                        if matches!(
+                            &finished.event,
+                            super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                                patch: super::GoalPatch::OuterTurnFinished { .. },
+                                ..
+                            })
+                        ) && matches!(
+                            &verification.event,
+                            super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                                patch: super::GoalPatch::VerificationCompleted { .. },
+                                ..
+                            })
+                        ) && matches!(
+                            &decision.event,
+                            super::SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                                patch: super::GoalPatch::ContinuationDecided { .. },
+                                ..
+                            })
+                        )
+                ) {
+                3
+            } else {
+                2
+            };
+            let goal_events = &events[events.len() - goal_event_count..];
+            let goal_receipts = goal_events
+                .iter()
+                .map(|event| match &event.event {
+                    super::SurfaceEvent::Goal(envelope) => Some(envelope.receipt.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            let core_events = &events[..events.len() - goal_event_count];
+            let generation_fence = core_events.iter().find_map(|event| match &event.event {
+                super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                    fence,
+                    ..
+                }) => Some(fence.clone()),
+                _ => None,
+            });
+            let finalization = core_events.iter().find_map(|event| match &event.event {
+                super::SurfaceEvent::Operation(super::OperationPatch::FinalizationStarted {
+                    operation_id,
+                    finalize_intent_id,
+                    ..
+                }) => Some((operation_id.clone(), finalize_intent_id.clone())),
+                _ => None,
+            });
+            if let (
+                Some(receipts),
+                Some(generation_fence),
+                Some((operation_id, finalize_intent_id)),
+            ) = (goal_receipts, generation_fence, finalization)
+            {
+                let (finished_receipt, verification_receipt, decision_receipt) = match receipts
+                    .as_slice()
+                {
+                    [finished, decision] => (finished, None, decision),
+                    [finished, verification, decision] => (finished, Some(verification), decision),
+                    _ => unreachable!("two or three trailing Goal events are required"),
+                };
+                let finished_goal = SurfacePublisherPermit::Goal {
+                    permit_id: next_permit_id(),
+                    goal_fence: super::SurfaceGoalFence {
+                        goal_id: finished_receipt.goal_id.clone(),
+                        goal_revision: finished_receipt.goal_revision,
+                        goal_owner_epoch: finished_receipt.goal_owner_epoch,
+                    },
+                    receipt_digest: finished_receipt.receipt_digest.clone(),
+                };
+                let verification_goal =
+                    verification_receipt.map(|receipt| SurfacePublisherPermit::Goal {
+                        permit_id: next_permit_id(),
+                        goal_fence: super::SurfaceGoalFence {
+                            goal_id: receipt.goal_id.clone(),
+                            goal_revision: receipt.goal_revision,
+                            goal_owner_epoch: receipt.goal_owner_epoch,
+                        },
+                        receipt_digest: receipt.receipt_digest.clone(),
+                    });
+                let decision_goal = SurfacePublisherPermit::Goal {
+                    permit_id: next_permit_id(),
+                    goal_fence: super::SurfaceGoalFence {
+                        goal_id: decision_receipt.goal_id.clone(),
+                        goal_revision: decision_receipt.goal_revision,
+                        goal_owner_epoch: decision_receipt.goal_owner_epoch,
+                    },
+                    receipt_digest: decision_receipt.receipt_digest.clone(),
+                };
+                let generation = SurfacePublisherPermit::Generation {
+                    permit_id: next_permit_id(),
+                    fence: generation_fence,
+                };
+                let finalizer = SurfacePublisherPermit::Finalizer {
+                    permit_id: next_permit_id(),
+                    operation_id,
+                    finalize_intent_id,
+                    owner_epoch: self.owner_epoch,
+                };
+                let mut issued = self.issued_permits.clone();
+                issued.push(finished_goal.clone());
+                if let Some(verification_goal) = &verification_goal {
+                    issued.push(verification_goal.clone());
+                }
+                issued.extend([decision_goal.clone(), generation.clone(), finalizer.clone()]);
+                if goal_generation_stop_authorized(
+                    &self.state,
+                    &issued,
+                    &finished_goal,
+                    verification_goal.as_ref(),
+                    &decision_goal,
+                    &generation,
+                    &finalizer,
+                    batch,
+                    self.owner_epoch,
+                ) {
+                    return Ok(RecoveredBatchAuthority::GoalGenerationStop {
+                        finished_goal: self.register_permit(finished_goal),
+                        verification_goal: verification_goal
+                            .map(|permit| self.register_permit(permit)),
+                        decision_goal: self.register_permit(decision_goal),
+                        generation: self.register_permit(generation),
+                        finalizer: self.register_permit(finalizer),
+                    });
+                }
+            }
+        }
+        if let [first, second, _] = events
+            && let (
+                super::SurfaceEvent::Goal(first_envelope),
+                super::SurfaceEvent::Goal(second_envelope),
+            ) = (&first.event, &second.event)
+        {
+            let first_goal = SurfacePublisherPermit::Goal {
+                permit_id: next_permit_id(),
+                goal_fence: super::SurfaceGoalFence {
+                    goal_id: first_envelope.receipt.goal_id.clone(),
+                    goal_revision: first_envelope.receipt.goal_revision,
+                    goal_owner_epoch: first_envelope.receipt.goal_owner_epoch,
+                },
+                receipt_digest: first_envelope.receipt.receipt_digest.clone(),
+            };
+            let second_goal = SurfacePublisherPermit::Goal {
+                permit_id: next_permit_id(),
+                goal_fence: super::SurfaceGoalFence {
+                    goal_id: second_envelope.receipt.goal_id.clone(),
+                    goal_revision: second_envelope.receipt.goal_revision,
+                    goal_owner_epoch: second_envelope.receipt.goal_owner_epoch,
+                },
+                receipt_digest: second_envelope.receipt.receipt_digest.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.extend([first_goal.clone(), second_goal.clone()]);
+            if actor_goal_edit_run_authorized(
+                &issued,
+                &actor,
+                &first_goal,
+                &second_goal,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::ActorGoals {
+                    actor,
+                    first_goal: self.register_permit(first_goal),
+                    second_goal: self.register_permit(second_goal),
+                });
+            }
+        }
+        if let Some(receipt) = events.iter().find_map(|event| match &event.event {
+            super::SurfaceEvent::Goal(super::GoalPatchEnvelope { receipt, .. }) => Some(receipt),
+            _ => None,
+        }) {
+            let goal = SurfacePublisherPermit::Goal {
+                permit_id: next_permit_id(),
+                goal_fence: super::SurfaceGoalFence {
+                    goal_id: receipt.goal_id.clone(),
+                    goal_revision: receipt.goal_revision,
+                    goal_owner_epoch: receipt.goal_owner_epoch,
+                },
+                receipt_digest: receipt.receipt_digest.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(goal.clone());
+            if actor_goal_run_start_authorized(&issued, &actor, &goal, batch, self.owner_epoch) {
+                let goal = self.register_permit(goal);
+                return Ok(RecoveredBatchAuthority::ActorGoal { actor, goal });
+            }
+        }
+        if let [interaction, task] = events
+            && matches!(
+                (&interaction.event, &task.scope, &task.event),
+                (
+                    super::SurfaceEvent::Interaction(super::InteractionPatch::Requested { .. }),
+                    SurfaceScope::Thread,
+                    super::SurfaceEvent::Task(super::TaskPatch::InteractionChanged { .. }),
+                )
+            )
+            && let Some(historical_fence) = match &interaction.scope {
+                SurfaceScope::Generation { fence } => Some(fence.clone()),
+                SurfaceScope::Thread => match &interaction.event {
+                    super::SurfaceEvent::Interaction(super::InteractionPatch::Requested {
+                        interaction,
+                    }) if matches!(
+                        &interaction.request,
+                        super::SurfaceInteractionRequest::PermissionRequest {
+                            context: super::SurfacePermissionContext {
+                                owner: super::SurfacePermissionOwnerRef::Child { .. },
+                                ..
+                            },
+                            ..
+                        }
+                    ) =>
+                    {
+                        Some(interaction.fence.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: historical_fence,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if actor_generation_permission_request_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::ActorGenerationPermissionRequest {
+                    actor,
+                    generation: self.register_permit(generation),
+                });
+            }
+        }
+        // A child Turn-scoped permission resolution clears the task's
+        // pending interaction in the same generation batch. Recover it with
+        // the owner-aware authority instead of treating the task patch as a
+        // generic generation continuation.
+        if let [resolution, task] = events
+            && matches!(
+                (&resolution.event, &task.scope, &task.event),
+                (
+                    super::SurfaceEvent::Interaction(super::InteractionPatch::Resolved { .. }),
+                    SurfaceScope::Thread,
+                    super::SurfaceEvent::Task(super::TaskPatch::InteractionChanged { .. }),
+                )
+            )
+            && let Some(historical_fence) = permission_interaction_fence(&self.state, resolution)
+        {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: historical_fence,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if actor_generation_permission_resolution_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(
+                    RecoveredBatchAuthority::ActorGenerationPermissionResolution {
+                        actor,
+                        generation: self.register_permit(generation),
+                    },
+                );
+            }
+        }
+        // Session-scoped child resolutions contain a settings commit before
+        // the interaction/task transition. Keep all three events under one
+        // recovered authority so a replay cannot apply only the settings or
+        // only the task clear.
+        if let [settings, resolution, task] = events
+            && matches!(
+                (
+                    &settings.scope,
+                    &settings.event,
+                    &resolution.event,
+                    &task.scope,
+                    &task.event
+                ),
+                (
+                    SurfaceScope::Thread,
+                    super::SurfaceEvent::Settings(super::SettingsPatch::Committed { .. }),
+                    super::SurfaceEvent::Interaction(super::InteractionPatch::Resolved { .. }),
+                    SurfaceScope::Thread,
+                    super::SurfaceEvent::Task(super::TaskPatch::InteractionChanged { .. }),
+                )
+            )
+            && let Some(historical_fence) = permission_interaction_fence(&self.state, resolution)
+        {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: historical_fence,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if actor_generation_permission_resolution_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(
+                    RecoveredBatchAuthority::ActorGenerationPermissionResolution {
+                        actor,
+                        generation: self.register_permit(generation),
+                    },
+                );
+            }
+        }
+        if let [settings, resolution] = events
+            && matches!(
+                (&settings.scope, &settings.event, &resolution.event),
+                (
+                    SurfaceScope::Thread,
+                    super::SurfaceEvent::Settings(super::SettingsPatch::Committed { .. }),
+                    super::SurfaceEvent::Interaction(super::InteractionPatch::Resolved { .. }),
+                )
+            )
+            && let Some(historical_fence) = permission_interaction_fence(&self.state, resolution)
+        {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: historical_fence,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if actor_generation_permission_resolution_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(
+                    RecoveredBatchAuthority::ActorGenerationPermissionResolution {
+                        actor,
+                        generation: self.register_permit(generation),
+                    },
+                );
+            }
+        }
+        // Terminalization normally carries generation-scoped capability
+        // settlements. A batch containing only a detached child prompt can
+        // legitimately have no such event, so recover its historical fence
+        // from the durable interaction identity instead of assuming
+        // `events[1]` is Generation-scoped.
+        let terminalization_fence = events
+            .iter()
+            .find_map(|event| match &event.scope {
+                SurfaceScope::Generation { fence } => Some(fence.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                events.iter().find_map(|event| {
+                    let super::SurfaceEvent::Interaction(super::InteractionPatch::Cancelled {
+                        interaction_id,
+                        ..
+                    }) = &event.event
+                    else {
+                        return None;
+                    };
+                    self.state
+                        .snapshot()
+                        .interactions
+                        .iter()
+                        .find(|interaction| &interaction.interaction_id == interaction_id)
+                        .map(|interaction| interaction.fence.clone())
+                })
+            });
+        if let Some(historical_fence) = terminalization_fence {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: historical_fence,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if actor_generation_terminalization_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                let generation = self.register_permit(generation);
+                return Ok(RecoveredBatchAuthority::ActorGenerationTerminalization {
+                    actor,
+                    generation,
+                });
+            }
+        }
+        if let Some((historical_fence, operation_id)) =
+            events
+                .first()
+                .and_then(|event| match (&event.scope, &event.event) {
+                    (
+                        SurfaceScope::Operation {
+                            operation_id: scoped_operation_id,
+                        },
+                        super::SurfaceEvent::Operation(
+                            super::OperationPatch::ControlIntentCommitted {
+                                operation_id,
+                                intent: super::PendingControlIntent::Interrupt { generation_fence },
+                                ..
+                            },
+                        ),
+                    ) if scoped_operation_id == operation_id
+                        && operation_id == &generation_fence.operation_id =>
+                    {
+                        Some((generation_fence.clone(), operation_id.clone()))
+                    }
+                    _ => None,
+                })
+        {
+            debug_assert_eq!(historical_fence.operation_id, operation_id);
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: historical_fence,
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if actor_generation_interrupt_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                let generation = self.register_permit(generation);
+                return Ok(RecoveredBatchAuthority::ActorGenerationInterrupt { actor, generation });
+            }
+        }
+        if let Some(fence) = events
+            .iter()
+            .find_map(|event| match (&event.scope, &event.event) {
+                (
+                    SurfaceScope::Generation { fence },
+                    super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped {
+                        ..
+                    }),
+                ) => Some(fence),
+                _ => None,
+            })
+        {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if live_generation_suspend_authorized(
+                &self.state,
+                &issued,
+                &actor,
+                &generation,
+                batch,
+                self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::LiveGenerationSuspend {
+                    actor,
+                    generation: self.register_permit(generation),
+                });
+            }
+            if let super::SurfaceEvent::Operation(super::OperationPatch::FinalizationStarted {
+                operation_id,
+                finalize_intent_id,
+                ..
+            }) = &events[events.len() - 1].event
+            {
+                let finalizer = SurfacePublisherPermit::Finalizer {
+                    permit_id: next_permit_id(),
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    owner_epoch: self.owner_epoch,
+                };
+                issued.push(finalizer.clone());
+                if live_generation_stop_disposition_authorized(
+                    &self.state,
+                    &issued,
+                    &generation,
+                    &finalizer,
+                    batch,
+                    self.owner_epoch,
+                ) {
+                    return Ok(RecoveredBatchAuthority::LiveGenerationStop {
+                        generation: self.register_permit(generation),
+                        finalizer: self.register_permit(finalizer),
+                    });
+                }
+            }
+        }
+        let first = &events[0];
+        let candidate = match (&first.scope, &first.event) {
+            (
+                _,
+                super::SurfaceEvent::Operation(
+                    super::OperationPatch::FinalizationStarted {
+                        operation_id,
+                        finalize_intent_id,
+                        ..
+                    }
+                    | super::OperationPatch::FinalizationSettlementRecorded {
+                        operation_id,
+                        finalize_intent_id,
+                        ..
+                    }
+                    | super::OperationPatch::FinalizationDegraded {
+                        operation_id,
+                        finalize_intent_id,
+                        ..
+                    }
+                    | super::OperationPatch::Terminal {
+                        record:
+                            super::OperationTerminalRecord {
+                                operation_id,
+                                finalize_intent_id,
+                                ..
+                            },
+                    },
+                ),
+            ) => SurfacePublisherPermit::Finalizer {
+                permit_id: next_permit_id(),
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                owner_epoch: self.owner_epoch,
+            },
+            _ if events.iter().any(|event| {
+                matches!(
+                    &event.event,
+                    super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped { .. })
+                )
+            }) =>
+            {
+                let historical_fence = events
+                    .iter()
+                    .find_map(|event| match &event.event {
+                        super::SurfaceEvent::Operation(
+                            super::OperationPatch::GenerationStopped { fence, .. },
+                        ) => Some(fence.clone()),
