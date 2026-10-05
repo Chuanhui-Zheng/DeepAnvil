@@ -3780,3 +3780,759 @@ pub enum SurfaceMcpTransport {
 
 pub struct SurfaceMcpServerDeclaration {
     pub name: NonEmptyText,
+    pub transport: SurfaceMcpTransport,
+    pub startup_timeout: DurationMillis,
+    pub tool_timeout: DurationMillis,
+    pub disabled: bool,
+}
+
+pub struct SurfaceThreadCreateSpec {
+    pub title: DisplayText,
+    pub persistence: ThreadPersistence,
+    pub settings_overrides: Vec<RuntimeSettingsPatch>,
+    pub mcp_servers: Vec<SurfaceMcpServerDeclaration>,
+    pub parent_thread_id: Option<SurfaceThreadId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenThreadMode {
+    LiveOnly,
+    LiveOrMaterialize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveOnly {
+    LiveOnly,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionMetadataPrecondition {
+    Exact { revision: SessionMetadataRevision },
+    LegacyLastWriteWins,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionMetadataPatch {
+    SetTitle { title: DisplayText },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MemoryScope {
+    User {
+        expected_memory_revision: Option<MemoryRevision>,
+    },
+    Project {
+        canonical_root: CanonicalPath,
+        expected_root_revision: ProjectRootMemoryRevision,
+        expected_memory_revision: Option<MemoryRevision>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeSettingsTarget {
+    HostDefaults,
+    Thread { thread_id: SurfaceThreadId },
+    HostDefaultsAndThread { thread_id: SurfaceThreadId },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeSettingsExpectedRevision {
+    pub host: SettingsRevision,
+    pub thread: Option<SettingsRevision>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct InputCatalogCursor {
+    pub revision: InputCatalogRevision,
+    pub context_digest: Sha256Digest,
+    pub query_digest: Sha256Digest,
+    pub offset: u64,
+    pub cursor_authenticator: OpaqueToken,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum InputCatalogQuery {
+    Search {
+        query: DisplayText,
+        kinds: Set<SurfaceInputBindingKind>,
+        cursor: Option<InputCatalogCursor>,
+        limit: u32,
+    },
+    Lookup {
+        id: SurfaceCatalogEntryId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InputCatalogContext {
+    HostDefaults {
+        host_incarnation: HostIncarnation,
+        settings_revision: SettingsRevision,
+    },
+    Thread {
+        thread_id: SurfaceThreadId,
+        settings_revision: SettingsRevision,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JsonlTurnControlAction {
+    Interrupt,
+    Resume,
+    Steer { input: SurfaceInputRequest },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonlResolvedTurnControlStatus {
+    Interrupted,
+    Resumed,
+    Steered,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonlTurnControlWireAction {
+    Interrupt,
+    Resume,
+    Steer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonlIdleTurnControlStatus {
+    Idle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JsonlResolvedTurnControlWireEcho {
+    pub legacy_turn_id: LegacyTurnId,
+    pub action: JsonlTurnControlWireAction,
+    pub status: JsonlResolvedTurnControlStatus,
+    pub legacy_input: Option<DisplayText>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JsonlIdleTurnControlWireEcho {
+    pub legacy_turn_id: LegacyTurnId,
+    pub action: JsonlTurnControlWireAction,
+    pub status: JsonlIdleTurnControlStatus,
+    pub legacy_input: Option<DisplayText>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JsonlTurnControlledOutput {
+    pub operation_id: SurfaceOperationId,
+    pub echo: JsonlResolvedTurnControlWireEcho,
+    pub committed_cursor: SurfaceCursor,
+    pub input_item_id: Option<SurfaceItemId>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum JsonlTurnControlResult {
+    Idle {
+        request_id: SurfaceRequestId,
+        echo: JsonlIdleTurnControlWireEcho,
+    },
+    Resolved {
+        mutation: MutationReply<JsonlTurnControlledOutput>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceInputCatalogEntry {
+    pub id: SurfaceCatalogEntryId,
+    pub kind: SurfaceInputBindingKind,
+    pub label: NonEmptyText,
+    pub description: Option<DisplayText>,
+    pub catalog_revision: InputCatalogRevision,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SurfaceInputCatalogPage {
+    pub revision: InputCatalogRevision,
+    pub data: Vec<SurfaceInputCatalogEntry>,
+    pub next_cursor: Option<InputCatalogCursor>,
+}
+
+pub enum SurfaceHostCommand {
+    ListSessions {
+        request_id: SurfaceRequestId,
+        page: SessionPageRequest,
+    },
+    SearchSessions {
+        request_id: SurfaceRequestId,
+        search: SessionSearchRequest,
+    },
+    ReadSessionMetadata {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+    },
+    ReadSession {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        include_messages: bool,
+        include_turns: bool,
+    },
+    ReadThreadPage {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        query: ThreadPageQuery,
+        read_token: Option<SessionReadToken>,
+        cursor: Option<SurfaceThreadPageCursor>,
+        limit: SurfacePageLimit,
+    },
+    CreateThread {
+        request_id: SurfaceRequestId,
+        spec: SurfaceThreadCreateSpec,
+    },
+    OpenThread {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        mode: OpenThreadMode,
+        expected_settings_digest: Option<Sha256Digest>,
+    },
+    LoadThread {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        expected_settings_digest: Option<Sha256Digest>,
+        settings_overrides: Vec<RuntimeSettingsPatch>,
+        mcp_servers: Vec<SurfaceMcpServerDeclaration>,
+    },
+    ForkThread {
+        request_id: SurfaceRequestId,
+        source_thread_id: SurfaceThreadId,
+        source_read_token: SessionReadToken,
+        title: Option<DisplayText>,
+        settings_overrides: Vec<RuntimeSettingsPatch>,
+    },
+    ResolveRunningThread {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        mode: LiveOnly,
+    },
+    ResumeLatestActiveGoal {
+        request_id: SurfaceRequestId,
+        expected_goal_store_revision: Option<GoalCatalogRevision>,
+    },
+    UpdateSessionMetadata {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        precondition: SessionMetadataPrecondition,
+        patch: SessionMetadataPatch,
+    },
+    QueryInputCatalog {
+        request_id: SurfaceRequestId,
+        context: InputCatalogContext,
+        expected_revision: Option<InputCatalogRevision>,
+        query: InputCatalogQuery,
+    },
+    ControlJsonlTurn {
+        request_id: SurfaceRequestId,
+        expected_thread_id: Option<SurfaceThreadId>,
+        legacy_turn_id: LegacyTurnId,
+        action: JsonlTurnControlAction,
+    },
+    RememberMemory {
+        request_id: SurfaceRequestId,
+        scope: MemoryScope,
+        note: NonEmptyText,
+        pin_to_thread: Option<SurfaceThreadId>,
+    },
+    ReconcileMemoryMutation {
+        token: ReconcileMemoryMutationToken,
+    },
+    ReadFolderTrust {
+        request_id: SurfaceRequestId,
+        path: CanonicalPath,
+    },
+    SetFolderTrust {
+        request_id: SurfaceRequestId,
+        path: CanonicalPath,
+        expected_trust_revision: TrustRevision,
+        level: FolderTrustLevel,
+    },
+    ReconcileFolderTrustRevocation {
+        token: ReconcileFolderTrustRevocationToken,
+    },
+    ReadRuntimeSettings {
+        request_id: SurfaceRequestId,
+        thread_id: Option<SurfaceThreadId>,
+    },
+    UpdateRuntimeSettings {
+        request_id: SurfaceRequestId,
+        target: RuntimeSettingsTarget,
+        expected: RuntimeSettingsExpectedRevision,
+        patch: NonEmptyVec<RuntimeSettingsPatch>,
+    },
+    ReconcileHostMutation {
+        token: ReconcileHostMutationToken,
+    },
+    CloseThread {
+        request_id: SurfaceRequestId,
+        thread_id: SurfaceThreadId,
+        expected_owner_epoch: Option<ThreadOwnerEpoch>,
+    },
+    ShutdownHost {
+        request_id: SurfaceRequestId,
+        host_incarnation: HostIncarnation,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct RuntimeSurfaceHostHandle {
+    host_incarnation: HostIncarnation,
+    grant: NonEmptySet<SurfaceCapability>,
+    connection_id: Option<SurfaceConnectionId>,
+    pub(crate) runtime: Option<crate::runtime_host::RuntimeHostHandle>,
+}
+
+#[allow(dead_code)]
+impl RuntimeSurfaceHostHandle {
+    pub(crate) fn new(
+        host_incarnation: HostIncarnation,
+        grant: NonEmptySet<SurfaceCapability>,
+        connection_id: Option<SurfaceConnectionId>,
+    ) -> Self {
+        Self {
+            host_incarnation,
+            grant,
+            connection_id,
+            runtime: None,
+        }
+    }
+
+    pub(crate) fn from_runtime(runtime: crate::runtime_host::RuntimeHostHandle) -> Self {
+        Self {
+            host_incarnation: runtime.host_incarnation().clone(),
+            grant: NonEmptySet::try_new(BTreeSet::from([
+                SurfaceCapability::ReadSnapshot,
+                SurfaceCapability::SubmitOperation,
+                SurfaceCapability::ControlBoundOperation,
+                SurfaceCapability::ManageThreadSettings,
+                SurfaceCapability::RespondGrantedInteraction,
+                SurfaceCapability::RepairThread,
+            ]))
+            .expect("runtime surface host grant is non-empty"),
+            connection_id: None,
+            runtime: Some(runtime),
+        }
+    }
+
+    pub(crate) fn bind_new_connection(&self) -> Self {
+        let mut bound = self.clone();
+        bound.connection_id = Some(
+            SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated ACP connection id is valid"),
+        );
+        bound
+    }
+
+    pub(crate) fn connection_id(&self) -> Option<&SurfaceConnectionId> {
+        self.connection_id.as_ref()
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct RuntimeSurfaceHandle {
+    host_incarnation: HostIncarnation,
+    thread_id: SurfaceThreadId,
+    authority: SurfaceAttachAuthority,
+    hub: Option<SurfaceHub>,
+}
+
+#[allow(dead_code)]
+impl RuntimeSurfaceHandle {
+    pub(crate) fn new(
+        host_incarnation: HostIncarnation,
+        thread_id: SurfaceThreadId,
+        authority: SurfaceAttachAuthority,
+    ) -> Self {
+        debug_assert_eq!(&host_incarnation, authority.host_incarnation());
+        debug_assert_eq!(&thread_id, authority.thread_id());
+        Self {
+            host_incarnation,
+            thread_id,
+            authority,
+            hub: None,
+        }
+    }
+
+    pub(crate) fn from_hub(hub: SurfaceHub) -> Self {
+        let authority = hub.authority().clone();
+        Self {
+            host_incarnation: authority.host_incarnation().clone(),
+            thread_id: authority.thread_id().clone(),
+            authority,
+            hub: Some(hub),
+        }
+    }
+
+    pub fn attach_fresh(&self, request: FreshAttachRequest) -> AttachResult {
+        self.hub.as_ref().map_or(
+            AttachResult::Unavailable {
+                reason: SurfaceUnavailableReason::RuntimeUnavailable,
+            },
+            |hub| hub.attach_fresh(request),
+        )
+    }
+
+    pub(crate) fn attach_acp_fresh(
+        &self,
+        request: FreshAttachRequest,
+        capability_profile: AcpAttachmentCapabilityProfile,
+    ) -> AttachResult {
+        self.hub.as_ref().map_or(
+            AttachResult::Unavailable {
+                reason: SurfaceUnavailableReason::RuntimeUnavailable,
+            },
+            |hub| hub.attach_acp_fresh(request, capability_profile),
+        )
+    }
+
+    pub fn claim_subscription(
+        &self,
+        handle: &SurfaceSubscriptionHandle,
+    ) -> Option<SurfaceSubscriptionReceiver> {
+        self.hub.as_ref()?.claim_subscription(handle)
+    }
+
+    pub(crate) fn claim_acp_read_text_file_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpReadTextFileDispatchReceiver> {
+        self.hub.as_ref()?.claim_acp_read_text_file_dispatch(client)
+    }
+
+    pub(crate) fn claim_acp_write_text_file_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpWriteTextFileDispatchReceiver> {
+        self.hub
+            .as_ref()?
+            .claim_acp_write_text_file_dispatch(client)
+    }
+
+    pub(crate) fn claim_acp_terminal_create_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpTerminalCreateDispatchReceiver> {
+        self.hub
+            .as_ref()?
+            .claim_acp_terminal_create_dispatch(client)
+    }
+
+    pub(crate) fn claim_acp_terminal_observation_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpTerminalObservationDispatchReceiver> {
+        self.hub
+            .as_ref()?
+            .claim_acp_terminal_observation_dispatch(client)
+    }
+
+    pub(crate) fn claim_acp_terminal_cleanup_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpTerminalCleanupDispatchReceiver> {
+        self.hub
+            .as_ref()?
+            .claim_acp_terminal_cleanup_dispatch(client)
+    }
+
+    pub fn detach(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+        request: DetachRequest,
+    ) -> DetachResult {
+        match self.hub.as_ref() {
+            Some(hub) => hub.detach(client, request),
+            None => DetachResult::StaleAttachment {
+                request_id: request.request_id,
+                attachment_id: client.attachment_id().clone(),
+            },
+        }
+    }
+
+    pub(crate) fn host_incarnation(&self) -> &HostIncarnation {
+        &self.host_incarnation
+    }
+
+    pub(crate) fn thread_id(&self) -> &SurfaceThreadId {
+        &self.thread_id
+    }
+
+    pub(crate) fn authority(&self) -> &SurfaceAttachAuthority {
+        &self.authority
+    }
+
+    pub(crate) fn with_authority(&self, authority: SurfaceAttachAuthority) -> Option<Self> {
+        let hub = self.hub.as_ref()?.with_authority(authority).ok()?;
+        Some(Self::from_hub(hub))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateThreadMaterialization {
+    Created,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForkThreadMaterialization {
+    Forked { source_thread_id: SurfaceThreadId },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThreadSettingsReceipt {
+    Unchanged {
+        host_revision: SettingsRevision,
+        thread_revision: Option<SettingsRevision>,
+    },
+    Committed {
+        receipt: SurfaceRuntimeSettingsReceipt,
+    },
+}
+
+#[derive(Clone)]
+pub enum CreateThreadOutput {
+    Recorded {
+        surface: RuntimeSurfaceHandle,
+        thread: SurfaceThreadSnapshot,
+        materialization: CreateThreadMaterialization,
+        catalog_receipt: SurfaceSessionCatalogReceipt,
+        settings_receipt: ThreadSettingsReceipt,
+    },
+    Ephemeral {
+        surface: RuntimeSurfaceHandle,
+        thread: SurfaceThreadSnapshot,
+        materialization: CreateThreadMaterialization,
+        settings_receipt: ThreadSettingsReceipt,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenThreadMaterialization {
+    AttachedLive,
+    MaterializedLive,
+}
+
+#[derive(Clone)]
+pub struct OpenThreadOutput {
+    pub surface: RuntimeSurfaceHandle,
+    pub thread: SurfaceThreadSnapshot,
+    pub materialization: OpenThreadMaterialization,
+    pub catalog_receipt: SurfaceSessionCatalogReceipt,
+    pub settings_receipt: ThreadSettingsReceipt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadThreadRecovery {
+    Clean,
+    RecoveryRequired,
+    FinalizationReconciled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoadThreadMaterialization {
+    LoadedCold { recovery: LoadThreadRecovery },
+}
+
+#[derive(Clone)]
+pub struct LoadThreadOutput {
+    pub surface: RuntimeSurfaceHandle,
+    pub thread: SurfaceThreadSnapshot,
+    pub materialization: LoadThreadMaterialization,
+    pub catalog_receipt: SurfaceSessionCatalogReceipt,
+    pub settings_receipt: ThreadSettingsReceipt,
+}
+
+#[derive(Clone)]
+pub struct ForkThreadOutput {
+    pub surface: RuntimeSurfaceHandle,
+    pub thread: SurfaceThreadSnapshot,
+    pub materialization: ForkThreadMaterialization,
+    pub catalog_receipt: SurfaceSessionCatalogReceipt,
+    pub settings_receipt: ThreadSettingsReceipt,
+}
+
+#[derive(Clone)]
+pub struct ResolveRunningThreadOutput {
+    pub surface: RuntimeSurfaceHandle,
+    pub thread: SurfaceThreadSnapshot,
+}
+
+#[derive(Clone)]
+pub struct ResumeLatestGoalOutput {
+    pub surface: RuntimeSurfaceHandle,
+    pub goal: SurfaceGoal,
+    pub goal_receipt: SurfaceGoalStoreReceipt,
+    pub goal_cursor: SurfaceCursor,
+    pub operation_id: SurfaceOperationId,
+    pub operation_cursor: SurfaceCursor,
+    pub waiter: OperationWaiterHandle,
+    pub catalog_receipt: SurfaceSessionCatalogReceipt,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MemoryPinResult {
+    NotRequested,
+    Committed {
+        thread_id: SurfaceThreadId,
+        cursor: SurfaceCursor,
+    },
+    Pending {
+        thread_id: SurfaceThreadId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemoryMutationOutput {
+    pub memory_receipt: SurfaceMemoryReceipt,
+    pub pin: MemoryPinResult,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderTrustRead {
+    pub canonical_path: CanonicalPath,
+    pub matched_ancestor: CanonicalPath,
+    pub effective_level: FolderTrustLevel,
+    pub trust_revision: TrustRevision,
+    pub policy_epoch: PolicyEpoch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderTrustMutationOutput {
+    pub receipt: SurfaceFolderTrustReceipt,
+    pub barrier_plan: PolicyRevocationBarrierPlan,
+    pub pending: Vec<PolicyRevocationSubject>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeSettingsRead {
+    pub host_revision: SettingsRevision,
+    pub thread_revision: Option<SettingsRevision>,
+    pub effective: SurfaceRuntimeSettings,
+    pub pending: Option<SurfaceRuntimeSettings>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeSettingsMutationOutput {
+    pub receipt: SurfaceRuntimeSettingsReceipt,
+    pub thread_cursor: Option<SurfaceCursor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionMetadataMutationOutput {
+    pub metadata: SurfaceSessionMetadata,
+    pub receipt: SurfaceSessionMetadataReceipt,
+    pub thread_cursor: Option<SurfaceCursor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClosedThreadReceipt {
+    Recorded {
+        thread_id: SurfaceThreadId,
+        operation_terminals: Vec<OperationTerminalAtCursor>,
+        closed_cursor: SurfaceCursor,
+        catalog_receipt: SurfaceSessionCatalogReceipt,
+    },
+    Ephemeral {
+        thread_id: SurfaceThreadId,
+        persistence: EphemeralThreadPersistence,
+        operation_terminals: Vec<OperationTerminalAtCursor>,
+        closed_cursor: SurfaceCursor,
+    },
+}
+
+pub type CloseThreadOutput = ClosedThreadReceipt;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownHostOutput {
+    pub host_incarnation: HostIncarnation,
+    pub host_receipt: SurfaceHostShutdownReceipt,
+    pub closed_threads: Vec<ClosedThreadReceipt>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RetainedShutdownOutput {
+    CloseThread { output: CloseThreadOutput },
+    ShutdownHost { output: ShutdownHostOutput },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum ReconcileHostMutationOutput {
+    Settlement {
+        result: RuntimeSurfaceMutationResult,
+    },
+    CloseThread {
+        result: MutationReply<CloseThreadOutput>,
+    },
+    ShutdownHost {
+        result: MutationReply<ShutdownHostOutput>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShutdownBarrierState {
+    Closing,
+    Closed {
+        retained_output: RetainedShutdownOutput,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownBarrierRecord {
+    pub plan: ShutdownBarrierPlan,
+    pub settled: Vec<MutationCommitAck>,
+    pub state: ShutdownBarrierState,
+}
+
+pub struct StoreProviderCredential {
+    pub request_id: SurfaceRequestId,
+    pub provider: NonEmptyText,
+    pub secret: ZeroizingProcessLocalSecret,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreProviderCredentialError {
+    InvalidInput,
+    StoreUnavailable,
+    PermissionDenied,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoreProviderCredentialResult {
+    Committed {
+        credential_revision: BootstrapCredentialRevision,
+        provider: NonEmptyText,
+    },
+    Uncommitted {
+        error: StoreProviderCredentialError,
+    },
+}
+
+#[cfg(test)]
+mod closed_command_domain_tests {
+    use super::*;
+    use crate::runtime_surface::identity::{
+        CursorSourceRevision, HostMonotonicClockId, MonotonicInstant, MonotonicTick,
+        SurfaceResponseReceiptId,
+    };
+    use crate::runtime_surface::interaction::{
+        ApplicableAuthorityFingerprint, SurfaceInteractionSafeProjection, SurfaceUserInputDecision,
+    };
+    use crate::runtime_surface::operation::{
+        OperationIngressCorrelation, OperationSettingsPreparation, ReplayabilityRequest,
+        SurfaceInputRequestBlock, SurfaceReasoningEffort, UsageTotals,
+    };
+    use crate::runtime_surface::projection::{
+        GoalUsage, SurfaceGoalReceiptState, SurfaceGoalState, SurfaceTaskStatus, SurfaceTaskType,
+        SurfaceWorkflowStatus,
+    };
+    use std::collections::{BTreeSet, HashSet};
+
+    fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
