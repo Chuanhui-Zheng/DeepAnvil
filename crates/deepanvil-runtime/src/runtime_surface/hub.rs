@@ -912,3 +912,917 @@ impl SurfaceHub {
     ) -> Result<(), AcpCapabilityDispatchError> {
         let state = lock(&self.inner);
         if !state.ready || state.seal_reason.is_some() {
+            return Err(AcpCapabilityDispatchError::StaleRoute);
+        }
+        let subscriber = state
+            .subscriptions
+            .get(&route.attachment_id)
+            .ok_or(AcpCapabilityDispatchError::StaleRoute)?;
+        if !subscriber.claimed
+            || subscriber.grant.role != SurfaceAttachmentRole::Acp
+            || dispatch.capability_revision != route.capability_revision
+            || !subscriber.acp_capabilities.is_some_and(|profile| {
+                profile.revision == route.capability_revision && profile.standard.terminal
+            })
+        {
+            return Err(AcpCapabilityDispatchError::StaleRoute);
+        }
+        let sender = subscriber
+            .acp_terminal_create_dispatch_tx
+            .clone()
+            .ok_or(AcpCapabilityDispatchError::StaleRoute)?;
+        drop(state);
+        send_acp_dispatch_retrying_full(&sender, dispatch)
+    }
+
+    pub(crate) fn claim_acp_terminal_observation_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpTerminalObservationDispatchReceiver> {
+        let mut state = lock(&self.inner);
+        if !state.ready || state.seal_reason.is_some() {
+            return None;
+        }
+        if !client.belongs_to(
+            &self.scope,
+            &state.snapshot.thread.thread_id,
+            self.authority.host_incarnation(),
+        ) || client.detached_receipt().is_some()
+        {
+            return None;
+        }
+        let subscriber = state.subscriptions.get_mut(client.attachment_id())?;
+        if !subscriber.claimed
+            || &subscriber.grant != client.grant()
+            || !subscriber
+                .acp_capabilities
+                .is_some_and(|profile| profile.standard.terminal)
+        {
+            return None;
+        }
+        subscriber
+            .acp_terminal_observation_dispatch_rx
+            .take()
+            .map(|receiver| AcpTerminalObservationDispatchReceiver { receiver })
+    }
+
+    pub(crate) fn dispatch_acp_terminal_observation(
+        &self,
+        route: &AcpCapabilityAttachmentRoute,
+        dispatch: AcpTerminalObservationDispatch,
+    ) -> Result<(), AcpCapabilityDispatchError> {
+        let state = lock(&self.inner);
+        if !state.ready || state.seal_reason.is_some() {
+            return Err(AcpCapabilityDispatchError::StaleRoute);
+        }
+        let subscriber = state
+            .subscriptions
+            .get(&route.attachment_id)
+            .ok_or(AcpCapabilityDispatchError::StaleRoute)?;
+        if !subscriber.claimed
+            || subscriber.grant.role != SurfaceAttachmentRole::Acp
+            || dispatch.capability_revision != route.capability_revision
+            || !subscriber.acp_capabilities.is_some_and(|profile| {
+                profile.revision == route.capability_revision && profile.standard.terminal
+            })
+            || !matches!(
+                dispatch.kind,
+                SurfaceCapabilityCallKind::TerminalOutput
+                    | SurfaceCapabilityCallKind::TerminalWaitForExit
+            )
+        {
+            return Err(AcpCapabilityDispatchError::StaleRoute);
+        }
+        let sender = subscriber
+            .acp_terminal_observation_dispatch_tx
+            .clone()
+            .ok_or(AcpCapabilityDispatchError::StaleRoute)?;
+        drop(state);
+        send_acp_dispatch_retrying_full(&sender, dispatch)
+    }
+
+    pub(crate) fn claim_acp_terminal_cleanup_dispatch(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+    ) -> Option<AcpTerminalCleanupDispatchReceiver> {
+        let mut state = lock(&self.inner);
+        if !state.ready || state.seal_reason.is_some() {
+            return None;
+        }
+        if !client.belongs_to(
+            &self.scope,
+            &state.snapshot.thread.thread_id,
+            self.authority.host_incarnation(),
+        ) || client.detached_receipt().is_some()
+        {
+            return None;
+        }
+        let subscriber = state.subscriptions.get_mut(client.attachment_id())?;
+        if !subscriber.claimed
+            || &subscriber.grant != client.grant()
+            || !subscriber
+                .acp_capabilities
+                .is_some_and(|profile| profile.standard.terminal)
+        {
+            return None;
+        }
+        subscriber
+            .acp_terminal_cleanup_dispatch_rx
+            .take()
+            .map(|receiver| AcpTerminalCleanupDispatchReceiver { receiver })
+    }
+
+    pub(crate) fn dispatch_acp_terminal_cleanup(
+        &self,
+        route: &AcpCapabilityAttachmentRoute,
+        dispatch: AcpTerminalCleanupDispatch,
+    ) -> Result<(), AcpCapabilityDispatchError> {
+        let state = lock(&self.inner);
+        if !state.ready || state.seal_reason.is_some() {
+            return Err(AcpCapabilityDispatchError::StaleRoute);
+        }
+        let subscriber = state
+            .subscriptions
+            .get(&route.attachment_id)
+            .ok_or(AcpCapabilityDispatchError::StaleRoute)?;
+        if !subscriber.claimed
+            || subscriber.grant.role != SurfaceAttachmentRole::Acp
+            || dispatch.capability_revision != route.capability_revision
+            || !subscriber.acp_capabilities.is_some_and(|profile| {
+                profile.revision == route.capability_revision && profile.standard.terminal
+            })
+            || !matches!(
+                dispatch.kind,
+                SurfaceCapabilityCallKind::TerminalKill
+                    | SurfaceCapabilityCallKind::TerminalRelease
+            )
+        {
+            return Err(AcpCapabilityDispatchError::StaleRoute);
+        }
+        let sender = subscriber
+            .acp_terminal_cleanup_dispatch_tx
+            .clone()
+            .ok_or(AcpCapabilityDispatchError::StaleRoute)?;
+        drop(state);
+        send_acp_dispatch_retrying_full(&sender, dispatch)
+    }
+
+    pub(crate) fn latest_committed_sequence(&self) -> Option<u64> {
+        lock(&self.inner)
+            .snapshot
+            .cursor
+            .next_seq
+            .get()
+            .checked_sub(1)
+    }
+
+    pub(crate) fn apply_committed(
+        &self,
+        snapshot: Arc<SurfaceSnapshot>,
+        batch: &SurfaceCommitBatch,
+    ) {
+        let batch = Arc::new(SharedSurfaceBatch::new(batch.clone()));
+        let lost = {
+            let mut state = lock(&self.inner);
+            if state.snapshot.cursor != batch.batch.cursor_before
+                || snapshot.cursor != batch.batch.cursor_after
+            {
+                let lost = signal_gap(
+                    &mut state,
+                    SnapshotRequiredReason::ReplayHole,
+                    snapshot.cursor.clone(),
+                );
+                state.snapshot = snapshot;
+                clear_retained(&mut state);
+                state.replay_hole = true;
+                lost
+            } else {
+                retain_batch(&mut state, batch.clone(), self.config);
+                let lost = publish_batch(&mut state, batch, self.config);
+                state.snapshot = snapshot;
+                lost
+            }
+        };
+        self.notify.notify_all();
+        self.notify_interaction_capability_change(!lost.is_empty());
+    }
+
+    pub(crate) fn publish_provider_retry(
+        &self,
+        operation_id: &SurfaceOperationId,
+        retry: Option<ProviderRetry>,
+    ) {
+        let mut state = lock(&self.inner);
+        for subscriber in state.subscriptions.values_mut() {
+            if subscriber.gapped.load(Ordering::Acquire) {
+                continue;
+            }
+            let previous_len = subscriber.queue.len();
+            subscriber.queue.retain(|item| {
+                !matches!(item, QueuedSubscriptionItem::ProviderRetry(id, _) if id == operation_id)
+            });
+            // Allow one pending clear for each operation whose retry was delivered.
+            if subscriber.queue.len() < previous_len
+                || (subscriber.queue.len() as u64) < self.config.subscriber_event_limit
+                || (retry.is_none() && subscriber.delivered_retries.contains(operation_id))
+            {
+                subscriber
+                    .queue
+                    .push_back(QueuedSubscriptionItem::ProviderRetry(
+                        operation_id.clone(),
+                        retry.clone(),
+                    ));
+            }
+        }
+        drop(state);
+        self.notify.notify_all();
+    }
+
+    pub(crate) fn repair_committed(
+        &self,
+        snapshot: Arc<SurfaceSnapshot>,
+        committed: &[SurfaceCommitBatch],
+    ) {
+        let committed = committed
+            .iter()
+            .cloned()
+            .map(SharedSurfaceBatch::new)
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        let lost = {
+            let mut state = lock(&self.inner);
+            let mut lost = Vec::new();
+            if state.snapshot.cursor == snapshot.cursor {
+                if state.retained.is_empty() {
+                    let mut expected = snapshot.cursor.clone();
+                    let mut suffix = Vec::new();
+                    for batch in committed.iter().rev() {
+                        if batch.batch.cursor_after == expected {
+                            suffix.push(batch);
+                            expected = batch.batch.cursor_before.clone();
+                        }
+                    }
+                    for batch in suffix.into_iter().rev() {
+                        retain_batch(&mut state, batch.clone(), self.config);
+                    }
+                }
+            } else {
+                let mut current = state.snapshot.cursor.clone();
+                let mut repaired_any = false;
+                for batch in committed {
+                    if batch.batch.cursor_after.next_seq.get() <= current.next_seq.get() {
+                        continue;
+                    }
+                    if batch.batch.cursor_before != current {
+                        continue;
+                    }
+                    retain_batch(&mut state, batch.clone(), self.config);
+                    lost.extend(publish_batch(&mut state, batch.clone(), self.config));
+                    current = batch.batch.cursor_after.clone();
+                    repaired_any = true;
+                    if current == snapshot.cursor {
+                        break;
+                    }
+                }
+                if !repaired_any || current != snapshot.cursor {
+                    lost.extend(signal_gap(
+                        &mut state,
+                        SnapshotRequiredReason::ReplayHole,
+                        snapshot.cursor.clone(),
+                    ));
+                    clear_retained(&mut state);
+                    state.replay_hole = true;
+                }
+            }
+            state.snapshot = snapshot;
+            state.ready = true;
+            lost
+        };
+        self.notify.notify_all();
+        self.notify_interaction_capability_change(!lost.is_empty());
+    }
+
+    pub(crate) fn seal_subscriptions(&self, reason: SurfaceSubscriptionSealReason) {
+        let changed = {
+            let mut state = lock(&self.inner);
+            if state.seal_reason.is_some() {
+                false
+            } else {
+                state.seal_reason = Some(reason);
+                state.ready = false;
+                for subscriber in state.subscriptions.values_mut() {
+                    subscriber
+                        .queue
+                        .push_back(QueuedSubscriptionItem::Sealed(reason));
+                }
+                true
+            }
+        };
+        if changed {
+            self.notify.notify_all();
+            self.notify_interaction_capability_change(true);
+        }
+    }
+
+    fn notify_interaction_capability_change(&self, changed: bool) {
+        if changed {
+            if let Some(dispatcher) = self.dispatcher.as_ref() {
+                dispatcher.notify_interaction_capability_changed();
+            }
+        }
+    }
+
+    pub fn detach(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+        request: DetachRequest,
+    ) -> DetachResult {
+        if let Some(dispatcher) = self.dispatcher.as_ref() {
+            return dispatcher.detach(client.clone(), request);
+        }
+        self.detach_local(client, request)
+    }
+
+    pub(crate) fn detach_local(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+        request: DetachRequest,
+    ) -> DetachResult {
+        match self.prepare_detach_local(client, request) {
+            DetachResult::Detached { receipt } => self.finalize_detach_local(client, receipt),
+            other => other,
+        }
+    }
+
+    pub(crate) fn prepare_detach_local(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+        request: DetachRequest,
+    ) -> DetachResult {
+        let state = lock(&self.inner);
+        let attachment_id = client.attachment_id();
+        if !client.belongs_to(
+            &self.scope,
+            &state.snapshot.thread.thread_id,
+            self.authority.host_incarnation(),
+        ) {
+            return DetachResult::StaleAttachment {
+                request_id: request.request_id,
+                attachment_id: attachment_id.clone(),
+            };
+        }
+        if let Some(receipt) = client.detached_receipt() {
+            return DetachResult::AlreadyDetached { receipt };
+        }
+        let grant = state
+            .subscriptions
+            .get(attachment_id)
+            .or_else(|| state.retired_subscriptions.get(attachment_id))
+            .map(|subscriber| subscriber.grant.clone())
+            .unwrap_or_else(|| client.grant().clone());
+        let receipt = DetachRevocationReceipt {
+            request_id: request.request_id,
+            attachment_id: attachment_id.clone(),
+            revoked_grant_digest: grant_digest(&grant),
+            affected_route_epochs: Vec::new(),
+            route_commit_id: None,
+            route_cursor: None,
+        };
+        DetachResult::Detached { receipt }
+    }
+
+    pub(crate) fn finalize_detach_local(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+        receipt: DetachRevocationReceipt,
+    ) -> DetachResult {
+        let mut state = lock(&self.inner);
+        let attachment_id = client.attachment_id();
+        if receipt.attachment_id != *attachment_id
+            || !client.belongs_to(
+                &self.scope,
+                &state.snapshot.thread.thread_id,
+                self.authority.host_incarnation(),
+            )
+        {
+            return DetachResult::StaleAttachment {
+                request_id: receipt.request_id,
+                attachment_id: attachment_id.clone(),
+            };
+        }
+        if let Some(receipt) = client.detached_receipt() {
+            return DetachResult::AlreadyDetached { receipt };
+        }
+        let grant = state
+            .subscriptions
+            .get(attachment_id)
+            .or_else(|| state.retired_subscriptions.get(attachment_id))
+            .map(|subscriber| subscriber.grant.clone())
+            .unwrap_or_else(|| client.grant().clone());
+        if grant_digest(&grant) != receipt.revoked_grant_digest {
+            return DetachResult::StaleAttachment {
+                request_id: receipt.request_id,
+                attachment_id: attachment_id.clone(),
+            };
+        }
+        state.subscriptions.remove(attachment_id);
+        state.retired_subscriptions.remove(attachment_id);
+        match client.remember_detached(receipt.clone()) {
+            Ok(()) => {
+                self.notify.notify_all();
+                DetachResult::Detached { receipt }
+            }
+            Err(receipt) => DetachResult::AlreadyDetached { receipt },
+        }
+    }
+
+    pub fn subscriber_count(&self) -> usize {
+        lock(&self.inner).subscriptions.len()
+    }
+
+    pub(crate) fn has_live_attachment(&self, attachment_id: &SurfaceAttachmentId) -> bool {
+        lock(&self.inner).subscriptions.contains_key(attachment_id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn admits_client(&self, client: &RuntimeSurfaceClientHandle) -> bool {
+        let state = lock(&self.inner);
+        let belongs = client.belongs_to(
+            &self.scope,
+            &state.snapshot.thread.thread_id,
+            self.authority.host_incarnation(),
+        );
+        let live = client.detached_receipt().is_none();
+        let grant = state
+            .subscriptions
+            .get(client.attachment_id())
+            .is_some_and(|subscriber| &subscriber.grant == client.grant());
+        belongs && live && grant
+    }
+
+    pub(crate) fn select_interaction_attachment_for(
+        &self,
+        kind: SurfaceInteractionKind,
+        preferred: Option<&SurfaceAttachmentId>,
+    ) -> Option<SurfaceAttachmentId> {
+        self.select_interaction_attachment_excluding(kind, preferred, None)
+    }
+
+    pub(crate) fn select_interaction_attachment_excluding(
+        &self,
+        kind: SurfaceInteractionKind,
+        preferred: Option<&SurfaceAttachmentId>,
+        excluded: Option<&SurfaceAttachmentId>,
+    ) -> Option<SurfaceAttachmentId> {
+        let state = lock(&self.inner);
+        let eligible = |subscriber: &SurfaceSubscriber| {
+            subscriber.claimed
+                && subscriber
+                    .grant
+                    .capabilities
+                    .as_set()
+                    .contains(&SurfaceCapability::RespondGrantedInteraction)
+                && subscriber.interaction_kinds.contains(&kind)
+        };
+        preferred
+            .filter(|attachment_id| excluded != Some(*attachment_id))
+            .and_then(|attachment_id| {
+                state
+                    .subscriptions
+                    .get(attachment_id)
+                    .filter(|subscriber| eligible(subscriber))
+                    .map(|_| attachment_id.clone())
+            })
+            .or_else(|| {
+                state
+                    .subscriptions
+                    .iter()
+                    .filter(|(attachment_id, _)| excluded != Some(*attachment_id))
+                    .filter(|(_, subscriber)| !subscriber.origin_only && eligible(subscriber))
+                    .min_by_key(|(attachment_id, subscriber)| {
+                        (
+                            interaction_role_priority(subscriber.grant.role),
+                            subscriber.grant.granted_at.next_seq,
+                            (*attachment_id).clone(),
+                        )
+                    })
+                    .map(|(attachment_id, _)| attachment_id.clone())
+            })
+    }
+
+    pub(crate) fn admits_interaction_client(
+        &self,
+        client: &RuntimeSurfaceClientHandle,
+        kind: SurfaceInteractionKind,
+    ) -> bool {
+        let state = lock(&self.inner);
+        client.belongs_to(
+            &self.scope,
+            &state.snapshot.thread.thread_id,
+            self.authority.host_incarnation(),
+        ) && client.detached_receipt().is_none()
+            && state
+                .subscriptions
+                .get(client.attachment_id())
+                .is_some_and(|subscriber| {
+                    &subscriber.grant == client.grant()
+                        && subscriber
+                            .grant
+                            .capabilities
+                            .as_set()
+                            .contains(&SurfaceCapability::RespondGrantedInteraction)
+                        && subscriber.interaction_kinds.contains(&kind)
+                })
+    }
+
+    pub(crate) fn admits_interaction_attachment(
+        &self,
+        attachment_id: &SurfaceAttachmentId,
+        kind: SurfaceInteractionKind,
+    ) -> bool {
+        let state = lock(&self.inner);
+        state
+            .subscriptions
+            .get(attachment_id)
+            .is_some_and(|subscriber| {
+                subscriber.claimed
+                    && subscriber
+                        .grant
+                        .capabilities
+                        .as_set()
+                        .contains(&SurfaceCapability::RespondGrantedInteraction)
+                    && subscriber.interaction_kinds.contains(&kind)
+            })
+    }
+
+    pub(crate) fn thread_id(&self) -> SurfaceThreadId {
+        self.authority.thread_id().clone()
+    }
+
+    pub(crate) fn authority(&self) -> &SurfaceAttachAuthority {
+        &self.authority
+    }
+
+    fn authorize(
+        &self,
+        role: SurfaceAttachmentRole,
+        requested_capabilities: &BTreeSet<SurfaceCapability>,
+        requested_interactions: &BTreeSet<SurfaceInteractionKind>,
+        granted_at: &SurfaceCursor,
+    ) -> Result<SurfaceAttachmentCapabilities, AttachDeniedReason> {
+        let authority = &self.authority;
+        if role != authority.role() {
+            return Err(AttachDeniedReason::RoleMismatch);
+        }
+        let granted = requested_capabilities
+            .intersection(authority.maximum_capabilities().as_set())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if !authority
+            .required_capabilities()
+            .as_set()
+            .is_subset(&granted)
+        {
+            return Err(AttachDeniedReason::MissingRequiredCapability);
+        }
+        let capabilities = NonEmptySet::try_new(granted)
+            .map_err(|_| AttachDeniedReason::MissingRequiredCapability)?;
+        let attachment_id = next_attachment_id();
+        Ok(SurfaceAttachmentCapabilities {
+            grant: SurfaceAttachmentGrant {
+                attachment_id,
+                host_incarnation: authority.host_incarnation().clone(),
+                role,
+                capabilities,
+                granted_at: granted_at.clone(),
+                expires_at: None,
+            },
+            interaction_kinds: requested_interactions
+                .intersection(authority.maximum_interaction_kinds())
+                .copied()
+                .collect(),
+            acp_capability_revision: None,
+        })
+    }
+
+    fn register(
+        &self,
+        state: &mut SurfaceHubState,
+        capabilities: SurfaceAttachmentCapabilities,
+        acp_capabilities: Option<AcpAttachmentCapabilityProfile>,
+    ) -> (
+        SurfaceAttachmentId,
+        RuntimeSurfaceClientHandle,
+        SurfaceSubscriptionHandle,
+        SurfaceAttachmentCapabilities,
+    ) {
+        let attachment_id = capabilities.grant.attachment_id.clone();
+        let client = RuntimeSurfaceClientHandle::new(
+            attachment_id.clone(),
+            state.snapshot.thread.thread_id.clone(),
+            self.authority.host_incarnation().clone(),
+            capabilities.grant.clone(),
+            self.authority.connection_id().cloned(),
+            self.scope.clone(),
+        )
+        .with_dispatcher(self.dispatcher.clone());
+        let hub = Arc::downgrade(&self.inner);
+        let subscription =
+            SurfaceSubscriptionHandle::new(attachment_id.clone(), move |attachment_id| {
+                reclaim_unclaimed_subscription(&hub, attachment_id);
+            });
+        let (acp_read_dispatch_tx, acp_read_dispatch_rx) =
+            if acp_capabilities.is_some_and(|profile| profile.standard.file_read) {
+                let (sender, receiver) = sync_channel(1);
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
+        let (acp_write_dispatch_tx, acp_write_dispatch_rx) =
+            if acp_capabilities.is_some_and(|profile| profile.standard.file_write) {
+                let (sender, receiver) = sync_channel(1);
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
+        let (acp_terminal_create_dispatch_tx, acp_terminal_create_dispatch_rx) =
+            if acp_capabilities.is_some_and(|profile| profile.standard.terminal) {
+                let (sender, receiver) = sync_channel(1);
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
+        let (acp_terminal_observation_dispatch_tx, acp_terminal_observation_dispatch_rx) =
+            if acp_capabilities.is_some_and(|profile| profile.standard.terminal) {
+                let (sender, receiver) = sync_channel(1);
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
+        let (acp_terminal_cleanup_dispatch_tx, acp_terminal_cleanup_dispatch_rx) =
+            if acp_capabilities.is_some_and(|profile| profile.standard.terminal) {
+                let (sender, receiver) = sync_channel(1);
+                (Some(sender), Some(receiver))
+            } else {
+                (None, None)
+            };
+        state.subscriptions.insert(
+            attachment_id.clone(),
+            SurfaceSubscriber {
+                grant: capabilities.grant.clone(),
+                interaction_kinds: capabilities.interaction_kinds.clone(),
+                acp_capabilities,
+                acp_read_dispatch_tx,
+                acp_read_dispatch_rx,
+                acp_write_dispatch_tx,
+                acp_write_dispatch_rx,
+                acp_terminal_create_dispatch_tx,
+                acp_terminal_create_dispatch_rx,
+                acp_terminal_observation_dispatch_tx,
+                acp_terminal_observation_dispatch_rx,
+                acp_terminal_cleanup_dispatch_tx,
+                acp_terminal_cleanup_dispatch_rx,
+                queue: VecDeque::new(),
+                delivered_retries: BTreeSet::new(),
+                queued_events: 0,
+                queued_bytes: 0,
+                claimed: false,
+                origin_only: false,
+                gapped: Default::default(),
+            },
+        );
+        (attachment_id, client, subscription, capabilities)
+    }
+}
+
+fn interaction_role_priority(role: SurfaceAttachmentRole) -> u8 {
+    match role {
+        SurfaceAttachmentRole::Tui => 0,
+        SurfaceAttachmentRole::Acp => 1,
+        SurfaceAttachmentRole::Jsonl => 2,
+        SurfaceAttachmentRole::Headless => 3,
+        SurfaceAttachmentRole::InternalCompatibility => 4,
+    }
+}
+
+fn acp_standard_capability_supports(
+    capabilities: AcpStandardCapabilitySet,
+    kind: SurfaceCapabilityCallKind,
+) -> bool {
+    match kind {
+        SurfaceCapabilityCallKind::ReadTextFile => capabilities.file_read,
+        SurfaceCapabilityCallKind::WriteTextFile => capabilities.file_write,
+        SurfaceCapabilityCallKind::TerminalCreate
+        | SurfaceCapabilityCallKind::TerminalOutput
+        | SurfaceCapabilityCallKind::TerminalWaitForExit
+        | SurfaceCapabilityCallKind::TerminalKill
+        | SurfaceCapabilityCallKind::TerminalRelease => capabilities.terminal,
+    }
+}
+
+fn capture_retained_replay(
+    state: &SurfaceHubState,
+    supplied: &SurfaceCursor,
+) -> Result<Vec<Arc<SharedSurfaceBatch>>, AttachResult> {
+    let head = &state.snapshot.cursor;
+    if supplied.thread_id != head.thread_id {
+        return Err(AttachResult::InvalidCursor {
+            error: InvalidCursor {
+                reason: InvalidCursorReason::WrongThread,
+                supplied: supplied.clone(),
+                expected_thread: head.thread_id.clone(),
+                head: head.clone(),
+            },
+        });
+    }
+    if supplied.incarnation != head.incarnation {
+        return Err(snapshot_required(
+            state,
+            SnapshotRequiredReason::StaleIncarnation,
+        ));
+    }
+    if supplied.next_seq.get() > head.next_seq.get() {
+        return Err(invalid_cursor(
+            state,
+            supplied,
+            InvalidCursorReason::FutureSequence,
+        ));
+    }
+    let retained_from = state
+        .retained
+        .front()
+        .map(|batch| &batch.batch.cursor_before)
+        .unwrap_or(head);
+    if supplied.next_seq.get() < retained_from.next_seq.get() {
+        return Err(snapshot_required(
+            state,
+            if state.replay_hole {
+                SnapshotRequiredReason::ReplayHole
+            } else {
+                SnapshotRequiredReason::ExpiredSuffix
+            },
+        ));
+    }
+    let known_boundary = std::iter::once(head)
+        .chain(
+            state
+                .retained
+                .iter()
+                .map(|batch| &batch.batch.cursor_before),
+        )
+        .chain(state.retained.iter().map(|batch| &batch.batch.cursor_after))
+        .find(|cursor| cursor.next_seq == supplied.next_seq);
+    let Some(boundary) = known_boundary else {
+        return Err(invalid_cursor(
+            state,
+            supplied,
+            InvalidCursorReason::NotBatchBoundary,
+        ));
+    };
+    if boundary != supplied {
+        return Err(invalid_cursor(
+            state,
+            supplied,
+            InvalidCursorReason::ImpossibleSourceRevision,
+        ));
+    }
+    let mut replay = Vec::new();
+    let mut expected = supplied.clone();
+    for batch in &state.retained {
+        if batch.batch.cursor_after.next_seq.get() <= supplied.next_seq.get() {
+            continue;
+        }
+        if batch.batch.cursor_before != expected {
+            return Err(snapshot_required(state, SnapshotRequiredReason::ReplayHole));
+        }
+        replay.push(batch.clone());
+        expected = batch.batch.cursor_after.clone();
+    }
+    if expected != *head {
+        return Err(snapshot_required(state, SnapshotRequiredReason::ReplayHole));
+    }
+    Ok(replay)
+}
+
+fn materialize_replay(replay: Vec<Arc<SharedSurfaceBatch>>) -> Vec<SurfaceCommitBatch> {
+    replay
+        .into_iter()
+        .map(|batch| batch.batch.clone())
+        .collect()
+}
+
+fn dequeue_subscription_item(subscriber: &mut SurfaceSubscriber) -> Option<QueuedSubscriptionItem> {
+    let item = subscriber.queue.pop_front()?;
+    match &item {
+        QueuedSubscriptionItem::Batch(batch) => {
+            subscriber.queued_events = subscriber
+                .queued_events
+                .saturating_sub(batch.batch.event_count as u64);
+            subscriber.queued_bytes = subscriber.queued_bytes.saturating_sub(batch.encoded_bytes);
+            if !subscriber.delivered_retries.is_empty() {
+                for event in batch.batch.events.as_slice() {
+                    if let SurfaceEvent::Operation(OperationPatch::Terminal { record }) =
+                        &event.event
+                    {
+                        subscriber.delivered_retries.remove(&record.operation_id);
+                    }
+                }
+            }
+        }
+        QueuedSubscriptionItem::ProviderRetry(id, Some(_)) => {
+            subscriber.delivered_retries.insert(id.clone());
+        }
+        QueuedSubscriptionItem::ProviderRetry(id, None) => {
+            subscriber.delivered_retries.remove(id);
+        }
+        _ => {}
+    }
+    Some(item)
+}
+
+fn take_subscription_item(
+    state: &mut SurfaceHubState,
+    attachment_id: &SurfaceAttachmentId,
+) -> Option<QueuedSubscriptionItem> {
+    let subscriber = subscriber_mut(state, attachment_id)?;
+    let item = dequeue_subscription_item(subscriber)?;
+    if matches!(item, QueuedSubscriptionItem::Gap(_)) {
+        state.retired_subscriptions.remove(attachment_id);
+    }
+    Some(item)
+}
+
+fn materialize_subscription_item(item: QueuedSubscriptionItem) -> SurfaceSubscriptionItem {
+    match item {
+        QueuedSubscriptionItem::Batch(batch) => SurfaceSubscriptionItem::Batch {
+            batch: batch.batch.clone(),
+        },
+        QueuedSubscriptionItem::ProviderRetry(operation_id, retry) => {
+            SurfaceSubscriptionItem::ProviderRetry {
+                operation_id,
+                retry,
+            }
+        }
+        QueuedSubscriptionItem::Gap(required) => SurfaceSubscriptionItem::Gap { required },
+        QueuedSubscriptionItem::Sealed(reason) => SurfaceSubscriptionItem::Sealed { reason },
+    }
+}
+
+fn invalid_cursor(
+    state: &SurfaceHubState,
+    supplied: &SurfaceCursor,
+    reason: InvalidCursorReason,
+) -> AttachResult {
+    AttachResult::InvalidCursor {
+        error: InvalidCursor {
+            reason,
+            supplied: supplied.clone(),
+            expected_thread: state.snapshot.thread.thread_id.clone(),
+            head: state.snapshot.cursor.clone(),
+        },
+    }
+}
+
+fn snapshot_required(state: &SurfaceHubState, reason: SnapshotRequiredReason) -> AttachResult {
+    AttachResult::SnapshotRequired {
+        required: SnapshotRequired {
+            reason,
+            retained_from: state
+                .retained
+                .front()
+                .map(|batch| batch.batch.cursor_before.clone()),
+            head: state.snapshot.cursor.clone(),
+        },
+    }
+}
+
+fn publish_batch(
+    state: &mut SurfaceHubState,
+    batch: Arc<SharedSurfaceBatch>,
+    config: SurfaceHubConfig,
+) -> Vec<SurfaceAttachmentId> {
+    let retained_from = state
+        .retained
+        .front()
+        .map(|retained| retained.batch.cursor_before.clone());
+    let mut overflowed = Vec::new();
+    for (attachment_id, subscriber) in &mut state.subscriptions {
+        if subscriber.gapped.load(Ordering::Acquire) {
+            continue;
+        }
+        if !enqueue_batch(subscriber, batch.clone(), config) {
+            subscriber
+                .queue
+                .push_back(QueuedSubscriptionItem::Gap(SnapshotRequired {
+                    reason: SnapshotRequiredReason::SlowSubscriber,
+                    retained_from: retained_from.clone(),
+                    head: batch.batch.cursor_after.clone(),
+                }));
+            subscriber.gapped.store(true, Ordering::Release);
+            overflowed.push(attachment_id.clone());
+        }
+    }
+    retire_subscriptions(state, &overflowed);
+    overflowed
+}
+
