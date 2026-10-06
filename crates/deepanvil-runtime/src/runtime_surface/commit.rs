@@ -11803,3 +11803,789 @@ pub enum RecoverySourcePhase {
     },
     Terminal,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryAction {
+    FinalizeRequested,
+    StopAndSuspend,
+    StopAndFinalizeRecoveryAbort,
+    StopAndFinalizeClientCapabilityUnavailable,
+    StopAndFinalizeRuntimeRestart,
+    ExposeRecoveryRequired,
+    FinalizeRecoveryAbort,
+    StopAndRebaseSuspension,
+    ReconcileOriginalFinalizer,
+    ExposeRetryFinalization,
+    ExposeRetryProjection,
+    NoOp,
+}
+
+pub fn decide_post_materialization_recovery(
+    phase: RecoverySourcePhase,
+    replayability: RecoveryReplayability,
+    materialization: RecoveryMaterialization,
+) -> RecoveryAction {
+    use RecoveryAction::*;
+    use RecoveryReplayability::*;
+    use RecoverySourcePhase::*;
+
+    let current_live_capsule = matches!(
+        (replayability, materialization),
+        (Replayable, _)
+            | (
+                NonReplayableCurrent,
+                RecoveryMaterialization::SameProcessProjectionReset
+            )
+    );
+    match phase {
+        Requested => FinalizeRequested,
+        Reserved
+            if materialization == RecoveryMaterialization::SameProcessProjectionReset
+                && current_live_capsule =>
+        {
+            StopAndSuspend
+        }
+        Reserved => StopAndFinalizeRecoveryAbort,
+        StartedOrTransferred {
+            exact_terminal_interaction_unavailable: true,
+        } => StopAndFinalizeClientCapabilityUnavailable,
+        StartedOrTransferred { .. } => StopAndFinalizeRuntimeRestart,
+        Suspended if current_live_capsule => ExposeRecoveryRequired,
+        Suspended => FinalizeRecoveryAbort,
+        ResumeStartingReserved if current_live_capsule => StopAndRebaseSuspension,
+        ResumeStartingReserved => StopAndFinalizeRecoveryAbort,
+        Finalizing => ReconcileOriginalFinalizer,
+        FinalizingDegraded {
+            cause: RecoveryDegradedCause::MissingFinalization,
+        } => ExposeRetryFinalization,
+        FinalizingDegraded {
+            cause: RecoveryDegradedCause::TerminalProjectionPending,
+        } => ExposeRetryProjection,
+        Terminal => NoOp,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownPlanError {
+    ImmutableConflict,
+    MissingDurableBarrier,
+    IncompleteBarrier,
+    OutputScopeMismatch,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImmutableShutdownLedger {
+    record: Option<super::ShutdownBarrierRecord>,
+    durable_plan: bool,
+}
+
+impl ImmutableShutdownLedger {
+    pub(crate) fn from_durable_record(
+        record: super::ShutdownBarrierRecord,
+    ) -> Result<Self, ShutdownPlanError> {
+        validate_shutdown_plan(&record.plan)?;
+        validate_shutdown_settlements(&record.plan, &record.settled)?;
+        if let super::ShutdownBarrierState::Closed { retained_output } = &record.state {
+            validate_closed_shutdown_record(&record.plan, &record.settled, retained_output)?;
+        }
+        Ok(Self {
+            record: Some(record),
+            durable_plan: true,
+        })
+    }
+
+    pub(crate) fn durable_record(&self) -> Option<&super::ShutdownBarrierRecord> {
+        self.record.as_ref()
+    }
+
+    pub(crate) fn mark_plan_durable(
+        &mut self,
+        expected: &super::ShutdownBarrierPlan,
+    ) -> Result<(), ShutdownPlanError> {
+        if self.record.as_ref().map(|record| &record.plan) != Some(expected) {
+            return Err(ShutdownPlanError::ImmutableConflict);
+        }
+        self.durable_plan = true;
+        Ok(())
+    }
+
+    pub fn record(
+        &mut self,
+        plan: super::ShutdownBarrierPlan,
+    ) -> Result<&super::ShutdownBarrierPlan, ShutdownPlanError> {
+        if self.record.is_some() {
+            return if self.record.as_ref().map(|record| &record.plan) == Some(&plan) {
+                Ok(&self.record.as_ref().expect("shutdown record exists").plan)
+            } else {
+                Err(ShutdownPlanError::ImmutableConflict)
+            };
+        }
+        self.record = Some(super::ShutdownBarrierRecord {
+            plan,
+            settled: Vec::new(),
+            state: super::ShutdownBarrierState::Closing,
+        });
+        Ok(&self
+            .record
+            .as_ref()
+            .expect("shutdown record was inserted")
+            .plan)
+    }
+
+    pub fn plan(&self) -> Option<&super::ShutdownBarrierPlan> {
+        self.record.as_ref().map(|record| &record.plan)
+    }
+
+    pub fn signal_authorized(&self) -> bool {
+        self.record.is_some() && self.durable_plan
+    }
+
+    pub fn settle(
+        &mut self,
+        acknowledgement: super::MutationCommitAck,
+    ) -> Result<(), ShutdownPlanError> {
+        if !self.durable_plan {
+            return Err(ShutdownPlanError::MissingDurableBarrier);
+        }
+        let record = self
+            .record
+            .as_mut()
+            .ok_or(ShutdownPlanError::MissingDurableBarrier)?;
+        if matches!(record.state, super::ShutdownBarrierState::Closed { .. }) {
+            return Err(ShutdownPlanError::ImmutableConflict);
+        }
+        if record.settled.contains(&acknowledgement) {
+            return Ok(());
+        }
+        if !shutdown_ack_matches_plan(&record.plan, &acknowledgement)
+            || record
+                .settled
+                .iter()
+                .any(|existing| shutdown_acks_target_same_requirement(existing, &acknowledgement))
+        {
+            return Err(ShutdownPlanError::OutputScopeMismatch);
+        }
+        record.settled.push(acknowledgement);
+        Ok(())
+    }
+
+    pub fn close(
+        &mut self,
+        output: super::RetainedShutdownOutput,
+    ) -> Result<super::RetainedShutdownOutput, ShutdownPlanError> {
+        if !self.durable_plan {
+            return Err(ShutdownPlanError::MissingDurableBarrier);
+        }
+        let record = self
+            .record
+            .as_mut()
+            .ok_or(ShutdownPlanError::MissingDurableBarrier)?;
+        let matching_scope = match (&record.plan, &output) {
+            (
+                super::ShutdownBarrierPlan::CloseThread { thread, .. },
+                super::RetainedShutdownOutput::CloseThread { output },
+            ) => shutdown_thread_output_matches(thread, output),
+            (
+                super::ShutdownBarrierPlan::ShutdownHost {
+                    host_incarnation,
+                    threads,
+                    ..
+                },
+                super::RetainedShutdownOutput::ShutdownHost { output },
+            ) => {
+                &output.host_incarnation == host_incarnation
+                    && threads.len() == output.closed_threads.len()
+                    && threads.iter().all(|plan| {
+                        output
+                            .closed_threads
+                            .iter()
+                            .any(|closed| shutdown_thread_output_matches(plan, closed))
+                    })
+            }
+            _ => false,
+        };
+        if !matching_scope {
+            return Err(ShutdownPlanError::OutputScopeMismatch);
+        }
+        let existing_output = match &record.state {
+            super::ShutdownBarrierState::Closed { retained_output } => Some(retained_output),
+            super::ShutdownBarrierState::Closing => None,
+        };
+        if let Some(existing_output) = existing_output {
+            if existing_output != &output {
+                return Err(ShutdownPlanError::ImmutableConflict);
+            }
+            return Ok(existing_output.clone());
+        }
+        validate_closed_shutdown_record(&record.plan, &record.settled, &output)?;
+        record.state = super::ShutdownBarrierState::Closed {
+            retained_output: output,
+        };
+        match &record.state {
+            super::ShutdownBarrierState::Closed { retained_output } => Ok(retained_output.clone()),
+            super::ShutdownBarrierState::Closing => unreachable!(),
+        }
+    }
+
+    pub fn retained_output(&self) -> Option<&super::RetainedShutdownOutput> {
+        match &self.record.as_ref()?.state {
+            super::ShutdownBarrierState::Closed { retained_output } => Some(retained_output),
+            super::ShutdownBarrierState::Closing => None,
+        }
+    }
+}
+
+fn validate_shutdown_plan(plan: &super::ShutdownBarrierPlan) -> Result<(), ShutdownPlanError> {
+    let mut thread_ids = std::collections::BTreeSet::new();
+    let validate_thread = |thread: &super::ShutdownThreadPlan| {
+        let (thread_id, owner_epoch, operations, session_closed, catalog_closed) = match thread {
+            super::ShutdownThreadPlan::Recorded {
+                thread_id,
+                owner_epoch,
+                operations,
+                session_closed,
+                catalog_closed,
+            } => (
+                thread_id,
+                owner_epoch,
+                operations,
+                session_closed,
+                Some(catalog_closed),
+            ),
+            super::ShutdownThreadPlan::Ephemeral {
+                thread_id,
+                owner_epoch,
+                operations,
+                session_closed,
+                ..
+            } => (thread_id, owner_epoch, operations, session_closed, None),
+        };
+        if session_closed.thread_id != *thread_id
+            || session_closed.family != SurfaceFactFamily::Session
+        {
+            return false;
+        }
+        if let Some(catalog) = catalog_closed {
+            if !matches!(
+                &catalog.identity,
+                super::HostReceiptRequirementIdentity::SessionCatalog {
+                    thread_id: Some(expected), ..
+                } if expected == thread_id
+            ) {
+                return false;
+            }
+        }
+        operations.iter().all(|operation| {
+            let (operation_id, finalize_intent_id, terminal_commit_id, requirement) =
+                match operation {
+                    super::ShutdownOperationPlan::ExistingTerminal {
+                        operation_id,
+                        finalize_intent_id,
+                        terminal_commit_id,
+                        requirement,
+                    }
+                    | super::ShutdownOperationPlan::PlannedFinalization {
+                        operation_id,
+                        finalize_intent_id,
+                        terminal_commit_id,
+                        requirement,
+                        ..
+                    } => (
+                        operation_id,
+                        finalize_intent_id,
+                        terminal_commit_id,
+                        requirement,
+                    ),
+                };
+            let _ = finalize_intent_id;
+            requirement.thread_id == *thread_id
+                && requirement.thread_owner_epoch == *owner_epoch
+                && requirement.operation_id == *operation_id
+                && requirement.terminal_commit_id == *terminal_commit_id
+        })
+    };
+
+    match plan {
+        super::ShutdownBarrierPlan::CloseThread { thread, .. } => {
+            if validate_thread(thread) {
+                Ok(())
+            } else {
+                Err(ShutdownPlanError::OutputScopeMismatch)
+            }
+        }
+        super::ShutdownBarrierPlan::ShutdownHost {
+            host_incarnation,
+            threads,
+            final_host_lifecycle,
+            ..
+        } => {
+            let lifecycle_matches = final_host_lifecycle.host_incarnation == *host_incarnation
+                && matches!(
+                    &final_host_lifecycle.identity,
+                    super::HostReceiptRequirementIdentity::HostLifecycle {
+                        host_incarnation: identity_host, ..
+                    } if identity_host == host_incarnation
+                );
+            if lifecycle_matches
+                && threads.iter().all(|thread| {
+                    let thread_id = shutdown_thread_id(thread);
+                    thread_ids.insert(thread_id.clone()) && validate_thread(thread)
+                })
+            {
+                Ok(())
+            } else {
+                Err(ShutdownPlanError::OutputScopeMismatch)
+            }
+        }
+    }
+}
+
+fn validate_shutdown_settlements(
+    plan: &super::ShutdownBarrierPlan,
+    settled: &[super::MutationCommitAck],
+) -> Result<(), ShutdownPlanError> {
+    if settled
+        .iter()
+        .any(|ack| !shutdown_ack_matches_plan(plan, ack))
+        || settled.iter().enumerate().any(|(index, ack)| {
+            settled[..index]
+                .iter()
+                .any(|prior| shutdown_acks_target_same_requirement(prior, ack))
+        })
+    {
+        Err(ShutdownPlanError::OutputScopeMismatch)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_closed_shutdown_record(
+    plan: &super::ShutdownBarrierPlan,
+    settled: &[super::MutationCommitAck],
+    output: &super::RetainedShutdownOutput,
+) -> Result<(), ShutdownPlanError> {
+    let outputs_match =
+        match (plan, output) {
+            (
+                super::ShutdownBarrierPlan::CloseThread { thread, .. },
+                super::RetainedShutdownOutput::CloseThread { output },
+            ) => shutdown_thread_is_fully_settled(thread, output, settled),
+            (
+                super::ShutdownBarrierPlan::ShutdownHost {
+                    host_incarnation,
+                    threads,
+                    final_host_lifecycle,
+                    ..
+                },
+                super::RetainedShutdownOutput::ShutdownHost { output },
+            ) => &output.host_incarnation == host_incarnation
+                && threads.len() == output.closed_threads.len()
+                && threads.iter().all(|thread| {
+                    output
+                        .closed_threads
+                        .iter()
+                        .any(|closed| shutdown_thread_is_fully_settled(thread, closed, settled))
+                }) && settled.iter().any(|ack| {
+                host_ack_matches_requirement(final_host_lifecycle, ack)
+                    && matches!(
+                        ack,
+                        super::MutationCommitAck::HostCommitAck {
+                            identity: super::HostReceiptIdentityPair::HostLifecycle { receipt, .. },
+                            ..
+                        } if receipt == &output.host_receipt
+                    )
+            }),
+            _ => false,
+        };
+    if outputs_match {
+        Ok(())
+    } else {
+        Err(ShutdownPlanError::IncompleteBarrier)
+    }
+}
+
+fn shutdown_thread_is_fully_settled(
+    plan: &super::ShutdownThreadPlan,
+    output: &super::ClosedThreadReceipt,
+    settled: &[super::MutationCommitAck],
+) -> bool {
+    if !shutdown_thread_output_matches(plan, output) {
+        return false;
+    }
+    let (operations, session_closed, catalog_closed, closed_cursor, output_terminals) = match (
+        plan, output,
+    ) {
+        (
+            super::ShutdownThreadPlan::Recorded {
+                operations,
+                session_closed,
+                catalog_closed,
+                ..
+            },
+            super::ClosedThreadReceipt::Recorded {
+                operation_terminals,
+                closed_cursor,
+                catalog_receipt,
+                ..
+            },
+        ) => {
+            if !settled.iter().any(|ack| {
+                    host_ack_matches_requirement(catalog_closed, ack)
+                        && matches!(
+                            ack,
+                            super::MutationCommitAck::HostCommitAck {
+                                identity: super::HostReceiptIdentityPair::SessionCatalog { receipt, .. },
+                                ..
+                            } if receipt == catalog_receipt
+                        )
+                }) {
+                    return false;
+                }
+            (
+                operations,
+                session_closed,
+                Some(catalog_closed),
+                closed_cursor,
+                operation_terminals,
+            )
+        }
+        (
+            super::ShutdownThreadPlan::Ephemeral {
+                operations,
+                session_closed,
+                ..
+            },
+            super::ClosedThreadReceipt::Ephemeral {
+                operation_terminals,
+                closed_cursor,
+                ..
+            },
+        ) => (
+            operations,
+            session_closed,
+            None,
+            closed_cursor,
+            operation_terminals,
+        ),
+        _ => return false,
+    };
+    let _ = catalog_closed;
+    let session_matches = settled.iter().any(|ack| {
+        thread_ack_matches_requirement(plan, session_closed, ack)
+            && matches!(ack, super::MutationCommitAck::ThreadLocalCursor { cursor, .. } if cursor == closed_cursor)
+    });
+    let operations_match = operations.len() == output_terminals.len()
+        && operations.iter().all(|operation| {
+            let requirement = shutdown_operation_requirement(operation);
+            settled.iter().any(|ack| {
+                operation_ack_matches_requirement(requirement, ack)
+                    && matches!(
+                        ack,
+                        super::MutationCommitAck::OperationTerminalAck { value, .. }
+                            if output_terminals.contains(value)
+                    )
+            })
+        });
+    session_matches && operations_match
+}
+
+fn shutdown_thread_id(thread: &super::ShutdownThreadPlan) -> &super::SurfaceThreadId {
+    match thread {
+        super::ShutdownThreadPlan::Recorded { thread_id, .. }
+        | super::ShutdownThreadPlan::Ephemeral { thread_id, .. } => thread_id,
+    }
+}
+
+fn shutdown_operation_requirement(
+    operation: &super::ShutdownOperationPlan,
+) -> &super::OperationTerminalAckRequirement {
+    match operation {
+        super::ShutdownOperationPlan::ExistingTerminal { requirement, .. }
+        | super::ShutdownOperationPlan::PlannedFinalization { requirement, .. } => requirement,
+    }
+}
+
+fn shutdown_ack_matches_plan(
+    plan: &super::ShutdownBarrierPlan,
+    acknowledgement: &super::MutationCommitAck,
+) -> bool {
+    let thread_matches = |thread: &super::ShutdownThreadPlan| {
+        let (operations, session_closed, catalog_closed) = match thread {
+            super::ShutdownThreadPlan::Recorded {
+                operations,
+                session_closed,
+                catalog_closed,
+                ..
+            } => (operations, session_closed, Some(catalog_closed)),
+            super::ShutdownThreadPlan::Ephemeral {
+                operations,
+                session_closed,
+                ..
+            } => (operations, session_closed, None),
+        };
+        thread_ack_matches_requirement(thread, session_closed, acknowledgement)
+            || catalog_closed.is_some_and(|requirement| {
+                host_ack_matches_requirement(requirement, acknowledgement)
+            })
+            || operations.iter().any(|operation| {
+                operation_ack_matches_requirement(
+                    shutdown_operation_requirement(operation),
+                    acknowledgement,
+                )
+            })
+    };
+    match plan {
+        super::ShutdownBarrierPlan::CloseThread { thread, .. } => thread_matches(thread),
+        super::ShutdownBarrierPlan::ShutdownHost {
+            threads,
+            final_host_lifecycle,
+            ..
+        } => {
+            threads.iter().any(thread_matches)
+                || host_ack_matches_requirement(final_host_lifecycle, acknowledgement)
+        }
+    }
+}
+
+fn thread_ack_matches_requirement(
+    thread: &super::ShutdownThreadPlan,
+    requirement: &super::ThreadCursorAckRequirement,
+    acknowledgement: &super::MutationCommitAck,
+) -> bool {
+    let owner_epoch = match thread {
+        super::ShutdownThreadPlan::Recorded { owner_epoch, .. }
+        | super::ShutdownThreadPlan::Ephemeral { owner_epoch, .. } => owner_epoch,
+    };
+    matches!(
+        acknowledgement,
+        super::MutationCommitAck::ThreadLocalCursor {
+            cursor,
+            family,
+            event_id,
+            commit_class:
+                CommitClass::Recorded {
+                    thread_owner_epoch,
+                    commit_id,
+                    ..
+                },
+        } if cursor.thread_id == requirement.thread_id
+            && family == &requirement.family
+            && event_id == &requirement.event_id
+            && commit_id == &requirement.commit_id
+            && thread_owner_epoch == owner_epoch
+    )
+}
+
+fn operation_ack_matches_requirement(
+    requirement: &super::OperationTerminalAckRequirement,
+    acknowledgement: &super::MutationCommitAck,
+) -> bool {
+    matches!(
+        acknowledgement,
+        super::MutationCommitAck::OperationTerminalAck {
+            thread_id,
+            thread_owner_epoch,
+            operation_id,
+            value,
+        } if thread_id == &requirement.thread_id
+            && thread_owner_epoch == &requirement.thread_owner_epoch
+            && operation_id == &requirement.operation_id
+            && value.operation_id == requirement.operation_id
+            && value.cursor.thread_id == requirement.thread_id
+            && matches!(
+                &value.commit_class,
+                CommitClass::Recorded {
+                    thread_owner_epoch,
+                    commit_id,
+                    ..
+                } if *thread_owner_epoch == requirement.thread_owner_epoch
+                    && commit_id == &requirement.terminal_commit_id
+            )
+    )
+}
+
+fn host_ack_matches_requirement(
+    requirement: &super::HostReceiptAckRequirement,
+    acknowledgement: &super::MutationCommitAck,
+) -> bool {
+    let super::MutationCommitAck::HostCommitAck {
+        host_incarnation,
+        identity,
+        commit_id,
+        receipt_digest,
+    } = acknowledgement
+    else {
+        return false;
+    };
+    if host_incarnation != &requirement.host_incarnation
+        || commit_id != &requirement.commit_id
+        || receipt_digest != &requirement.receipt_digest
+    {
+        return false;
+    }
+    match (&requirement.identity, identity) {
+        (
+            super::HostReceiptRequirementIdentity::SessionCatalog {
+                thread_id,
+                revision,
+            },
+            super::HostReceiptIdentityPair::SessionCatalog {
+                thread_id: ack_thread,
+                revision: ack_revision,
+                receipt,
+            },
+        ) => {
+            thread_id == ack_thread
+                && revision == ack_revision
+                && receipt.thread_id == *thread_id
+                && receipt.catalog_revision == *revision
+                && receipt.action == super::SurfaceSessionCatalogAction::Closed
+        }
+        (
+            super::HostReceiptRequirementIdentity::HostLifecycle {
+                host_incarnation,
+                revision,
+            },
+            super::HostReceiptIdentityPair::HostLifecycle {
+                host_incarnation: ack_host,
+                revision: ack_revision,
+                receipt,
+            },
+        ) => {
+            host_incarnation == ack_host
+                && revision == ack_revision
+                && receipt.host_incarnation == *host_incarnation
+                && receipt.lifecycle_revision == *revision
+                && receipt.shutdown_commit_id == requirement.commit_id
+                && receipt.stage == super::SurfaceHostShutdownStage::Last
+        }
+        _ => false,
+    }
+}
+
+fn shutdown_acks_target_same_requirement(
+    first: &super::MutationCommitAck,
+    second: &super::MutationCommitAck,
+) -> bool {
+    match (first, second) {
+        (
+            super::MutationCommitAck::ThreadLocalCursor {
+                cursor: first_cursor,
+                family: first_family,
+                ..
+            },
+            super::MutationCommitAck::ThreadLocalCursor {
+                cursor: second_cursor,
+                family: second_family,
+                ..
+            },
+        ) => first_cursor.thread_id == second_cursor.thread_id && first_family == second_family,
+        (
+            super::MutationCommitAck::OperationTerminalAck {
+                operation_id: first_operation,
+                ..
+            },
+            super::MutationCommitAck::OperationTerminalAck {
+                operation_id: second_operation,
+                ..
+            },
+        ) => first_operation == second_operation,
+        (
+            super::MutationCommitAck::HostCommitAck {
+                host_incarnation: first_host,
+                commit_id: first_commit,
+                ..
+            },
+            super::MutationCommitAck::HostCommitAck {
+                host_incarnation: second_host,
+                commit_id: second_commit,
+                ..
+            },
+        ) => first_host == second_host && first_commit == second_commit,
+        _ => false,
+    }
+}
+
+fn shutdown_thread_output_matches(
+    plan: &super::ShutdownThreadPlan,
+    output: &super::ClosedThreadReceipt,
+) -> bool {
+    match (plan, output) {
+        (
+            super::ShutdownThreadPlan::Recorded {
+                thread_id,
+                operations,
+                ..
+            },
+            super::ClosedThreadReceipt::Recorded {
+                thread_id: output_thread_id,
+                operation_terminals,
+                ..
+            },
+        ) => {
+            thread_id == output_thread_id
+                && shutdown_operation_outputs_match(operations, operation_terminals)
+        }
+        (
+            super::ShutdownThreadPlan::Ephemeral {
+                thread_id,
+                persistence,
+                operations,
+                ..
+            },
+            super::ClosedThreadReceipt::Ephemeral {
+                thread_id: output_thread_id,
+                persistence: output_persistence,
+                operation_terminals,
+                ..
+            },
+        ) => {
+            thread_id == output_thread_id
+                && persistence == output_persistence
+                && shutdown_operation_outputs_match(operations, operation_terminals)
+        }
+        _ => false,
+    }
+}
+
+fn shutdown_operation_outputs_match(
+    plans: &[super::ShutdownOperationPlan],
+    outputs: &[super::OperationTerminalAtCursor],
+) -> bool {
+    plans.len() == outputs.len()
+        && plans.iter().all(|plan| {
+            let requirement = match plan {
+                super::ShutdownOperationPlan::ExistingTerminal { requirement, .. }
+                | super::ShutdownOperationPlan::PlannedFinalization { requirement, .. } => {
+                    requirement
+                }
+            };
+            outputs.iter().any(|output| {
+                output.operation_id == requirement.operation_id
+                    && matches!(
+                        &output.commit_class,
+                        CommitClass::Recorded {
+                            thread_owner_epoch,
+                            commit_id,
+                            ..
+                        } if *thread_owner_epoch == requirement.thread_owner_epoch
+                            && commit_id == &requirement.terminal_commit_id
+                    )
+                    && output.cursor.thread_id == requirement.thread_id
+            })
+        })
+}
+
+pub fn select_shutdown_cause(
+    existing: Option<super::OperationFinalizationCause>,
+    requested: super::ShutdownRequestCause,
+) -> super::ShutdownSelectedCause {
+    match existing {
+        Some(cause) => super::ShutdownSelectedCause::ExistingWinning { cause },
+        None => super::ShutdownSelectedCause::Requested { cause: requested },
+    }
+}
+
+#[cfg(test)]
+#[path = "commit_tests.rs"]
+mod tests;
