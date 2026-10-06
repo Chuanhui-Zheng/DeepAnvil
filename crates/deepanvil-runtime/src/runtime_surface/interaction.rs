@@ -1724,3 +1724,866 @@ impl<'de> Deserialize<'de> for DurableInteractionContinuationCapsule {
                 DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION,
                 stored.execution_context_fingerprint,
                 stored.disposition.ok_or_else(|| {
+                    serde::de::Error::custom(
+                        DurableInteractionContinuationCapsuleError::MissingDisposition,
+                    )
+                })?,
+                stored.intent,
+            ),
+            observed_version => {
+                return Err(serde::de::Error::custom(
+                    DurableInteractionContinuationCapsuleError::UnsupportedVersion {
+                        observed_version,
+                    },
+                ));
+            }
+        };
+        let capsule = Self {
+            version,
+            interaction_id: stored.interaction_id,
+            fence: stored.fence,
+            request: stored.request,
+            execution_context_fingerprint,
+            disposition,
+            intent,
+        };
+        capsule
+            .validate_structure()
+            .map_err(serde::de::Error::custom)?;
+        Ok(capsule)
+    }
+}
+
+impl DurableInteractionContinuationRequest {
+    pub const fn kind(&self) -> SurfaceInteractionKind {
+        match self {
+            Self::ToolApproval { .. } => SurfaceInteractionKind::ToolApproval,
+            Self::PermissionRequest { .. } => SurfaceInteractionKind::PermissionRequest,
+            Self::UserInput { .. } | Self::UserQuestionnaire { .. } => {
+                SurfaceInteractionKind::UserInput
+            }
+            Self::McpElicitation { .. } => SurfaceInteractionKind::McpElicitation,
+        }
+    }
+
+    pub fn to_surface_request(&self) -> SurfaceInteractionRequest {
+        match self {
+            Self::ToolApproval {
+                tool,
+                description,
+                preview,
+                authority,
+                mcp_definition_changed,
+            } => SurfaceInteractionRequest::ToolApproval {
+                tool: tool.clone(),
+                description: description.clone(),
+                preview: preview.clone(),
+                authority: authority.clone(),
+                mcp_definition_changed: *mcp_definition_changed,
+            },
+            Self::PermissionRequest {
+                tool_call_id,
+                context,
+                reason,
+                permissions,
+                authority,
+            } => SurfaceInteractionRequest::PermissionRequest {
+                tool_call_id: tool_call_id.clone(),
+                context: context.clone(),
+                reason: reason.clone(),
+                permissions: permissions.clone(),
+                authority: authority.clone(),
+            },
+            Self::UserInput {
+                question,
+                suggestions,
+            } => SurfaceInteractionRequest::UserInput {
+                question: question.clone(),
+                suggestions: suggestions.clone(),
+            },
+            Self::UserQuestionnaire { questionnaire } => {
+                SurfaceInteractionRequest::UserQuestionnaire {
+                    questionnaire: questionnaire.clone(),
+                }
+            }
+            Self::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            } => SurfaceInteractionRequest::McpElicitation {
+                server_name: server_name.clone(),
+                server_request_id: server_request_id.clone(),
+                message: message.clone(),
+                request: request.clone(),
+            },
+        }
+    }
+}
+
+impl TryFrom<SurfaceInteractionRequest> for DurableInteractionContinuationRequest {
+    type Error = DurableInteractionContinuationCapsuleError;
+
+    fn try_from(request: SurfaceInteractionRequest) -> Result<Self, Self::Error> {
+        match request {
+            SurfaceInteractionRequest::ToolApproval {
+                tool,
+                description,
+                preview,
+                authority,
+                mcp_definition_changed,
+            } => Ok(Self::ToolApproval {
+                tool,
+                description,
+                preview,
+                authority,
+                mcp_definition_changed,
+            }),
+            SurfaceInteractionRequest::PermissionRequest {
+                tool_call_id,
+                context,
+                reason,
+                permissions,
+                authority,
+            } => Ok(Self::PermissionRequest {
+                tool_call_id,
+                context,
+                reason,
+                permissions,
+                authority,
+            }),
+            SurfaceInteractionRequest::UserInput {
+                question,
+                suggestions,
+            } => Ok(Self::UserInput {
+                question,
+                suggestions,
+            }),
+            SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+                Ok(Self::UserQuestionnaire { questionnaire })
+            }
+            SurfaceInteractionRequest::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            } => Ok(Self::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            }),
+            SurfaceInteractionRequest::BackgroundApproval { .. } => Err(
+                DurableInteractionContinuationCapsuleError::UnsupportedInteractionKind {
+                    kind: SurfaceInteractionKind::BackgroundApproval,
+                },
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfacePermissionClientDecision {
+    Allow {
+        scope: PermissionGrantScope,
+        permissions: SurfacePermissionProfile,
+        strict_auto_review: bool,
+    },
+    Deny {
+        scope: PermissionGrantScope,
+        permissions: SurfacePermissionProfile,
+        strict_auto_review: bool,
+    },
+}
+
+impl SurfacePermissionClientDecision {
+    /// Denials never grant a session-wide capability. A client may send an
+    /// old/stale session value, but the runtime rejects it instead of letting
+    /// an adapter reinterpret it as authorization.
+    pub fn validate_scope(&self) -> Result<(), SurfaceValueError> {
+        if matches!(
+            self,
+            Self::Deny {
+                scope: PermissionGrantScope::Session,
+                ..
+            }
+        ) {
+            return Err(SurfaceValueError::NonCanonical);
+        }
+        Ok(())
+    }
+
+    pub const fn effective_scope(&self) -> PermissionGrantScope {
+        match self {
+            Self::Allow { scope, .. } => *scope,
+            Self::Deny { .. } => PermissionGrantScope::Turn,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceUserInputDecision {
+    /// Legacy single-question answer retained for ACP v1 and stored sessions.
+    Answer(DisplayText),
+    Submitted(SurfaceUserInputResponse),
+    Chat(DisplayText),
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceMcpElicitationDecision {
+    Accept { content: SurfaceDataValue },
+    Decline,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceClientInteractionAnswer {
+    ToolApproval {
+        decision: SurfaceAllowDeny,
+    },
+    PermissionRequest {
+        decision: SurfacePermissionClientDecision,
+    },
+    UserInput {
+        decision: SurfaceUserInputDecision,
+    },
+    McpElicitation {
+        decision: SurfaceMcpElicitationDecision,
+    },
+    BackgroundApproval {
+        decision: SurfaceAllowDeny,
+        /// On an Allow, the request's `mcp_definition_digest` when the card
+        /// the person answered showed its `mcp_definition_change`: the
+        /// changed definition they saw, and so confirm. Without it, or
+        /// naming another definition, the call resumes and asks again.
+        /// Omitted when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_mcp_definition_digest: Option<NonEmptyText>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BrokerInteractionAnswerPolicy {
+    NativeStrict,
+    LegacyJsonlV0250PermissionProfile {
+        connection_id: SurfaceConnectionId,
+        policy_epoch: PolicyEpoch,
+    },
+    LegacyJsonlV0250McpOpaqueContent {
+        connection_id: SurfaceConnectionId,
+    },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum ApplicableAuthorityFingerprintKind {
+    NotApplicable,
+    Persisted { authority: AuthorityFingerprint },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ApplicableAuthorityFingerprint(ApplicableAuthorityFingerprintKind);
+
+#[allow(dead_code)]
+impl ApplicableAuthorityFingerprint {
+    pub(crate) const fn not_applicable() -> Self {
+        Self(ApplicableAuthorityFingerprintKind::NotApplicable)
+    }
+
+    pub(crate) fn persisted(authority: AuthorityFingerprint) -> Self {
+        Self(ApplicableAuthorityFingerprintKind::Persisted { authority })
+    }
+
+    pub fn authority(&self) -> Option<&AuthorityFingerprint> {
+        match &self.0 {
+            ApplicableAuthorityFingerprintKind::NotApplicable => None,
+            ApplicableAuthorityFingerprintKind::Persisted { authority } => Some(authority),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct BoundInteractionResponse {
+    response_id: SurfaceResponseId,
+    answer: SurfaceClientInteractionAnswer,
+    policy: BrokerInteractionAnswerPolicy,
+    authority: ApplicableAuthorityFingerprint,
+}
+
+#[allow(dead_code)]
+impl BoundInteractionResponse {
+    pub(crate) fn new(
+        response_id: SurfaceResponseId,
+        answer: SurfaceClientInteractionAnswer,
+        policy: BrokerInteractionAnswerPolicy,
+        authority: ApplicableAuthorityFingerprint,
+    ) -> Self {
+        Self {
+            response_id,
+            answer,
+            policy,
+            authority,
+        }
+    }
+
+    pub fn response_id(&self) -> &SurfaceResponseId {
+        &self.response_id
+    }
+
+    pub fn answer(&self) -> &SurfaceClientInteractionAnswer {
+        &self.answer
+    }
+
+    pub fn policy(&self) -> &BrokerInteractionAnswerPolicy {
+        &self.policy
+    }
+
+    pub fn authority(&self) -> &ApplicableAuthorityFingerprint {
+        &self.authority
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ValidatedInteractionResponse {
+    interaction_id: SurfaceInteractionId,
+    response_id: SurfaceResponseId,
+    answer: SurfaceClientInteractionAnswer,
+    policy: BrokerInteractionAnswerPolicy,
+    authority: ApplicableAuthorityFingerprint,
+    route_epoch: ResponseRouteEpoch,
+    operation_fence: SurfaceOperationFence,
+}
+
+#[allow(dead_code)]
+impl ValidatedInteractionResponse {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        interaction_id: SurfaceInteractionId,
+        response_id: SurfaceResponseId,
+        answer: SurfaceClientInteractionAnswer,
+        policy: BrokerInteractionAnswerPolicy,
+        authority: ApplicableAuthorityFingerprint,
+        route_epoch: ResponseRouteEpoch,
+        operation_fence: SurfaceOperationFence,
+    ) -> Self {
+        Self {
+            interaction_id,
+            response_id,
+            answer,
+            policy,
+            authority,
+            route_epoch,
+            operation_fence,
+        }
+    }
+
+    pub fn interaction_id(&self) -> &SurfaceInteractionId {
+        &self.interaction_id
+    }
+
+    pub fn response_id(&self) -> &SurfaceResponseId {
+        &self.response_id
+    }
+
+    pub fn answer(&self) -> &SurfaceClientInteractionAnswer {
+        &self.answer
+    }
+
+    pub fn policy(&self) -> &BrokerInteractionAnswerPolicy {
+        &self.policy
+    }
+
+    pub fn authority(&self) -> &ApplicableAuthorityFingerprint {
+        &self.authority
+    }
+
+    pub const fn route_epoch(&self) -> ResponseRouteEpoch {
+        self.route_epoch
+    }
+
+    pub fn operation_fence(&self) -> &SurfaceOperationFence {
+        &self.operation_fence
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceInteractionSafeProjection {
+    ToolApproval {
+        allowed: bool,
+    },
+    PermissionRequest {
+        decision: SurfaceAllowDeny,
+        scope: PermissionGrantScope,
+        /// Exact profile selected by the client. Keeping this in the durable
+        /// receipt lets detached permission mailboxes recover the original
+        /// answer after an actor crash, without re-prompting or broadening it.
+        permissions: SurfacePermissionProfile,
+        strict_auto_review: bool,
+    },
+    UserInput {
+        answered: bool,
+    },
+    McpElicitation {
+        accepted: bool,
+    },
+    BackgroundApproval {
+        allowed: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceInteractionResolutionReceipt {
+    pub response_id: SurfaceResponseId,
+    pub receipt_id: SurfaceResponseReceiptId,
+    pub kind: SurfaceInteractionKind,
+    pub safe_projection: SurfaceInteractionSafeProjection,
+}
+
+/// Stable durable identity for the ordinary operation that continues one
+/// resolved UserInput/MCP interaction. Every component is deterministically
+/// derived from the interaction identity and its first-valid resolution
+/// receipt, so recovery can only converge on the same operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DurableInteractionContinuationOperationIdentity {
+    dispatch_id: SurfaceSettlementId,
+    operation_id: SurfaceOperationId,
+    request_id: SurfaceRequestId,
+    turn_id: SurfaceTurnId,
+}
+
+impl DurableInteractionContinuationOperationIdentity {
+    /// Function intent contract: derive the one durable continuation
+    /// operation identity for a resolved UserInput/MCP interaction without
+    /// allocating process-local identity or performing I/O.
+    pub(crate) fn try_new(
+        interaction_id: &SurfaceInteractionId,
+        receipt: &SurfaceInteractionResolutionReceipt,
+    ) -> Result<Self, DurableInteractionContinuationCapsuleError> {
+        if !matches!(
+            receipt.kind,
+            SurfaceInteractionKind::UserInput | SurfaceInteractionKind::McpElicitation
+        ) {
+            return Err(
+                DurableInteractionContinuationCapsuleError::UnsupportedInteractionKind {
+                    kind: receipt.kind,
+                },
+            );
+        }
+        Ok(Self {
+            dispatch_id: SurfaceSettlementId::try_from_bytes(*interaction_id.as_bytes())
+                .expect("interaction identity is a UUIDv7"),
+            operation_id: SurfaceOperationId::try_from_bytes(*receipt.receipt_id.as_bytes())
+                .expect("resolution receipt identity is a UUIDv7"),
+            request_id: SurfaceRequestId::try_from_bytes(*receipt.response_id.as_bytes())
+                .expect("response identity is a UUIDv7"),
+            turn_id: SurfaceTurnId::parse(format!(
+                "turn_{}",
+                uuid::Uuid::from_bytes(*receipt.response_id.as_bytes())
+            ))
+            .expect("response identity produces a valid turn identity"),
+        })
+    }
+
+    pub(crate) fn dispatch_id(&self) -> &SurfaceSettlementId {
+        &self.dispatch_id
+    }
+
+    pub(crate) fn operation_id(&self) -> &SurfaceOperationId {
+        &self.operation_id
+    }
+
+    pub(crate) fn request_id(&self) -> &SurfaceRequestId {
+        &self.request_id
+    }
+
+    pub(crate) fn turn_id(&self) -> &SurfaceTurnId {
+        &self.turn_id
+    }
+}
+
+const LEGACY_DURABLE_INTERACTION_CONTINUATION_ANSWER_VERSION: u8 = 1;
+const DURABLE_INTERACTION_CONTINUATION_ANSWER_VERSION: u8 = 2;
+
+/// Private durable payload for a cold-recovered continuation answer. The
+/// record is journaled with the public safe resolution receipt, but its fields
+/// are intentionally not exposed through the public surface projection API.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DurableInteractionContinuationAnswer {
+    version: u8,
+    interaction_id: SurfaceInteractionId,
+    fence: SurfaceOperationFence,
+    response_id: SurfaceResponseId,
+    receipt_id: SurfaceResponseReceiptId,
+    request_identity: NonEmptyText,
+    injection: ContinuationTurnAnswerInjection,
+    payload: DurableInteractionContinuationAnswerPayload,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum DurableInteractionContinuationAnswerPayload {
+    UserInput { answer: DisplayText },
+    UserQuestionnaire { response: SurfaceUserInputResponse },
+    McpElicitation { content: SurfaceDataValue },
+}
+
+impl DurableInteractionContinuationAnswer {
+    /// Freeze the accepted private answer against the already-created capsule
+    /// and the public resolution receipt. Cancel/decline returns `None` and is
+    /// therefore never serialized as a private answer fact.
+    pub(crate) fn try_new(
+        capsule: &DurableInteractionContinuationCapsule,
+        receipt: &SurfaceInteractionResolutionReceipt,
+        answer: &SurfaceClientInteractionAnswer,
+    ) -> Result<Option<Self>, DurableInteractionContinuationCapsuleError> {
+        capsule.validate()?;
+        let intent = match capsule.intent() {
+            Some(DurableInteractionContinuationIntent::ContinuationTurn(intent)) => intent,
+            _ => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                        kind: capsule.kind(),
+                    },
+                );
+            }
+        };
+        if receipt.kind != capsule.kind() {
+            return Err(
+                DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                    kind: capsule.kind(),
+                },
+            );
+        }
+        if let (
+            ContinuationTurnIntent::UserQuestionnaire { questionnaire, .. },
+            SurfaceClientInteractionAnswer::UserInput {
+                decision: SurfaceUserInputDecision::Submitted(response),
+            },
+        ) = (intent, answer)
+            && questionnaire.validate_response(response).is_err()
+        {
+            return Err(
+                DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                    kind: capsule.kind(),
+                },
+            );
+        }
+        let payload = match (intent, answer, &receipt.safe_projection) {
+            (
+                ContinuationTurnIntent::UserInput { .. },
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Answer(answer),
+                },
+                SurfaceInteractionSafeProjection::UserInput { answered: true },
+            ) => DurableInteractionContinuationAnswerPayload::UserInput {
+                answer: answer.clone(),
+            },
+            (
+                ContinuationTurnIntent::UserQuestionnaire { .. },
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Submitted(response),
+                },
+                SurfaceInteractionSafeProjection::UserInput { answered: true },
+            ) => DurableInteractionContinuationAnswerPayload::UserQuestionnaire {
+                response: response.clone(),
+            },
+            (
+                ContinuationTurnIntent::UserQuestionnaire { .. },
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Chat(message),
+                },
+                SurfaceInteractionSafeProjection::UserInput { answered: true },
+            ) => DurableInteractionContinuationAnswerPayload::UserInput {
+                answer: message.clone(),
+            },
+            (
+                ContinuationTurnIntent::UserQuestionnaire { .. },
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Answer(answer),
+                },
+                SurfaceInteractionSafeProjection::UserInput { answered: true },
+            ) => DurableInteractionContinuationAnswerPayload::UserInput {
+                answer: answer.clone(),
+            },
+            (
+                ContinuationTurnIntent::McpElicitation { .. },
+                SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: SurfaceMcpElicitationDecision::Accept { content },
+                },
+                SurfaceInteractionSafeProjection::McpElicitation { accepted: true },
+            ) => DurableInteractionContinuationAnswerPayload::McpElicitation {
+                content: content.clone(),
+            },
+            (
+                ContinuationTurnIntent::UserInput { .. }
+                | ContinuationTurnIntent::UserQuestionnaire { .. },
+                SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Cancel,
+                },
+                SurfaceInteractionSafeProjection::UserInput { answered: false },
+            )
+            | (
+                ContinuationTurnIntent::McpElicitation { .. },
+                SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: SurfaceMcpElicitationDecision::Decline,
+                },
+                SurfaceInteractionSafeProjection::McpElicitation { accepted: false },
+            ) => return Ok(None),
+            _ => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                        kind: capsule.kind(),
+                    },
+                );
+            }
+        };
+        Ok(Some(Self {
+            version: DURABLE_INTERACTION_CONTINUATION_ANSWER_VERSION,
+            interaction_id: capsule.interaction_id().clone(),
+            fence: capsule.fence().clone(),
+            response_id: receipt.response_id.clone(),
+            receipt_id: receipt.receipt_id.clone(),
+            request_identity: intent.request_identity().clone(),
+            injection: intent.injection().clone(),
+            payload,
+        }))
+    }
+
+    pub(crate) fn validate(
+        &self,
+        capsule: &DurableInteractionContinuationCapsule,
+        receipt: &SurfaceInteractionResolutionReceipt,
+    ) -> Result<(), DurableInteractionContinuationCapsuleError> {
+        capsule.validate()?;
+        let intent = match capsule.intent() {
+            Some(DurableInteractionContinuationIntent::ContinuationTurn(intent)) => intent,
+            _ => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                        kind: capsule.kind(),
+                    },
+                );
+            }
+        };
+        let payload_matches = matches!(
+            (intent, &self.payload, &receipt.safe_projection),
+            (
+                ContinuationTurnIntent::UserInput { .. },
+                DurableInteractionContinuationAnswerPayload::UserInput { .. },
+                SurfaceInteractionSafeProjection::UserInput { answered: true },
+            ) | (
+                ContinuationTurnIntent::UserQuestionnaire { .. },
+                DurableInteractionContinuationAnswerPayload::UserQuestionnaire { .. }
+                    | DurableInteractionContinuationAnswerPayload::UserInput { .. },
+                SurfaceInteractionSafeProjection::UserInput { answered: true },
+            ) | (
+                ContinuationTurnIntent::McpElicitation { .. },
+                DurableInteractionContinuationAnswerPayload::McpElicitation { .. },
+                SurfaceInteractionSafeProjection::McpElicitation { accepted: true },
+            )
+        );
+        if !matches!(
+            self.version,
+            LEGACY_DURABLE_INTERACTION_CONTINUATION_ANSWER_VERSION
+                | DURABLE_INTERACTION_CONTINUATION_ANSWER_VERSION
+        ) || self.interaction_id != *capsule.interaction_id()
+            || self.fence != *capsule.fence()
+            || self.response_id != receipt.response_id
+            || self.receipt_id != receipt.receipt_id
+            || self.request_identity != *intent.request_identity()
+            || self.injection != *intent.injection()
+            || receipt.kind != capsule.kind()
+            || !payload_matches
+        {
+            return Err(
+                DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                    kind: capsule.kind(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interaction_id(&self) -> &SurfaceInteractionId {
+        &self.interaction_id
+    }
+
+    pub(crate) fn fence(&self) -> &SurfaceOperationFence {
+        &self.fence
+    }
+
+    pub(crate) fn receipt_id(&self) -> &SurfaceResponseReceiptId {
+        &self.receipt_id
+    }
+
+    pub(crate) fn response_id(&self) -> &SurfaceResponseId {
+        &self.response_id
+    }
+
+    pub(crate) fn request_identity(&self) -> &NonEmptyText {
+        &self.request_identity
+    }
+
+    pub(crate) fn injection(&self) -> &ContinuationTurnAnswerInjection {
+        &self.injection
+    }
+
+    pub(crate) fn answer_text(&self, capsule: &DurableInteractionContinuationCapsule) -> String {
+        match (&self.payload, capsule.intent()) {
+            (
+                DurableInteractionContinuationAnswerPayload::UserQuestionnaire { response },
+                Some(DurableInteractionContinuationIntent::ContinuationTurn(
+                    ContinuationTurnIntent::UserQuestionnaire { questionnaire, .. },
+                )),
+            ) => {
+                let answers = response
+                    .answers
+                    .iter()
+                    .map(|answer| {
+                        let question = questionnaire
+                            .questions
+                            .as_slice()
+                            .iter()
+                            .find(|question| question.id == answer.question_id)
+                            .map_or(answer.question_id.as_str(), |question| {
+                                question.question.as_str()
+                            });
+                        serde_json::json!({
+                            "questionId": answer.question_id.as_str(),
+                            "question": question,
+                            "answers": answer
+                                .answers
+                                .iter()
+                                .map(DisplayText::as_str)
+                                .collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({ "answers": answers }).to_string()
+            }
+            (
+                DurableInteractionContinuationAnswerPayload::UserInput { answer },
+                Some(DurableInteractionContinuationIntent::ContinuationTurn(
+                    ContinuationTurnIntent::UserQuestionnaire { .. },
+                )),
+            ) => serde_json::json!({
+                "answers": {},
+                "chat": answer.as_str(),
+            })
+            .to_string(),
+            (DurableInteractionContinuationAnswerPayload::UserInput { answer }, _) => {
+                answer.as_str().to_string()
+            }
+            (DurableInteractionContinuationAnswerPayload::UserQuestionnaire { response }, _) => {
+                serde_json::to_string(response).expect("surface questionnaire is serializable")
+            }
+            (DurableInteractionContinuationAnswerPayload::McpElicitation { content }, _) => {
+                serde_json::to_string(content).expect("surface data value is serializable")
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct BrokerInteractionRequestRecord {
+    pub thread_id: SurfaceThreadId,
+    pub interaction_id: SurfaceInteractionId,
+    pub fence: SurfaceOperationFence,
+    pub kind: SurfaceInteractionKind,
+    pub request: SurfaceInteractionRequest,
+    pub response_token: SurfaceResponseToken,
+    pub answer_policy: BrokerInteractionAnswerPolicy,
+    pub recovery_disposition: InteractionUnavailableDisposition,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum BrokerResponsePayload {
+    ReplayablePrivate { encrypted_reference: OpaqueToken },
+    LiveOnly { incarnation: SurfaceIncarnation },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct BrokerInteractionResponseRecord {
+    pub receipt: SurfaceInteractionResolutionReceipt,
+    pub payload: BrokerResponsePayload,
+    pub keyed_response_digest: OpaqueToken,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum BrokerInteractionWaitResult {
+    Resolved {
+        response: BrokerInteractionResponseRecord,
+    },
+    Cancelled {
+        reason: InteractionCancelReason,
+    },
+    Expired {
+        deadline: InteractionExpiryDeadline,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum InteractionCancelReason {
+    OperationCancelled {
+        reason: CancelReason,
+    },
+    HostShutdown,
+    ThreadClose,
+    CapabilityUnavailable,
+    ExpiryAuthorityUnavailable {
+        deadline: InteractionExpiryDeadline,
+        failure: InteractionExpiryAuthorityFailure,
+    },
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfaceInteractionLifecycle {
+    Requested,
+    Resolved {
+        receipt: SurfaceInteractionResolutionReceipt,
+    },
+    Cancelled {
+        reason: InteractionCancelReason,
+    },
+    Expired {
+        deadline: InteractionExpiryDeadline,
+    },
+    Transferred {
+        background_fence: SurfaceBackgroundFence,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+pub struct SurfaceInteractionView {
+    pub interaction_id: SurfaceInteractionId,
+    pub revision: InteractionRevision,
+    pub fence: SurfaceOperationFence,
+    pub kind: SurfaceInteractionKind,
+    pub request: SurfaceInteractionRequest,
+    pub route: SurfaceInteractionRoute,
+    pub lifecycle: SurfaceInteractionLifecycle,
+    pub recovery_disposition: InteractionUnavailableDisposition,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum InteractionPatch {
+    Requested {
+        interaction: SurfaceInteractionView,
+    },
+    RouteChanged {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        route: SurfaceInteractionRoute,
+    },
+    Resolved {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt: SurfaceInteractionResolutionReceipt,
+        continuation: Option<DurableInteractionContinuationAnswer>,
+    },
+    ContinuationDispatchStarted {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt_id: SurfaceResponseReceiptId,
+        dispatch_id: SurfaceSettlementId,
