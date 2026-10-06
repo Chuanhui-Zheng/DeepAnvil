@@ -861,3 +861,866 @@ impl PermissionRetryOverlay {
 
 /// A complete pre-side-effect retry intent. The stable invocation id must
 /// match both the serialized tool request and the permission request.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PermissionRetryIntent {
+    invocation_id: SurfaceToolCallId,
+    tool: SurfaceToolRequest,
+    requested_permissions: SurfacePermissionProfile,
+    permission_overlay: PermissionRetryOverlay,
+    authority: AuthorityFingerprint,
+    checkpoint: PermissionRetryCheckpoint,
+}
+
+impl PermissionRetryIntent {
+    /// Freeze the exact tool, requested permission, and existing overlay at a
+    /// proven pre-side-effect denial point. The owning capsule separately
+    /// binds the thread-owned execution context by fingerprint.
+    pub fn pre_side_effect(
+        tool: SurfaceToolRequest,
+        requested_permissions: SurfacePermissionProfile,
+        permission_overlay: PermissionRetryOverlay,
+        authority: AuthorityFingerprint,
+    ) -> Self {
+        Self {
+            invocation_id: tool.tool_call_id.clone(),
+            tool,
+            requested_permissions,
+            permission_overlay,
+            authority,
+            checkpoint: PermissionRetryCheckpoint::PreSideEffect,
+        }
+    }
+
+    pub fn invocation_id(&self) -> &SurfaceToolCallId {
+        &self.invocation_id
+    }
+
+    pub fn tool(&self) -> &SurfaceToolRequest {
+        &self.tool
+    }
+
+    pub fn requested_permissions(&self) -> &SurfacePermissionProfile {
+        &self.requested_permissions
+    }
+
+    pub fn permission_overlay(&self) -> &PermissionRetryOverlay {
+        &self.permission_overlay
+    }
+
+    pub fn authority(&self) -> &AuthorityFingerprint {
+        &self.authority
+    }
+
+    pub const fn checkpoint(&self) -> PermissionRetryCheckpoint {
+        self.checkpoint
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ContinuationTurnAnswerType {
+    UserText,
+    McpContent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ContinuationTurnContextKind {
+    #[serde(alias = "PinnedSystemTaskNotification")]
+    PinnedUserTaskNotification,
+}
+
+/// The answer is rendered through this durable, typed template and delivered
+/// by the existing steer/continuation-turn context path. It contains no
+/// process-local sender, waiter, closure, or worker handle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ContinuationTurnAnswerInjection {
+    context_kind: ContinuationTurnContextKind,
+    answer_type: ContinuationTurnAnswerType,
+    template: NonEmptyText,
+}
+
+impl ContinuationTurnAnswerInjection {
+    fn user_input() -> Self {
+        Self {
+            context_kind: ContinuationTurnContextKind::PinnedUserTaskNotification,
+            answer_type: ContinuationTurnAnswerType::UserText,
+            template: NonEmptyText::try_new(
+                "[Interaction continuation]\nA durable UserInput request was answered. Continue from the answer below without resuming the suspended request call stack."
+                    .to_string(),
+            )
+            .expect("fixed continuation template is non-empty"),
+        }
+    }
+
+    fn mcp_elicitation() -> Self {
+        Self {
+            context_kind: ContinuationTurnContextKind::PinnedUserTaskNotification,
+            answer_type: ContinuationTurnAnswerType::McpContent,
+            template: NonEmptyText::try_new(
+                "[Interaction continuation]\nA durable MCP elicitation request was accepted. Continue from the content below without resuming the suspended MCP call stack."
+                    .to_string(),
+            )
+            .expect("fixed continuation template is non-empty"),
+        }
+    }
+
+    pub const fn context_kind(&self) -> ContinuationTurnContextKind {
+        self.context_kind
+    }
+
+    pub const fn answer_type(&self) -> ContinuationTurnAnswerType {
+        self.answer_type
+    }
+
+    pub fn template(&self) -> &NonEmptyText {
+        &self.template
+    }
+}
+
+/// Durable prompt intent whose answer starts a new turn instead of resuming a
+/// suspended Rust call stack. The capsule separately binds the original
+/// thread/operation fence and execution-context fingerprint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ContinuationTurnIntent {
+    UserInput {
+        request_id: NonEmptyText,
+        question: NonEmptyText,
+        suggestions: Vec<DisplayText>,
+        injection: ContinuationTurnAnswerInjection,
+    },
+    UserQuestionnaire {
+        request_id: NonEmptyText,
+        questionnaire: SurfaceUserInputQuestionnaire,
+        injection: ContinuationTurnAnswerInjection,
+    },
+    McpElicitation {
+        server_name: NonEmptyText,
+        server_request_id: NonEmptyText,
+        message: DisplayText,
+        request: SurfaceMcpElicitationRequest,
+        injection: ContinuationTurnAnswerInjection,
+    },
+}
+
+impl ContinuationTurnIntent {
+    pub fn user_input(
+        request_id: NonEmptyText,
+        question: NonEmptyText,
+        suggestions: Vec<DisplayText>,
+    ) -> Self {
+        Self::UserInput {
+            request_id,
+            question,
+            suggestions,
+            injection: ContinuationTurnAnswerInjection::user_input(),
+        }
+    }
+
+    pub fn user_questionnaire(
+        request_id: NonEmptyText,
+        questionnaire: SurfaceUserInputQuestionnaire,
+    ) -> Self {
+        Self::UserQuestionnaire {
+            request_id,
+            questionnaire,
+            injection: ContinuationTurnAnswerInjection::user_input(),
+        }
+    }
+
+    pub fn mcp_elicitation(
+        server_name: NonEmptyText,
+        server_request_id: NonEmptyText,
+        message: DisplayText,
+        request: SurfaceMcpElicitationRequest,
+    ) -> Self {
+        Self::McpElicitation {
+            server_name,
+            server_request_id,
+            message,
+            request,
+            injection: ContinuationTurnAnswerInjection::mcp_elicitation(),
+        }
+    }
+
+    pub const fn kind(&self) -> SurfaceInteractionKind {
+        match self {
+            Self::UserInput { .. } | Self::UserQuestionnaire { .. } => {
+                SurfaceInteractionKind::UserInput
+            }
+            Self::McpElicitation { .. } => SurfaceInteractionKind::McpElicitation,
+        }
+    }
+
+    pub fn to_surface_request(&self) -> SurfaceInteractionRequest {
+        match self {
+            Self::UserInput {
+                question,
+                suggestions,
+                ..
+            } => SurfaceInteractionRequest::UserInput {
+                question: question.clone(),
+                suggestions: suggestions.clone(),
+            },
+            Self::UserQuestionnaire { questionnaire, .. } => {
+                SurfaceInteractionRequest::UserQuestionnaire {
+                    questionnaire: questionnaire.clone(),
+                }
+            }
+            Self::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+                ..
+            } => SurfaceInteractionRequest::McpElicitation {
+                server_name: server_name.clone(),
+                server_request_id: server_request_id.clone(),
+                message: message.clone(),
+                request: request.clone(),
+            },
+        }
+    }
+
+    pub fn request_identity(&self) -> &NonEmptyText {
+        match self {
+            Self::UserInput { request_id, .. } | Self::UserQuestionnaire { request_id, .. } => {
+                request_id
+            }
+            Self::McpElicitation {
+                server_request_id, ..
+            } => server_request_id,
+        }
+    }
+
+    pub fn injection(&self) -> &ContinuationTurnAnswerInjection {
+        match self {
+            Self::UserInput { injection, .. }
+            | Self::UserQuestionnaire { injection, .. }
+            | Self::McpElicitation { injection, .. } => injection,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum DurableInteractionContinuationIntent {
+    ToolInvocation(ToolInvocationIntent),
+    PermissionRetry(PermissionRetryIntent),
+    ContinuationTurn(ContinuationTurnIntent),
+}
+
+impl DurableInteractionContinuationIntent {
+    pub const fn kind(&self) -> SurfaceInteractionKind {
+        match self {
+            Self::ToolInvocation(_) => SurfaceInteractionKind::ToolApproval,
+            Self::PermissionRetry(_) => SurfaceInteractionKind::PermissionRequest,
+            Self::ContinuationTurn(intent) => intent.kind(),
+        }
+    }
+}
+
+/// Versioned restart checkpoint for a pending interaction. It contains only
+/// serializable request, fence, execution-context fingerprint, disposition,
+/// and intent data; never a live waiter, channel, future, closure, worker, or
+/// host call stack.
+#[derive(Clone, PartialEq, Serialize)]
+pub(crate) struct DurableInteractionContinuationCapsule {
+    version: u8,
+    interaction_id: SurfaceInteractionId,
+    fence: SurfaceOperationFence,
+    request: DurableInteractionContinuationRequest,
+    execution_context_fingerprint: Option<Sha256Digest>,
+    disposition: DurableInteractionContinuationDisposition,
+    intent: Option<DurableInteractionContinuationIntent>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum DurableInteractionContinuationRequest {
+    ToolApproval {
+        tool: SurfaceToolRequest,
+        description: DisplayText,
+        preview: Option<DisplayText>,
+        authority: AuthorityFingerprint,
+        #[serde(default, skip_serializing_if = "is_false")]
+        mcp_definition_changed: bool,
+    },
+    PermissionRequest {
+        tool_call_id: SurfaceToolCallId,
+        context: SurfacePermissionContext,
+        reason: Option<DisplayText>,
+        permissions: SurfacePermissionProfile,
+        authority: AuthorityFingerprint,
+    },
+    UserInput {
+        question: NonEmptyText,
+        suggestions: Vec<DisplayText>,
+    },
+    UserQuestionnaire {
+        questionnaire: SurfaceUserInputQuestionnaire,
+    },
+    McpElicitation {
+        server_name: NonEmptyText,
+        server_request_id: NonEmptyText,
+        message: DisplayText,
+        request: SurfaceMcpElicitationRequest,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DurableInteractionContinuationCapsuleError {
+    InvalidEncoding,
+    UnsupportedVersion {
+        observed_version: u8,
+    },
+    UnsupportedInteractionKind {
+        kind: SurfaceInteractionKind,
+    },
+    AuthorityFenceMismatch {
+        kind: SurfaceInteractionKind,
+    },
+    MissingPermissionRetryContext,
+    MissingDisposition,
+    MissingExecutionContextFingerprint {
+        kind: SurfaceInteractionKind,
+    },
+    UnexpectedExecutionContextFingerprint {
+        disposition: DurableInteractionContinuationDisposition,
+    },
+    ExecutionContextFingerprintMismatch,
+    MissingRestartableIntent {
+        kind: SurfaceInteractionKind,
+    },
+    UnexpectedIntentForDisposition {
+        disposition: DurableInteractionContinuationDisposition,
+    },
+    NonRestartableDisposition {
+        disposition: DurableInteractionContinuationDisposition,
+    },
+    IntentKindMismatch {
+        request_kind: SurfaceInteractionKind,
+        intent_kind: SurfaceInteractionKind,
+    },
+    InvocationIdMismatch {
+        kind: SurfaceInteractionKind,
+    },
+    RequestIntentMismatch {
+        kind: SurfaceInteractionKind,
+    },
+}
+
+impl std::fmt::Display for DurableInteractionContinuationCapsuleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidEncoding => {
+                formatter.write_str("durable interaction continuation capsule encoding is invalid")
+            }
+            Self::UnsupportedVersion { observed_version } => write!(
+                formatter,
+                "unsupported durable interaction continuation capsule version {observed_version}"
+            ),
+            Self::UnsupportedInteractionKind { kind } => write!(
+                formatter,
+                "unsupported durable interaction continuation kind {kind:?}"
+            ),
+            Self::AuthorityFenceMismatch { kind } => write!(
+                formatter,
+                "durable interaction continuation authority does not match the {kind:?} operation fence"
+            ),
+            Self::MissingPermissionRetryContext => write!(
+                formatter,
+                "permission retry requires the complete tool invocation and permission overlay"
+            ),
+            Self::MissingDisposition => write!(
+                formatter,
+                "durable interaction continuation capsule is missing a restart disposition"
+            ),
+            Self::MissingExecutionContextFingerprint { kind } => write!(
+                formatter,
+                "restartable durable interaction continuation for {kind:?} is missing its execution-context fingerprint"
+            ),
+            Self::UnexpectedExecutionContextFingerprint { disposition } => write!(
+                formatter,
+                "durable interaction continuation with {disposition:?} disposition must not carry an execution-context fingerprint"
+            ),
+            Self::ExecutionContextFingerprintMismatch => write!(
+                formatter,
+                "durable interaction continuation execution context does not match the recovered thread runtime snapshot"
+            ),
+            Self::MissingRestartableIntent { kind } => write!(
+                formatter,
+                "restartable durable interaction continuation for {kind:?} is missing its intent"
+            ),
+            Self::UnexpectedIntentForDisposition { disposition } => write!(
+                formatter,
+                "durable interaction continuation with {disposition:?} disposition must not carry a restart intent"
+            ),
+            Self::NonRestartableDisposition { disposition } => write!(
+                formatter,
+                "durable interaction continuation is not restartable: {disposition:?}"
+            ),
+            Self::IntentKindMismatch {
+                request_kind,
+                intent_kind,
+            } => write!(
+                formatter,
+                "durable interaction continuation request kind {request_kind:?} does not match intent kind {intent_kind:?}"
+            ),
+            Self::InvocationIdMismatch { kind } => write!(
+                formatter,
+                "durable interaction continuation invocation identity does not match the {kind:?} request"
+            ),
+            Self::RequestIntentMismatch { kind } => write!(
+                formatter,
+                "durable interaction continuation intent does not match the {kind:?} request"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DurableInteractionContinuationCapsuleError {}
+
+impl DurableInteractionContinuationCapsule {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, DurableInteractionContinuationCapsuleError> {
+        serde_json::to_vec(self)
+            .map_err(|_| DurableInteractionContinuationCapsuleError::InvalidEncoding)
+    }
+
+    pub(crate) fn decode(
+        encoded: &[u8],
+    ) -> Result<Self, DurableInteractionContinuationCapsuleError> {
+        serde_json::from_slice(encoded)
+            .map_err(|_| DurableInteractionContinuationCapsuleError::InvalidEncoding)
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: the persisted interaction identity, owning operation fence,
+    ///   typed interaction request, and opaque fingerprint of the thread-owned
+    ///   runtime configuration/dependency snapshot.
+    /// - Output: an immutable version-3 restartable checkpoint for tool
+    ///   approval, user input, or MCP elicitation.
+    /// - Errors: rejects permission requests without the complete retry
+    ///   context, unsupported kinds, mismatched identities, or authority bound
+    ///   to a different operation.
+    /// - State changes: none; this function performs no I/O, persistence,
+    ///   presentation, waiter creation, channel creation, or external effect.
+    pub fn try_new(
+        interaction_id: SurfaceInteractionId,
+        fence: SurfaceOperationFence,
+        request: SurfaceInteractionRequest,
+        execution_context_fingerprint: Sha256Digest,
+    ) -> Result<Self, DurableInteractionContinuationCapsuleError> {
+        let request = DurableInteractionContinuationRequest::try_from(request)?;
+        let fallback_request_identity = NonEmptyText::try_new(format!(
+            "interaction:{}",
+            uuid::Uuid::from_bytes(*interaction_id.as_bytes())
+        ))
+        .expect("interaction identity is non-empty");
+        let intent = match &request {
+            DurableInteractionContinuationRequest::ToolApproval {
+                tool, authority, ..
+            } => DurableInteractionContinuationIntent::ToolInvocation(
+                ToolInvocationIntent::before_invocation(tool.clone(), authority.clone()),
+            ),
+            DurableInteractionContinuationRequest::PermissionRequest { .. } => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::MissingPermissionRetryContext,
+                );
+            }
+            DurableInteractionContinuationRequest::UserInput {
+                question,
+                suggestions,
+            } => DurableInteractionContinuationIntent::ContinuationTurn(
+                ContinuationTurnIntent::user_input(
+                    fallback_request_identity,
+                    question.clone(),
+                    suggestions.clone(),
+                ),
+            ),
+            DurableInteractionContinuationRequest::UserQuestionnaire { questionnaire } => {
+                DurableInteractionContinuationIntent::ContinuationTurn(
+                    ContinuationTurnIntent::user_questionnaire(
+                        fallback_request_identity,
+                        questionnaire.clone(),
+                    ),
+                )
+            }
+            DurableInteractionContinuationRequest::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            } => DurableInteractionContinuationIntent::ContinuationTurn(
+                ContinuationTurnIntent::mcp_elicitation(
+                    server_name.clone(),
+                    server_request_id.clone(),
+                    message.clone(),
+                    request.clone(),
+                ),
+            ),
+        };
+        let capsule = Self {
+            version: DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION,
+            interaction_id,
+            fence,
+            request,
+            execution_context_fingerprint: Some(execution_context_fingerprint),
+            disposition: DurableInteractionContinuationDisposition::Restartable,
+            intent: Some(intent),
+        };
+        capsule.validate()?;
+        Ok(capsule)
+    }
+
+    /// Construct a restartable checkpoint from an explicitly captured intent.
+    /// The request and intent must describe the same interaction and stable
+    /// invocation identity. This function has no external side effects.
+    pub fn try_new_restartable(
+        interaction_id: SurfaceInteractionId,
+        fence: SurfaceOperationFence,
+        request: SurfaceInteractionRequest,
+        execution_context_fingerprint: Sha256Digest,
+        intent: DurableInteractionContinuationIntent,
+    ) -> Result<Self, DurableInteractionContinuationCapsuleError> {
+        let capsule = Self {
+            version: DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION,
+            interaction_id,
+            fence,
+            request: DurableInteractionContinuationRequest::try_from(request)?,
+            execution_context_fingerprint: Some(execution_context_fingerprint),
+            disposition: DurableInteractionContinuationDisposition::Restartable,
+            intent: Some(intent),
+        };
+        capsule.validate()?;
+        Ok(capsule)
+    }
+
+    /// Construct a persisted fail-closed marker for an interaction that must
+    /// not be restarted because it is executing, unsafe, or unsupported.
+    pub fn try_new_fail_closed(
+        interaction_id: SurfaceInteractionId,
+        fence: SurfaceOperationFence,
+        request: SurfaceInteractionRequest,
+        disposition: DurableInteractionContinuationDisposition,
+    ) -> Result<Self, DurableInteractionContinuationCapsuleError> {
+        let request = DurableInteractionContinuationRequest::try_from(request)?;
+        if disposition == DurableInteractionContinuationDisposition::Restartable {
+            return Err(
+                DurableInteractionContinuationCapsuleError::MissingRestartableIntent {
+                    kind: request.kind(),
+                },
+            );
+        }
+        let capsule = Self {
+            version: DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION,
+            interaction_id,
+            fence,
+            request,
+            execution_context_fingerprint: None,
+            disposition,
+            intent: None,
+        };
+        capsule.validate_structure()?;
+        Ok(capsule)
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a decoded durable interaction continuation capsule.
+    /// - Output: `Ok(())` only for a structurally valid `Restartable`
+    ///   checkpoint whose intent exactly matches its request and fence.
+    /// - Errors: returns a typed fail-closed reason for unknown versions,
+    ///   missing or mismatched intents, executing/unsafe/unsupported
+    ///   dispositions, or authority/fence mismatch.
+    /// - State changes: none; validation neither mutates the capsule nor
+    ///   performs recovery, persistence, presentation, or external effects.
+    pub fn validate(&self) -> Result<(), DurableInteractionContinuationCapsuleError> {
+        self.validate_structure()?;
+        if self.disposition != DurableInteractionContinuationDisposition::Restartable {
+            return Err(
+                DurableInteractionContinuationCapsuleError::NonRestartableDisposition {
+                    disposition: self.disposition,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_structure(&self) -> Result<(), DurableInteractionContinuationCapsuleError> {
+        if self.version != DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION {
+            return Err(
+                DurableInteractionContinuationCapsuleError::UnsupportedVersion {
+                    observed_version: self.version,
+                },
+            );
+        }
+        if let DurableInteractionContinuationRequest::UserQuestionnaire { questionnaire } =
+            &self.request
+            && questionnaire.validate().is_err()
+        {
+            return Err(
+                DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                    kind: SurfaceInteractionKind::UserInput,
+                },
+            );
+        }
+
+        let authority = match &self.request {
+            DurableInteractionContinuationRequest::ToolApproval { authority, .. }
+            | DurableInteractionContinuationRequest::PermissionRequest { authority, .. } => {
+                Some(authority)
+            }
+            DurableInteractionContinuationRequest::UserInput { .. }
+            | DurableInteractionContinuationRequest::UserQuestionnaire { .. }
+            | DurableInteractionContinuationRequest::McpElicitation { .. } => None,
+        };
+        if authority.is_some_and(|authority| authority.operation_id() != &self.fence.operation_id) {
+            return Err(
+                DurableInteractionContinuationCapsuleError::AuthorityFenceMismatch {
+                    kind: self.kind(),
+                },
+            );
+        }
+
+        match (
+            self.disposition,
+            self.execution_context_fingerprint.as_ref(),
+        ) {
+            (DurableInteractionContinuationDisposition::Restartable, None) => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::MissingExecutionContextFingerprint {
+                        kind: self.kind(),
+                    },
+                );
+            }
+            (DurableInteractionContinuationDisposition::Restartable, Some(_)) | (_, None) => {}
+            (_, Some(_)) => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::UnexpectedExecutionContextFingerprint {
+                        disposition: self.disposition,
+                    },
+                );
+            }
+        }
+
+        match (self.disposition, self.intent.as_ref()) {
+            (DurableInteractionContinuationDisposition::Restartable, None) => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::MissingRestartableIntent {
+                        kind: self.kind(),
+                    },
+                );
+            }
+            (DurableInteractionContinuationDisposition::Restartable, Some(intent)) => {
+                self.validate_intent(intent)?;
+            }
+            (_, Some(_)) => {
+                return Err(
+                    DurableInteractionContinuationCapsuleError::UnexpectedIntentForDisposition {
+                        disposition: self.disposition,
+                    },
+                );
+            }
+            (_, None) => {}
+        }
+
+        Ok(())
+    }
+
+    fn validate_intent(
+        &self,
+        intent: &DurableInteractionContinuationIntent,
+    ) -> Result<(), DurableInteractionContinuationCapsuleError> {
+        if self.kind() != intent.kind() {
+            return Err(
+                DurableInteractionContinuationCapsuleError::IntentKindMismatch {
+                    request_kind: self.kind(),
+                    intent_kind: intent.kind(),
+                },
+            );
+        }
+
+        match (&self.request, intent) {
+            (
+                DurableInteractionContinuationRequest::ToolApproval {
+                    tool, authority, ..
+                },
+                DurableInteractionContinuationIntent::ToolInvocation(intent),
+            ) => {
+                if intent.invocation_id != tool.tool_call_id
+                    || intent.invocation_id != intent.request.tool_call_id
+                {
+                    return Err(
+                        DurableInteractionContinuationCapsuleError::InvocationIdMismatch {
+                            kind: SurfaceInteractionKind::ToolApproval,
+                        },
+                    );
+                }
+                // Exact equality also accepts checkpoints recorded before resolved
+                // computer approval descriptors were projected to the surface.
+                if (intent.request != *tool && intent.approval_tool().as_ref() != Ok(tool))
+                    || intent.authority != *authority
+                {
+                    return Err(
+                        DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                            kind: SurfaceInteractionKind::ToolApproval,
+                        },
+                    );
+                }
+            }
+            (
+                DurableInteractionContinuationRequest::PermissionRequest {
+                    tool_call_id,
+                    permissions,
+                    authority,
+                    ..
+                },
+                DurableInteractionContinuationIntent::PermissionRetry(intent),
+            ) => {
+                if intent.invocation_id != *tool_call_id
+                    || intent.invocation_id != intent.tool.tool_call_id
+                {
+                    return Err(
+                        DurableInteractionContinuationCapsuleError::InvocationIdMismatch {
+                            kind: SurfaceInteractionKind::PermissionRequest,
+                        },
+                    );
+                }
+                if intent.requested_permissions != *permissions || intent.authority != *authority {
+                    return Err(
+                        DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                            kind: SurfaceInteractionKind::PermissionRequest,
+                        },
+                    );
+                }
+            }
+            (
+                DurableInteractionContinuationRequest::UserInput { .. }
+                | DurableInteractionContinuationRequest::UserQuestionnaire { .. }
+                | DurableInteractionContinuationRequest::McpElicitation { .. },
+                DurableInteractionContinuationIntent::ContinuationTurn(intent),
+            ) => {
+                if intent.to_surface_request() != self.request.to_surface_request() {
+                    return Err(
+                        DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                            kind: self.kind(),
+                        },
+                    );
+                }
+                let expected_injection = match intent {
+                    ContinuationTurnIntent::UserInput { .. }
+                    | ContinuationTurnIntent::UserQuestionnaire { .. } => {
+                        ContinuationTurnAnswerInjection::user_input()
+                    }
+                    ContinuationTurnIntent::McpElicitation { .. } => {
+                        ContinuationTurnAnswerInjection::mcp_elicitation()
+                    }
+                };
+                if intent.injection() != &expected_injection {
+                    return Err(
+                        DurableInteractionContinuationCapsuleError::RequestIntentMismatch {
+                            kind: self.kind(),
+                        },
+                    );
+                }
+            }
+            _ => unreachable!("intent kind equality is checked before variant validation"),
+        }
+
+        Ok(())
+    }
+
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
+    pub fn interaction_id(&self) -> &SurfaceInteractionId {
+        &self.interaction_id
+    }
+
+    pub fn fence(&self) -> &SurfaceOperationFence {
+        &self.fence
+    }
+
+    pub fn kind(&self) -> SurfaceInteractionKind {
+        self.request.kind()
+    }
+
+    pub fn request(&self) -> &DurableInteractionContinuationRequest {
+        &self.request
+    }
+
+    pub fn execution_context_fingerprint(&self) -> Option<&Sha256Digest> {
+        self.execution_context_fingerprint.as_ref()
+    }
+
+    pub const fn disposition(&self) -> DurableInteractionContinuationDisposition {
+        self.disposition
+    }
+
+    pub fn intent(&self) -> Option<&DurableInteractionContinuationIntent> {
+        self.intent.as_ref()
+    }
+
+    /// Validate that the recovered thread-owned runtime configuration and
+    /// dependency snapshot matches the opaque fingerprint captured with this
+    /// checkpoint. A mismatch is always fail closed.
+    pub fn validate_for_execution_context(
+        &self,
+        observed_execution_context_fingerprint: &Sha256Digest,
+    ) -> Result<(), DurableInteractionContinuationCapsuleError> {
+        self.validate()?;
+        if self.execution_context_fingerprint.as_ref()
+            != Some(observed_execution_context_fingerprint)
+        {
+            return Err(
+                DurableInteractionContinuationCapsuleError::ExecutionContextFingerprintMismatch,
+            );
+        }
+        Ok(())
+    }
+
+    /// Return the restart intent only after applying all fail-closed version,
+    /// disposition, identity, checkpoint, authority, and recovered execution
+    /// context validation.
+    pub fn restart_intent(
+        &self,
+        observed_execution_context_fingerprint: &Sha256Digest,
+    ) -> Result<&DurableInteractionContinuationIntent, DurableInteractionContinuationCapsuleError>
+    {
+        self.validate_for_execution_context(observed_execution_context_fingerprint)?;
+        self.intent.as_ref().ok_or(
+            DurableInteractionContinuationCapsuleError::MissingRestartableIntent {
+                kind: self.kind(),
+            },
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for DurableInteractionContinuationCapsule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct StoredCapsule {
+            version: u8,
+            interaction_id: SurfaceInteractionId,
+            fence: SurfaceOperationFence,
+            request: DurableInteractionContinuationRequest,
+            execution_context_fingerprint: Option<Sha256Digest>,
+            disposition: Option<DurableInteractionContinuationDisposition>,
+            intent: Option<DurableInteractionContinuationIntent>,
+        }
+
+        let stored = StoredCapsule::deserialize(deserializer)?;
+        let (version, execution_context_fingerprint, disposition, intent) = match stored.version {
+            LEGACY_DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION => (
+                DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION,
+                None,
+                DurableInteractionContinuationDisposition::Unsupported,
+                None,
+            ),
+            SINGLE_USER_INPUT_DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION
+            | DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION => (
+                DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION,
+                stored.execution_context_fingerprint,
+                stored.disposition.ok_or_else(|| {
