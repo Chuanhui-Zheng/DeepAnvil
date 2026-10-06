@@ -2587,3 +2587,865 @@ pub enum InteractionPatch {
         next_revision: InteractionRevision,
         receipt_id: SurfaceResponseReceiptId,
         dispatch_id: SurfaceSettlementId,
+        operation_id: SurfaceOperationId,
+        turn_id: SurfaceTurnId,
+    },
+    ContinuationDispatchConsumed {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt_id: SurfaceResponseReceiptId,
+        dispatch_id: SurfaceSettlementId,
+        operation_id: SurfaceOperationId,
+        turn_id: SurfaceTurnId,
+    },
+    Cancelled {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        reason: InteractionCancelReason,
+    },
+    Expired {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        deadline: InteractionExpiryDeadline,
+    },
+    Transferred {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        background_fence: SurfaceBackgroundFence,
+        route: SurfaceInteractionRoute,
+    },
+}
+
+// What an approval says about a changed MCP tool is left out: v0.6.5 does
+// not know it, reads a saved card without it and must find the digest the
+// batch was saved with. The card keeps it, and reads it back.
+#[derive(Serialize)]
+enum CanonicalInteractionRequestV1<'a> {
+    ToolApproval {
+        tool: &'a SurfaceToolRequest,
+        description: &'a DisplayText,
+        preview: &'a Option<DisplayText>,
+        authority: CanonicalAuthorityFingerprintV1<'a>,
+    },
+    PermissionRequest {
+        tool_call_id: &'a SurfaceToolCallId,
+        context: &'a SurfacePermissionContext,
+        reason: &'a Option<DisplayText>,
+        permissions: &'a SurfacePermissionProfile,
+        authority: CanonicalAuthorityFingerprintV1<'a>,
+    },
+    UserInput {
+        question: &'a NonEmptyText,
+        suggestions: &'a Vec<DisplayText>,
+    },
+    UserQuestionnaire {
+        questionnaire: &'a SurfaceUserInputQuestionnaire,
+    },
+    McpElicitation {
+        server_name: &'a NonEmptyText,
+        server_request_id: &'a NonEmptyText,
+        message: &'a DisplayText,
+        request: &'a SurfaceMcpElicitationRequest,
+    },
+    BackgroundApproval {
+        task: CanonicalTaskFenceV1<'a>,
+        tool: &'a SurfaceToolRequest,
+        authority: CanonicalAuthorityFingerprintV1<'a>,
+    },
+}
+
+fn canonical_interaction_request_v1(
+    request: &SurfaceInteractionRequest,
+) -> CanonicalInteractionRequestV1<'_> {
+    match request {
+        SurfaceInteractionRequest::ToolApproval {
+            tool,
+            description,
+            preview,
+            authority,
+            mcp_definition_changed: _,
+        } => CanonicalInteractionRequestV1::ToolApproval {
+            tool,
+            description,
+            preview,
+            authority: canonical_authority_fingerprint_v1(authority),
+        },
+        SurfaceInteractionRequest::PermissionRequest {
+            tool_call_id,
+            context,
+            reason,
+            permissions,
+            authority,
+        } => CanonicalInteractionRequestV1::PermissionRequest {
+            tool_call_id,
+            context,
+            reason,
+            permissions,
+            authority: canonical_authority_fingerprint_v1(authority),
+        },
+        SurfaceInteractionRequest::UserInput {
+            question,
+            suggestions,
+        } => CanonicalInteractionRequestV1::UserInput {
+            question,
+            suggestions,
+        },
+        SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+            CanonicalInteractionRequestV1::UserQuestionnaire { questionnaire }
+        }
+        SurfaceInteractionRequest::McpElicitation {
+            server_name,
+            server_request_id,
+            message,
+            request,
+        } => CanonicalInteractionRequestV1::McpElicitation {
+            server_name,
+            server_request_id,
+            message,
+            request,
+        },
+        SurfaceInteractionRequest::BackgroundApproval {
+            task,
+            tool,
+            authority,
+            mcp_definition_changed: _,
+            mcp_definition_digest: _,
+            mcp_definition_change: _,
+        } => CanonicalInteractionRequestV1::BackgroundApproval {
+            task: canonical_task_fence_v1(task),
+            tool,
+            authority: canonical_authority_fingerprint_v1(authority),
+        },
+    }
+}
+
+#[derive(Serialize)]
+enum CanonicalInteractionLifecycleV1<'a> {
+    Requested,
+    Resolved {
+        receipt: &'a SurfaceInteractionResolutionReceipt,
+    },
+    Cancelled {
+        reason: &'a InteractionCancelReason,
+    },
+    Expired {
+        deadline: &'a InteractionExpiryDeadline,
+    },
+    Transferred {
+        background_fence: CanonicalBackgroundFenceV1<'a>,
+    },
+}
+
+fn canonical_interaction_lifecycle_v1(
+    lifecycle: &SurfaceInteractionLifecycle,
+) -> CanonicalInteractionLifecycleV1<'_> {
+    match lifecycle {
+        SurfaceInteractionLifecycle::Requested => CanonicalInteractionLifecycleV1::Requested,
+        SurfaceInteractionLifecycle::Resolved { receipt } => {
+            CanonicalInteractionLifecycleV1::Resolved { receipt }
+        }
+        SurfaceInteractionLifecycle::Cancelled { reason } => {
+            CanonicalInteractionLifecycleV1::Cancelled { reason }
+        }
+        SurfaceInteractionLifecycle::Expired { deadline } => {
+            CanonicalInteractionLifecycleV1::Expired { deadline }
+        }
+        SurfaceInteractionLifecycle::Transferred { background_fence } => {
+            CanonicalInteractionLifecycleV1::Transferred {
+                background_fence: canonical_background_fence_v1(background_fence),
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct CanonicalInteractionViewV1<'a> {
+    interaction_id: &'a SurfaceInteractionId,
+    revision: InteractionRevision,
+    fence: &'a SurfaceOperationFence,
+    kind: SurfaceInteractionKind,
+    request: CanonicalInteractionRequestV1<'a>,
+    route: &'a SurfaceInteractionRoute,
+    lifecycle: CanonicalInteractionLifecycleV1<'a>,
+    recovery_disposition: &'a InteractionUnavailableDisposition,
+}
+
+fn canonical_interaction_view_v1(
+    interaction: &SurfaceInteractionView,
+) -> CanonicalInteractionViewV1<'_> {
+    CanonicalInteractionViewV1 {
+        interaction_id: &interaction.interaction_id,
+        revision: interaction.revision,
+        fence: &interaction.fence,
+        kind: interaction.kind,
+        request: canonical_interaction_request_v1(&interaction.request),
+        route: &interaction.route,
+        lifecycle: canonical_interaction_lifecycle_v1(&interaction.lifecycle),
+        recovery_disposition: &interaction.recovery_disposition,
+    }
+}
+
+#[derive(Serialize)]
+pub(super) enum CanonicalInteractionPatchV1<'a> {
+    Requested {
+        interaction: CanonicalInteractionViewV1<'a>,
+    },
+    RouteChanged {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        route: &'a SurfaceInteractionRoute,
+    },
+    Resolved {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt: &'a SurfaceInteractionResolutionReceipt,
+        continuation: &'a Option<DurableInteractionContinuationAnswer>,
+    },
+    ContinuationDispatchStarted {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt_id: &'a SurfaceResponseReceiptId,
+        dispatch_id: &'a SurfaceSettlementId,
+        operation_id: &'a SurfaceOperationId,
+        turn_id: &'a SurfaceTurnId,
+    },
+    ContinuationDispatchConsumed {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt_id: &'a SurfaceResponseReceiptId,
+        dispatch_id: &'a SurfaceSettlementId,
+        operation_id: &'a SurfaceOperationId,
+        turn_id: &'a SurfaceTurnId,
+    },
+    Cancelled {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        reason: &'a InteractionCancelReason,
+    },
+    Expired {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        deadline: &'a InteractionExpiryDeadline,
+    },
+    Transferred {
+        interaction_id: &'a SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        background_fence: CanonicalBackgroundFenceV1<'a>,
+        route: &'a SurfaceInteractionRoute,
+    },
+}
+
+pub(super) fn canonical_interaction_patch_v1(
+    patch: &InteractionPatch,
+) -> CanonicalInteractionPatchV1<'_> {
+    match patch {
+        InteractionPatch::Requested { interaction } => CanonicalInteractionPatchV1::Requested {
+            interaction: canonical_interaction_view_v1(interaction),
+        },
+        InteractionPatch::RouteChanged {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            route,
+        } => CanonicalInteractionPatchV1::RouteChanged {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            route,
+        },
+        InteractionPatch::Resolved {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            receipt,
+            continuation,
+        } => CanonicalInteractionPatchV1::Resolved {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            receipt,
+            continuation,
+        },
+        InteractionPatch::ContinuationDispatchStarted {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            receipt_id,
+            dispatch_id,
+            operation_id,
+            turn_id,
+        } => CanonicalInteractionPatchV1::ContinuationDispatchStarted {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            receipt_id,
+            dispatch_id,
+            operation_id,
+            turn_id,
+        },
+        InteractionPatch::ContinuationDispatchConsumed {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            receipt_id,
+            dispatch_id,
+            operation_id,
+            turn_id,
+        } => CanonicalInteractionPatchV1::ContinuationDispatchConsumed {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            receipt_id,
+            dispatch_id,
+            operation_id,
+            turn_id,
+        },
+        InteractionPatch::Cancelled {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            reason,
+        } => CanonicalInteractionPatchV1::Cancelled {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            reason,
+        },
+        InteractionPatch::Expired {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            deadline,
+        } => CanonicalInteractionPatchV1::Expired {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            deadline,
+        },
+        InteractionPatch::Transferred {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            background_fence,
+            route,
+        } => CanonicalInteractionPatchV1::Transferred {
+            interaction_id,
+            expected_revision: *expected_revision,
+            next_revision: *next_revision,
+            background_fence: canonical_background_fence_v1(background_fence),
+            route,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_surface::identity::{
+        SubagentRevision, SurfaceBackgroundOwnerToken, SurfaceGenerationId, TaskRevision,
+        ThreadOwnerEpoch,
+    };
+
+    fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
+
+    fn continuation_fence(seed: u8) -> SurfaceOperationFence {
+        SurfaceOperationFence {
+            thread_id: SurfaceThreadId::try_from_bytes([seed; 16]).unwrap(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: SurfaceOperationId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            generation_id: SurfaceGenerationId::new(0),
+        }
+    }
+
+    fn continuation_receipt(
+        seed: u8,
+        kind: SurfaceInteractionKind,
+        safe_projection: SurfaceInteractionSafeProjection,
+    ) -> SurfaceInteractionResolutionReceipt {
+        SurfaceInteractionResolutionReceipt {
+            response_id: SurfaceResponseId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            receipt_id: SurfaceResponseReceiptId::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap(),
+            kind,
+            safe_projection,
+        }
+    }
+
+    #[test]
+    fn continuation_operation_identity_is_stable_and_resolution_bound() {
+        let interaction_id = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(10)).unwrap();
+        let first_receipt = continuation_receipt(
+            11,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionSafeProjection::UserInput { answered: true },
+        );
+        let second_receipt = continuation_receipt(
+            21,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionSafeProjection::UserInput { answered: true },
+        );
+
+        let first = DurableInteractionContinuationOperationIdentity::try_new(
+            &interaction_id,
+            &first_receipt,
+        )
+        .unwrap();
+        let repeated = DurableInteractionContinuationOperationIdentity::try_new(
+            &interaction_id,
+            &first_receipt,
+        )
+        .unwrap();
+        let second = DurableInteractionContinuationOperationIdentity::try_new(
+            &interaction_id,
+            &second_receipt,
+        )
+        .unwrap();
+
+        assert_eq!(first, repeated);
+        assert_eq!(first.dispatch_id(), second.dispatch_id());
+        assert_ne!(first.operation_id(), second.operation_id());
+        assert_ne!(first.request_id(), second.request_id());
+        assert_ne!(first.turn_id(), second.turn_id());
+        assert_eq!(
+            first.operation_id().as_bytes(),
+            first_receipt.receipt_id.as_bytes()
+        );
+    }
+
+    #[test]
+    fn continuation_cancel_and_decline_never_create_private_answer_facts() {
+        let user_interaction = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(30)).unwrap();
+        let user_request = SurfaceInteractionRequest::UserInput {
+            question: NonEmptyText::try_new("continue?").unwrap(),
+            suggestions: Vec::new(),
+        };
+        let user_capsule = DurableInteractionContinuationCapsule::try_new(
+            user_interaction,
+            continuation_fence(31),
+            user_request,
+            Sha256Digest::new([31; 32]),
+        )
+        .unwrap();
+        let user_receipt = continuation_receipt(
+            32,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionSafeProjection::UserInput { answered: false },
+        );
+        assert_eq!(
+            DurableInteractionContinuationAnswer::try_new(
+                &user_capsule,
+                &user_receipt,
+                &SurfaceClientInteractionAnswer::UserInput {
+                    decision: SurfaceUserInputDecision::Cancel,
+                },
+            )
+            .unwrap(),
+            None
+        );
+
+        let mcp_interaction = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(40)).unwrap();
+        let mcp_request = SurfaceInteractionRequest::McpElicitation {
+            server_name: NonEmptyText::try_new("server").unwrap(),
+            server_request_id: NonEmptyText::try_new("request").unwrap(),
+            message: DisplayText::new("provide input"),
+            request: SurfaceMcpElicitationRequest::Form {
+                requested_schema: None,
+                supported_schema: None,
+            },
+        };
+        let mcp_capsule = DurableInteractionContinuationCapsule::try_new(
+            mcp_interaction,
+            continuation_fence(41),
+            mcp_request,
+            Sha256Digest::new([41; 32]),
+        )
+        .unwrap();
+        let mcp_receipt = continuation_receipt(
+            42,
+            SurfaceInteractionKind::McpElicitation,
+            SurfaceInteractionSafeProjection::McpElicitation { accepted: false },
+        );
+        assert_eq!(
+            DurableInteractionContinuationAnswer::try_new(
+                &mcp_capsule,
+                &mcp_receipt,
+                &SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: SurfaceMcpElicitationDecision::Decline,
+                },
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn questionnaire_capsule_round_trips_structured_questions_and_answers() {
+        let interaction_id = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(60)).unwrap();
+        let question_id = NonEmptyText::try_new("question-1").unwrap();
+        let second_question_id = NonEmptyText::try_new("question-2").unwrap();
+        let questionnaire = SurfaceUserInputQuestionnaire {
+            questions: NonEmptyVec::try_new(vec![
+                SurfaceUserInputQuestion {
+                    id: question_id.clone(),
+                    header: NonEmptyText::try_new("Scope").unwrap(),
+                    question: NonEmptyText::try_new("Which scope?").unwrap(),
+                    options: vec![
+                        SurfaceUserInputOption {
+                            label: NonEmptyText::try_new("Focused").unwrap(),
+                            description: DisplayText::new("Only this feature"),
+                            preview: Some(DisplayText::new("one crate")),
+                        },
+                        SurfaceUserInputOption {
+                            label: NonEmptyText::try_new("Broad").unwrap(),
+                            description: DisplayText::new("Related cleanup"),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                },
+                SurfaceUserInputQuestion {
+                    id: second_question_id.clone(),
+                    header: NonEmptyText::try_new("Fallback").unwrap(),
+                    question: NonEmptyText::try_new("Which scope?").unwrap(),
+                    options: vec![],
+                    multi_select: false,
+                },
+            ])
+            .unwrap(),
+        };
+        let submitted_response = SurfaceUserInputResponse {
+            answers: vec![
+                SurfaceUserInputQuestionAnswer {
+                    question_id: question_id.clone(),
+                    answers: vec![DisplayText::new("Focused")],
+                },
+                SurfaceUserInputQuestionAnswer {
+                    question_id: second_question_id.clone(),
+                    answers: vec![DisplayText::new("Fallback")],
+                },
+            ],
+        };
+        assert!(questionnaire.validate_response(&submitted_response).is_ok());
+        let duplicate_questionnaire = SurfaceUserInputQuestionnaire {
+            questions: NonEmptyVec::try_new(vec![
+                questionnaire.questions.as_slice()[0].clone(),
+                questionnaire.questions.as_slice()[0].clone(),
+            ])
+            .unwrap(),
+        };
+        assert!(duplicate_questionnaire.validate().is_err());
+        assert!(
+            questionnaire
+                .validate_response(&SurfaceUserInputResponse {
+                    answers: vec![SurfaceUserInputQuestionAnswer {
+                        question_id: question_id.clone(),
+                        answers: vec![DisplayText::new("Focused")],
+                    }],
+                })
+                .is_ok(),
+            "explicitly skipped questions remain valid"
+        );
+        assert!(
+            questionnaire
+                .validate_response(&SurfaceUserInputResponse {
+                    answers: vec![
+                        SurfaceUserInputQuestionAnswer {
+                            question_id: question_id.clone(),
+                            answers: vec![DisplayText::new("Focused")],
+                        },
+                        SurfaceUserInputQuestionAnswer {
+                            question_id: question_id.clone(),
+                            answers: vec![DisplayText::new("Broad")],
+                        },
+                    ],
+                })
+                .is_err()
+        );
+        assert!(
+            questionnaire
+                .validate_response(&SurfaceUserInputResponse {
+                    answers: vec![SurfaceUserInputQuestionAnswer {
+                        question_id: NonEmptyText::try_new("unknown-question").unwrap(),
+                        answers: vec![DisplayText::new("Focused")],
+                    }],
+                })
+                .is_err()
+        );
+        let request = SurfaceInteractionRequest::UserQuestionnaire {
+            questionnaire: questionnaire.clone(),
+        };
+        let submitted_decision = SurfaceUserInputDecision::Submitted(submitted_response.clone());
+        assert!(
+            request
+                .validate_user_input_decision(&submitted_decision)
+                .is_ok()
+        );
+        let legacy_request = SurfaceInteractionRequest::UserInput {
+            question: NonEmptyText::try_new("Continue?").unwrap(),
+            suggestions: vec![],
+        };
+        assert!(
+            legacy_request
+                .validate_user_input_decision(&submitted_decision)
+                .is_err()
+        );
+        let capsule = DurableInteractionContinuationCapsule::try_new_restartable(
+            interaction_id,
+            continuation_fence(61),
+            request.clone(),
+            Sha256Digest::new([61; 32]),
+            DurableInteractionContinuationIntent::ContinuationTurn(
+                ContinuationTurnIntent::user_questionnaire(
+                    NonEmptyText::try_new("ask-1").unwrap(),
+                    questionnaire,
+                ),
+            ),
+        )
+        .unwrap();
+        let decoded = DurableInteractionContinuationCapsule::decode(&capsule.encode().unwrap())
+            .expect("questionnaire capsule decodes");
+        assert_eq!(
+            decoded.version,
+            DURABLE_INTERACTION_CONTINUATION_CAPSULE_VERSION
+        );
+        assert!(matches!(
+            decoded.request(),
+            DurableInteractionContinuationRequest::UserQuestionnaire { .. }
+        ));
+
+        let receipt = continuation_receipt(
+            62,
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionSafeProjection::UserInput { answered: true },
+        );
+        let answer = SurfaceClientInteractionAnswer::UserInput {
+            decision: submitted_decision,
+        };
+        let durable = DurableInteractionContinuationAnswer::try_new(&capsule, &receipt, &answer)
+            .unwrap()
+            .expect("submitted questionnaire creates a private answer");
+        let rendered: serde_json::Value =
+            serde_json::from_str(&durable.answer_text(&capsule)).unwrap();
+        assert_eq!(rendered["answers"].as_array().unwrap().len(), 2);
+        assert_eq!(rendered["answers"][0]["questionId"], "question-1");
+        assert_eq!(rendered["answers"][0]["question"], "Which scope?");
+        assert_eq!(rendered["answers"][1]["questionId"], "question-2");
+        assert_eq!(rendered["answers"][1]["question"], "Which scope?");
+    }
+
+    #[test]
+    fn broker_only_route_and_transferred_patch_remain_constructible_in_runtime() {
+        let operation_fence = SurfaceOperationFence {
+            thread_id: SurfaceThreadId::try_from_bytes([1; 16]).unwrap(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(0),
+            operation_id: SurfaceOperationId::try_from_bytes(uuid_v7_bytes(1)).unwrap(),
+            generation_id: SurfaceGenerationId::new(0),
+        };
+        let background_fence = SurfaceBackgroundFence {
+            operation_fence,
+            background_owner_token: SurfaceBackgroundOwnerToken::new([1; 32]),
+        };
+        let _route = BrokerInteractionResponseRoute::Exclusive {
+            epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+            attachment_id: SurfaceAttachmentId::try_from_bytes(uuid_v7_bytes(2)).unwrap(),
+            grant_token: SurfaceResponseGrantToken::new([2; 32]),
+        };
+        let _patch = InteractionPatch::Transferred {
+            interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(3)).unwrap(),
+            expected_revision: InteractionRevision::try_new(1).unwrap(),
+            next_revision: InteractionRevision::try_new(2).unwrap(),
+            background_fence,
+            route: SurfaceInteractionRoute::Unassigned {
+                epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+            },
+        };
+    }
+
+    #[test]
+    fn permission_context_is_public_identity_only() {
+        let tool_call_id = SurfaceToolCallId::try_new("tool-1").unwrap();
+        let context = SurfacePermissionContext {
+            owner: SurfacePermissionOwnerRef::Child {
+                task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: TaskRevision::try_new(2).unwrap(),
+                agent_id: SurfaceSubagentId::try_new("agent-1").unwrap(),
+                agent_revision: SubagentRevision::try_new(3).unwrap(),
+                activity_id: SurfaceActivityId::try_new("tool-1").unwrap(),
+                turn_id: deepanvil_core::thread_identity::TurnId::new(),
+                tool_call_id,
+            },
+            origin: SurfacePermissionOrigin::ChildAgent,
+        };
+        let encoded = serde_json::to_value(&context).unwrap();
+        assert_eq!(encoded["owner"]["Child"]["task_id"], "task-1");
+        assert_eq!(encoded["owner"]["Child"]["agent_id"], "agent-1");
+        assert_eq!(encoded["owner"]["Child"]["activity_id"], "tool-1");
+        assert!(encoded.get("fence").is_none());
+        assert!(encoded.get("grant_token").is_none());
+        assert!(encoded.get("operation_fence").is_none());
+    }
+
+    #[test]
+    fn denied_permission_scope_is_always_turn_scoped() {
+        let decision = SurfacePermissionClientDecision::Deny {
+            scope: PermissionGrantScope::Session,
+            permissions: SurfacePermissionProfile::empty(),
+            strict_auto_review: false,
+        };
+        assert!(decision.validate_scope().is_err());
+        assert_eq!(decision.effective_scope(), PermissionGrantScope::Turn);
+    }
+
+    #[test]
+    fn child_permission_owner_cannot_omit_activity_identity() {
+        let value = serde_json::json!({
+            "owner": {
+                "Child": {
+                    "task_id": "task-1",
+                    "task_revision": 1,
+                    "agent_id": "agent-1",
+                    "agent_revision": 1,
+                    "turn_id": deepanvil_core::thread_identity::TurnId::new(),
+                    "tool_call_id": "tool-1"
+                }
+            },
+            "origin": "ChildAgent"
+        });
+        assert!(serde_json::from_value::<SurfacePermissionContext>(value).is_err());
+    }
+
+    #[test]
+    fn child_permission_owner_rejects_stale_activity() {
+        let turn_id = deepanvil_core::thread_identity::TurnId::new();
+        let tool_call_id = SurfaceToolCallId::try_new("tool-1").unwrap();
+        let context = SurfacePermissionContext {
+            owner: SurfacePermissionOwnerRef::Child {
+                task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: TaskRevision::try_new(1).unwrap(),
+                agent_id: SurfaceSubagentId::try_new("agent-1").unwrap(),
+                agent_revision: SubagentRevision::try_new(1).unwrap(),
+                activity_id: SurfaceActivityId::try_new("stale-activity").unwrap(),
+                turn_id: turn_id.clone(),
+                tool_call_id: tool_call_id.clone(),
+            },
+            origin: SurfacePermissionOrigin::ChildAgent,
+        };
+        let tool = SurfaceToolRequest {
+            tool_call_id,
+            source_response_id: None,
+            turn_id,
+            name: NonEmptyText::try_new("bash").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: None,
+            raw_arguments: DisplayText::new("{}"),
+            arguments_digest: Sha256Digest::new([0; 32]),
+        };
+        assert!(!context.validates_tool(&tool));
+    }
+
+    /// A parked card's definition digest and change note are left off the
+    /// digest encoding, so a card raised before they existed keeps its bytes
+    /// and digest, and v0.6.5, which reads a card without them, finds the
+    /// digest a card with them was saved with.
+    #[test]
+    fn a_parked_card_without_a_changed_definition_keeps_its_digest_encoding() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |change: Option<(&str, &str)>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: change.is_some(),
+            mcp_definition_digest: change.map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: change.map(|(_, note)| DisplayText::new(note)),
+        };
+        let encode = |request: &SurfaceInteractionRequest| {
+            serde_json::to_value(canonical_interaction_request_v1(request)).unwrap()
+        };
+
+        let plain = encode(&parked(None));
+        let card = plain["BackgroundApproval"].as_object().unwrap();
+        assert_eq!(
+            card.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["task", "tool", "authority"]
+        );
+        let changed = encode(&parked(Some((
+            "digest-of-the-change",
+            "Changed since 2026-12-21: description.",
+        ))));
+        assert_eq!(changed, plain);
+    }
+
+    /// The changed-tool flag is left off the capsule encoding when false, so
+    /// a request raised before the flag existed keeps its bytes; when true it
+    /// is kept, and it reads back. The digest encoding never has it, as
+    /// v0.6.5 reads a saved card.
+    #[test]
+    fn the_changed_mcp_definition_flag_is_left_out_when_false() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        let encodings: [fn(&SurfaceInteractionRequest) -> serde_json::Value; 2] = [
+            |request| serde_json::to_value(canonical_interaction_request_v1(request)).unwrap(),
+            |request| {
+                serde_json::to_value(
+                    DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),
+                )
+                .unwrap()
+            },
+        ];
+        let [digest, capsule] = encodings;
+        assert_eq!(digest(&flagged), digest(&plain));
+        assert_eq!(
+            digest(&plain)["ToolApproval"].get("mcp_definition_changed"),
+            None
+        );
+        assert_eq!(
+            capsule(&plain)["ToolApproval"].get("mcp_definition_changed"),
+            None
+        );
+        assert_eq!(
+            capsule(&flagged)["ToolApproval"]["mcp_definition_changed"],
+            serde_json::Value::Bool(true)
+        );
+        for request in [plain, flagged] {
+            let encoded = serde_json::to_vec(
+                &DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),
+            )
+            .unwrap();
+            let decoded: DurableInteractionContinuationRequest =
+                serde_json::from_slice(&encoded).unwrap();
+            assert!(decoded.to_surface_request() == request);
+        }
+    }
+}
