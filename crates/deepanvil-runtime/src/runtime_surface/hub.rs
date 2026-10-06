@@ -1826,3 +1826,916 @@ fn publish_batch(
     overflowed
 }
 
+fn enqueue_batch(
+    subscriber: &mut SurfaceSubscriber,
+    batch: Arc<SharedSurfaceBatch>,
+    config: SurfaceHubConfig,
+) -> bool {
+    let exceeds_events = subscriber
+        .queued_events
+        .checked_add(batch.batch.event_count as u64)
+        .is_none_or(|events| events > config.subscriber_event_limit);
+    let exceeds_bytes = subscriber
+        .queued_bytes
+        .checked_add(batch.encoded_bytes)
+        .is_none_or(|queued| queued > config.subscriber_byte_limit);
+    if exceeds_events || exceeds_bytes {
+        return false;
+    }
+    subscriber.queued_events += batch.batch.event_count as u64;
+    subscriber.queued_bytes += batch.encoded_bytes;
+    subscriber
+        .queue
+        .push_back(QueuedSubscriptionItem::Batch(batch));
+    true
+}
+
+fn retain_batch(
+    state: &mut SurfaceHubState,
+    batch: Arc<SharedSurfaceBatch>,
+    config: SurfaceHubConfig,
+) {
+    state.retained_events = state
+        .retained_events
+        .saturating_add(batch.batch.event_count as u64);
+    state.retained_bytes = state.retained_bytes.saturating_add(batch.encoded_bytes);
+    state.retained.push_back(batch);
+    while state.retained_events > config.retained_event_limit
+        || state.retained_bytes > config.retained_byte_limit
+    {
+        let Some(expired) = state.retained.pop_front() else {
+            break;
+        };
+        state.retained_events = state
+            .retained_events
+            .saturating_sub(expired.batch.event_count as u64);
+        state.retained_bytes = state.retained_bytes.saturating_sub(expired.encoded_bytes);
+    }
+}
+
+fn signal_gap(
+    state: &mut SurfaceHubState,
+    reason: SnapshotRequiredReason,
+    head: SurfaceCursor,
+) -> Vec<SurfaceAttachmentId> {
+    let retained_from = state
+        .retained
+        .front()
+        .map(|batch| batch.batch.cursor_before.clone());
+    let mut gapped = Vec::new();
+    for (attachment_id, subscriber) in &mut state.subscriptions {
+        subscriber
+            .queue
+            .push_back(QueuedSubscriptionItem::Gap(SnapshotRequired {
+                reason,
+                retained_from: retained_from.clone(),
+                head: head.clone(),
+            }));
+        subscriber.gapped.store(true, Ordering::Release);
+        gapped.push(attachment_id.clone());
+    }
+    retire_subscriptions(state, &gapped);
+    gapped
+}
+
+fn retire_subscriptions(state: &mut SurfaceHubState, attachment_ids: &[SurfaceAttachmentId]) {
+    for attachment_id in attachment_ids {
+        if let Some(subscriber) = state.subscriptions.remove(&attachment_id) {
+            state
+                .retired_subscriptions
+                .insert(attachment_id.clone(), subscriber);
+        }
+    }
+}
+
+fn subscriber_mut<'a>(
+    state: &'a mut SurfaceHubState,
+    attachment_id: &SurfaceAttachmentId,
+) -> Option<&'a mut SurfaceSubscriber> {
+    if state.subscriptions.contains_key(attachment_id) {
+        state.subscriptions.get_mut(attachment_id)
+    } else {
+        state.retired_subscriptions.get_mut(attachment_id)
+    }
+}
+
+fn reclaim_unclaimed_subscription(
+    hub: &Weak<Mutex<SurfaceHubState>>,
+    attachment_id: &SurfaceAttachmentId,
+) {
+    let Some(hub) = hub.upgrade() else {
+        return;
+    };
+    let mut state = lock(&hub);
+    if state
+        .subscriptions
+        .get(attachment_id)
+        .is_some_and(|subscriber| !subscriber.claimed)
+    {
+        state.subscriptions.remove(attachment_id);
+        return;
+    }
+    if state
+        .retired_subscriptions
+        .get(attachment_id)
+        .is_some_and(|subscriber| !subscriber.claimed)
+    {
+        state.retired_subscriptions.remove(attachment_id);
+    }
+}
+
+fn has_registration_capacity(state: &SurfaceHubState, config: SurfaceHubConfig) -> bool {
+    state.subscriptions.len() < config.maximum_subscribers
+        && state
+            .subscriptions
+            .len()
+            .saturating_add(state.retired_subscriptions.len())
+            < config.maximum_subscribers.saturating_mul(2)
+}
+
+fn clear_retained(state: &mut SurfaceHubState) {
+    state.retained.clear();
+    state.retained_events = 0;
+    state.retained_bytes = 0;
+}
+
+fn grant_digest(grant: &SurfaceAttachmentGrant) -> Sha256Digest {
+    let bytes = serde_json::to_vec(grant).unwrap_or_default();
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    Sha256Digest::new(digest)
+}
+
+fn next_attachment_id() -> SurfaceAttachmentId {
+    SurfaceAttachmentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+        .expect("uuid crate returned a valid v7 attachment id")
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_surface::commands::SurfaceEventEnvelope;
+    use crate::runtime_surface::identity::{
+        CommitClass, CursorSourceRevision, DisplayText, DurableRevision, NonEmptyVec,
+        SequenceNumber, SurfaceCommitId, SurfaceConnectionId, SurfaceEventId, SurfaceRequestId,
+        SurfaceScope, ThreadOwnerEpoch,
+    };
+    use crate::runtime_surface::operation::FailureClass;
+    use crate::runtime_surface::projection::SessionPatch;
+    use crate::runtime_surface::reducer::{
+        canonical_batch_digest,
+        tests::{reducer_snapshot, uuid_v7_bytes},
+    };
+
+    fn subscriber(seed: u8, cursor: &SurfaceCursor) -> SurfaceSubscriber {
+        let attachment_id = SurfaceAttachmentId::try_from_bytes(uuid_v7_bytes(seed)).unwrap();
+        let host_incarnation = HostIncarnation::try_from_bytes(uuid_v7_bytes(seed + 1)).unwrap();
+        let grant = SurfaceAttachmentGrant {
+            attachment_id: attachment_id.clone(),
+            host_incarnation: host_incarnation.clone(),
+            role: SurfaceAttachmentRole::Tui,
+            capabilities: NonEmptySet::try_new(BTreeSet::from([SurfaceCapability::ReadSnapshot]))
+                .unwrap(),
+            granted_at: cursor.clone(),
+            expires_at: None,
+        };
+        SurfaceSubscriber {
+            grant: grant.clone(),
+            interaction_kinds: BTreeSet::new(),
+            acp_capabilities: None,
+            acp_read_dispatch_tx: None,
+            acp_read_dispatch_rx: None,
+            acp_write_dispatch_tx: None,
+            acp_write_dispatch_rx: None,
+            acp_terminal_create_dispatch_tx: None,
+            acp_terminal_create_dispatch_rx: None,
+            acp_terminal_observation_dispatch_tx: None,
+            acp_terminal_observation_dispatch_rx: None,
+            acp_terminal_cleanup_dispatch_tx: None,
+            acp_terminal_cleanup_dispatch_rx: None,
+            queue: VecDeque::new(),
+            delivered_retries: BTreeSet::new(),
+            queued_events: 0,
+            queued_bytes: 0,
+            claimed: false,
+            origin_only: false,
+            gapped: Default::default(),
+        }
+    }
+
+    fn batch() -> SurfaceCommitBatch {
+        let snapshot = reducer_snapshot();
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(2).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(210)).unwrap(),
+        };
+        let event = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(211)).unwrap(),
+            commit_class: commit_class.clone(),
+            scope: SurfaceScope::Thread,
+            event: SurfaceEvent::Session(SessionPatch::RuntimeFault {
+                class: FailureClass::Persistence,
+                message: DisplayText::new("shared"),
+                causative_generation: None,
+            }),
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: snapshot.cursor.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(snapshot.cursor.next_seq.get() + 1),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(2).unwrap(),
+                },
+                ..snapshot.cursor
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: Sha256Digest::new([0; 32]),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        };
+        batch.batch_digest = canonical_batch_digest(&batch);
+        batch
+    }
+
+    #[test]
+    fn provider_retry_clear_replaces_queued_state_at_capacity() {
+        use deepanvil_core::provider_types::{ProviderError, ProviderErrorKind};
+        use std::time::Duration;
+
+        let snapshot = reducer_snapshot();
+        let subscriber = subscriber(212, &snapshot.cursor);
+        let attachment_id = subscriber.grant.attachment_id.clone();
+        let hub = SurfaceHub::new_tui(
+            snapshot,
+            subscriber.grant.host_incarnation.clone(),
+            SurfaceHubConfig {
+                subscriber_event_limit: 2,
+                ..SurfaceHubConfig::default()
+            },
+        )
+        .unwrap();
+        lock(&hub.inner)
+            .subscriptions
+            .insert(attachment_id.clone(), subscriber);
+        let operation = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(220)).unwrap();
+        let other = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(221)).unwrap();
+        let error = ProviderError::new(ProviderErrorKind::RateLimit, "busy");
+        let initial = ProviderRetry::new(1, 5, Duration::from_secs(1), &error);
+        let extended = ProviderRetry::new(1, 5, Duration::from_secs(2), &error);
+        hub.publish_provider_retry(&operation, Some(initial.clone()));
+        hub.publish_provider_retry(&other, Some(initial));
+        hub.publish_provider_retry(&operation, Some(extended.clone()));
+
+        let pop = || take_subscription_item(&mut lock(&hub.inner), &attachment_id).unwrap();
+        assert!(matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, Some(_)) if id == other));
+        assert!(
+            matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, Some(retry)) if id == operation && retry == extended)
+        );
+
+        hub.publish_provider_retry(&operation, Some(extended.clone()));
+        hub.publish_provider_retry(&other, Some(extended.clone()));
+        hub.publish_provider_retry(&operation, None);
+        assert!(matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, Some(_)) if id == other));
+        assert!(
+            matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, None) if id == operation)
+        );
+        assert!(take_subscription_item(&mut lock(&hub.inner), &attachment_id).is_none());
+
+        hub.publish_provider_retry(&operation, Some(extended.clone()));
+        assert!(
+            matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, Some(_)) if id == operation)
+        );
+        hub.publish_provider_retry(&other, Some(extended.clone()));
+        let another = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(222)).unwrap();
+        hub.publish_provider_retry(&another, Some(extended));
+        hub.publish_provider_retry(&operation, None);
+        assert!(matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, Some(_)) if id == other));
+        assert!(
+            matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, Some(_)) if id == another)
+        );
+        assert!(
+            matches!(pop(), QueuedSubscriptionItem::ProviderRetry(id, None) if id == operation)
+        );
+    }
+
+    #[test]
+    fn provider_retry_clear_for_an_unseen_operation_preserves_a_full_subscription() {
+        let snapshot = reducer_snapshot();
+        let subscriber = subscriber(212, &snapshot.cursor);
+        let attachment_id = subscriber.grant.attachment_id.clone();
+        let hub = SurfaceHub::new_tui(
+            snapshot,
+            subscriber.grant.host_incarnation.clone(),
+            SurfaceHubConfig {
+                subscriber_event_limit: 1,
+                ..SurfaceHubConfig::default()
+            },
+        )
+        .unwrap();
+        lock(&hub.inner)
+            .subscriptions
+            .insert(attachment_id.clone(), subscriber);
+        let operation = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(220)).unwrap();
+        let unseen = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(221)).unwrap();
+        let retry = ProviderRetry::new(
+            1,
+            5,
+            std::time::Duration::from_secs(1),
+            &deepanvil_core::provider_types::ProviderError::new(
+                deepanvil_core::provider_types::ProviderErrorKind::RateLimit,
+                "busy",
+            ),
+        );
+        hub.publish_provider_retry(&operation, Some(retry.clone()));
+        hub.publish_provider_retry(&unseen, Some(retry));
+        hub.publish_provider_retry(&unseen, None);
+        let mut state = lock(&hub.inner);
+        assert!(
+            matches!(take_subscription_item(&mut state, &attachment_id), Some(QueuedSubscriptionItem::ProviderRetry(id, Some(_))) if id == operation)
+        );
+        assert!(take_subscription_item(&mut state, &attachment_id).is_none());
+        assert!(state.subscriptions.contains_key(&attachment_id));
+    }
+
+    #[test]
+    fn subscriber_lanes_share_one_cached_batch_allocation() {
+        let batch = Arc::new(SharedSurfaceBatch::new(batch()));
+        let cursor = batch.batch.cursor_before.clone();
+        let mut first = subscriber(212, &cursor);
+        let mut second = subscriber(214, &cursor);
+        let config = SurfaceHubConfig::default();
+
+        assert!(enqueue_batch(&mut first, batch.clone(), config));
+        assert!(enqueue_batch(&mut second, batch.clone(), config));
+
+        let QueuedSubscriptionItem::Batch(first_batch) = first.queue.front().unwrap() else {
+            panic!("first lane did not receive a batch");
+        };
+        let QueuedSubscriptionItem::Batch(second_batch) = second.queue.front().unwrap() else {
+            panic!("second lane did not receive a batch");
+        };
+        assert!(Arc::ptr_eq(first_batch, second_batch));
+        assert!(Arc::ptr_eq(first_batch, &batch));
+    }
+
+    #[test]
+    fn locked_paths_capture_shared_batches_before_public_materialization() {
+        let batch = Arc::new(SharedSurfaceBatch::new(batch()));
+        let cursor_before = batch.batch.cursor_before.clone();
+        let mut subscriber = subscriber(216, &cursor_before);
+        assert!(enqueue_batch(
+            &mut subscriber,
+            batch.clone(),
+            SurfaceHubConfig::default(),
+        ));
+
+        let queued = dequeue_subscription_item(&mut subscriber).unwrap();
+        let queued_batch = match &queued {
+            QueuedSubscriptionItem::Batch(queued_batch) => queued_batch,
+            QueuedSubscriptionItem::ProviderRetry(..) | QueuedSubscriptionItem::Gap(_) => {
+                panic!("locked dequeue did not return the shared batch")
+            }
+            QueuedSubscriptionItem::Sealed(_) => {
+                panic!("locked dequeue did not return the shared batch")
+            }
+        };
+        assert!(Arc::ptr_eq(&queued_batch, &batch));
+        let public = materialize_subscription_item(queued);
+        assert!(matches!(
+            public,
+            SurfaceSubscriptionItem::Batch { batch: owned } if owned == batch.batch
+        ));
+
+        let mut snapshot = reducer_snapshot();
+        snapshot.cursor = batch.batch.cursor_after.clone();
+        let state = SurfaceHubState {
+            ready: true,
+            seal_reason: None,
+            snapshot: Arc::new(snapshot),
+            retained: VecDeque::from([batch.clone()]),
+            retained_events: batch.batch.event_count as u64,
+            retained_bytes: batch.encoded_bytes,
+            replay_hole: false,
+            subscriptions: BTreeMap::new(),
+            retired_subscriptions: BTreeMap::new(),
+        };
+        let captured = match capture_retained_replay(&state, &cursor_before) {
+            Ok(captured) => captured,
+            Err(_) => panic!("shared replay capture failed"),
+        };
+        assert_eq!(captured.len(), 1);
+        assert!(Arc::ptr_eq(&captured[0], &batch));
+        assert!(materialize_replay(captured) == vec![batch.batch.clone()]);
+    }
+
+    #[test]
+    fn sealed_subscription_retains_runtime_snapshot_for_terminal_reconciliation() {
+        let snapshot = reducer_snapshot();
+        let host_incarnation = HostIncarnation::try_from_bytes(uuid_v7_bytes(220)).unwrap();
+        let hub = SurfaceHub::new_tui(
+            snapshot.clone(),
+            host_incarnation,
+            SurfaceHubConfig::default(),
+        )
+        .unwrap();
+        hub.repair_committed(Arc::new(snapshot.clone()), &[]);
+        let attachment = match hub.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("fresh attachment"),
+        };
+        let mut receiver = hub
+            .claim_subscription(&attachment.subscription)
+            .expect("subscription receiver");
+
+        hub.seal_subscriptions(SurfaceSubscriptionSealReason::HostShutdown);
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Some(SurfaceSubscriptionItem::Sealed {
+                reason: SurfaceSubscriptionSealReason::HostShutdown,
+            })
+        ));
+        let retained = receiver
+            .sealed_snapshot()
+            .expect("sealed receiver retains runtime snapshot");
+        assert_eq!(retained.cursor, snapshot.cursor);
+        assert_eq!(
+            retained.snapshot.thread.thread_id,
+            snapshot.thread.thread_id
+        );
+    }
+
+    #[test]
+    fn subscription_recv_timeout_wakes_on_a_published_batch() {
+        let initial = reducer_snapshot();
+        let hub = SurfaceHub::new_tui(
+            initial.clone(),
+            HostIncarnation::try_from_bytes(uuid_v7_bytes(218)).unwrap(),
+            SurfaceHubConfig::default(),
+        )
+        .unwrap();
+        hub.repair_committed(Arc::new(initial.clone()), &[]);
+        let attachment = match hub.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::try_from_bytes(uuid_v7_bytes(219)).unwrap(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("fresh attach failed"),
+        };
+        let mut receiver = hub.claim_subscription(&attachment.subscription).unwrap();
+        let batch = batch();
+        let mut next = initial;
+        next.cursor = batch.cursor_after.clone();
+        let publish_hub = hub.clone();
+        let publisher = std::thread::spawn(move || {
+            publish_hub.apply_committed(Arc::new(next), &batch);
+        });
+
+        assert!(matches!(
+            receiver.recv_timeout(std::time::Duration::from_secs(1)),
+            Some(SurfaceSubscriptionItem::Batch { .. })
+        ));
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(1))
+                .is_none()
+        );
+        publisher.join().unwrap();
+    }
+
+    #[test]
+    fn live_client_admission_requires_exact_active_hub_grant() {
+        let snapshot = reducer_snapshot();
+        let capabilities =
+            NonEmptySet::try_new(BTreeSet::from([SurfaceCapability::ReadSnapshot])).unwrap();
+        let make_hub = || {
+            let host_incarnation = HostIncarnation::try_from_bytes(uuid_v7_bytes(220)).unwrap();
+            let authority = SurfaceAttachAuthority::new(
+                host_incarnation.clone(),
+                snapshot.thread.thread_id.clone(),
+                SurfaceAttachmentRole::Tui,
+                capabilities.clone(),
+                capabilities.clone(),
+                BTreeSet::new(),
+            );
+            SurfaceHub::from_authority(snapshot.clone(), authority, SurfaceHubConfig::default())
+                .unwrap()
+        };
+        let hub = make_hub();
+        hub.repair_committed(Arc::new(snapshot.clone()), &[]);
+        let attachment = match hub.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::try_from_bytes(uuid_v7_bytes(221)).unwrap(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+            interaction_capabilities: BTreeSet::new(),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("fresh attach failed"),
+        };
+        let foreign = make_hub();
+        foreign.repair_committed(Arc::new(snapshot), &[]);
+
+        assert!(hub.admits_client(&attachment.client));
+        assert!(!foreign.admits_client(&attachment.client));
+        assert!(matches!(
+            hub.detach(
+                &attachment.client,
+                DetachRequest {
+                    request_id: SurfaceRequestId::try_from_bytes(uuid_v7_bytes(222)).unwrap(),
+                },
+            ),
+            DetachResult::Detached { .. }
+        ));
+        assert!(!hub.admits_client(&attachment.client));
+    }
+
+    #[test]
+    fn interaction_routing_requires_a_claimed_live_subscription() {
+        let snapshot = reducer_snapshot();
+        let capabilities = NonEmptySet::try_new(BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::RespondGrantedInteraction,
+        ]))
+        .unwrap();
+        let authority = SurfaceAttachAuthority::new(
+            HostIncarnation::try_from_bytes(uuid_v7_bytes(223)).unwrap(),
+            snapshot.thread.thread_id.clone(),
+            SurfaceAttachmentRole::Tui,
+            capabilities.clone(),
+            NonEmptySet::try_new(BTreeSet::from([SurfaceCapability::ReadSnapshot])).unwrap(),
+            BTreeSet::from([SurfaceInteractionKind::UserInput]),
+        );
+        let hub =
+            SurfaceHub::from_authority(snapshot.clone(), authority, Default::default()).unwrap();
+        hub.repair_committed(Arc::new(snapshot), &[]);
+        let attachment = match hub.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::try_from_bytes(uuid_v7_bytes(224)).unwrap(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: capabilities.as_set().clone(),
+            interaction_capabilities: BTreeSet::from([SurfaceInteractionKind::UserInput]),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("fresh interaction attach failed"),
+        };
+
+        assert_eq!(
+            hub.select_interaction_attachment_for(SurfaceInteractionKind::UserInput, None),
+            None
+        );
+        let _receiver = hub
+            .claim_subscription(&attachment.subscription)
+            .expect("claim subscription once");
+        assert_eq!(
+            hub.select_interaction_attachment_for(
+                SurfaceInteractionKind::UserInput,
+                Some(&attachment.attachment_id),
+            ),
+            Some(attachment.attachment_id)
+        );
+    }
+
+    #[test]
+    fn fix4_follow_accepts_its_own_request_but_never_a_foreign_fallback() {
+        let snapshot = reducer_snapshot();
+        let capabilities = NonEmptySet::try_new(BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::RespondGrantedInteraction,
+        ]))
+        .unwrap();
+        let kind = SurfaceInteractionKind::UserInput;
+        let authority = SurfaceAttachAuthority::new(
+            HostIncarnation::try_from_bytes(uuid_v7_bytes(223)).unwrap(),
+            snapshot.thread.thread_id.clone(),
+            SurfaceAttachmentRole::Tui,
+            capabilities.clone(),
+            NonEmptySet::try_new(BTreeSet::from([SurfaceCapability::ReadSnapshot])).unwrap(),
+            BTreeSet::from([kind]),
+        );
+        let hub =
+            SurfaceHub::from_authority(snapshot.clone(), authority, Default::default()).unwrap();
+        hub.repair_committed(Arc::new(snapshot), &[]);
+        let attach = || match hub.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::new(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: capabilities.as_set().clone(),
+            interaction_capabilities: BTreeSet::from([kind]),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("attach failed"),
+        };
+        let followed = attach();
+        let _origin = hub
+            .claim_origin_subscription(&followed.subscription)
+            .unwrap();
+        assert_eq!(
+            hub.select_interaction_attachment_for(kind, Some(&followed.attachment_id)),
+            Some(followed.attachment_id.clone())
+        );
+        assert_eq!(hub.select_interaction_attachment_for(kind, None), None);
+        let ordinary = attach();
+        let _receiver = hub.claim_subscription(&ordinary.subscription).unwrap();
+        assert_eq!(
+            hub.select_interaction_attachment_for(kind, None),
+            Some(ordinary.attachment_id)
+        );
+    }
+
+    #[test]
+    fn interaction_routing_fallback_uses_grant_order_before_attachment_id() {
+        let snapshot = reducer_snapshot();
+        let capabilities = NonEmptySet::try_new(BTreeSet::from([
+            SurfaceCapability::ReadSnapshot,
+            SurfaceCapability::RespondGrantedInteraction,
+        ]))
+        .unwrap();
+        let authority = SurfaceAttachAuthority::new(
+            HostIncarnation::try_from_bytes(uuid_v7_bytes(230)).unwrap(),
+            snapshot.thread.thread_id.clone(),
+            SurfaceAttachmentRole::Tui,
+            capabilities.clone(),
+            NonEmptySet::try_new(BTreeSet::from([SurfaceCapability::ReadSnapshot])).unwrap(),
+            BTreeSet::from([SurfaceInteractionKind::UserInput]),
+        );
+        let hub =
+            SurfaceHub::from_authority(snapshot.clone(), authority, Default::default()).unwrap();
+        hub.repair_committed(Arc::new(snapshot.clone()), &[]);
+        let attach = || match hub.attach_fresh(FreshAttachRequest {
+            request_id: SurfaceRequestId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+            role: SurfaceAttachmentRole::Tui,
+            requested_capabilities: capabilities.as_set().clone(),
+            interaction_capabilities: BTreeSet::from([SurfaceInteractionKind::UserInput]),
+        }) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("fresh interaction attach failed"),
+        };
+        let lower_id = attach();
+        let higher_id = attach();
+        let _lower_receiver = hub.claim_subscription(&lower_id.subscription).unwrap();
+        let _higher_receiver = hub.claim_subscription(&higher_id.subscription).unwrap();
+        let (lower_id, higher_id) = if lower_id.attachment_id < higher_id.attachment_id {
+            (lower_id.attachment_id, higher_id.attachment_id)
+        } else {
+            (higher_id.attachment_id, lower_id.attachment_id)
+        };
+        {
+            let mut state = lock(&hub.inner);
+            state
+                .subscriptions
+                .get_mut(&lower_id)
+                .unwrap()
+                .grant
+                .granted_at
+                .next_seq = SequenceNumber::new(10);
+            state
+                .subscriptions
+                .get_mut(&higher_id)
+                .unwrap()
+                .grant
+                .granted_at
+                .next_seq = SequenceNumber::new(1);
+        }
+
+        assert_eq!(
+            hub.select_interaction_attachment_for(SurfaceInteractionKind::UserInput, None),
+            Some(higher_id),
+            "earlier grant order wins even when its attachment id sorts later"
+        );
+    }
+
+    #[test]
+    fn acp_capability_routes_require_claimed_live_revisioned_attachment() {
+        let snapshot = reducer_snapshot();
+        let capabilities =
+            NonEmptySet::try_new(BTreeSet::from([SurfaceCapability::ReadSnapshot])).unwrap();
+        let authority = SurfaceAttachAuthority::new(
+            HostIncarnation::try_from_bytes(uuid_v7_bytes(240)).unwrap(),
+            snapshot.thread.thread_id.clone(),
+            SurfaceAttachmentRole::Acp,
+            capabilities.clone(),
+            capabilities.clone(),
+            BTreeSet::new(),
+        )
+        .with_connection_id(SurfaceConnectionId::try_from_bytes(uuid_v7_bytes(241)).unwrap());
+        let hub =
+            SurfaceHub::from_authority(snapshot.clone(), authority, Default::default()).unwrap();
+        hub.repair_committed(Arc::new(snapshot.clone()), &[]);
+        let attach = |capability_profile| match hub.attach_acp_fresh(
+            FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Acp,
+                requested_capabilities: capabilities.as_set().clone(),
+                interaction_capabilities: BTreeSet::new(),
+            },
+            capability_profile,
+        ) {
+            AttachResult::FreshAttached { attachment } => attachment,
+            _ => panic!("fresh ACP capability attachment failed"),
+        };
+
+        let read_attachment = attach(AcpAttachmentCapabilityProfile {
+            revision: CapabilityRevision::try_new(7).unwrap(),
+            standard: AcpStandardCapabilitySet {
+                file_read: true,
+                ..AcpStandardCapabilitySet::default()
+            },
+        });
+        assert_eq!(
+            read_attachment.capabilities.acp_capability_revision,
+            Some(CapabilityRevision::try_new(7).unwrap())
+        );
+        assert!(
+            hub.select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::ReadTextFile,
+                &read_attachment.attachment_id,
+            )
+            .is_none(),
+            "an unclaimed transport cannot receive runtime calls"
+        );
+        let read_receiver = hub
+            .claim_subscription(&read_attachment.subscription)
+            .expect("claim read-capable ACP attachment");
+        let read_dispatch_receiver = hub
+            .claim_acp_read_text_file_dispatch(&read_attachment.client)
+            .expect("claim read capability transport lane");
+        let route = hub
+            .select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::ReadTextFile,
+                &read_attachment.attachment_id,
+            )
+            .expect("claimed read capability route");
+        assert_eq!(route.attachment_id, read_attachment.attachment_id);
+        assert_eq!(
+            route.capability_revision,
+            CapabilityRevision::try_new(7).unwrap()
+        );
+        let dispatch = || AcpReadTextFileDispatch {
+            call_id: SurfaceCapabilityCallId::try_from_bytes(uuid_v7_bytes(242)).unwrap(),
+            acp_session_id: NonEmptyText::try_new("session-1").unwrap(),
+            capability_revision: route.capability_revision,
+            path: CanonicalPath::try_new(std::env::temp_dir().join("deepanvil-acp-read.txt")).unwrap(),
+            line: Some(3),
+            limit: Some(7),
+        };
+        hub.dispatch_acp_read_text_file(&route, dispatch())
+            .expect("first read dispatch enters the bounded lane");
+        assert_eq!(
+            hub.dispatch_acp_read_text_file(&route, dispatch()),
+            Err(AcpCapabilityDispatchError::Full),
+            "the runtime never creates an unbounded ACP capability queue"
+        );
+        assert_eq!(
+            read_dispatch_receiver.try_recv(),
+            Ok(dispatch()),
+            "the exact revisioned dispatch reaches its origin attachment"
+        );
+        assert!(
+            hub.select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::WriteTextFile,
+                &read_attachment.attachment_id,
+            )
+            .is_none()
+        );
+
+        let other_read_attachment = attach(AcpAttachmentCapabilityProfile {
+            revision: CapabilityRevision::try_new(8).unwrap(),
+            standard: AcpStandardCapabilitySet {
+                file_read: true,
+                ..AcpStandardCapabilitySet::default()
+            },
+        });
+        let other_read_receiver = hub
+            .claim_subscription(&other_read_attachment.subscription)
+            .expect("claim newer read-capable ACP attachment");
+        assert_eq!(
+            hub.select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::ReadTextFile,
+                &read_attachment.attachment_id,
+            )
+            .unwrap()
+            .attachment_id,
+            read_attachment.attachment_id,
+            "operation-bound routing preserves its origin attachment"
+        );
+
+        drop(read_receiver);
+        assert!(
+            hub.select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::ReadTextFile,
+                &read_attachment.attachment_id,
+            )
+            .is_none(),
+            "dropping the origin transport must not fall back to another client"
+        );
+        assert_eq!(
+            hub.dispatch_acp_read_text_file(&route, dispatch()),
+            Err(AcpCapabilityDispatchError::StaleRoute),
+            "a detached origin cannot retain capability dispatch authority"
+        );
+        drop(other_read_receiver);
+
+        let terminal_attachment = attach(AcpAttachmentCapabilityProfile {
+            revision: CapabilityRevision::try_new(9).unwrap(),
+            standard: AcpStandardCapabilitySet {
+                terminal: true,
+                ..AcpStandardCapabilitySet::default()
+            },
+        });
+        assert_eq!(
+            terminal_attachment.capabilities.acp_capability_revision,
+            Some(CapabilityRevision::try_new(9).unwrap())
+        );
+        let _terminal_receiver = hub
+            .claim_subscription(&terminal_attachment.subscription)
+            .expect("claim terminal-capable ACP attachment");
+        assert!(
+            hub.select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::ReadTextFile,
+                &terminal_attachment.attachment_id,
+            )
+            .is_none(),
+            "reconnect must not retain the previous capability profile"
+        );
+        let terminal_route = hub
+            .select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::TerminalCreate,
+                &terminal_attachment.attachment_id,
+            )
+            .expect("claimed terminal route");
+        assert_eq!(
+            terminal_route.capability_revision,
+            CapabilityRevision::try_new(9).unwrap()
+        );
+
+        hub.seal_subscriptions(SurfaceSubscriptionSealReason::HostShutdown);
+        assert!(
+            hub.select_acp_capability_attachment(
+                SurfaceCapabilityCallKind::ReadTextFile,
+                &other_read_attachment.attachment_id,
+            )
+            .is_none(),
+            "a sealed hub cannot select a capability route"
+        );
+        assert!(
+            hub.claim_acp_read_text_file_dispatch(&other_read_attachment.client)
+                .is_none(),
+            "a sealed hub cannot transfer a capability transport lane"
+        );
+        let sealed_route = AcpCapabilityAttachmentRoute {
+            attachment_id: other_read_attachment.attachment_id.clone(),
+            capability_revision: CapabilityRevision::try_new(8).unwrap(),
+        };
+        assert_eq!(
+            hub.dispatch_acp_read_text_file(
+                &sealed_route,
+                AcpReadTextFileDispatch {
+                    call_id: SurfaceCapabilityCallId::try_from_bytes(uuid_v7_bytes(243)).unwrap(),
+                    acp_session_id: NonEmptyText::try_new("session-1").unwrap(),
+                    capability_revision: CapabilityRevision::try_new(8).unwrap(),
+                    path: CanonicalPath::try_new(
+                        std::env::temp_dir().join("deepanvil-acp-read-after-seal.txt"),
+                    )
+                    .unwrap(),
+                    line: None,
+                    limit: None,
+                },
+            ),
+            Err(AcpCapabilityDispatchError::StaleRoute),
+            "a sealed hub cannot receive a capability dispatch"
+        );
+    }
+
+    #[test]
+    fn acp_dispatch_retries_a_full_lane_until_the_client_drains() {
+        // The captured ACP stall: two back-to-back dispatches overflow the
+        // capacity-1 lane between the client's 100ms drain polls, the
+        // second frame is lost, and the client waits forever. The retry
+        // must deliver the second dispatch once the client drains.
+        let (sender, receiver) = sync_channel::<u8>(1);
+        sender.send(1).expect("first dispatch fills the lane");
+        let sender_clone = sender.clone();
+        let send_thread =
+            std::thread::spawn(move || send_acp_dispatch_retrying_full(&sender_clone, 2));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(receiver.recv(), Ok(1), "first dispatch drains");
+        assert_eq!(
+            send_thread.join().expect("dispatch thread joins"),
+            Ok(()),
+            "the retry delivers the second dispatch after the drain"
+        );
+        assert_eq!(receiver.recv(), Ok(2), "no frame was lost");
+    }
+}
