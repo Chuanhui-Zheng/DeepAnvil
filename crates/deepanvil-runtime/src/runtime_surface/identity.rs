@@ -672,3 +672,677 @@ pub type Unit = ();
 #[serde(transparent)]
 pub struct NonEmptyVec<T>(Vec<T>);
 
+impl<T> NonEmptyVec<T> {
+    pub fn try_new(value: Vec<T>) -> Result<Self, SurfaceValueError> {
+        if value.is_empty() {
+            return Err(SurfaceValueError::Empty);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NonEmptyVec<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::try_new(Vec::<T>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct NonEmptySet<T: Ord>(BTreeSet<T>);
+
+impl<T: Ord> NonEmptySet<T> {
+    pub fn try_new(value: BTreeSet<T>) -> Result<Self, SurfaceValueError> {
+        if value.is_empty() {
+            return Err(SurfaceValueError::Empty);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_set(&self) -> &BTreeSet<T> {
+        &self.0
+    }
+}
+
+impl<'de, T> Deserialize<'de> for NonEmptySet<T>
+where
+    T: Deserialize<'de> + Ord,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::try_new(BTreeSet::<T>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+macro_rules! uuid_wrapper {
+    ($name:ident, $inner:ident) => {
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name($inner);
+
+        impl $name {
+            pub fn try_from_bytes(value: [u8; 16]) -> Result<Self, SurfaceValueError> {
+                $inner::try_from_bytes(value).map(Self)
+            }
+
+            pub const fn as_bytes(&self) -> &[u8; 16] {
+                self.0.as_bytes()
+            }
+        }
+    };
+}
+
+uuid_wrapper!(HostMonotonicClockId, UuidV7);
+uuid_wrapper!(SurfaceThreadId, Uuid);
+uuid_wrapper!(SurfaceOperationId, UuidV7);
+uuid_wrapper!(SurfaceStreamId, UuidV7);
+uuid_wrapper!(SurfaceInteractionId, UuidV7);
+uuid_wrapper!(SurfaceAttachmentId, UuidV7);
+uuid_wrapper!(SurfaceResponseId, UuidV7);
+uuid_wrapper!(SurfaceResponseReceiptId, UuidV7);
+uuid_wrapper!(SurfaceEventId, UuidV7);
+uuid_wrapper!(SurfaceRequestId, UuidV7);
+uuid_wrapper!(SurfaceCommitId, UuidV7);
+uuid_wrapper!(SurfaceSettlementId, UuidV7);
+uuid_wrapper!(SurfaceFinalizeIntentId, UuidV7);
+uuid_wrapper!(SurfaceAdmissionLeaseId, UuidV7);
+uuid_wrapper!(SurfaceInputCorrelationId, UuidV7);
+uuid_wrapper!(SurfaceCapabilityCallId, UuidV7);
+uuid_wrapper!(SurfaceConnectionId, UuidV7);
+uuid_wrapper!(HostIncarnation, UuidV7);
+uuid_wrapper!(SurfaceIncarnation, UuidV7);
+uuid_wrapper!(ContextWindowId, Uuid);
+
+impl ContextWindowId {
+    pub fn new() -> Self {
+        Self(Uuid::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).expect("UUIDv7 is a UUID"))
+    }
+
+    pub fn initial_for_thread(thread_id: &SurfaceThreadId) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"deepanvil.context-window.v1");
+        hasher.update(thread_id.as_bytes());
+        Self::from_digest(hasher.finalize())
+    }
+
+    pub fn for_compaction(previous: &ContextWindowId, operation_id: &SurfaceOperationId) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"deepanvil.context-window.compaction.v1");
+        hasher.update(previous.as_bytes());
+        hasher.update(operation_id.as_bytes());
+        Self::from_digest(hasher.finalize())
+    }
+
+    pub fn is_legacy_unspecified(&self) -> bool {
+        self.as_bytes().iter().all(|byte| *byte == 0)
+    }
+
+    fn from_digest(digest: impl AsRef<[u8]>) -> Self {
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest.as_ref()[..16]);
+        Self(Uuid::try_from_bytes(bytes).expect("digest bytes form a UUID"))
+    }
+}
+
+impl Default for ContextWindowId {
+    fn default() -> Self {
+        Self(Uuid::try_from_bytes([0; 16]).expect("zero bytes form a UUID"))
+    }
+}
+
+impl SurfaceRequestId {
+    pub fn new() -> Self {
+        Self(
+            UuidV7::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).expect("generated UUID is v7"),
+        )
+    }
+}
+
+macro_rules! text_id {
+    ($($name:ident),+ $(,)?) => {$ (
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(NonEmptyText);
+
+        impl $name {
+            pub fn try_new(value: impl Into<String>) -> Result<Self, SurfaceValueError> {
+                NonEmptyText::try_new(value).map(Self)
+            }
+
+            pub fn as_str(&self) -> &str {
+                self.0.as_str()
+            }
+        }
+    )+};
+}
+
+text_id!(
+    SurfaceToolCallId,
+    SurfaceTaskId,
+    SurfaceTaskAttemptId,
+    SurfaceActivityId,
+    SurfaceWorkflowRunId,
+    SurfaceWorkflowResultId,
+    SurfaceSubagentId,
+    SurfaceGoalId,
+    SurfaceGoalRunId,
+    SurfaceGoalOuterTurnId,
+    SurfaceGoalIntentId,
+    SurfaceRemoteTerminalId,
+    SurfaceCatalogEntryId,
+);
+
+pub type SurfaceTurnId = TurnId;
+pub type SurfaceItemId = ConversationItemId;
+
+macro_rules! opaque_token_wrapper {
+    ($($name:ident),+ $(,)?) => {$ (
+        #[derive(Clone, Eq, PartialEq)]
+        pub struct $name(OpaqueToken);
+
+        #[allow(dead_code)]
+        impl $name {
+            pub(crate) const fn new(value: [u8; 32]) -> Self {
+                Self(OpaqueToken::new(value))
+            }
+
+            pub(crate) const fn key_bytes(&self) -> &[u8; 32] {
+                &self.0.0
+            }
+        }
+    )+};
+}
+
+opaque_token_wrapper!(
+    SurfaceResponseToken,
+    SurfaceResponseGrantToken,
+    SurfaceBackgroundOwnerToken,
+    SurfacePublisherPermitId,
+);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MonotonicInstant {
+    pub clock_id: HostMonotonicClockId,
+    pub tick: MonotonicTick,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PinnedContextSourceRevision {
+    Memory(MemoryRevision),
+    File(PinnedFileRevision),
+    User(PinnedUserRevision),
+    System(PinnedSystemRevision),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HostRevisionWitness {
+    Memory(MemoryRevision),
+    FolderTrust(TrustRevision),
+    RuntimeSettings(SettingsRevision),
+    SessionCatalog(SessionCatalogRevision),
+    SessionMetadata(SessionMetadataRevision),
+    HostLifecycle(HostLifecycleRevision),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceUnavailableReason {
+    HostShuttingDown,
+    ThreadClosing,
+    ProjectionDegraded,
+    CapacityExceeded,
+    RuntimeUnavailable,
+}
+
+#[derive(Clone)]
+pub struct OptionalProcessLocalCancel(Arc<AtomicBool>);
+
+impl OptionalProcessLocalCancel {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub struct ZeroizingProcessLocalSecret(Vec<u8>);
+
+#[allow(dead_code)]
+impl ZeroizingProcessLocalSecret {
+    pub(crate) fn new(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
+fn zeroize_process_local_secret(value: &mut [u8]) {
+    for byte in value {
+        // SAFETY: `byte` is a valid, uniquely borrowed byte in this owned buffer.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+impl Drop for ZeroizingProcessLocalSecret {
+    fn drop(&mut self) {
+        zeroize_process_local_secret(&mut self.0);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct SurfaceBoundCaller {
+    attachment_id: SurfaceAttachmentId,
+    connection_id: Option<SurfaceConnectionId>,
+}
+
+#[allow(dead_code)]
+impl SurfaceBoundCaller {
+    pub(crate) fn new(
+        attachment_id: SurfaceAttachmentId,
+        connection_id: Option<SurfaceConnectionId>,
+    ) -> Self {
+        Self {
+            attachment_id,
+            connection_id,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct SurfaceHostBoundCaller {
+    host_incarnation: HostIncarnation,
+    connection_id: Option<SurfaceConnectionId>,
+}
+
+#[allow(dead_code)]
+impl SurfaceHostBoundCaller {
+    pub(crate) fn new(
+        host_incarnation: HostIncarnation,
+        connection_id: Option<SurfaceConnectionId>,
+    ) -> Self {
+        Self {
+            host_incarnation,
+            connection_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AcpRequestId {
+    String(NonEmptyText),
+    Integer(i64),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceOperationFence {
+    pub thread_id: SurfaceThreadId,
+    pub thread_owner_epoch: ThreadOwnerEpoch,
+    pub operation_id: SurfaceOperationId,
+    pub generation_id: SurfaceGenerationId,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SurfaceBackgroundFence {
+    pub operation_fence: SurfaceOperationFence,
+    pub background_owner_token: SurfaceBackgroundOwnerToken,
+}
+
+impl std::fmt::Debug for SurfaceBackgroundFence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SurfaceBackgroundFence")
+            .field("operation_fence", &self.operation_fence)
+            .field("background_owner_token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalFence {
+    pub goal_id: SurfaceGoalId,
+    pub goal_revision: GoalRevision,
+    pub goal_owner_epoch: GoalOwnerEpoch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceTaskFence {
+    pub task_id: SurfaceTaskId,
+    pub task_revision: TaskRevision,
+    pub background_owner: Option<SurfaceBackgroundFence>,
+}
+
+/// Stable, serializable identity for a detached task owner. This is a
+/// projection identity, not a capability: the actor validates it against the
+/// durable continuation record before accepting a detached event.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SurfaceTaskOwnerRef {
+    pub task_id: SurfaceTaskId,
+    pub task_revision: TaskRevision,
+    pub attempt_id: SurfaceTaskAttemptId,
+    pub authority_digest: Sha256Digest,
+}
+
+impl SurfaceTaskOwnerRef {
+    pub fn new(
+        task_id: SurfaceTaskId,
+        task_revision: TaskRevision,
+        attempt_id: SurfaceTaskAttemptId,
+        authority_digest: Sha256Digest,
+    ) -> Self {
+        Self {
+            task_id,
+            task_revision,
+            attempt_id,
+            authority_digest,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct CanonicalBackgroundFenceV1<'a> {
+    operation_fence: &'a SurfaceOperationFence,
+    background_owner_token: &'a [u8; 32],
+}
+
+pub(super) fn canonical_background_fence_v1(
+    fence: &SurfaceBackgroundFence,
+) -> CanonicalBackgroundFenceV1<'_> {
+    CanonicalBackgroundFenceV1 {
+        operation_fence: &fence.operation_fence,
+        background_owner_token: &fence.background_owner_token.0.0,
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct CanonicalTaskFenceV1<'a> {
+    task_id: &'a SurfaceTaskId,
+    task_revision: TaskRevision,
+    background_owner: Option<CanonicalBackgroundFenceV1<'a>>,
+}
+
+pub(super) fn canonical_task_fence_v1(fence: &SurfaceTaskFence) -> CanonicalTaskFenceV1<'_> {
+    CanonicalTaskFenceV1 {
+        task_id: &fence.task_id,
+        task_revision: fence.task_revision,
+        background_owner: fence
+            .background_owner
+            .as_ref()
+            .map(canonical_background_fence_v1),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceWorkflowFence {
+    pub workflow_run_id: SurfaceWorkflowRunId,
+    pub workflow_revision: WorkflowRevision,
+    pub parent: Option<SurfaceOperationFence>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfaceScope {
+    Thread,
+    Operation {
+        operation_id: SurfaceOperationId,
+    },
+    Generation {
+        fence: SurfaceOperationFence,
+    },
+    Background {
+        fence: SurfaceBackgroundFence,
+    },
+    Goal {
+        goal_id: SurfaceGoalId,
+        causative_generation: Option<SurfaceOperationFence>,
+    },
+}
+
+#[derive(Serialize)]
+pub(super) enum CanonicalSurfaceScopeV1<'a> {
+    Thread,
+    Operation {
+        operation_id: &'a SurfaceOperationId,
+    },
+    Generation {
+        fence: &'a SurfaceOperationFence,
+    },
+    Background {
+        fence: CanonicalBackgroundFenceV1<'a>,
+    },
+    Goal {
+        goal_id: &'a SurfaceGoalId,
+        causative_generation: &'a Option<SurfaceOperationFence>,
+    },
+}
+
+pub(super) fn canonical_surface_scope_v1(scope: &SurfaceScope) -> CanonicalSurfaceScopeV1<'_> {
+    match scope {
+        SurfaceScope::Thread => CanonicalSurfaceScopeV1::Thread,
+        SurfaceScope::Operation { operation_id } => {
+            CanonicalSurfaceScopeV1::Operation { operation_id }
+        }
+        SurfaceScope::Generation { fence } => CanonicalSurfaceScopeV1::Generation { fence },
+        SurfaceScope::Background { fence } => CanonicalSurfaceScopeV1::Background {
+            fence: canonical_background_fence_v1(fence),
+        },
+        SurfaceScope::Goal {
+            goal_id,
+            causative_generation,
+        } => CanonicalSurfaceScopeV1::Goal {
+            goal_id,
+            causative_generation,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CommitClass {
+    Recorded {
+        thread_owner_epoch: ThreadOwnerEpoch,
+        durable_revision: DurableRevision,
+        commit_id: SurfaceCommitId,
+    },
+    Ephemeral {
+        incarnation: SurfaceIncarnation,
+        live_revision: LiveRevision,
+        commit_id: SurfaceCommitId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CursorSourceRevision {
+    Recorded { durable_revision: DurableRevision },
+    Ephemeral { live_revision: LiveRevision },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceCursor {
+    pub thread_id: SurfaceThreadId,
+    pub incarnation: SurfaceIncarnation,
+    pub next_seq: SequenceNumber,
+    pub source_revision: CursorSourceRevision,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SurfaceCapability {
+    ReadSnapshot,
+    ReadCatalog,
+    SubmitOperation,
+    ControlBoundOperation,
+    ControlAnyVisibleOperation,
+    LegacyCancelCurrent,
+    LegacyInterruptResume,
+    LegacyJsonlControl,
+    RespondGrantedInteraction,
+    ManageTask,
+    ManageWorkflow,
+    ManageGoal,
+    ManageThreadSettings,
+    ManagePinnedContext,
+    RepairThread,
+    ReadSessionCatalog,
+    ManageSessionCatalog,
+    ManageSessionLifecycle,
+    ManageMemory,
+    ReadHostPolicy,
+    ManageFolderTrust,
+    ReadHostSettings,
+    ManageHostSettings,
+    ShutdownHost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceAttachmentRole {
+    Tui,
+    Acp,
+    Jsonl,
+    Headless,
+    InternalCompatibility,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceAttachmentGrant {
+    pub attachment_id: SurfaceAttachmentId,
+    pub host_incarnation: HostIncarnation,
+    pub role: SurfaceAttachmentRole,
+    pub capabilities: NonEmptySet<SurfaceCapability>,
+    pub granted_at: SurfaceCursor,
+    pub expires_at: Option<MonotonicInstant>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum SurfacePublisherPermit {
+    ActorControl {
+        permit_id: SurfacePublisherPermitId,
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+    },
+    Generation {
+        permit_id: SurfacePublisherPermitId,
+        fence: SurfaceOperationFence,
+    },
+    Background {
+        permit_id: SurfacePublisherPermitId,
+        fence: SurfaceBackgroundFence,
+    },
+    Goal {
+        permit_id: SurfacePublisherPermitId,
+        goal_fence: SurfaceGoalFence,
+        receipt_digest: Sha256Digest,
+    },
+    Finalizer {
+        permit_id: SurfacePublisherPermitId,
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        owner_epoch: ThreadOwnerEpoch,
+    },
+    Recovery {
+        permit_id: SurfacePublisherPermitId,
+        current_owner_epoch: ThreadOwnerEpoch,
+        historical_fence: SurfaceOperationFence,
+    },
+}
+
+pub struct ProcessLeaseWitness(());
+
+#[allow(dead_code)]
+pub struct ThreadOwnershipLease {
+    pub thread_id: SurfaceThreadId,
+    pub host_incarnation: HostIncarnation,
+    pub owner_epoch: ThreadOwnerEpoch,
+    pub witness: ProcessLeaseWitness,
+}
+
+#[allow(dead_code)]
+pub struct PolicyOwnerLease {
+    pub lease_id: UuidV7,
+    pub host_incarnation: HostIncarnation,
+    pub observed_policy_epoch: PolicyEpoch,
+    pub governed_roots: NonEmptySet<CanonicalPath>,
+    pub witness: ProcessLeaseWitness,
+    pub diagnostic_expires_at: UnixMillis,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SurfaceValueError {
+    Empty,
+    Zero,
+    NonFinite,
+    InvalidFormat,
+    NonCanonical,
+    WrongUuidKind,
+    TooLong { maximum: usize, observed: usize },
+}
+
+impl fmt::Display for SurfaceValueError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for SurfaceValueError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_tokens_compare_without_exposing_bytes() {
+        assert!(OpaqueToken::new([1; 32]) == OpaqueToken::new([1; 32]));
+        assert!(OpaqueToken::new([1; 32]) != OpaqueToken::new([2; 32]));
+    }
+
+    #[test]
+    fn process_local_secret_zeroization_clears_every_byte() {
+        let mut bytes = vec![1, 2, 3, 4];
+        zeroize_process_local_secret(&mut bytes);
+        assert_eq!(bytes, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn terminal_wait_cancel_signal_is_one_shot() {
+        let signal = OptionalProcessLocalCancel::new();
+        assert!(!signal.is_cancelled());
+        signal.cancel();
+        assert!(signal.is_cancelled());
+        signal.cancel();
+        assert!(signal.is_cancelled());
+    }
+
+    #[test]
+    fn initial_context_window_identity_is_stable_per_thread_and_isolated_across_forks() {
+        let first = SurfaceThreadId::try_from_bytes([1; 16]).unwrap();
+        let second = SurfaceThreadId::try_from_bytes([2; 16]).unwrap();
+
+        assert_eq!(
+            ContextWindowId::initial_for_thread(&first),
+            ContextWindowId::initial_for_thread(&first)
+        );
+        assert_ne!(
+            ContextWindowId::initial_for_thread(&first),
+            ContextWindowId::initial_for_thread(&second)
+        );
+    }
+}
