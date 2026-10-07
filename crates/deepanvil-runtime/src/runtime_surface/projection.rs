@@ -838,3 +838,843 @@ pub struct SurfaceCapabilityCall {
     pub state: SurfaceCapabilityCallState,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceRemoteTerminalLeaseState {
+    Live {
+        terminal_id: SurfaceRemoteTerminalId,
+        owner_fence: SurfaceOperationFence,
+    },
+    KillPending {
+        terminal_id: SurfaceRemoteTerminalId,
+        owner_fence: SurfaceOperationFence,
+    },
+    ReleasePending {
+        terminal_id: SurfaceRemoteTerminalId,
+        owner_fence: SurfaceOperationFence,
+    },
+    Released,
+    IdentityUnknown {
+        create_call_id: SurfaceCapabilityCallId,
+    },
+    CleanupAmbiguous {
+        terminal_id: Option<SurfaceRemoteTerminalId>,
+        owner_fence: SurfaceOperationFence,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceRemoteTerminalLease {
+    pub lease_id: UuidV7,
+    pub owning_tool_call_id: SurfaceToolCallId,
+    pub state: SurfaceRemoteTerminalLeaseState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ToolPatch {
+    Requested {
+        request: SurfaceToolRequest,
+    },
+    ArgumentsProgress {
+        tool_call_id: SurfaceToolCallId,
+        arguments_bytes: ByteCount,
+    },
+    OutputDelta {
+        tool_call_id: SurfaceToolCallId,
+        offset: ByteOffset,
+        chunk: DisplayText,
+    },
+    InvocationStartedV1 {
+        receipt: ToolInvocationStartedReceiptV1,
+    },
+    Completed {
+        result: SurfaceToolResult,
+    },
+    CapabilityCallChanged {
+        call: SurfaceCapabilityCall,
+    },
+    RemoteTerminalLeaseChanged {
+        lease: SurfaceRemoteTerminalLease,
+    },
+}
+
+impl super::commands::SurfaceSnapshot {
+    /// Build bounded, redacted evidence for the display-only recap worker.
+    /// This projection intentionally excludes system messages, reasoning,
+    /// images, raw tool output, and active streams.
+    pub fn recap_evidence(&self) -> crate::recap::RecapEvidence {
+        crate::recap::recap_evidence(self)
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a recovered durable continuation capsule.
+    /// - Output: `RestartableBeforeInvocation` only when the capsule, request,
+    ///   checkpoint, fence, and projected tool agree and no start receipt or
+    ///   later execution state exists; every other result is fail closed.
+    /// - State changes and external calls: none; this is a read-only recovery
+    ///   authorization check and never dispatches a tool.
+    pub(crate) fn tool_invocation_recovery_disposition(
+        &self,
+        capsule: &DurableInteractionContinuationCapsule,
+    ) -> ToolInvocationRecoveryDisposition {
+        if capsule.disposition() == DurableInteractionContinuationDisposition::Executing {
+            return ToolInvocationRecoveryDisposition::FailClosedExecuting;
+        }
+        if capsule.validate().is_err() {
+            return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+        }
+        let Some(DurableInteractionContinuationIntent::ToolInvocation(intent)) = capsule.intent()
+        else {
+            return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+        };
+        if intent.checkpoint() != ToolInvocationCheckpoint::BeforeInvocation {
+            return ToolInvocationRecoveryDisposition::FailClosedExecuting;
+        }
+        let Some(tool) = self
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == *intent.invocation_id())
+        else {
+            return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+        };
+        if &tool.request != intent.request() {
+            return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+        }
+        let Some(projected_fence) = self
+            .foreground_operation
+            .iter()
+            .chain(self.queued_operations.iter())
+            .chain(self.operation_history.iter())
+            .flat_map(|operation| operation.generations.iter())
+            .filter(|generation| generation.logical_turn_id == tool.request.turn_id)
+            .last()
+            .map(|generation| &generation.fence)
+        else {
+            return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+        };
+        if projected_fence != capsule.fence() {
+            return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+        }
+        if let Some(receipt) = &tool.invocation_started {
+            if receipt.invocation_id() != intent.invocation_id()
+                || receipt.fence() != projected_fence
+            {
+                return ToolInvocationRecoveryDisposition::FailClosedUnsafe;
+            }
+            return ToolInvocationRecoveryDisposition::FailClosedStarted;
+        }
+        if tool.state != SurfaceToolViewState::Requested {
+            return ToolInvocationRecoveryDisposition::FailClosedExecuting;
+        }
+        ToolInvocationRecoveryDisposition::RestartableBeforeInvocation
+    }
+
+    /// Function intent contract:
+    ///
+    /// - Input: a recovered PermissionRetry capsule claiming a
+    ///   `PreSideEffect` checkpoint.
+    /// - Output: restart authority only when the capsule, request, stable tool
+    ///   identity, operation fence, and projected not-started tool all agree.
+    /// - Errors: represented as fail-closed dispositions; an executing,
+    ///   completed, missing, or otherwise ambiguous tool is never restartable.
+    /// - State changes and external calls: none; this check only reads the
+    ///   durable projection and never grants permission or dispatches a tool.
+    pub(crate) fn permission_retry_recovery_disposition(
+        &self,
+        capsule: &DurableInteractionContinuationCapsule,
+    ) -> PermissionRetryRecoveryDisposition {
+        if capsule.disposition() == DurableInteractionContinuationDisposition::Executing {
+            return PermissionRetryRecoveryDisposition::FailClosedExecuting;
+        }
+        if capsule.validate().is_err() {
+            return PermissionRetryRecoveryDisposition::FailClosedUnsafe;
+        }
+        let Some(DurableInteractionContinuationIntent::PermissionRetry(intent)) = capsule.intent()
+        else {
+            return PermissionRetryRecoveryDisposition::FailClosedUnsafe;
+        };
+        if intent.checkpoint() != super::PermissionRetryCheckpoint::PreSideEffect {
+            return PermissionRetryRecoveryDisposition::FailClosedExecuting;
+        }
+        let Some(tool) = self
+            .tools
+            .iter()
+            .find(|tool| tool.request.tool_call_id == *intent.invocation_id())
+        else {
+            return PermissionRetryRecoveryDisposition::FailClosedUnsafe;
+        };
+        if &tool.request != intent.tool() {
+            return PermissionRetryRecoveryDisposition::FailClosedUnsafe;
+        }
+        if tool.invocation_started.is_some()
+            || tool.state != SurfaceToolViewState::Requested
+            || tool.result.is_some()
+        {
+            return PermissionRetryRecoveryDisposition::FailClosedExecuting;
+        }
+        let Some(projected_fence) = self
+            .foreground_operation
+            .iter()
+            .chain(self.queued_operations.iter())
+            .chain(self.operation_history.iter())
+            .flat_map(|operation| operation.generations.iter())
+            .filter(|generation| generation.logical_turn_id == tool.request.turn_id)
+            .last()
+            .map(|generation| &generation.fence)
+        else {
+            return PermissionRetryRecoveryDisposition::FailClosedUnsafe;
+        };
+        if projected_fence != capsule.fence() {
+            return PermissionRetryRecoveryDisposition::FailClosedUnsafe;
+        }
+        PermissionRetryRecoveryDisposition::RestartablePreSideEffect
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfacePlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfacePlanPriority {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfacePlanItem {
+    pub step: NonEmptyText,
+    pub priority: SurfacePlanPriority,
+    pub status: SurfacePlanStatus,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfacePlanSnapshot {
+    pub revision: PlanRevision,
+    pub explanation: Option<DisplayText>,
+    pub items: Vec<SurfacePlanItem>,
+    pub causative_generation: Option<SurfaceOperationFence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceUsageSnapshot {
+    pub revision: UsageRevision,
+    pub thread_total: UsageTotals,
+    pub active_operation: Option<(SurfaceOperationId, UsageTotals)>,
+    pub goal: Option<(SurfaceGoalId, GoalUsage)>,
+    pub workflow: Vec<(SurfaceWorkflowRunId, UsageTotals)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CompactionReason {
+    Manual,
+    Automatic,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CompactionState {
+    Idle,
+    Running {
+        operation_id: SurfaceOperationId,
+        reason: CompactionReason,
+        before_messages: u64,
+    },
+    Completed {
+        operation_id: SurfaceOperationId,
+        reason: CompactionReason,
+        strategy: NonEmptyText,
+        before_messages: u64,
+        after_messages: u64,
+        collapsed_messages: u64,
+        status_text: DisplayText,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProviderReplayHealth {
+    None,
+    Available { state_digest: Sha256Digest },
+    Invalidated { reason: DisplayText },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceContextFragmentKind {
+    Runtime,
+    Goal,
+    Plan,
+    Skill,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceContextFragmentOrigin {
+    System,
+    GoalRuntime,
+    Model,
+    User,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceContextFragment {
+    pub id: NonEmptyText,
+    pub kind: SurfaceContextFragmentKind,
+    pub origin: SurfaceContextFragmentOrigin,
+    pub content: DisplayText,
+    pub max_tokens: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceContextSnapshot {
+    pub revision: ContextRevision,
+    #[serde(default)]
+    pub window_id: ContextWindowId,
+    pub used_tokens: u64,
+    pub limit_tokens: u64,
+    pub compaction: CompactionState,
+    pub fragments: Vec<SurfaceContextFragment>,
+    pub provider_replay: ProviderReplayHealth,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSettingsSnapshot {
+    pub host_revision: SettingsRevision,
+    pub thread_revision: SettingsRevision,
+    pub effective: SurfaceRuntimeSettings,
+    pub pending: Option<SurfaceRuntimeSettings>,
+    pub frozen_generation_revision: Option<(SurfaceOperationFence, SettingsRevision)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SettingsPatch {
+    Committed {
+        previous_revision: SettingsRevision,
+        snapshot: SurfaceSettingsSnapshot,
+    },
+    PendingChanged {
+        thread_revision: SettingsRevision,
+        pending: Option<SurfaceRuntimeSettings>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceTaskType {
+    MainSession,
+    Workflow,
+    Subagent,
+    Shell,
+    Monitor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceTaskStatus {
+    Queued,
+    Running,
+    Paused,
+    Stopping,
+    Stopped,
+    Completed,
+    Failed,
+    ApprovalRequired,
+    Cancelled,
+    Blocked,
+}
+
+/// User-visible phase of a delegated child. This intentionally describes
+/// execution state rather than provider reasoning or hidden model output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceSubagentPhase {
+    Starting,
+    Thinking,
+    Tool,
+    Checkpointing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceToolTerminalStatus {
+    Success,
+    Failed,
+    Cancelled,
+    Indeterminate,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct SurfaceTask {
+    pub task_id: SurfaceTaskId,
+    pub revision: TaskRevision,
+    pub task_type: SurfaceTaskType,
+    pub status: SurfaceTaskStatus,
+    pub backgrounded: bool,
+    pub description: DisplayText,
+    pub created_at: UnixMillis,
+    pub started_at: Option<UnixMillis>,
+    pub completed_at: Option<UnixMillis>,
+    pub parent_operation: Option<SurfaceOperationId>,
+    /// Durable parent task identity used by projections to build the child
+    /// tree. Private operation/background fences remain separate and are never
+    /// serialized into the task snapshot.
+    pub parent_task_id: Option<SurfaceTaskId>,
+    pub background_fence: Option<SurfaceBackgroundFence>,
+    pub workflow_run_id: Option<SurfaceWorkflowRunId>,
+    pub subagent_id: Option<SurfaceSubagentId>,
+    pub pending_interaction_id: Option<SurfaceInteractionId>,
+    pub usage: Option<UsageTotals>,
+    pub result: Option<DisplayText>,
+    pub error: Option<DisplayText>,
+    pub retry_count: u32,
+    pub output_truncated: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum TaskPatch {
+    Upserted {
+        expected_revision: Option<TaskRevision>,
+        task: SurfaceTask,
+    },
+    StatusChanged {
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+        next_revision: TaskRevision,
+        status: SurfaceTaskStatus,
+        completed_at: Option<UnixMillis>,
+        result: Option<DisplayText>,
+        error: Option<DisplayText>,
+    },
+    /// Atomically associates a task with a pending interaction (or clears the
+    /// association after resolution).
+    InteractionChanged {
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+        next_revision: TaskRevision,
+        status: SurfaceTaskStatus,
+        pending_interaction_id: Option<SurfaceInteractionId>,
+    },
+    OwnershipChanged {
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+        next_revision: TaskRevision,
+        backgrounded: bool,
+        background_fence: Option<SurfaceBackgroundFence>,
+    },
+    Reconciled {
+        source_revision: TaskRevision,
+        tasks: Vec<SurfaceTask>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceWorkflowStatus {
+    Queued,
+    Running,
+    Paused,
+    Stopping,
+    Stopped,
+    Completed,
+    Failed,
+    Cancelled,
+    AsyncLaunched,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceWorkflowAgentStatus {
+    Pending,
+    Running,
+    Cached,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceWorkflowPhase {
+    pub name: NonEmptyText,
+    pub status: SurfaceWorkflowStatus,
+    pub started_at: Option<UnixMillis>,
+    pub completed_at: Option<UnixMillis>,
+    pub agent_count: u32,
+    pub summary: Option<DisplayText>,
+    pub error: Option<DisplayText>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceWorkflowAgent {
+    pub agent_id: SurfaceSubagentId,
+    pub phase: NonEmptyText,
+    pub status: SurfaceWorkflowAgentStatus,
+    pub attempt: u32,
+    pub output: Option<DisplayText>,
+    pub error: Option<DisplayText>,
+    pub usage: Option<UsageTotals>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceWorkflowResultStatus {
+    Success,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceWorkflowResult {
+    pub result_id: SurfaceWorkflowResultId,
+    pub tool_use_id: Option<SurfaceToolCallId>,
+    pub status: SurfaceWorkflowResultStatus,
+    pub content: DisplayText,
+    pub acknowledged_by_operation: Option<SurfaceOperationId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceWorkflow {
+    pub workflow_run_id: SurfaceWorkflowRunId,
+    pub task_id: SurfaceTaskId,
+    pub revision: WorkflowRevision,
+    pub name: NonEmptyText,
+    pub status: SurfaceWorkflowStatus,
+    pub phases: Vec<SurfaceWorkflowPhase>,
+    pub agents: Vec<SurfaceWorkflowAgent>,
+    pub result: Option<SurfaceWorkflowResult>,
+    pub error: Option<DisplayText>,
+    pub parent: Option<SurfaceOperationFence>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WorkflowPatch {
+    Started {
+        workflow: SurfaceWorkflow,
+    },
+    Resumed {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+    },
+    PhaseStarted {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        phase: SurfaceWorkflowPhase,
+    },
+    PhaseCompleted {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        phase: SurfaceWorkflowPhase,
+    },
+    AgentStarted {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        agent: SurfaceWorkflowAgent,
+    },
+    AgentCached {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        agent: SurfaceWorkflowAgent,
+    },
+    AgentCompleted {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        agent: SurfaceWorkflowAgent,
+    },
+    AgentFailed {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        agent: SurfaceWorkflowAgent,
+    },
+    AgentCancelled {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        agent: SurfaceWorkflowAgent,
+    },
+    ProgressUpdated {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        phases: Vec<SurfaceWorkflowPhase>,
+        agents: Vec<SurfaceWorkflowAgent>,
+    },
+    Paused {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        reason: DisplayText,
+    },
+    Stopping {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        reason: DisplayText,
+    },
+    Stopped {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        reason: DisplayText,
+    },
+    AsyncLaunched {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+    },
+    Completed {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+    },
+    Failed {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        error: DisplayText,
+    },
+    Cancelled {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        reason: DisplayText,
+    },
+    ResultReady {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        result: SurfaceWorkflowResult,
+    },
+    ResultAcknowledged {
+        fence: SurfaceWorkflowFence,
+        next_revision: WorkflowRevision,
+        result_id: SurfaceWorkflowResultId,
+        operation_id: SurfaceOperationId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceSubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Blocked,
+}
+
+/// Durable owner identity for a subagent projection. A detached owner is
+/// intentionally independent from the parent generation: the parent may have
+/// reached a terminal state while the child continues to publish relay frames.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceSubagentOwner {
+    Generation { fence: SurfaceOperationFence },
+    DetachedTask { owner: super::SurfaceTaskOwnerRef },
+}
+
+/// Source cursor persisted with every subagent projection transition. The
+/// attempt/turn/sequence/commit/digest fields identify one child event for
+/// replay and idempotency; `occurred_at` carries its authoritative activity
+/// time into projections.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSubagentSource {
+    pub attempt_id: super::SurfaceTaskAttemptId,
+    /// The logical child turn that produced this activity. Keeping it in the
+    /// durable cursor lets permission checks bind to the exact turn after a
+    /// relay reconnect or process restart.
+    pub turn_id: SurfaceTurnId,
+    pub source_sequence: u64,
+    /// Wall-clock time captured when the child activity event was produced.
+    pub occurred_at: UnixMillis,
+    pub source_commit_id: super::SurfaceCommitId,
+    pub source_digest: super::Sha256Digest,
+}
+
+impl SurfaceSubagentSource {
+    pub fn new(
+        attempt_id: super::SurfaceTaskAttemptId,
+        turn_id: SurfaceTurnId,
+        source_sequence: u64,
+        occurred_at: UnixMillis,
+        source_commit_id: super::SurfaceCommitId,
+        source_digest: super::Sha256Digest,
+    ) -> Self {
+        Self {
+            attempt_id,
+            turn_id,
+            source_sequence,
+            occurred_at,
+            source_commit_id,
+            source_digest,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSubagent {
+    pub subagent_id: SurfaceSubagentId,
+    /// The task that owns this subagent projection. Keeping the relationship
+    /// explicit avoids making the TUI infer ownership from display labels.
+    pub task_id: SurfaceTaskId,
+    pub revision: SubagentRevision,
+    pub description: DisplayText,
+    pub batch_id: NonEmptyText,
+    pub batch_size: u32,
+    /// Hosted runtime thread that owns this child's interactive transcript.
+    /// It is absent between admission and successful child-thread creation.
+    pub child_thread_id: Option<SurfaceThreadId>,
+    pub status: SurfaceSubagentStatus,
+    pub activity: Option<DisplayText>,
+    pub subagent_activity_history: Vec<deepanvil_core::task_types::SubagentActivityEntry>,
+    pub turn: Option<u32>,
+    pub usage: Option<UsageTotals>,
+    pub output: Option<DisplayText>,
+    pub error: Option<DisplayText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<SurfaceSubagentContinuation>,
+    pub owner: SurfaceSubagentOwner,
+    pub source: SurfaceSubagentSource,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SurfaceSubagentContinuation {
+    pub continuation_id: NonEmptyText,
+    pub attempt_id: NonEmptyText,
+    pub checkpoint_id: Option<NonEmptyText>,
+    pub revision: u64,
+    pub resumable: bool,
+    pub indeterminate: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct RunningSurfaceSubagent(SurfaceSubagent);
+
+impl RunningSurfaceSubagent {
+    pub fn try_new(subagent: SurfaceSubagent) -> Result<Self, SurfaceValueError> {
+        if subagent.status != SurfaceSubagentStatus::Running {
+            return Err(SurfaceValueError::NonCanonical);
+        }
+        Ok(Self(subagent))
+    }
+
+    pub fn as_subagent(&self) -> &SurfaceSubagent {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for RunningSurfaceSubagent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::try_new(SurfaceSubagent::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceSubagentTerminalStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExpectedAbsentSubagentRevision;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SubagentPatch {
+    Started {
+        expected_revision: ExpectedAbsentSubagentRevision,
+        subagent: RunningSurfaceSubagent,
+    },
+    ChildThreadBound {
+        subagent_id: SurfaceSubagentId,
+        expected_revision: SubagentRevision,
+        next_revision: SubagentRevision,
+        owner: SurfaceSubagentOwner,
+        source: SurfaceSubagentSource,
+        thread_id: SurfaceThreadId,
+    },
+    Progress {
+        subagent_id: SurfaceSubagentId,
+        expected_revision: SubagentRevision,
+        next_revision: SubagentRevision,
+        owner: SurfaceSubagentOwner,
+        source: SurfaceSubagentSource,
+        activity: DisplayText,
+        turn: Option<u32>,
+        usage: Option<UsageTotals>,
+        subagent_activity_history: Vec<deepanvil_core::task_types::SubagentActivityEntry>,
+        continuation: Option<SurfaceSubagentContinuation>,
+    },
+    Completed {
+        subagent_id: SurfaceSubagentId,
+        expected_revision: SubagentRevision,
+        next_revision: SubagentRevision,
+        owner: SurfaceSubagentOwner,
+        source: SurfaceSubagentSource,
+        status: SurfaceSubagentTerminalStatus,
+        output: Option<DisplayText>,
+        error: Option<DisplayText>,
+        usage: Option<UsageTotals>,
+        subagent_activity_history: Vec<deepanvil_core::task_types::SubagentActivityEntry>,
+        continuation: Option<SurfaceSubagentContinuation>,
+    },
+    /// Actor-owned terminal transition produced by an explicit task-control
+    /// request. It intentionally carries no child source cursor: stopping a
+    /// worker is a parent control fact, not a fabricated child event.
+    Stopped {
+        subagent_id: SurfaceSubagentId,
+        expected_revision: SubagentRevision,
+        next_revision: SubagentRevision,
+        owner: SurfaceSubagentOwner,
+        subagent_activity_history: Vec<deepanvil_core::task_types::SubagentActivityEntry>,
+        continuation: Option<SurfaceSubagentContinuation>,
+    },
+    /// Actor-owned terminal transition adopted from the task registry once a
+    /// detached child has finished but its relay can no longer deliver its
+    /// own terminal event: the relay was quarantined, another agent resumed
+    /// the continuation, or the worker exited without one. Like `Stopped`, it
+    /// carries no child source cursor.
+    Settled {
+        subagent_id: SurfaceSubagentId,
+        expected_revision: SubagentRevision,
+        next_revision: SubagentRevision,
+        owner: SurfaceSubagentOwner,
+        status: SurfaceSubagentTerminalStatus,
+        output: Option<DisplayText>,
+        error: Option<DisplayText>,
+        usage: Option<UsageTotals>,
+        subagent_activity_history: Vec<deepanvil_core::task_types::SubagentActivityEntry>,
+        continuation: Option<SurfaceSubagentContinuation>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceEvidenceKind {
+    Test,
+    File,
+    Command,
+    Observation,
+    External,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceEvidenceItem {
+    pub kind: SurfaceEvidenceKind,
+    pub summary: NonEmptyText,
+    pub target: Option<DisplayText>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceBlockerKind {
+    UserDecision,
+    MissingAuthority,
+    ExternalState,
+    EnvironmentContradiction,
+    UnverifiableRequirement,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceBlocker {
+    pub kind: SurfaceBlockerKind,
+    pub summary: NonEmptyText,
+    pub fingerprint: NonEmptyText,
+    pub evidence: Vec<SurfaceEvidenceItem>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalPauseReason {
+    User,
+    NoProgress,
+    Backoff,
+    Infrastructure,
+    WaitingForWorkflow,
+    Recovery,
+    UsageLimit,
+}
