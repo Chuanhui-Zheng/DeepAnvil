@@ -1678,3 +1678,842 @@ pub enum SurfaceGoalPauseReason {
     Recovery,
     UsageLimit,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalState {
+    Active,
+    Paused {
+        reason: SurfaceGoalPauseReason,
+        message: DisplayText,
+    },
+    Blocked {
+        blocker: SurfaceBlocker,
+    },
+    BudgetLimited,
+    Complete {
+        evidence: Vec<SurfaceEvidenceItem>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoalUsage {
+    pub charged_input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_tokens: i64,
+    pub verifier_tokens: i64,
+    pub cost_micros: i64,
+    pub elapsed_seconds: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalRunOrigin {
+    User,
+    Resume,
+    WorkflowNotification,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalOuterTurnReceiptOrigin {
+    User,
+    Resume,
+    Continuation,
+    WorkflowNotification,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalOuterTurnReceipt {
+    pub outer_turn_id: SurfaceGoalOuterTurnId,
+    pub origin: SurfaceGoalOuterTurnReceiptOrigin,
+    pub outer_turn_count: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalRunPhase {
+    Preparing,
+    InFlight {
+        outer_turn: SurfaceGoalOuterTurnReceipt,
+    },
+    Settled {
+        last_outer_turn: Option<SurfaceGoalOuterTurnReceipt>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalRun {
+    pub goal_run_id: SurfaceGoalRunId,
+    pub run_origin: SurfaceGoalRunOrigin,
+    pub operation_id: SurfaceOperationId,
+    pub phase: SurfaceGoalRunPhase,
+}
+
+pub type SurfaceGoalRunReceipt = SurfaceGoalRun;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalNoLiveRun {
+    NoCurrentRun,
+    Quiescent { run: SurfaceGoalRun },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalTransition {
+    pub previous: SurfaceGoalState,
+    pub next: SurfaceGoalState,
+    pub reason_code: NonEmptyText,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoal {
+    pub goal_id: SurfaceGoalId,
+    pub thread_id: SurfaceThreadId,
+    pub goal_revision: GoalRevision,
+    pub goal_owner_epoch: GoalOwnerEpoch,
+    pub catalog_revision: GoalCatalogRevision,
+    pub receipt_digest: Sha256Digest,
+    pub objective: NonEmptyText,
+    pub objective_revision: GoalObjectiveRevision,
+    pub state: SurfaceGoalState,
+    pub token_budget: Option<i64>,
+    pub usage: GoalUsage,
+    pub current_run: Option<SurfaceGoalRun>,
+    pub last_transition: Option<SurfaceGoalTransition>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalReceiptState {
+    Present {
+        state: SurfaceGoalState,
+        current_run: Option<SurfaceGoalRunReceipt>,
+    },
+    Removed {
+        tombstone_revision: GoalRevision,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalStoreReceipt {
+    pub goal_id: SurfaceGoalId,
+    pub goal_revision: GoalRevision,
+    pub objective_revision: GoalObjectiveRevision,
+    pub catalog_revision: GoalCatalogRevision,
+    pub goal_owner_epoch: GoalOwnerEpoch,
+    pub row_state: SurfaceGoalReceiptState,
+    pub store_commit_id: SurfaceCommitId,
+    pub receipt_digest: Sha256Digest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalCloseReason {
+    Recovery,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalClosedRunReceipt {
+    pub run: SurfaceGoalRun,
+    pub close_reason: SurfaceGoalCloseReason,
+    pub store_commit_id: SurfaceCommitId,
+    pub receipt_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalIntent {
+    Complete {
+        intent_id: SurfaceGoalIntentId,
+        reason: NonEmptyText,
+        evidence: NonEmptyVec<SurfaceEvidenceItem>,
+    },
+    Blocked {
+        intent_id: SurfaceGoalIntentId,
+        reason: NonEmptyText,
+        blocker: SurfaceBlocker,
+        evidence: Vec<SurfaceEvidenceItem>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalIntentRejectionCode {
+    NoActiveOuterTurn,
+    TerminalIntentPending,
+    MissingEvidence,
+    MissingBlocker,
+    StaleIdentity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalIntentAck {
+    DeferredToTurnEnd {
+        intent_id: SurfaceGoalIntentId,
+        pending_depth: u32,
+    },
+    Rejected {
+        code: GoalIntentRejectionCode,
+        message: DisplayText,
+    },
+    AlreadyPending {
+        intent_id: SurfaceGoalIntentId,
+    },
+    BlockedAgainstInactive {
+        state: SurfaceGoalState,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalPredecessorStatus {
+    Failed,
+    Cancelled,
+    ApprovalRequired,
+    BudgetExhausted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct GoalTokenBudget(OperationBudget);
+
+impl GoalTokenBudget {
+    pub fn try_new(budget: OperationBudget) -> Result<Self, SurfaceValueError> {
+        if !matches!(budget, OperationBudget::GoalTokenBudget { .. }) {
+            return Err(SurfaceValueError::NonCanonical);
+        }
+        Ok(Self(budget))
+    }
+
+    pub fn as_budget(&self) -> &OperationBudget {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for GoalTokenBudget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Self::try_new(OperationBudget::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalContinuationStopReason {
+    GoalInactive {
+        state: SurfaceGoalState,
+    },
+    PredecessorNotSuccessful {
+        status: GoalPredecessorStatus,
+        terminal: OperationTerminal,
+    },
+    TerminalizingControl {
+        cause: TerminalizationCause,
+    },
+    QueuedUserInput {
+        item_id: SurfaceItemId,
+    },
+    PendingInteraction {
+        interaction_id: SurfaceInteractionId,
+    },
+    WorkflowOwned {
+        workflow_run_id: SurfaceWorkflowRunId,
+    },
+    PlanModeDisallowsContinuation,
+    VerificationPending,
+    BudgetLimited {
+        budget: GoalTokenBudget,
+    },
+    RuntimeFailure {
+        class: FailureClass,
+        message: SafeDiagnosticText,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalContinuationAdmitReason {
+    Progress,
+    GapFeedback,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalContinuationDecision {
+    Admitted {
+        reason: GoalContinuationAdmitReason,
+        successor: SurfaceGoalGenerationIdentity,
+    },
+    Stopped {
+        reason: GoalContinuationStopReason,
+        outer_turn_count: u32,
+        goal_state: SurfaceGoalState,
+        terminal: OperationTerminal,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceGoalVerification {
+    Achieved { evidence: Vec<SurfaceEvidenceItem> },
+    NotAchieved { gaps: Vec<SurfaceGoalGap> },
+    Blocked { blocker: SurfaceBlocker },
+    Indeterminate { message: DisplayText },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceGoalGap {
+    pub summary: NonEmptyText,
+    pub fingerprint: NonEmptyText,
+    pub model_fixable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalOuterTurnStatus {
+    Success,
+    Failed,
+    Cancelled,
+    ApprovalRequired,
+    BudgetExhausted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalOuterTurnNextAction {
+    Continue,
+    Verify,
+    Pause,
+    Blocked,
+    BudgetLimited,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct DiscardedContinuation(bool);
+
+impl DiscardedContinuation {
+    pub const fn new() -> Self {
+        Self(true)
+    }
+
+    pub const fn get(self) -> bool {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for DiscardedContinuation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if bool::deserialize(deserializer)? {
+            Ok(Self::new())
+        } else {
+            Err(serde::de::Error::custom(
+                "discarded continuation must be true",
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GoalPatch {
+    Created {
+        goal: SurfaceGoal,
+    },
+    Edited {
+        goal_id: SurfaceGoalId,
+        previous_revision: GoalRevision,
+        goal: SurfaceGoal,
+    },
+    Removed {
+        goal_id: SurfaceGoalId,
+        previous_revision: GoalRevision,
+        tombstone_revision: GoalRevision,
+    },
+    RunStarted {
+        goal_id: SurfaceGoalId,
+        goal_run: SurfaceGoalRun,
+    },
+    OuterTurnStarted {
+        identity: SurfaceGoalGenerationIdentity,
+    },
+    IntentRequested {
+        goal_id: SurfaceGoalId,
+        outer_turn_id: SurfaceGoalOuterTurnId,
+        intent: SurfaceGoalIntent,
+    },
+    IntentAcknowledged {
+        goal_id: SurfaceGoalId,
+        outer_turn_id: SurfaceGoalOuterTurnId,
+        intent: SurfaceGoalIntent,
+        ack: SurfaceGoalIntentAck,
+    },
+    OuterTurnFinished {
+        identity: SurfaceGoalGenerationIdentity,
+        status: GoalOuterTurnStatus,
+        usage: GoalUsage,
+        next_action: GoalOuterTurnNextAction,
+    },
+    VerificationCompleted {
+        identity: SurfaceGoalGenerationIdentity,
+        result: SurfaceGoalVerification,
+    },
+    Transitioned {
+        goal_id: SurfaceGoalId,
+        transition: SurfaceGoalTransition,
+    },
+    ContinuationDecided {
+        goal_id: SurfaceGoalId,
+        predecessor: SurfaceGoalGenerationIdentity,
+        decision: GoalContinuationDecision,
+    },
+    Paused {
+        goal_id: SurfaceGoalId,
+        goal_run_id: Option<SurfaceGoalRunId>,
+        outer_turn_id: Option<SurfaceGoalOuterTurnId>,
+        state: SurfaceGoalState,
+    },
+    Recovered {
+        goal_id: SurfaceGoalId,
+        stale_run: SurfaceGoalClosedRunReceipt,
+        recovery_message: DisplayText,
+        discarded_continuation: DiscardedContinuation,
+    },
+    Completed {
+        goal_id: SurfaceGoalId,
+        goal_run_id: Option<SurfaceGoalRunId>,
+        evidence: Vec<SurfaceEvidenceItem>,
+        usage: GoalUsage,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GoalPatchEnvelope {
+    pub receipt: SurfaceGoalStoreReceipt,
+    pub patch: GoalPatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceMcpServerStatus {
+    /// Its first connection is still being made.
+    Starting,
+    /// Connected, with its tools listed.
+    Ready,
+    /// It could not be connected, or some of its tools cannot be shown;
+    /// `message` says which.
+    Failed { message: DisplayText },
+    /// The server wants the user to log in before it can connect.
+    NeedsLogin,
+    /// Turned off in the config, so never connected.
+    Disabled,
+}
+
+/// A configured MCP server and how it stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpServer {
+    /// The canonical name, as in its tools' names.
+    pub name: NonEmptyText,
+    pub status: SurfaceMcpServerStatus,
+    /// Why its prompts could not be listed, when it connected but
+    /// `prompts/list` failed.
+    pub prompts_error: Option<DisplayText>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpTool {
+    pub id: SurfaceCatalogEntryId,
+    pub server: NonEmptyText,
+    pub name: NonEmptyText,
+    pub schema_name: NonEmptyText,
+    pub description: Option<DisplayText>,
+    pub input_schema: SurfaceSchema,
+    /// The server declared the tool read-only and not destructive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// What changed in the tool's definition since the person last
+    /// confirmed it, such as `Changed since 2026-12-21: description.`, while
+    /// they have not confirmed the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_change: Option<DisplayText>,
+    /// Which definition `definition_change` describes: confirming the
+    /// change names it, so that a definition that changed again since the
+    /// person was shown it is not confirmed in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<NonEmptyText>,
+}
+
+/// A prompt an MCP server offers, which a client can have the thread expand
+/// (`expand_mcp_prompt`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpPrompt {
+    pub server: NonEmptyText,
+    pub name: NonEmptyText,
+    pub description: Option<DisplayText>,
+    /// In the order the server declared them.
+    pub arguments: Vec<SurfaceMcpPromptArgument>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpPromptArgument {
+    pub name: NonEmptyText,
+    pub description: Option<DisplayText>,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpResource {
+    pub id: SurfaceCatalogEntryId,
+    pub server: NonEmptyText,
+    pub uri: CanonicalUri,
+    pub name: NonEmptyText,
+    pub description: Option<DisplayText>,
+    pub mime: Option<CanonicalMime>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpResourceTemplate {
+    pub id: SurfaceCatalogEntryId,
+    pub server: NonEmptyText,
+    pub uri_template: NonEmptyText,
+    pub name: NonEmptyText,
+    pub description: Option<DisplayText>,
+    pub mime: Option<CanonicalMime>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceMcpCatalogDiagnosticCode {
+    EmptyName,
+    EmptySchemaName,
+    InvalidUri,
+    InvalidUriTemplate,
+    InvalidMime,
+    InvalidSchema,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceMcpCatalogEntryKind {
+    Tool,
+    Resource,
+    ResourceTemplate,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpCatalogDiagnostic {
+    pub server: NonEmptyText,
+    pub entry_kind: SurfaceMcpCatalogEntryKind,
+    pub source_index: u64,
+    pub code: SurfaceMcpCatalogDiagnosticCode,
+    pub source_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceMcpCatalogSnapshot {
+    pub revision: McpCatalogRevision,
+    /// In config order.
+    pub servers: Vec<SurfaceMcpServer>,
+    pub tools: Vec<SurfaceMcpTool>,
+    /// Omitted on the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<SurfaceMcpPrompt>,
+    pub resources: Vec<SurfaceMcpResource>,
+    pub resource_templates: Vec<SurfaceMcpResourceTemplate>,
+    pub diagnostics: Vec<SurfaceMcpCatalogDiagnostic>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum McpCatalogPatch {
+    Reconciled {
+        previous_revision: McpCatalogRevision,
+        snapshot: SurfaceMcpCatalogSnapshot,
+    },
+    ServerStatusChanged {
+        previous_revision: McpCatalogRevision,
+        next_revision: McpCatalogRevision,
+        server: NonEmptyText,
+        status: SurfaceMcpServerStatus,
+    },
+}
+
+impl McpCatalogPatch {
+    /// The patch as v0.6.5 reads it, for the digest of its batch: without
+    /// what changed in a tool's definition, which v0.6.5 does not know. The
+    /// saved patch keeps it.
+    pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
+        let Self::Reconciled { snapshot, .. } = self else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        if snapshot
+            .tools
+            .iter()
+            .all(|tool| tool.definition_change.is_none() && tool.definition_digest.is_none())
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut patch = self.clone();
+        if let Self::Reconciled { snapshot, .. } = &mut patch {
+            for tool in &mut snapshot.tools {
+                tool.definition_change = None;
+                tool.definition_digest = None;
+            }
+        }
+        std::borrow::Cow::Owned(patch)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfacePinnedContextKind {
+    Memory,
+    File,
+    User,
+    System,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfacePinnedContextEntry {
+    pub id: SurfaceCatalogEntryId,
+    pub kind: SurfacePinnedContextKind,
+    pub label: NonEmptyText,
+    pub content: DisplayText,
+    pub content_digest: Sha256Digest,
+    pub source_revision: PinnedContextSourceRevision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfacePinnedContextSnapshot {
+    pub revision: PinnedContextRevision,
+    pub entries: Vec<SurfacePinnedContextEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PinnedContextPatch {
+    Added {
+        previous_revision: PinnedContextRevision,
+        next_revision: PinnedContextRevision,
+        entry: SurfacePinnedContextEntry,
+    },
+    Removed {
+        previous_revision: PinnedContextRevision,
+        next_revision: PinnedContextRevision,
+        entry_id: SurfaceCatalogEntryId,
+    },
+    Reconciled {
+        previous_revision: PinnedContextRevision,
+        snapshot: SurfacePinnedContextSnapshot,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FirstOperationCompletionPolicy {
+    Terminal,
+    NotAdmitted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ThreadPersistence {
+    RecordedCatalogued,
+    EphemeralNonCataloguedOneShot {
+        close_after: FirstOperationCompletionPolicy,
+    },
+    EphemeralAttached,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceThreadSnapshot {
+    pub thread_id: SurfaceThreadId,
+    pub owner_epoch: ThreadOwnerEpoch,
+    pub persistence: ThreadPersistence,
+    pub title: DisplayText,
+    pub metadata_revision: SessionMetadataRevision,
+    pub created_at: UnixMillis,
+    pub updated_at: UnixMillis,
+    pub cwd: CanonicalPath,
+    pub workspace_roots: Vec<CanonicalPath>,
+    pub closed: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct SurfaceBackgroundOperation {
+    pub operation_id: SurfaceOperationId,
+    pub fence: SurfaceBackgroundFence,
+    pub task_id: Option<SurfaceTaskId>,
+    pub transferred_at: SurfaceCursor,
+    pub finalizing_degraded: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceFactFamily {
+    Operation,
+    Item,
+    Assistant,
+    Tool,
+    Plan,
+    Usage,
+    Context,
+    Interaction,
+    Task,
+    Workflow,
+    Subagent,
+    Goal,
+    Settings,
+    McpCatalog,
+    PinnedContext,
+    Session,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceHealthIssueId {
+    Mutation(SurfaceSettlementId),
+    Projection(SurfaceCommitId),
+    StartCommit(SurfaceCommitId),
+    Finalization(SurfaceFinalizeIntentId),
+    BackgroundFinalization(SurfaceFinalizeIntentId),
+    Capability(SurfaceCapabilityCallId),
+    RemoteTerminal(UuidV7),
+    Ownership(ThreadOwnerEpoch),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SurfaceHealthIssue {
+    MutationDegraded {
+        settlement_id: SurfaceSettlementId,
+    },
+    ProjectionDegraded {
+        commit_id: SurfaceCommitId,
+        fact_family: SurfaceFactFamily,
+    },
+    StartCommitDegraded {
+        fence: SurfaceOperationFence,
+        commit_id: SurfaceCommitId,
+    },
+    FinalizingDegraded {
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        cause: FinalizationDegradedCause,
+    },
+    BackgroundFinalizingDegraded {
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        cause: FinalizationDegradedCause,
+    },
+    CapabilityObservationUnavailable {
+        call_id: SurfaceCapabilityCallId,
+    },
+    ExternalEffectAmbiguous {
+        call_id: SurfaceCapabilityCallId,
+    },
+    RemoteTerminalIdentityUnknown {
+        lease_id: UuidV7,
+    },
+    RemoteTerminalCleanupAmbiguous {
+        lease_id: UuidV7,
+    },
+    OwnershipLost {
+        stale_epoch: ThreadOwnerEpoch,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceSessionHealth {
+    pub revision: SessionHealthRevision,
+    pub accepting_admission: bool,
+    pub issues: Vec<(SurfaceHealthIssueId, SurfaceHealthIssue)>,
+    pub closing: bool,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceHealthClearProof {
+    pub issue_id: SurfaceHealthIssueId,
+    pub resolving_commit_id: SurfaceCommitId,
+    pub receipt_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SessionPatch {
+    Materialized {
+        thread: SurfaceThreadSnapshot,
+    },
+    OwnerEpochChanged {
+        previous: ThreadOwnerEpoch,
+        next: ThreadOwnerEpoch,
+    },
+    MetadataChanged {
+        previous_revision: SessionMetadataRevision,
+        next_revision: SessionMetadataRevision,
+        title: DisplayText,
+        updated_at: UnixMillis,
+    },
+    HealthIssueAdded {
+        previous_revision: SessionHealthRevision,
+        next_revision: SessionHealthRevision,
+        id: SurfaceHealthIssueId,
+        issue: SurfaceHealthIssue,
+    },
+    HealthIssueCleared {
+        previous_revision: SessionHealthRevision,
+        next_revision: SessionHealthRevision,
+        id: SurfaceHealthIssueId,
+        proof: SurfaceHealthClearProof,
+    },
+    RuntimeFault {
+        class: FailureClass,
+        message: DisplayText,
+        causative_generation: Option<SurfaceOperationFence>,
+    },
+    Closing {
+        reason: SurfaceShutdownReason,
+        barrier_id: SurfaceSettlementId,
+        closing_commit_id: SurfaceCommitId,
+        plan_digest: Sha256Digest,
+    },
+    Closed {
+        reason: SurfaceShutdownReason,
+        barrier_id: SurfaceSettlementId,
+        closing_commit_id: SurfaceCommitId,
+        plan_digest: Sha256Digest,
+    },
+}
+
+#[cfg(test)]
+mod blocked_status_tests {
+    use super::*;
+
+    #[test]
+    fn surface_task_status_subagent_statuses_round_trip() {
+        for name in ["Running", "Completed", "Failed", "Blocked", "Cancelled"] {
+            let wire = serde_json::to_string(name).unwrap();
+            let status: SurfaceSubagentStatus = serde_json::from_str(&wire).unwrap();
+            assert_eq!(serde_json::to_string(&status).unwrap(), wire);
+            if name != "Running" {
+                let terminal: SurfaceSubagentTerminalStatus = serde_json::from_str(&wire).unwrap();
+                assert_eq!(serde_json::to_string(&terminal).unwrap(), wire);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_task_status_blocked_is_terminal_without_attention() {
+        let status: SurfaceTaskStatus = SurfaceTaskStatus::Blocked;
+        assert!(!matches!(
+            status,
+            SurfaceTaskStatus::Queued
+                | SurfaceTaskStatus::Running
+                | SurfaceTaskStatus::Paused
+                | SurfaceTaskStatus::Stopping
+                | SurfaceTaskStatus::ApprovalRequired
+        ));
+        assert_eq!(
+            serde_json::to_string(&SurfaceTaskStatus::Blocked).unwrap(),
+            "\"Blocked\""
+        );
+    }
+
+    #[test]
+    fn surface_task_status_reads_every_pre_blocked_value() {
+        for name in [
+            "Queued",
+            "Running",
+            "Paused",
+            "Stopping",
+            "Stopped",
+            "Completed",
+            "Failed",
+            "ApprovalRequired",
+            "Cancelled",
+        ] {
+            let wire = serde_json::to_string(name).unwrap();
+            let status: SurfaceTaskStatus = serde_json::from_str(&wire).unwrap();
+            assert_eq!(serde_json::to_string(&status).unwrap(), wire);
+        }
+    }
+}
