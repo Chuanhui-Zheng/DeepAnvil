@@ -8032,3 +8032,806 @@ fn apply_goal_patch(
             state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
             state.goal_recoveries.push(AppliedGoalRecoveryRecord {
                 goal_id: goal_id.clone(),
+                stale_run: stale_run.clone(),
+                goal_receipt_digest: goal_envelope.receipt.receipt_digest.clone(),
+            });
+            return Ok(());
+        }
+        GoalPatch::Completed {
+            goal_id,
+            goal_run_id,
+            evidence,
+            usage,
+        } => {
+            let mut current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, goal_id, &goal_envelope.receipt) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "completed goal receipt is stale",
+                ));
+            }
+            let current_run_id = current.current_run.as_ref().map(|run| &run.goal_run_id);
+            if matches!(current.state, SurfaceGoalState::Complete { .. })
+                || current_run_id != goal_run_id.as_ref()
+                || !goal_usage_is_nonnegative(usage)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal completion state, run identity, or usage is invalid",
+                ));
+            }
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: SurfaceGoalState::Complete {
+                    evidence: evidence.clone(),
+                },
+                current_run: None,
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal completion receipt does not match evidence or closed-run state",
+                ));
+            }
+            current.usage = usage.clone();
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::ContinuationDecided { .. } => {}
+    }
+
+    let GoalPatch::ContinuationDecided {
+        goal_id,
+        predecessor,
+        decision,
+    } = &goal_envelope.patch
+    else {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::IllegalTransition,
+            "goal patch is not reducible yet",
+        ));
+    };
+    let successor_authorization = match decision {
+        GoalContinuationDecision::Admitted { successor, .. } => Some(successor.clone()),
+        GoalContinuationDecision::Stopped { .. } => None,
+    };
+    let goal = state.snapshot.goal.as_mut().ok_or_else(|| {
+        event_error(
+            envelope,
+            SurfaceReducerErrorCode::MissingIdentity,
+            "goal does not exist",
+        )
+    })?;
+    if goal.goal_id != *goal_id
+        || predecessor.goal_id != *goal_id
+        || predecessor.operation_fence.thread_id != state.snapshot.thread.thread_id
+        || predecessor.operation_fence.thread_owner_epoch != state.snapshot.thread.owner_epoch
+        || goal_envelope.receipt.goal_id != *goal_id
+        || goal.goal_revision.get().checked_add(1)
+            != Some(goal_envelope.receipt.goal_revision.get())
+        || goal_envelope.receipt.objective_revision != goal.objective_revision
+        || goal_envelope.receipt.catalog_revision != goal.catalog_revision
+        || goal_envelope.receipt.goal_owner_epoch != goal.goal_owner_epoch
+    {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::StaleRevision,
+            "goal continuation identity or revision is stale",
+        ));
+    }
+    if successor_authorization.is_some()
+        && state
+            .goal_successor_authorizations
+            .iter()
+            .any(|authorization| authorization.predecessor == predecessor.operation_fence)
+    {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::DuplicateTransition,
+            "goal predecessor already authorized a successor",
+        ));
+    }
+    let valid_post_state = match decision {
+        GoalContinuationDecision::Admitted { successor, .. } => {
+            let expected_origin = match successor.outer_turn_origin {
+                GoalOuterTurnOrigin::User => SurfaceGoalOuterTurnReceiptOrigin::User,
+                GoalOuterTurnOrigin::Resume => SurfaceGoalOuterTurnReceiptOrigin::Resume,
+                GoalOuterTurnOrigin::Continuation => {
+                    SurfaceGoalOuterTurnReceiptOrigin::Continuation
+                }
+                GoalOuterTurnOrigin::WorkflowNotification => {
+                    SurfaceGoalOuterTurnReceiptOrigin::WorkflowNotification
+                }
+            };
+            let receipt_run = match &goal_envelope.receipt.row_state {
+                SurfaceGoalReceiptState::Present {
+                    state: SurfaceGoalState::Active,
+                    current_run: Some(run),
+                } => Some(run),
+                _ => None,
+            };
+            successor.goal_id == *goal_id
+                && successor.goal_run_id == predecessor.goal_run_id
+                && successor.operation_fence.operation_id
+                    == predecessor.operation_fence.operation_id
+                && predecessor
+                    .operation_fence
+                    .generation_id
+                    .get()
+                    .checked_add(1)
+                    == Some(successor.operation_fence.generation_id.get())
+                && successor.predecessor_fence.as_ref() == Some(&predecessor.operation_fence)
+                && predecessor.outer_turn_count.checked_add(1) == Some(successor.outer_turn_count)
+                && successor.objective_revision == goal_envelope.receipt.objective_revision
+                && receipt_run.is_some_and(|run| {
+                    run.goal_run_id == successor.goal_run_id
+                        && run.operation_id == successor.operation_fence.operation_id
+                        && matches!(
+                            &run.phase,
+                            SurfaceGoalRunPhase::InFlight { outer_turn }
+                                if outer_turn.outer_turn_id == successor.goal_outer_turn_id
+                                    && outer_turn.origin == expected_origin
+                                    && outer_turn.outer_turn_count == successor.outer_turn_count
+                        )
+                })
+        }
+        GoalContinuationDecision::Stopped {
+            goal_state,
+            outer_turn_count,
+            ..
+        } => {
+            *outer_turn_count == predecessor.outer_turn_count
+                && matches!(
+                    &goal_envelope.receipt.row_state,
+                    SurfaceGoalReceiptState::Present { state, .. } if state == goal_state
+                )
+        }
+    };
+    if !valid_post_state {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::GoalReceiptMismatch,
+            "goal receipt does not match the continuation decision",
+        ));
+    }
+    let SurfaceGoalReceiptState::Present {
+        state: next_state,
+        current_run,
+    } = &goal_envelope.receipt.row_state
+    else {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::GoalReceiptMismatch,
+            "goal continuation receipt cannot remove the goal",
+        ));
+    };
+    goal.goal_revision = goal_envelope.receipt.goal_revision;
+    goal.objective_revision = goal_envelope.receipt.objective_revision;
+    goal.catalog_revision = goal_envelope.receipt.catalog_revision;
+    goal.goal_owner_epoch = goal_envelope.receipt.goal_owner_epoch;
+    goal.receipt_digest = goal_envelope.receipt.receipt_digest;
+    goal.state = next_state.clone();
+    goal.current_run = current_run.clone();
+    if successor_authorization.is_some() {
+        state
+            .goal_successor_authorizations
+            .push(AppliedGoalSuccessorAuthorization {
+                predecessor: predecessor.operation_fence.clone(),
+            });
+    }
+    Ok(())
+}
+
+fn goal_usage_is_nonnegative(usage: &GoalUsage) -> bool {
+    usage.charged_input_tokens >= 0
+        && usage.output_tokens >= 0
+        && usage.cache_tokens >= 0
+        && usage.verifier_tokens >= 0
+        && usage.cost_micros >= 0
+        && usage.elapsed_seconds >= 0
+}
+
+fn accumulate_goal_usage(total: &GoalUsage, delta: &GoalUsage) -> GoalUsage {
+    GoalUsage {
+        charged_input_tokens: total
+            .charged_input_tokens
+            .saturating_add(delta.charged_input_tokens),
+        output_tokens: total.output_tokens.saturating_add(delta.output_tokens),
+        cache_tokens: total.cache_tokens.saturating_add(delta.cache_tokens),
+        verifier_tokens: total.verifier_tokens.saturating_add(delta.verifier_tokens),
+        cost_micros: total.cost_micros.saturating_add(delta.cost_micros),
+        elapsed_seconds: total.elapsed_seconds.saturating_add(delta.elapsed_seconds),
+    }
+}
+
+fn goal_receipt_is_contiguous(
+    goal: &SurfaceGoal,
+    goal_id: &SurfaceGoalId,
+    receipt: &SurfaceGoalStoreReceipt,
+) -> bool {
+    goal.goal_id == *goal_id
+        && receipt.goal_id == *goal_id
+        && goal.goal_revision.get().checked_add(1) == Some(receipt.goal_revision.get())
+        && receipt.objective_revision == goal.objective_revision
+        && receipt.catalog_revision == goal.catalog_revision
+        && receipt.goal_owner_epoch == goal.goal_owner_epoch
+}
+
+fn goal_with_present_receipt(
+    mut goal: SurfaceGoal,
+    receipt: &SurfaceGoalStoreReceipt,
+) -> SurfaceGoal {
+    let SurfaceGoalReceiptState::Present { state, current_run } = &receipt.row_state else {
+        unreachable!("caller validates a present goal receipt")
+    };
+    goal.goal_revision = receipt.goal_revision;
+    goal.objective_revision = receipt.objective_revision;
+    goal.catalog_revision = receipt.catalog_revision;
+    goal.goal_owner_epoch = receipt.goal_owner_epoch;
+    goal.receipt_digest = receipt.receipt_digest.clone();
+    goal.state = state.clone();
+    goal.current_run = current_run.clone();
+    goal
+}
+
+fn goal_identity_matches_owner(
+    snapshot: &SurfaceSnapshot,
+    goal: &SurfaceGoal,
+    identity: &SurfaceGoalGenerationIdentity,
+) -> bool {
+    identity.goal_id == goal.goal_id
+        && identity.objective_revision == goal.objective_revision
+        && identity.operation_fence.thread_id == snapshot.thread.thread_id
+        && identity.operation_fence.thread_owner_epoch == snapshot.thread.owner_epoch
+}
+
+fn goal_outer_turn_origin(origin: GoalOuterTurnOrigin) -> SurfaceGoalOuterTurnReceiptOrigin {
+    match origin {
+        GoalOuterTurnOrigin::User => SurfaceGoalOuterTurnReceiptOrigin::User,
+        GoalOuterTurnOrigin::Resume => SurfaceGoalOuterTurnReceiptOrigin::Resume,
+        GoalOuterTurnOrigin::Continuation => SurfaceGoalOuterTurnReceiptOrigin::Continuation,
+        GoalOuterTurnOrigin::WorkflowNotification => {
+            SurfaceGoalOuterTurnReceiptOrigin::WorkflowNotification
+        }
+    }
+}
+
+fn goal_outer_turn_receipt(
+    identity: &SurfaceGoalGenerationIdentity,
+) -> SurfaceGoalOuterTurnReceipt {
+    SurfaceGoalOuterTurnReceipt {
+        outer_turn_id: identity.goal_outer_turn_id.clone(),
+        origin: goal_outer_turn_origin(identity.outer_turn_origin),
+        outer_turn_count: identity.outer_turn_count,
+    }
+}
+
+fn goal_run_origin_starts_outer_turn(
+    run_origin: SurfaceGoalRunOrigin,
+    outer_turn_origin: GoalOuterTurnOrigin,
+) -> bool {
+    matches!(
+        (run_origin, outer_turn_origin),
+        (SurfaceGoalRunOrigin::User, GoalOuterTurnOrigin::User)
+            | (SurfaceGoalRunOrigin::Resume, GoalOuterTurnOrigin::Resume)
+            | (
+                SurfaceGoalRunOrigin::WorkflowNotification,
+                GoalOuterTurnOrigin::WorkflowNotification
+            )
+    )
+}
+
+fn goal_run_is_in_flight_for_identity(
+    run: &SurfaceGoalRun,
+    identity: &SurfaceGoalGenerationIdentity,
+) -> bool {
+    run.goal_run_id == identity.goal_run_id
+        && run.operation_id == identity.operation_fence.operation_id
+        && matches!(
+            &run.phase,
+            SurfaceGoalRunPhase::InFlight { outer_turn }
+                if *outer_turn == goal_outer_turn_receipt(identity)
+        )
+}
+
+fn goal_run_is_settled_for_identity(
+    run: &SurfaceGoalRun,
+    identity: &SurfaceGoalGenerationIdentity,
+) -> bool {
+    run.goal_run_id == identity.goal_run_id
+        && run.operation_id == identity.operation_fence.operation_id
+        && matches!(
+            &run.phase,
+            SurfaceGoalRunPhase::Settled {
+                last_outer_turn: Some(outer_turn),
+            } if *outer_turn == goal_outer_turn_receipt(identity)
+        )
+}
+
+fn goal_intent_id(intent: &SurfaceGoalIntent) -> &SurfaceGoalIntentId {
+    match intent {
+        SurfaceGoalIntent::Complete { intent_id, .. }
+        | SurfaceGoalIntent::Blocked { intent_id, .. } => intent_id,
+    }
+}
+
+fn goal_optional_run_identity_matches(
+    run: Option<&SurfaceGoalRun>,
+    goal_run_id: Option<&SurfaceGoalRunId>,
+    outer_turn_id: Option<&SurfaceGoalOuterTurnId>,
+) -> bool {
+    match run {
+        None => goal_run_id.is_none() && outer_turn_id.is_none(),
+        Some(run) => {
+            let expected_outer_turn_id = match &run.phase {
+                SurfaceGoalRunPhase::Preparing => None,
+                SurfaceGoalRunPhase::InFlight { outer_turn } => Some(&outer_turn.outer_turn_id),
+                SurfaceGoalRunPhase::Settled { last_outer_turn } => last_outer_turn
+                    .as_ref()
+                    .map(|outer_turn| &outer_turn.outer_turn_id),
+            };
+            goal_run_id == Some(&run.goal_run_id) && outer_turn_id == expected_outer_turn_id
+        }
+    }
+}
+
+fn workflow_status_transition_allowed(
+    from: SurfaceWorkflowStatus,
+    to: SurfaceWorkflowStatus,
+) -> bool {
+    use SurfaceWorkflowStatus::*;
+    matches!(
+        (from, to),
+        (Queued, Running | Failed | Cancelled)
+            | (
+                Running,
+                Paused | Stopping | Completed | Failed | Cancelled | AsyncLaunched
+            )
+            | (Paused, Running | Stopping | Failed | Cancelled)
+            | (Stopping, Stopped | Failed | Cancelled)
+            | (
+                AsyncLaunched,
+                Running | Stopping | Completed | Failed | Cancelled
+            )
+    )
+}
+
+fn workflow_revision_is_contiguous(expected: WorkflowRevision, next: WorkflowRevision) -> bool {
+    expected
+        .get()
+        .checked_add(1)
+        .is_some_and(|expected_next| next.get() == expected_next)
+}
+
+fn workflow_agent_attempt_identity_matches(
+    current: &SurfaceWorkflowAgent,
+    next: &SurfaceWorkflowAgent,
+) -> bool {
+    current.agent_id == next.agent_id
+        && current.attempt == next.attempt
+        && current.phase == next.phase
+}
+
+fn workflow_for_fence_mut<'a>(
+    snapshot: &'a mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    fence: &SurfaceWorkflowFence,
+    next_revision: WorkflowRevision,
+) -> Result<&'a mut SurfaceWorkflow, SurfaceReducerError> {
+    let Some(workflow) = snapshot
+        .workflows
+        .iter_mut()
+        .find(|workflow| workflow.workflow_run_id == fence.workflow_run_id)
+    else {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::MissingIdentity,
+            "workflow does not exist",
+        ));
+    };
+    if workflow.revision != fence.workflow_revision
+        || workflow.parent != fence.parent
+        || !workflow_revision_is_contiguous(fence.workflow_revision, next_revision)
+    {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::StaleRevision,
+            "workflow fence or revision is stale",
+        ));
+    }
+    Ok(workflow)
+}
+
+fn apply_workflow_status(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    fence: &SurfaceWorkflowFence,
+    next_revision: WorkflowRevision,
+    target: SurfaceWorkflowStatus,
+    error: Option<DisplayText>,
+) -> Result<(), SurfaceReducerError> {
+    let workflow = workflow_for_fence_mut(snapshot, envelope, fence, next_revision)?;
+    if !workflow_status_transition_allowed(workflow.status, target) {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::IllegalTransition,
+            "workflow status transition is not allowed",
+        ));
+    }
+    workflow.revision = next_revision;
+    workflow.status = target;
+    workflow.error = error;
+    Ok(())
+}
+
+fn apply_workflow_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    patch: &WorkflowPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        WorkflowPatch::Started { workflow } => {
+            if snapshot
+                .workflows
+                .iter()
+                .any(|value| value.workflow_run_id == workflow.workflow_run_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "workflow already exists",
+                ));
+            }
+            if workflow.revision.get() != 1
+                || !matches!(
+                    workflow.status,
+                    SurfaceWorkflowStatus::Queued | SurfaceWorkflowStatus::Running
+                )
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow creation transition is not allowed",
+                ));
+            }
+            snapshot.workflows.push(workflow.clone());
+            Ok(())
+        }
+        WorkflowPatch::Resumed {
+            fence,
+            next_revision,
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Running,
+            None,
+        ),
+        WorkflowPatch::Paused {
+            fence,
+            next_revision,
+            ..
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Paused,
+            None,
+        ),
+        WorkflowPatch::Stopping {
+            fence,
+            next_revision,
+            ..
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Stopping,
+            None,
+        ),
+        WorkflowPatch::Stopped {
+            fence,
+            next_revision,
+            ..
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Stopped,
+            None,
+        ),
+        WorkflowPatch::AsyncLaunched {
+            fence,
+            next_revision,
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::AsyncLaunched,
+            None,
+        ),
+        WorkflowPatch::Completed {
+            fence,
+            next_revision,
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Completed,
+            None,
+        ),
+        WorkflowPatch::Failed {
+            fence,
+            next_revision,
+            error,
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Failed,
+            Some(error.clone()),
+        ),
+        WorkflowPatch::Cancelled {
+            fence,
+            next_revision,
+            ..
+        } => apply_workflow_status(
+            snapshot,
+            envelope,
+            fence,
+            *next_revision,
+            SurfaceWorkflowStatus::Cancelled,
+            None,
+        ),
+        WorkflowPatch::PhaseStarted {
+            fence,
+            next_revision,
+            phase,
+        } => {
+            let workflow = workflow_for_fence_mut(snapshot, envelope, fence, *next_revision)?;
+            if phase.status != SurfaceWorkflowStatus::Running
+                || workflow.phases.iter().any(|value| value.name == phase.name)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow phase start transition is not allowed",
+                ));
+            }
+            workflow.phases.push(phase.clone());
+            workflow.revision = *next_revision;
+            Ok(())
+        }
+        WorkflowPatch::PhaseCompleted {
+            fence,
+            next_revision,
+            phase,
+        } => {
+            let workflow = workflow_for_fence_mut(snapshot, envelope, fence, *next_revision)?;
+            let Some(current) = workflow
+                .phases
+                .iter_mut()
+                .find(|value| value.name == phase.name)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "workflow phase does not exist",
+                ));
+            };
+            if current.status != SurfaceWorkflowStatus::Running
+                || !matches!(
+                    phase.status,
+                    SurfaceWorkflowStatus::Completed
+                        | SurfaceWorkflowStatus::Failed
+                        | SurfaceWorkflowStatus::Stopped
+                        | SurfaceWorkflowStatus::Cancelled
+                )
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow phase transition is not allowed",
+                ));
+            }
+            *current = phase.clone();
+            workflow.revision = *next_revision;
+            Ok(())
+        }
+        WorkflowPatch::AgentStarted {
+            fence,
+            next_revision,
+            agent,
+        }
+        | WorkflowPatch::AgentCached {
+            fence,
+            next_revision,
+            agent,
+        }
+        | WorkflowPatch::AgentCompleted {
+            fence,
+            next_revision,
+            agent,
+        }
+        | WorkflowPatch::AgentFailed {
+            fence,
+            next_revision,
+            agent,
+        }
+        | WorkflowPatch::AgentCancelled {
+            fence,
+            next_revision,
+            agent,
+        } => {
+            let discriminant_matches = matches!(
+                (patch, agent.status),
+                (
+                    WorkflowPatch::AgentStarted { .. },
+                    SurfaceWorkflowAgentStatus::Pending | SurfaceWorkflowAgentStatus::Running
+                ) | (
+                    WorkflowPatch::AgentCached { .. },
+                    SurfaceWorkflowAgentStatus::Cached
+                ) | (
+                    WorkflowPatch::AgentCompleted { .. },
+                    SurfaceWorkflowAgentStatus::Completed
+                ) | (
+                    WorkflowPatch::AgentFailed { .. },
+                    SurfaceWorkflowAgentStatus::Failed
+                ) | (
+                    WorkflowPatch::AgentCancelled { .. },
+                    SurfaceWorkflowAgentStatus::Cancelled
+                )
+            );
+            if !discriminant_matches {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow agent patch does not match its target state",
+                ));
+            }
+            let workflow = workflow_for_fence_mut(snapshot, envelope, fence, *next_revision)?;
+            let existing = workflow
+                .agents
+                .iter_mut()
+                .find(|value| value.agent_id == agent.agent_id && value.attempt == agent.attempt);
+            if existing
+                .as_ref()
+                .is_some_and(|current| !workflow_agent_attempt_identity_matches(current, agent))
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow agent transition changed the attempt identity",
+                ));
+            }
+            let allowed = match (existing.as_ref().map(|value| value.status), agent.status) {
+                (
+                    None,
+                    SurfaceWorkflowAgentStatus::Pending | SurfaceWorkflowAgentStatus::Running,
+                ) => true,
+                (
+                    Some(SurfaceWorkflowAgentStatus::Pending),
+                    SurfaceWorkflowAgentStatus::Running,
+                )
+                | (Some(SurfaceWorkflowAgentStatus::Pending), SurfaceWorkflowAgentStatus::Cached)
+                | (
+                    Some(SurfaceWorkflowAgentStatus::Pending),
+                    SurfaceWorkflowAgentStatus::Cancelled,
+                )
+                | (
+                    Some(SurfaceWorkflowAgentStatus::Running),
+                    SurfaceWorkflowAgentStatus::Completed,
+                )
+                | (Some(SurfaceWorkflowAgentStatus::Running), SurfaceWorkflowAgentStatus::Failed)
+                | (
+                    Some(SurfaceWorkflowAgentStatus::Running),
+                    SurfaceWorkflowAgentStatus::Cancelled,
+                ) => true,
+                _ => false,
+            };
+            if !allowed {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow agent attempt transition is not allowed",
+                ));
+            }
+            if let Some(existing) = existing {
+                *existing = agent.clone();
+            } else {
+                if workflow
+                    .agents
+                    .iter()
+                    .any(|value| value.agent_id == agent.agent_id && value.attempt >= agent.attempt)
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "workflow agent retry attempt is not increasing",
+                    ));
+                }
+                workflow.agents.push(agent.clone());
+            }
+            workflow.revision = *next_revision;
+            Ok(())
+        }
+        WorkflowPatch::ProgressUpdated {
+            fence,
+            next_revision,
+            phases,
+            agents,
+        } => {
+            let workflow = workflow_for_fence_mut(snapshot, envelope, fence, *next_revision)?;
+            if !matches!(
+                workflow.status,
+                SurfaceWorkflowStatus::Running | SurfaceWorkflowStatus::AsyncLaunched
+            ) || phases.iter().enumerate().any(|(index, phase)| {
+                phases[..index]
+                    .iter()
+                    .any(|candidate| candidate.name == phase.name)
+            }) || agents.iter().enumerate().any(|(index, agent)| {
+                agents[..index].iter().any(|candidate| {
+                    candidate.agent_id == agent.agent_id && candidate.attempt == agent.attempt
+                })
+            }) || workflow.agents.iter().any(|existing| {
+                !agents.iter().any(|candidate| {
+                    candidate.agent_id == existing.agent_id && candidate.attempt == existing.attempt
+                })
+            }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "workflow progress snapshot is not valid",
+                ));
+            }
+            workflow.phases.clone_from(phases);
+            workflow.agents.clone_from(agents);
+            workflow.revision = *next_revision;
+            Ok(())
+        }
+        WorkflowPatch::ResultReady {
+            fence,
+            next_revision,
+            result,
+        } => {
+            let workflow = workflow_for_fence_mut(snapshot, envelope, fence, *next_revision)?;
+            if workflow.result.is_some() {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "workflow result already exists",
+                ));
+            }
+            workflow.result = Some(result.clone());
+            workflow.revision = *next_revision;
+            Ok(())
+        }
+        WorkflowPatch::ResultAcknowledged {
+            fence,
+            next_revision,
+            result_id,
+            operation_id,
+        } => {
+            let workflow = workflow_for_fence_mut(snapshot, envelope, fence, *next_revision)?;
+            let Some(result) = workflow.result.as_mut() else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "workflow result does not exist",
+                ));
