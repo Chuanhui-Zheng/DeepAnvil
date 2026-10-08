@@ -3366,3 +3366,845 @@ pub(crate) fn saved_tool_diffs(
         }
     }
     (records.health == StoredSessionHealth::Healthy).then_some(diffs)
+}
+
+#[derive(PartialEq, Eq)]
+struct PreparedSurfaceLine {
+    bytes: Range<u64>,
+    commit_id: Option<SurfaceCommitId>,
+    kind: &'static str,
+}
+
+#[derive(PartialEq, Eq)]
+struct IndexedPreparedSurfaceLine {
+    line: PreparedSurfaceLine,
+    digest: Sha256Digest,
+}
+
+#[derive(Default)]
+struct SurfaceCommitIndex {
+    ordered: Vec<IndexedSurfaceCommit>,
+    by_id: BTreeMap<SurfaceCommitId, usize>,
+    prepared: Option<IndexedPreparedSurfaceLine>,
+    snapshot: Option<Result<crate::thread_store::SessionRecordSnapshot, SurfaceLedgerError>>,
+}
+
+impl SurfaceCommitIndex {
+    fn commit_id(batch: &SurfaceCommitBatch) -> &SurfaceCommitId {
+        match &batch.commit_class {
+            CommitClass::Recorded { commit_id, .. } | CommitClass::Ephemeral { commit_id, .. } => {
+                commit_id
+            }
+        }
+    }
+
+    fn load(path: &Path) -> Result<Self, SurfaceLedgerError> {
+        use crate::thread_store::{SessionRecord, SessionRecordSnapshot};
+        let mut index = Self::default();
+        if !path.exists() {
+            return Ok(index);
+        }
+        let snapshot =
+            SessionRecordSnapshot::open(path).map_err(JsonlSurfaceCommitLedger::io_error)?;
+        let mut records = snapshot
+            .records(crate::thread_store::HydrateImages::NotToolMessages)
+            .map_err(JsonlSurfaceCommitLedger::io_error)?;
+        let mut pending = None;
+        while let Some(record) = records.next() {
+            match record.map_err(JsonlSurfaceCommitLedger::io_error)? {
+                SessionRecord::SurfaceCommitPrepared {
+                    commit_id,
+                    event_count,
+                    batch_digest,
+                    cursor_before,
+                    cursor_after,
+                    durable_revision,
+                    batch,
+                } => {
+                    let kind = batch
+                        .as_ref()
+                        .and_then(|batch| batch.events.first())
+                        .map_or("Unknown", |event| event.event.kind());
+                    let batch = batch.and_then(|batch| batch.into_live().ok()).filter(|batch| {
+                        canonical_id(Self::commit_id(batch)) == commit_id
+                            && event_count == batch.event_count
+                            && batch_digest == batch.batch_digest.as_bytes()
+                            && cursor_before == batch.cursor_before.next_seq.get()
+                            && cursor_after == batch.cursor_after.next_seq.get()
+                            && matches!(batch.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
+                    });
+                    let id = if let Some(batch) = batch {
+                        let id = Self::commit_id(&batch).clone();
+                        if let Some(existing) = index.get(&id) {
+                            if existing.header == SurfaceCommitHeader::from_batch(&batch) {
+                                continue;
+                            }
+                            None
+                        } else {
+                            index.insert_prepared(&batch);
+                            Some(id)
+                        }
+                    } else {
+                        None
+                    };
+                    Self::note_prepared(&mut pending, records.current_line_range(), id, kind)?;
+                }
+                SessionRecord::MalformedSurfacePrepare(line) => {
+                    Self::note_prepared(
+                        &mut pending,
+                        records.line_range(line.len()),
+                        None,
+                        "Unknown",
+                    )?;
+                }
+                SessionRecord::SurfaceCommitCommitted {
+                    commit_id,
+                    event_count,
+                    batch_digest,
+                    cursor_after,
+                    durable_revision,
+                } => {
+                    let id = serde_json::from_value(serde_json::Value::String(commit_id))
+                        .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
+                    if let Some(prepared) = pending.take()
+                        && prepared.commit_id.as_ref() != Some(&id)
+                    {
+                        return Err(SurfaceLedgerError::CommitIdentityConflict);
+                    }
+                    let entry = index
+                        .get_mut(&id)
+                        .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
+                    if !entry.header.matches_receipt(
+                        event_count,
+                        &batch_digest,
+                        cursor_after,
+                        durable_revision,
+                    ) {
+                        return Err(SurfaceLedgerError::CommitIdentityConflict);
+                    }
+                    entry.committed = true;
+                }
+                _ => {}
+            }
+        }
+        drop(records);
+        if let Some(prepared) = pending {
+            let bytes = snapshot
+                .read_range(prepared.bytes.clone())
+                .map_err(JsonlSurfaceCommitLedger::io_error)?;
+            index.prepared = Some(IndexedPreparedSurfaceLine {
+                line: prepared,
+                digest: Sha256Digest::digest(bytes),
+            });
+        }
+        index.snapshot = Some(Ok(snapshot));
+        Ok(index)
+    }
+
+    fn note_prepared(
+        pending: &mut Option<PreparedSurfaceLine>,
+        bytes: Range<u64>,
+        commit_id: Option<SurfaceCommitId>,
+        kind: &'static str,
+    ) -> Result<(), SurfaceLedgerError> {
+        if pending.is_some() {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        *pending = Some(PreparedSurfaceLine {
+            bytes,
+            commit_id,
+            kind,
+        });
+        Ok(())
+    }
+
+    fn get(&self, commit_id: &SurfaceCommitId) -> Option<&IndexedSurfaceCommit> {
+        self.by_id
+            .get(commit_id)
+            .and_then(|index| self.ordered.get(*index))
+    }
+
+    fn get_mut(&mut self, commit_id: &SurfaceCommitId) -> Option<&mut IndexedSurfaceCommit> {
+        let index = *self.by_id.get(commit_id)?;
+        self.ordered.get_mut(index)
+    }
+
+    fn insert_prepared(&mut self, batch: &SurfaceCommitBatch) {
+        let commit_id = Self::commit_id(batch).clone();
+        self.by_id.insert(commit_id, self.ordered.len());
+        self.ordered.push(IndexedSurfaceCommit {
+            committed: false,
+            header: SurfaceCommitHeader::from_batch(batch),
+        });
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static GOAL_CONTINUATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static INTERACTION_ROUTE_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static INTERACTION_REQUEST_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static TERMINAL_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static PENDING_TERMINAL_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static OBSERVED_TERMINAL_CHECKPOINT_FAILURES: OnceLock<(Mutex<HashSet<PathBuf>>, Condvar)> =
+    OnceLock::new();
+#[cfg(test)]
+static ADMISSION_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static PENDING_ADMISSION_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PROVIDER_RESPONSE_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PENDING_PROVIDER_RESPONSE_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PROVIDER_RESPONSE_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static SETTINGS_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static PENDING_SETTINGS_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static TASK_OWNERSHIP_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PENDING_TASK_OWNERSHIP_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static BACKGROUND_TRANSFER_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PENDING_BACKGROUND_TRANSFER_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PROVIDER_COMPLETION_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PENDING_PROVIDER_COMPLETION_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static BACKGROUND_APPROVAL_RESUME_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PENDING_BACKGROUND_APPROVAL_RESUME_CHECKPOINT_FAILURES: OnceLock<
+    Mutex<HashMap<PathBuf, usize>>,
+> = OnceLock::new();
+#[cfg(test)]
+static CAPABILITY_DELIVERY_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PENDING_CAPABILITY_DELIVERY_CHECKPOINT_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PROVIDER_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static PROVIDER_TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static TERMINAL_TASK_RECONCILIATION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static ACTIVE_TASK_ADOPTION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static GENERATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static ADMISSION_REPAIR_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static ITEM_REMOVAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+#[cfg(test)]
+static WORKFLOW_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+type PreparedBatchObserver = Box<dyn Fn(&SurfaceCommitBatch) + Send>;
+#[cfg(test)]
+static PREPARED_BATCH_OBSERVERS: OnceLock<Mutex<HashMap<PathBuf, PreparedBatchObserver>>> =
+    OnceLock::new();
+
+pub struct JsonlSurfaceControlLedger {
+    path: PathBuf,
+    store: JsonlThreadStore,
+}
+
+impl JsonlSurfaceControlLedger {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            store: JsonlThreadStore::new(),
+        }
+    }
+
+    pub fn persist_owner_epoch(&self, owner_epoch: u64) -> Result<(), SurfaceLedgerError> {
+        self.store
+            .append_surface_owner_epoch(&self.path, owner_epoch)
+            .map_err(|_| SurfaceLedgerError::AppendFailed)
+    }
+
+    pub fn persist_finalize_intent(
+        &self,
+        intent: &DurableFinalizeIntent,
+    ) -> Result<(), SurfaceLedgerError> {
+        if let Some(existing) = self
+            .store
+            .probe_surface_finalize_intent(&self.path, &intent.finalize_intent_id)
+            .map_err(|_| SurfaceLedgerError::AppendFailed)?
+        {
+            return if existing == intent.expected_settlements {
+                Ok(())
+            } else {
+                Err(SurfaceLedgerError::CommitIdentityConflict)
+            };
+        }
+        self.store
+            .append_surface_finalize_intent(
+                &self.path,
+                intent.finalize_intent_id.clone(),
+                intent.expected_settlements.clone(),
+            )
+            .map_err(|_| SurfaceLedgerError::AppendFailed)
+    }
+
+    pub fn load_finalize_intent(
+        &self,
+        intent_id: &super::SurfaceFinalizeIntentId,
+    ) -> Result<Option<DurableFinalizeIntent>, SurfaceLedgerError> {
+        self.store
+            .probe_surface_finalize_intent(&self.path, intent_id)
+            .map_err(|_| SurfaceLedgerError::AppendFailed)?
+            .map(|expected_settlements| {
+                DurableFinalizeIntent::new(intent_id.clone(), expected_settlements)
+                    .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)
+            })
+            .transpose()
+    }
+
+    pub fn persist_settlement(
+        &self,
+        receipt: &super::SurfaceSettlementReceipt,
+    ) -> Result<(), SurfaceLedgerError> {
+        self.store
+            .append_surface_settlement(
+                &self.path,
+                canonical_id(&receipt.settlement_id),
+                receipt.receipt_digest.as_bytes().to_vec(),
+            )
+            .map_err(|_| SurfaceLedgerError::AppendFailed)
+    }
+
+    pub fn persist_shutdown_barrier(
+        &self,
+        shutdown: &mut ImmutableShutdownLedger,
+    ) -> Result<(), SurfaceLedgerError> {
+        let record = shutdown
+            .durable_record()
+            .cloned()
+            .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
+        ImmutableShutdownLedger::from_durable_record(record.clone())
+            .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
+        let stored = StoredShutdownBarrierRecordV1::from_live(&record)?;
+        let id = canonical_id(stored.barrier_id());
+        let plan_digest = stored.plan_digest().clone();
+        if let Some((existing_digest, existing_stored)) = self
+            .store
+            .probe_surface_control_record(&self.path, "shutdown", &id)
+            .map_err(|_| SurfaceLedgerError::AppendFailed)?
+        {
+            if existing_digest.as_slice() != plan_digest.as_bytes() {
+                return Err(SurfaceLedgerError::CommitIdentityConflict);
+            }
+            let existing = existing_stored.into_live()?;
+            if existing == record {
+                shutdown
+                    .mark_plan_durable(&record.plan)
+                    .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
+                return Ok(());
+            }
+            let legal_progress = existing.plan == record.plan
+                && matches!(existing.state, ShutdownBarrierState::Closing)
+                && existing
+                    .settled
+                    .iter()
+                    .all(|ack| record.settled.contains(ack));
+            if !legal_progress {
+                return Err(SurfaceLedgerError::CommitIdentityConflict);
+            }
+        }
+        self.store
+            .append_surface_shutdown_barrier(
+                &self.path,
+                id,
+                plan_digest.as_bytes().to_vec(),
+                stored,
+            )
+            .map_err(|_| SurfaceLedgerError::AppendFailed)?;
+        shutdown
+            .mark_plan_durable(&record.plan)
+            .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)
+    }
+
+    pub fn load_shutdown_barrier(
+        &self,
+        barrier_id: &SurfaceSettlementId,
+    ) -> Result<Option<ImmutableShutdownLedger>, SurfaceLedgerError> {
+        let id = canonical_id(barrier_id);
+        self.store
+            .probe_surface_control_record(&self.path, "shutdown", &id)
+            .map_err(|_| SurfaceLedgerError::AppendFailed)?
+            .map(|(outer_digest, stored)| {
+                if stored.barrier_id() != barrier_id
+                    || outer_digest.as_slice() != stored.plan_digest().as_bytes()
+                {
+                    return Err(SurfaceLedgerError::CommitIdentityConflict);
+                }
+                ImmutableShutdownLedger::from_durable_record(stored.into_live()?)
+                    .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)
+            })
+            .transpose()
+    }
+}
+
+fn canonical_id<T: serde::Serialize>(id: &T) -> String {
+    serde_json::to_value(id)
+        .expect("surface id serializes")
+        .as_str()
+        .expect("surface id is a string")
+        .to_owned()
+}
+
+impl JsonlSurfaceCommitLedger {
+    pub fn new(path: impl Into<PathBuf>, cursor_template: SurfaceCursor) -> Self {
+        let path = path.into();
+        let store = JsonlThreadStore::new();
+        let commit_index = SurfaceCommitIndex::load(&path);
+        Self {
+            path,
+            cursor_template,
+            store,
+            commit_index,
+            checkpoint_write_error: None,
+            prepared_tool_history: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A history insertion preserves the batch index and replaces its file.
+    pub(crate) fn refresh_transcript_snapshot(&mut self) -> Result<(), SurfaceLedgerError> {
+        let index = self.commit_index.as_mut().map_err(|error| error.clone())?;
+        index.snapshot = Some(Ok(crate::thread_store::SessionRecordSnapshot::open(
+            &self.path,
+        )
+        .map_err(Self::io_error)?));
+        Ok(())
+    }
+
+    pub(crate) fn take_checkpoint_write_error(&mut self) -> Option<String> {
+        self.checkpoint_write_error
+            .take()
+            .map(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_prepared_batches_for_test(
+        path: PathBuf,
+        observer: Option<PreparedBatchObserver>,
+    ) {
+        let mut observers = PREPARED_BATCH_OBSERVERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        if let Some(observer) = observer {
+            observers.insert(path, observer);
+        } else {
+            observers.remove(&path);
+        }
+    }
+
+    pub(crate) fn latest_recorded_owner_epoch(
+        &self,
+        acquired_epoch: u64,
+    ) -> Result<u64, SurfaceLedgerError> {
+        let index = self.commit_index.as_ref().map_err(Clone::clone)?;
+        let committed_epoch = index
+            .ordered
+            .iter()
+            .filter(|entry| entry.committed)
+            .filter_map(|entry| match entry.header.commit_class {
+                CommitClass::Recorded {
+                    thread_owner_epoch, ..
+                } => Some(thread_owner_epoch.get()),
+                CommitClass::Ephemeral { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let prepared = index
+            .prepared
+            .as_ref()
+            .and_then(|pending| index.get(pending.line.commit_id.as_ref()?));
+        let Some(prepared) = prepared else {
+            return Ok(committed_epoch);
+        };
+        let CommitClass::Recorded {
+            thread_owner_epoch, ..
+        } = prepared.header.commit_class
+        else {
+            return Ok(committed_epoch);
+        };
+        let epoch = thread_owner_epoch.get();
+        // A cut at the next takeover may outlive the sidecar that allocated it.
+        // Fence that epoch before replaying the prepare.
+        let previous_epoch = committed_epoch.max(1);
+        if epoch <= acquired_epoch
+            || (previous_epoch.checked_add(1) == Some(epoch)
+                && prepared.header.takeover_from_epoch
+                    == Some(ThreadOwnerEpoch::new(previous_epoch)))
+        {
+            Ok(committed_epoch.max(epoch))
+        } else {
+            Ok(committed_epoch)
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_terminal_append_failure_once(path: impl Into<PathBuf>) {
+        Self::inject_terminal_append_failures(path, 1);
+    }
+
+    /// Fails the next `count` appends of a batch that ends an operation.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_terminal_append_failures(path: impl Into<PathBuf>, count: usize) {
+        TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_goal_continuation_append_failure_once(path: impl Into<PathBuf>) {
+        GOAL_CONTINUATION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_interaction_route_append_failure_once(path: impl Into<PathBuf>) {
+        INTERACTION_ROUTE_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_interaction_request_append_failure_once(path: impl Into<PathBuf>) {
+        INTERACTION_REQUEST_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_terminal_checkpoint_failure_once(path: impl Into<PathBuf>) {
+        Self::inject_terminal_checkpoint_failures(path, 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_terminal_checkpoint_failures(path: impl Into<PathBuf>, count: usize) {
+        TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_terminal_checkpoint_failure_once(path: impl Into<PathBuf>) {
+        PENDING_TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(path.into(), 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_terminal_checkpoint_failures(path: impl Into<PathBuf>) {
+        let path = path.into();
+        TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path);
+        PENDING_TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path);
+        OBSERVED_TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_terminal_checkpoint_failure(
+        path: impl Into<PathBuf>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let path = path.into();
+        let (observed, changed) = OBSERVED_TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()));
+        let observed = observed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut observed, _) = changed
+            .wait_timeout_while(observed, timeout, |observed| !observed.contains(&path))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        observed.remove(&path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_admission_checkpoint_failures(path: impl Into<PathBuf>, count: usize) {
+        ADMISSION_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_provider_response_checkpoint_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        PROVIDER_RESPONSE_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_provider_response_append_failures(path: impl Into<PathBuf>, count: usize) {
+        PROVIDER_RESPONSE_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_capability_delivery_checkpoint_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        CAPABILITY_DELIVERY_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_settings_checkpoint_failures(path: impl Into<PathBuf>, count: usize) {
+        SETTINGS_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_task_ownership_checkpoint_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        TASK_OWNERSHIP_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_task_ownership_checkpoint_failures(path: impl Into<PathBuf>) {
+        let path = path.into();
+        TASK_OWNERSHIP_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path);
+        PENDING_TASK_OWNERSHIP_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_generation_append_failure_once(path: impl Into<PathBuf>) {
+        GENERATION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_background_transfer_checkpoint_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        BACKGROUND_TRANSFER_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_provider_completion_checkpoint_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        PROVIDER_COMPLETION_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_background_approval_resume_checkpoint_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        BACKGROUND_APPROVAL_RESUME_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_provider_completion_append_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        PROVIDER_COMPLETION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_provider_terminal_append_failures(path: impl Into<PathBuf>, count: usize) {
+        PROVIDER_TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_terminal_task_reconciliation_append_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        TERMINAL_TASK_RECONCILIATION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_active_task_adoption_append_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        ACTIVE_TASK_ADOPTION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_admission_repair_append_failure_once(path: impl Into<PathBuf>) {
+        Self::inject_admission_repair_append_failures(path, 1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_admission_repair_append_failures(path: impl Into<PathBuf>, count: usize) {
+        ADMISSION_REPAIR_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    /// Fails the next `count` appends of a batch that removes items.
+    #[cfg(test)]
+    pub(crate) fn inject_item_removal_append_failures(path: impl Into<PathBuf>, count: usize) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_item_removal_append_failures(path: impl Into<PathBuf>) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_admission_repair_append_failures(path: impl Into<PathBuf>) {
+        ADMISSION_REPAIR_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_manual_compaction_completion_append_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
