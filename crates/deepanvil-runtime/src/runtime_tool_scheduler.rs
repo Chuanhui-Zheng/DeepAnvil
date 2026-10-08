@@ -610,3 +610,615 @@ mod tests {
                             mcp_registry: &registry,
                             sequential_until: &mut 0,
                             tool_allowed: &|_| true,
+                        }),
+                    )
+                    .unwrap();
+                let elapsed = started.elapsed();
+                let builds = deepanvil_tools::registry::registry_builds_on_this_thread() - builds;
+                eprintln!(
+                    "8 reads, {tools} MCP tools, {deny_rules} deny rule: \
+                     {builds} registry builds in {elapsed:?}"
+                );
+                assert!(matches!(dispatch, RuntimeToolDispatch::ReadonlyBatch(_)));
+                assert_eq!(ids(&dispatch).len(), 8);
+                assert!(
+                    builds <= deny_rules,
+                    "{tools} MCP tools, {deny_rules} deny rule: {builds} registry builds"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scheduler_batches_adjacent_readonly_requests_until_first_non_readonly_boundary() {
+        let config = config();
+        let requests = vec![
+            request("read-a", ToolName::ReadFile, ActionKind::Read),
+            request("read-b", ToolName::ListFiles, ActionKind::Read),
+            request("write-a", ToolName::WriteFile, ActionKind::Write),
+            request("read-c", ToolName::ReadFile, ActionKind::Read),
+        ];
+        let sampling_state = RuntimeSamplingRequestState::new();
+
+        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
+            .next_dispatch(&sampling_state, &requests, None)
+            .expect("dispatch");
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::ReadonlyBatch(_)));
+        assert_eq!(ids(&dispatch), vec!["read-a", "read-b"]);
+    }
+
+    #[test]
+    fn scheduler_serializes_billed_network_reads_when_the_operation_has_a_budget() {
+        let mut config = config();
+        config.budget.max_cost_usd_micros = Some(1_000);
+        let fetch = |id: &str| ToolRequest {
+            raw_arguments: Some(json!({"url": "https://example.com/"}).to_string()),
+            ..request(id, ToolName::WebFetch, ActionKind::Network)
+        };
+        let requests = [fetch("first"), fetch("second")];
+        let policy = crate::tool_execution::policy_for_tool_execution(&config);
+        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
+            .next_dispatch(
+                &RuntimeSamplingRequestState::new(),
+                &requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    cwd: Path::new("."),
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch");
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "first"));
+    }
+
+    fn fetch(id: &str) -> ToolRequest {
+        ToolRequest {
+            raw_arguments: Some(json!({"url": format!("https://example.com/{id}")}).to_string()),
+            ..request(id, ToolName::WebFetch, ActionKind::Network)
+        }
+    }
+
+    fn document(id: &str) -> ToolRequest {
+        ToolRequest {
+            raw_arguments: Some(json!({"path": format!("{id}.pdf")}).to_string()),
+            target: Some(format!("{id}.pdf")),
+            ..request(id, ToolName::ReadDocument, ActionKind::Read)
+        }
+    }
+
+    fn budgeted_config() -> RunConfig {
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.tools.max_read_parallel = 4;
+        config.budget.max_tool_calls = Some(10);
+        config.budget.max_cost_usd_micros = Some(1_000_000);
+        config
+    }
+
+    fn budgeted_dispatch<'r>(
+        config: &RunConfig,
+        state: &RuntimeSamplingRequestState,
+        requests: &'r [ToolRequest],
+        budget: NetworkReadBudget,
+    ) -> RuntimeToolDispatch<'r> {
+        let policy = crate::tool_execution::policy_for_tool_execution(config);
+        RuntimeToolDispatchScheduler::new(config, 0)
+            .with_network_budget(budget)
+            .next_dispatch(
+                state,
+                requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    cwd: Path::new("."),
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch")
+    }
+
+    fn tool_calls_left(tool_calls: usize) -> NetworkReadBudget {
+        NetworkReadBudget::Remaining {
+            tool_calls: Some(tool_calls),
+            cost_usd_micros: None,
+        }
+    }
+
+    fn cost_left(cost_usd_micros: u64) -> NetworkReadBudget {
+        NetworkReadBudget::Remaining {
+            tool_calls: None,
+            cost_usd_micros: Some(cost_usd_micros),
+        }
+    }
+
+    #[test]
+    fn scheduler_runs_network_reads_in_parallel_when_the_tool_calls_left_cover_the_batch() {
+        let config = budgeted_config();
+        let requests = [fetch("a"), fetch("b"), fetch("c"), fetch("d")];
+        let dispatch = budgeted_dispatch(
+            &config,
+            &RuntimeSamplingRequestState::new(),
+            &requests,
+            tool_calls_left(10),
+        );
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&dispatch), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn scheduler_shrinks_a_network_batch_to_the_tool_calls_left_then_runs_the_rest_one_by_one() {
+        let config = budgeted_config();
+        let requests = [fetch("a"), fetch("b"), fetch("c"), fetch("d")];
+        let mut state = RuntimeSamplingRequestState::new();
+        let first = budgeted_dispatch(&config, &state, &requests, tool_calls_left(2));
+        let RuntimeToolDispatch::NetworkReadBatch(window) = &first else {
+            panic!("two fetches fit the budget and run together");
+        };
+        assert_eq!(ids(&first), ["a", "b"]);
+        state.advance_tool_cursor_to_window_end(window);
+
+        // One call left, or none: the rest run one at a time, so admission
+        // stops the first call the budget cannot cover before it starts.
+        for left in [1, 0] {
+            let next = budgeted_dispatch(&config, &state, &requests, tool_calls_left(left));
+            assert!(
+                matches!(next, RuntimeToolDispatch::Normal(request) if request.id == "c"),
+                "{left} call(s) left"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_runs_network_reads_in_parallel_only_while_their_fees_fit_the_cost_left() {
+        let config = budgeted_config();
+        let fee = worst_case_service_fee_usd_micros(&fetch("a")).expect("a fetch has a known fee");
+        // DeepSeek bills $0.75 per 1,000 fetches.
+        assert!((750..=751).contains(&fee), "{fee}");
+        let search = ToolRequest {
+            raw_arguments: Some(json!({"query": "rust"}).to_string()),
+            ..request("search", ToolName::WebSearch, ActionKind::Network)
+        };
+        assert_eq!(worst_case_service_fee_usd_micros(&search), Some(fee));
+        let requests = [fetch("a"), fetch("b"), fetch("c")];
+        let state = RuntimeSamplingRequestState::new();
+
+        let covered = budgeted_dispatch(&config, &state, &requests, cost_left(3 * fee));
+        assert!(matches!(covered, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&covered), ["a", "b", "c"]);
+
+        let short = budgeted_dispatch(&config, &state, &requests, cost_left(3 * fee - 1));
+        assert!(matches!(short, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&short), ["a", "b"]);
+
+        let one = budgeted_dispatch(&config, &state, &requests, cost_left(2 * fee - 1));
+        assert!(matches!(one, RuntimeToolDispatch::Normal(request) if request.id == "a"));
+    }
+
+    #[test]
+    fn scheduler_keeps_ocr_reads_sequential_under_a_cost_limit() {
+        let config = budgeted_config();
+        let state = RuntimeSamplingRequestState::new();
+        assert_eq!(worst_case_service_fee_usd_micros(&document("a")), None);
+
+        let documents = [document("a"), document("b")];
+        let dispatch = budgeted_dispatch(&config, &state, &documents, cost_left(1_000_000));
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "a"));
+
+        // A batch stops before an OCR read, even when the fees before it fit.
+        let mixed = [fetch("x"), document("a"), fetch("y")];
+        let dispatch = budgeted_dispatch(&config, &state, &mixed, cost_left(1_000_000));
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "x"));
+
+        // Without a cost limit the page count does not matter.
+        let dispatch = budgeted_dispatch(&config, &state, &documents, tool_calls_left(10));
+        assert!(matches!(dispatch, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&dispatch), ["a", "b"]);
+    }
+
+    #[test]
+    fn scheduler_counts_local_reads_in_a_network_batch_against_the_tool_calls_left() {
+        let config = budgeted_config();
+        let requests = [
+            fetch("a"),
+            request("local", ToolName::ReadFile, ActionKind::Read),
+            fetch("b"),
+        ];
+        let dispatch = budgeted_dispatch(
+            &config,
+            &RuntimeSamplingRequestState::new(),
+            &requests,
+            NetworkReadBudget::Remaining {
+                tool_calls: Some(2),
+                cost_usd_micros: Some(1_000_000),
+            },
+        );
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&dispatch), ["a", "local"]);
+    }
+
+    /// A bash call may be irreversible and an MCP tool may have changed since
+    /// it was confirmed. Only the approval gate a call goes through on its own
+    /// asks the person about either; a batch is checked against the approval
+    /// policy alone, which in full-auto allows both. So neither joins a batch,
+    /// with or without a budget.
+    #[test]
+    fn scheduler_runs_a_bash_call_or_an_mcp_call_on_its_own_never_in_a_batch() {
+        fn dispatch<'r>(
+            config: &RunConfig,
+            registry: &McpRegistry,
+            state: &RuntimeSamplingRequestState,
+            requests: &'r [ToolRequest],
+            budget: NetworkReadBudget,
+        ) -> RuntimeToolDispatch<'r> {
+            let policy = crate::tool_execution::policy_for_tool_execution(config);
+            RuntimeToolDispatchScheduler::new(config, 0)
+                .with_network_budget(budget)
+                .next_dispatch(
+                    state,
+                    requests,
+                    Some(NetworkReadScheduling {
+                        policy: &policy,
+                        cwd: Path::new("."),
+                        mcp_registry: registry,
+                        sequential_until: &mut 0,
+                        tool_allowed: &|_| true,
+                    }),
+                )
+                .expect("dispatch")
+        }
+
+        let config = budgeted_config();
+        let home = tempfile::tempdir().expect("home");
+        let registry = McpRegistry::from_changed_tools_for_test(
+            vec![deepanvil_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let bash = ToolRequest {
+            raw_arguments: Some(json!({"command": "git push --force origin main"}).to_string()),
+            target: Some("git push --force origin main".to_string()),
+            ..request("bash", ToolName::Bash, ActionKind::Shell)
+        };
+        let mcp = ToolRequest {
+            raw_arguments: Some("{}".to_string()),
+            target: None,
+            ..request(
+                "mcp",
+                ToolName::Mcp("mcp__docs__search".to_string()),
+                ActionKind::Read,
+            )
+        };
+        let local = |id| request(id, ToolName::ReadFile, ActionKind::Read);
+
+        for budget in [
+            NetworkReadBudget::UNLIMITED,
+            NetworkReadBudget::Remaining {
+                tool_calls: Some(10),
+                cost_usd_micros: Some(1_000_000),
+            },
+        ] {
+            for call in [&bash, &mcp] {
+                let id = call.id.as_str();
+                // Between network reads, the call ends the batch and runs next,
+                // on its own.
+                let requests = [fetch("a"), fetch("b"), call.clone(), fetch("c")];
+                let mut state = RuntimeSamplingRequestState::new();
+                let first = dispatch(&config, &registry, &state, &requests, budget);
+                let RuntimeToolDispatch::NetworkReadBatch(window) = &first else {
+                    panic!("{id}, {budget:?}: the fetches before it run together");
+                };
+                assert_eq!(ids(&first), ["a", "b"], "{id}, {budget:?}");
+                state.advance_tool_cursor_to_window_end(window);
+                let next = dispatch(&config, &registry, &state, &requests, budget);
+                assert!(
+                    matches!(next, RuntimeToolDispatch::Normal(request) if request.id == id),
+                    "{id}, {budget:?}"
+                );
+
+                // Ahead of network reads or local reads, it runs on its own.
+                for requests in [
+                    [call.clone(), fetch("a"), fetch("b")],
+                    [call.clone(), local("x"), local("y")],
+                ] {
+                    let first = dispatch(
+                        &config,
+                        &registry,
+                        &RuntimeSamplingRequestState::new(),
+                        &requests,
+                        budget,
+                    );
+                    assert!(
+                        matches!(first, RuntimeToolDispatch::Normal(request) if request.id == id),
+                        "{id}, {budget:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduler_limits_a_parallel_window_to_remaining_tool_call_allowance() {
+        let config = config();
+        let fetch = |id: &str| ToolRequest {
+            raw_arguments: Some(json!({"url": "https://example.com/"}).to_string()),
+            ..request(id, ToolName::WebFetch, ActionKind::Network)
+        };
+        let requests = [fetch("first"), fetch("second")];
+        let policy = crate::tool_execution::policy_for_tool_execution(&config);
+        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
+            .with_parallel_limit(Some(1))
+            .next_dispatch(
+                &RuntimeSamplingRequestState::new(),
+                &requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    cwd: Path::new("."),
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch");
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "first"));
+    }
+
+    #[test]
+    fn operation_admission_leaves_the_last_network_call_available_for_dispatch() {
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut operation = crate::operation_context::OperationContext::for_tests(
+            deepanvil_core::budget::BudgetSpec {
+                max_tool_calls: Some(3),
+                ..Default::default()
+            },
+            "network-call-allowance",
+        );
+        operation
+            .admit_tool_call("turn", "used-1", "web_fetch")
+            .unwrap()
+            .unwrap();
+        operation
+            .admit_tool_call("turn", "used-2", "web_fetch")
+            .unwrap()
+            .unwrap();
+        let fetch = |id: &str| ToolRequest {
+            raw_arguments: Some(json!({"url": "https://example.com/"}).to_string()),
+            ..request(id, ToolName::WebFetch, ActionKind::Network)
+        };
+        let requests = [fetch("last-allowed"), fetch("must-wait")];
+        let policy = crate::tool_execution::policy_for_tool_execution(&config);
+        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
+            .with_parallel_limit(crate::tool_turn::remaining_tool_call_allowance(Some(
+                &operation,
+            )))
+            .next_dispatch(
+                &RuntimeSamplingRequestState::new(),
+                &requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    cwd: Path::new("."),
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch");
+
+        assert!(
+            matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "last-allowed")
+        );
+    }
+
+    #[test]
+    fn subagent_batch_fits_the_remaining_tool_call_allowance() {
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut operation = crate::operation_context::OperationContext::for_tests(
+            deepanvil_core::budget::BudgetSpec {
+                max_tool_calls: Some(3),
+                ..Default::default()
+            },
+            "subagent-call-allowance",
+        );
+        operation
+            .admit_tool_call("turn", "used-1", "web_fetch")
+            .unwrap()
+            .unwrap();
+        operation
+            .admit_tool_call("turn", "used-2", "web_fetch")
+            .unwrap()
+            .unwrap();
+        let requests = [
+            subagent_request("last-allowed"),
+            subagent_request("must-wait"),
+        ];
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0).with_parallel_limit(
+            crate::tool_turn::remaining_tool_call_allowance(Some(&operation)),
+        );
+        let dispatch = dispatch_under_policy(
+            &scheduler,
+            &config,
+            &RuntimeSamplingRequestState::new(),
+            &requests,
+        );
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::SubagentBatch(_)));
+        assert_eq!(ids(&dispatch), ["last-allowed"]);
+    }
+
+    #[test]
+    fn scheduler_serializes_same_document_reads() {
+        let config = config();
+        let read = |id: &str, offset: u64| ToolRequest {
+            raw_arguments: Some(json!({"path": "paper.pdf", "offset": offset}).to_string()),
+            ..ToolRequest {
+                target: Some("paper.pdf".to_string()),
+                ..request(id, ToolName::ReadDocument, ActionKind::Read)
+            }
+        };
+        let requests = [read("first", 0), read("second", 100)];
+        let policy = crate::tool_execution::policy_for_tool_execution(&config);
+        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
+            .next_dispatch(
+                &RuntimeSamplingRequestState::new(),
+                &requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    cwd: Path::new("."),
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch");
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "first"));
+    }
+
+    #[test]
+    fn scheduler_keeps_goal_control_tools_out_of_readonly_batches() {
+        let config = config();
+        let requests = vec![
+            request("read-a", ToolName::ReadFile, ActionKind::Read),
+            request("goal-update", ToolName::UpdateGoal, ActionKind::Read),
+            request("read-b", ToolName::ReadFile, ActionKind::Read),
+        ];
+        let mut sampling_state = RuntimeSamplingRequestState::new();
+
+        let first = RuntimeToolDispatchScheduler::new(&config, 0)
+            .next_dispatch(&sampling_state, &requests, None)
+            .expect("first dispatch");
+        assert!(matches!(first, RuntimeToolDispatch::ReadonlyBatch(_)));
+        assert_eq!(ids(&first), vec!["read-a"]);
+
+        sampling_state.advance_tool_cursor_one(requests.len());
+        let second = RuntimeToolDispatchScheduler::new(&config, 0)
+            .next_dispatch(&sampling_state, &requests, None)
+            .expect("goal dispatch");
+        assert!(matches!(second, RuntimeToolDispatch::Normal(_)));
+        assert_eq!(ids(&second), vec!["goal-update"]);
+    }
+
+    #[test]
+    fn scheduler_batches_adjacent_sync_subagents_until_first_non_batchable_boundary() {
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        let async_request = ToolRequest {
+            id: "agent-async".to_string(),
+            raw_arguments: Some(
+                json!({
+                    "description": "async task",
+                    "prompt": "inspect later",
+                    "mode": "async"
+                })
+                .to_string(),
+            ),
+            ..subagent_request("agent-async")
+        };
+        let requests = vec![
+            subagent_request("agent-a"),
+            subagent_request("agent-b"),
+            async_request,
+            subagent_request("agent-c"),
+        ];
+        let sampling_state = RuntimeSamplingRequestState::new();
+
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+        let dispatch = dispatch_under_policy(&scheduler, &config, &sampling_state, &requests);
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::SubagentBatch(_)));
+        assert_eq!(ids(&dispatch), vec!["agent-a", "agent-b"]);
+    }
+
+    /// A batch of subagents runs without the approval gate, so it holds only
+    /// calls the policy lets run without asking: a call the mode asks about,
+    /// one a rule denies or asks about, and any call under a strict review
+    /// meet the gate alone.
+    #[test]
+    fn scheduler_batches_only_subagents_the_policy_lets_run_without_asking() {
+        let requests = vec![
+            subagent_request("agent-a"),
+            subagent_request("agent-b"),
+            subagent_request("agent-c"),
+        ];
+        let state = RuntimeSamplingRequestState::new();
+        fn normal(dispatch: &RuntimeToolDispatch<'_>, id: &str) -> bool {
+            matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == id)
+        }
+
+        let mut config = config();
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+        let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
+        assert!(normal(&dispatch, "agent-a"), "suggest asks about each");
+
+        config.approval_mode = ApprovalMode::FullAuto;
+        for decision in [Decision::Deny, Decision::Prompt] {
+            config.permission_rules.rules =
+                vec![PermissionRule::new("subagent", "inspect agent-b", decision)];
+            let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+            let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
+            assert!(matches!(dispatch, RuntimeToolDispatch::SubagentBatch(_)));
+            assert_eq!(ids(&dispatch), ["agent-a"], "{decision:?}");
+            let mut at_b = RuntimeSamplingRequestState::new();
+            at_b.advance_tool_cursor_one(requests.len());
+            let dispatch = dispatch_under_policy(&scheduler, &config, &at_b, &requests);
+            assert!(normal(&dispatch, "agent-b"), "{decision:?}");
+        }
+
+        config.permission_rules.rules = Vec::new();
+        let mut strict = RuntimeSamplingRequestState::new();
+        strict.permission_overlay.merge_strict_auto_review(true);
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+        let dispatch = dispatch_under_policy(&scheduler, &config, &strict, &requests);
+        assert!(normal(&dispatch, "agent-a"), "a strict review asks");
+
+        let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
+        assert_eq!(ids(&dispatch), ["agent-a", "agent-b", "agent-c"]);
+    }
+
+    #[test]
+    fn scheduler_dispatches_non_batchable_current_request_as_normal_single_tool() {
+        let config = config();
+        let requests = vec![
+            request("shell-a", ToolName::Bash, ActionKind::Shell),
+            request("read-a", ToolName::ReadFile, ActionKind::Read),
+        ];
+        let sampling_state = RuntimeSamplingRequestState::new();
+
+        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
+            .next_dispatch(&sampling_state, &requests, None)
+            .expect("dispatch");
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(_)));
+        assert_eq!(ids(&dispatch), vec!["shell-a"]);
+    }
+
+    #[test]
+    fn scheduler_returns_none_when_sampling_state_has_no_current_request() {
+        let config = config();
+        let requests = vec![request("read-a", ToolName::ReadFile, ActionKind::Read)];
+        let mut sampling_state = RuntimeSamplingRequestState::new();
+        sampling_state.advance_tool_cursor_one(requests.len());
+
+        assert!(
+            RuntimeToolDispatchScheduler::new(&config, 0)
+                .next_dispatch(&sampling_state, &requests, None)
+                .is_none()
+        );
+    }
+}
