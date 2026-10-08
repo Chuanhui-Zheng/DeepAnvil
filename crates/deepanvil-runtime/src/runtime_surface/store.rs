@@ -2524,3 +2524,845 @@ impl StoredShutdownThreadPlanV1 {
                 owner_epoch: *owner_epoch,
                 operations: operations
                     .iter()
+                    .map(StoredShutdownOperationPlanV1::from_live)
+                    .collect::<Result<Vec<_>, _>>()?,
+                session_closed: session_closed.into(),
+                catalog_closed: StoredHostReceiptAckRequirementV1::from_live(catalog_closed)?,
+            },
+            ShutdownThreadPlan::Ephemeral {
+                thread_id,
+                owner_epoch,
+                persistence,
+                operations,
+                session_closed,
+            } => Self::Ephemeral {
+                thread_id: thread_id.clone(),
+                owner_epoch: *owner_epoch,
+                persistence: StoredEphemeralThreadPersistenceV1::from_live(persistence),
+                operations: operations
+                    .iter()
+                    .map(StoredShutdownOperationPlanV1::from_live)
+                    .collect::<Result<Vec<_>, _>>()?,
+                session_closed: session_closed.into(),
+            },
+        })
+    }
+
+    fn into_live(self) -> ShutdownThreadPlan {
+        match self {
+            Self::Recorded {
+                thread_id,
+                owner_epoch,
+                operations,
+                session_closed,
+                catalog_closed,
+            } => ShutdownThreadPlan::Recorded {
+                thread_id,
+                owner_epoch,
+                operations: operations
+                    .into_iter()
+                    .map(StoredShutdownOperationPlanV1::into_live)
+                    .collect(),
+                session_closed: session_closed.into(),
+                catalog_closed: catalog_closed.into_live(),
+            },
+            Self::Ephemeral {
+                thread_id,
+                owner_epoch,
+                persistence,
+                operations,
+                session_closed,
+            } => ShutdownThreadPlan::Ephemeral {
+                thread_id,
+                owner_epoch,
+                persistence: persistence.into_live(),
+                operations: operations
+                    .into_iter()
+                    .map(StoredShutdownOperationPlanV1::into_live)
+                    .collect(),
+                session_closed: session_closed.into(),
+            },
+        }
+    }
+}
+
+impl StoredEphemeralThreadPersistenceV1 {
+    fn from_live(value: &EphemeralThreadPersistence) -> Self {
+        match value {
+            EphemeralThreadPersistence::EphemeralNonCataloguedOneShot { close_after } => {
+                Self::NonCataloguedOneShot {
+                    close_after: *close_after,
+                }
+            }
+            EphemeralThreadPersistence::EphemeralAttached => Self::Attached,
+        }
+    }
+
+    fn into_live(self) -> EphemeralThreadPersistence {
+        match self {
+            Self::NonCataloguedOneShot { close_after } => {
+                EphemeralThreadPersistence::EphemeralNonCataloguedOneShot { close_after }
+            }
+            Self::Attached => EphemeralThreadPersistence::EphemeralAttached,
+        }
+    }
+}
+
+impl StoredShutdownOperationPlanV1 {
+    fn from_live(value: &ShutdownOperationPlan) -> Result<Self, SurfaceLedgerError> {
+        Ok(match value {
+            ShutdownOperationPlan::ExistingTerminal {
+                operation_id,
+                finalize_intent_id,
+                terminal_commit_id,
+                requirement,
+            } => Self::ExistingTerminal {
+                operation_id: operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: terminal_commit_id.clone(),
+                requirement: requirement.into(),
+            },
+            ShutdownOperationPlan::PlannedFinalization {
+                operation_id,
+                source_phase,
+                finalize_intent_id,
+                terminal_commit_id,
+                selected_cause,
+                expected_settlements,
+                requirement,
+            } => Self::PlannedFinalization {
+                operation_id: operation_id.clone(),
+                source_phase: (*source_phase).into(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: terminal_commit_id.clone(),
+                selected_cause: StoredShutdownSelectedCauseV1::from_live(selected_cause),
+                expected_settlements: expected_settlements.clone(),
+                requirement: requirement.into(),
+            },
+        })
+    }
+
+    fn into_live(self) -> ShutdownOperationPlan {
+        match self {
+            Self::ExistingTerminal {
+                operation_id,
+                finalize_intent_id,
+                terminal_commit_id,
+                requirement,
+            } => ShutdownOperationPlan::ExistingTerminal {
+                operation_id,
+                finalize_intent_id,
+                terminal_commit_id,
+                requirement: requirement.into(),
+            },
+            Self::PlannedFinalization {
+                operation_id,
+                source_phase,
+                finalize_intent_id,
+                terminal_commit_id,
+                selected_cause,
+                expected_settlements,
+                requirement,
+            } => ShutdownOperationPlan::PlannedFinalization {
+                operation_id,
+                source_phase: source_phase.into(),
+                finalize_intent_id,
+                terminal_commit_id,
+                selected_cause: selected_cause.into_live(),
+                expected_settlements,
+                requirement: requirement.into(),
+            },
+        }
+    }
+}
+
+impl From<ShutdownOperationSourcePhase> for StoredShutdownOperationSourcePhaseV1 {
+    fn from(value: ShutdownOperationSourcePhase) -> Self {
+        match value {
+            ShutdownOperationSourcePhase::Requested => Self::Requested,
+            ShutdownOperationSourcePhase::AdmittedReserved => Self::AdmittedReserved,
+            ShutdownOperationSourcePhase::AdmittedStarted => Self::AdmittedStarted,
+            ShutdownOperationSourcePhase::Suspended => Self::Suspended,
+            ShutdownOperationSourcePhase::BackgroundOwned => Self::BackgroundOwned,
+            ShutdownOperationSourcePhase::Finalizing => Self::Finalizing,
+            ShutdownOperationSourcePhase::FinalizingDegraded => Self::FinalizingDegraded,
+        }
+    }
+}
+
+impl From<StoredShutdownOperationSourcePhaseV1> for ShutdownOperationSourcePhase {
+    fn from(value: StoredShutdownOperationSourcePhaseV1) -> Self {
+        match value {
+            StoredShutdownOperationSourcePhaseV1::Requested => Self::Requested,
+            StoredShutdownOperationSourcePhaseV1::AdmittedReserved => Self::AdmittedReserved,
+            StoredShutdownOperationSourcePhaseV1::AdmittedStarted => Self::AdmittedStarted,
+            StoredShutdownOperationSourcePhaseV1::Suspended => Self::Suspended,
+            StoredShutdownOperationSourcePhaseV1::BackgroundOwned => Self::BackgroundOwned,
+            StoredShutdownOperationSourcePhaseV1::Finalizing => Self::Finalizing,
+            StoredShutdownOperationSourcePhaseV1::FinalizingDegraded => Self::FinalizingDegraded,
+        }
+    }
+}
+
+impl StoredShutdownSelectedCauseV1 {
+    fn from_live(value: &ShutdownSelectedCause) -> Self {
+        match value {
+            ShutdownSelectedCause::ExistingWinning { cause } => Self::ExistingWinning {
+                cause: cause.clone(),
+            },
+            ShutdownSelectedCause::Requested { cause } => Self::Requested {
+                host_shutdown: *cause == ShutdownRequestCause::HostShutdown,
+            },
+        }
+    }
+
+    fn into_live(self) -> ShutdownSelectedCause {
+        match self {
+            Self::ExistingWinning { cause } => ShutdownSelectedCause::ExistingWinning { cause },
+            Self::Requested { host_shutdown } => ShutdownSelectedCause::Requested {
+                cause: if host_shutdown {
+                    ShutdownRequestCause::HostShutdown
+                } else {
+                    ShutdownRequestCause::ThreadClose
+                },
+            },
+        }
+    }
+}
+
+impl From<&ThreadCursorAckRequirement> for StoredThreadCursorAckRequirementV1 {
+    fn from(value: &ThreadCursorAckRequirement) -> Self {
+        Self {
+            thread_id: value.thread_id.clone(),
+            family: value.family,
+            event_id: value.event_id.clone(),
+            commit_id: value.commit_id.clone(),
+        }
+    }
+}
+
+impl From<StoredThreadCursorAckRequirementV1> for ThreadCursorAckRequirement {
+    fn from(value: StoredThreadCursorAckRequirementV1) -> Self {
+        Self {
+            thread_id: value.thread_id,
+            family: value.family,
+            event_id: value.event_id,
+            commit_id: value.commit_id,
+        }
+    }
+}
+
+impl From<&OperationTerminalAckRequirement> for StoredOperationTerminalAckRequirementV1 {
+    fn from(value: &OperationTerminalAckRequirement) -> Self {
+        Self {
+            thread_id: value.thread_id.clone(),
+            thread_owner_epoch: value.thread_owner_epoch,
+            operation_id: value.operation_id.clone(),
+            terminal_commit_id: value.terminal_commit_id.clone(),
+        }
+    }
+}
+
+impl From<StoredOperationTerminalAckRequirementV1> for OperationTerminalAckRequirement {
+    fn from(value: StoredOperationTerminalAckRequirementV1) -> Self {
+        Self {
+            thread_id: value.thread_id,
+            thread_owner_epoch: value.thread_owner_epoch,
+            operation_id: value.operation_id,
+            terminal_commit_id: value.terminal_commit_id,
+        }
+    }
+}
+
+impl StoredHostReceiptAckRequirementV1 {
+    fn from_live(value: &HostReceiptAckRequirement) -> Result<Self, SurfaceLedgerError> {
+        let identity = match &value.identity {
+            HostReceiptRequirementIdentity::SessionCatalog {
+                thread_id,
+                revision,
+            } => StoredShutdownHostRequirementIdentityV1::SessionCatalog {
+                thread_id: thread_id.clone(),
+                revision: *revision,
+            },
+            HostReceiptRequirementIdentity::HostLifecycle {
+                host_incarnation,
+                revision,
+            } => StoredShutdownHostRequirementIdentityV1::HostLifecycle {
+                host_incarnation: host_incarnation.clone(),
+                revision: *revision,
+            },
+            _ => return Err(SurfaceLedgerError::CommitIdentityConflict),
+        };
+        Ok(Self {
+            host_incarnation: value.host_incarnation.clone(),
+            identity,
+            commit_id: value.commit_id.clone(),
+            receipt_digest: value.receipt_digest.clone(),
+        })
+    }
+
+    fn into_live(self) -> HostReceiptAckRequirement {
+        let identity = match self.identity {
+            StoredShutdownHostRequirementIdentityV1::SessionCatalog {
+                thread_id,
+                revision,
+            } => HostReceiptRequirementIdentity::SessionCatalog {
+                thread_id,
+                revision,
+            },
+            StoredShutdownHostRequirementIdentityV1::HostLifecycle {
+                host_incarnation,
+                revision,
+            } => HostReceiptRequirementIdentity::HostLifecycle {
+                host_incarnation,
+                revision,
+            },
+        };
+        HostReceiptAckRequirement {
+            host_incarnation: self.host_incarnation,
+            identity,
+            commit_id: self.commit_id,
+            receipt_digest: self.receipt_digest,
+        }
+    }
+}
+
+impl StoredShutdownBarrierStateV1 {
+    fn from_live(value: &ShutdownBarrierState) -> Result<Self, SurfaceLedgerError> {
+        Ok(match value {
+            ShutdownBarrierState::Closing => Self::Closing,
+            ShutdownBarrierState::Closed { retained_output } => Self::Closed {
+                retained_output: StoredRetainedShutdownOutputV1::from_live(retained_output)?,
+            },
+        })
+    }
+
+    fn into_live(self) -> ShutdownBarrierState {
+        match self {
+            Self::Closing => ShutdownBarrierState::Closing,
+            Self::Closed { retained_output } => ShutdownBarrierState::Closed {
+                retained_output: retained_output.into_live(),
+            },
+        }
+    }
+}
+
+impl StoredRetainedShutdownOutputV1 {
+    fn from_live(value: &RetainedShutdownOutput) -> Result<Self, SurfaceLedgerError> {
+        Ok(match value {
+            RetainedShutdownOutput::CloseThread { output } => Self::CloseThread {
+                output: StoredClosedThreadReceiptV1::from_live(output),
+            },
+            RetainedShutdownOutput::ShutdownHost { output } => Self::ShutdownHost {
+                host_incarnation: output.host_incarnation.clone(),
+                host_receipt: StoredHostShutdownReceiptV1::from_live(&output.host_receipt),
+                closed_threads: output
+                    .closed_threads
+                    .iter()
+                    .map(StoredClosedThreadReceiptV1::from_live)
+                    .collect(),
+            },
+        })
+    }
+
+    fn into_live(self) -> RetainedShutdownOutput {
+        match self {
+            Self::CloseThread { output } => RetainedShutdownOutput::CloseThread {
+                output: output.into_live(),
+            },
+            Self::ShutdownHost {
+                host_incarnation,
+                host_receipt,
+                closed_threads,
+            } => RetainedShutdownOutput::ShutdownHost {
+                output: ShutdownHostOutput {
+                    host_incarnation,
+                    host_receipt: host_receipt.into_live(),
+                    closed_threads: closed_threads
+                        .into_iter()
+                        .map(StoredClosedThreadReceiptV1::into_live)
+                        .collect(),
+                },
+            },
+        }
+    }
+}
+
+impl StoredClosedThreadReceiptV1 {
+    fn from_live(value: &ClosedThreadReceipt) -> Self {
+        match value {
+            ClosedThreadReceipt::Recorded {
+                thread_id,
+                operation_terminals,
+                closed_cursor,
+                catalog_receipt,
+            } => Self::Recorded {
+                thread_id: thread_id.clone(),
+                operation_terminals: operation_terminals
+                    .iter()
+                    .map(StoredOperationTerminalAtCursorV1::from_live)
+                    .collect(),
+                closed_cursor: closed_cursor.clone(),
+                catalog_receipt: StoredSessionCatalogReceiptV1::from_live(catalog_receipt),
+            },
+            ClosedThreadReceipt::Ephemeral {
+                thread_id,
+                persistence,
+                operation_terminals,
+                closed_cursor,
+            } => Self::Ephemeral {
+                thread_id: thread_id.clone(),
+                persistence: StoredEphemeralThreadPersistenceV1::from_live(persistence),
+                operation_terminals: operation_terminals
+                    .iter()
+                    .map(StoredOperationTerminalAtCursorV1::from_live)
+                    .collect(),
+                closed_cursor: closed_cursor.clone(),
+            },
+        }
+    }
+
+    fn into_live(self) -> ClosedThreadReceipt {
+        match self {
+            Self::Recorded {
+                thread_id,
+                operation_terminals,
+                closed_cursor,
+                catalog_receipt,
+            } => ClosedThreadReceipt::Recorded {
+                thread_id,
+                operation_terminals: operation_terminals
+                    .into_iter()
+                    .map(StoredOperationTerminalAtCursorV1::into_live)
+                    .collect(),
+                closed_cursor,
+                catalog_receipt: catalog_receipt.into_live(),
+            },
+            Self::Ephemeral {
+                thread_id,
+                persistence,
+                operation_terminals,
+                closed_cursor,
+            } => ClosedThreadReceipt::Ephemeral {
+                thread_id,
+                persistence: persistence.into_live(),
+                operation_terminals: operation_terminals
+                    .into_iter()
+                    .map(StoredOperationTerminalAtCursorV1::into_live)
+                    .collect(),
+                closed_cursor,
+            },
+        }
+    }
+}
+
+impl StoredOperationTerminalAtCursorV1 {
+    fn from_live(value: &OperationTerminalAtCursor) -> Self {
+        Self {
+            operation_id: value.operation_id.clone(),
+            terminal: value.terminal.clone(),
+            completion_proof: value.completion_proof.clone(),
+            cursor: value.cursor.clone(),
+            commit_class: value.commit_class.clone(),
+            batch_digest: value.batch_digest.clone(),
+        }
+    }
+
+    fn into_live(self) -> OperationTerminalAtCursor {
+        OperationTerminalAtCursor {
+            operation_id: self.operation_id,
+            terminal: self.terminal,
+            completion_proof: self.completion_proof,
+            cursor: self.cursor,
+            commit_class: self.commit_class,
+            batch_digest: self.batch_digest,
+        }
+    }
+}
+
+impl StoredSessionCatalogReceiptV1 {
+    fn from_live(value: &SurfaceSessionCatalogReceipt) -> Self {
+        Self {
+            catalog_revision: value.catalog_revision,
+            thread_id: value.thread_id.clone(),
+            action: value.action.into(),
+        }
+    }
+
+    fn into_live(self) -> SurfaceSessionCatalogReceipt {
+        SurfaceSessionCatalogReceipt {
+            catalog_revision: self.catalog_revision,
+            thread_id: self.thread_id,
+            action: self.action.into(),
+        }
+    }
+}
+
+impl From<SurfaceSessionCatalogAction> for StoredSessionCatalogActionV1 {
+    fn from(value: SurfaceSessionCatalogAction) -> Self {
+        match value {
+            SurfaceSessionCatalogAction::Created => Self::Created,
+            SurfaceSessionCatalogAction::Opened => Self::Opened,
+            SurfaceSessionCatalogAction::Loaded => Self::Loaded,
+            SurfaceSessionCatalogAction::Forked => Self::Forked,
+            SurfaceSessionCatalogAction::Closed => Self::Closed,
+            SurfaceSessionCatalogAction::Removed => Self::Removed,
+        }
+    }
+}
+
+impl From<StoredSessionCatalogActionV1> for SurfaceSessionCatalogAction {
+    fn from(value: StoredSessionCatalogActionV1) -> Self {
+        match value {
+            StoredSessionCatalogActionV1::Created => Self::Created,
+            StoredSessionCatalogActionV1::Opened => Self::Opened,
+            StoredSessionCatalogActionV1::Loaded => Self::Loaded,
+            StoredSessionCatalogActionV1::Forked => Self::Forked,
+            StoredSessionCatalogActionV1::Closed => Self::Closed,
+            StoredSessionCatalogActionV1::Removed => Self::Removed,
+        }
+    }
+}
+
+impl StoredHostShutdownReceiptV1 {
+    fn from_live(value: &SurfaceHostShutdownReceipt) -> Self {
+        Self {
+            host_incarnation: value.host_incarnation.clone(),
+            lifecycle_revision: value.lifecycle_revision,
+            barrier_id: value.barrier_id.clone(),
+            shutdown_commit_id: value.shutdown_commit_id.clone(),
+            closed_at: value.closed_at,
+        }
+    }
+
+    fn into_live(self) -> SurfaceHostShutdownReceipt {
+        SurfaceHostShutdownReceipt {
+            host_incarnation: self.host_incarnation,
+            lifecycle_revision: self.lifecycle_revision,
+            barrier_id: self.barrier_id,
+            shutdown_commit_id: self.shutdown_commit_id,
+            stage: SurfaceHostShutdownStage::Last,
+            closed_at: self.closed_at,
+        }
+    }
+}
+
+impl StoredShutdownAckV1 {
+    fn from_live(value: &MutationCommitAck) -> Result<Self, SurfaceLedgerError> {
+        Ok(match value {
+            MutationCommitAck::ThreadLocalCursor {
+                cursor,
+                family,
+                event_id,
+                commit_class,
+            } => Self::ThreadLocalCursor {
+                cursor: cursor.clone(),
+                family: *family,
+                event_id: event_id.clone(),
+                commit_class: commit_class.clone(),
+            },
+            MutationCommitAck::OperationTerminalAck {
+                thread_id,
+                thread_owner_epoch,
+                operation_id,
+                value,
+            } => Self::OperationTerminal {
+                thread_id: thread_id.clone(),
+                thread_owner_epoch: *thread_owner_epoch,
+                operation_id: operation_id.clone(),
+                value: StoredOperationTerminalAtCursorV1::from_live(value),
+            },
+            MutationCommitAck::HostCommitAck {
+                host_incarnation,
+                identity:
+                    HostReceiptIdentityPair::SessionCatalog {
+                        thread_id,
+                        revision,
+                        receipt,
+                    },
+                commit_id,
+                receipt_digest,
+            } => Self::SessionCatalog {
+                host_incarnation: host_incarnation.clone(),
+                thread_id: thread_id.clone(),
+                revision: *revision,
+                receipt: StoredSessionCatalogReceiptV1::from_live(receipt),
+                commit_id: commit_id.clone(),
+                receipt_digest: receipt_digest.clone(),
+            },
+            MutationCommitAck::HostCommitAck {
+                host_incarnation,
+                identity:
+                    HostReceiptIdentityPair::HostLifecycle {
+                        host_incarnation: identity_host,
+                        revision,
+                        receipt,
+                    },
+                commit_id,
+                receipt_digest,
+            } if identity_host == host_incarnation => Self::HostLifecycle {
+                host_incarnation: host_incarnation.clone(),
+                revision: *revision,
+                receipt: StoredHostShutdownReceiptV1::from_live(receipt),
+                commit_id: commit_id.clone(),
+                receipt_digest: receipt_digest.clone(),
+            },
+            _ => return Err(SurfaceLedgerError::CommitIdentityConflict),
+        })
+    }
+
+    fn into_live(self) -> MutationCommitAck {
+        match self {
+            Self::ThreadLocalCursor {
+                cursor,
+                family,
+                event_id,
+                commit_class,
+            } => MutationCommitAck::ThreadLocalCursor {
+                cursor,
+                family,
+                event_id,
+                commit_class,
+            },
+            Self::OperationTerminal {
+                thread_id,
+                thread_owner_epoch,
+                operation_id,
+                value,
+            } => MutationCommitAck::OperationTerminalAck {
+                thread_id,
+                thread_owner_epoch,
+                operation_id,
+                value: value.into_live(),
+            },
+            Self::SessionCatalog {
+                host_incarnation,
+                thread_id,
+                revision,
+                receipt,
+                commit_id,
+                receipt_digest,
+            } => MutationCommitAck::HostCommitAck {
+                host_incarnation,
+                identity: HostReceiptIdentityPair::SessionCatalog {
+                    thread_id,
+                    revision,
+                    receipt: receipt.into_live(),
+                },
+                commit_id,
+                receipt_digest,
+            },
+            Self::HostLifecycle {
+                host_incarnation,
+                revision,
+                receipt,
+                commit_id,
+                receipt_digest,
+            } => MutationCommitAck::HostCommitAck {
+                identity: HostReceiptIdentityPair::HostLifecycle {
+                    host_incarnation: host_incarnation.clone(),
+                    revision,
+                    receipt: receipt.into_live(),
+                },
+                host_incarnation,
+                commit_id,
+                receipt_digest,
+            },
+        }
+    }
+}
+
+pub struct JsonlSurfaceCommitLedger {
+    path: PathBuf,
+    cursor_template: SurfaceCursor,
+    store: JsonlThreadStore,
+    commit_index: Result<SurfaceCommitIndex, SurfaceLedgerError>,
+    // Live callers retry CheckpointFailed. Cold open also reports the I/O cause.
+    checkpoint_write_error: Option<std::io::Error>,
+    prepared_tool_history: Option<PreparedToolHistory>,
+}
+
+struct PreparedToolHistory {
+    commit_id: SurfaceCommitId,
+    results: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
+}
+
+pub(crate) struct PositionedSurfaceBatch {
+    pub(crate) committed: bool,
+    pub(crate) batch: SurfaceCommitBatch,
+    pub(crate) offset: u64,
+    pub(crate) tool_history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
+}
+
+#[derive(Clone)]
+struct IndexedSurfaceCommit {
+    committed: bool,
+    header: SurfaceCommitHeader,
+}
+
+/// Receipt index only. Event payloads (including images) are streamed from the
+/// ledger during replay, not retained for the lifetime of the actor.
+#[derive(Clone, PartialEq)]
+struct SurfaceCommitHeader {
+    commit_class: CommitClass,
+    event_count: u32,
+    batch_digest: Sha256Digest,
+    cursor_before: SurfaceCursor,
+    cursor_after: SurfaceCursor,
+    subagent_source_digest: Option<Sha256Digest>,
+    takeover_from_epoch: Option<ThreadOwnerEpoch>,
+}
+
+impl SurfaceCommitHeader {
+    fn from_batch(batch: &SurfaceCommitBatch) -> Self {
+        let takeover_from_epoch = match batch.events.as_slice() {
+            [event] if batch.cursor_before.incarnation != batch.cursor_after.incarnation => {
+                match &event.event {
+                    SurfaceEvent::Session(SessionPatch::OwnerEpochChanged { previous, next })
+                        if matches!(batch.commit_class, CommitClass::Recorded { thread_owner_epoch, .. } if thread_owner_epoch == *next) =>
+                    {
+                        Some(*previous)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Self {
+            commit_class: batch.commit_class.clone(),
+            event_count: batch.event_count,
+            batch_digest: batch.batch_digest,
+            cursor_before: batch.cursor_before.clone(),
+            cursor_after: batch.cursor_after.clone(),
+            subagent_source_digest: subagent_source_digest(batch),
+            takeover_from_epoch,
+        }
+    }
+
+    fn matches_receipt(
+        &self,
+        event_count: u32,
+        batch_digest: &[u8],
+        cursor_after: u64,
+        durable_revision: u64,
+    ) -> bool {
+        event_count == self.event_count
+            && batch_digest == self.batch_digest.as_bytes()
+            && cursor_after == self.cursor_after.next_seq.get()
+            && matches!(self.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
+    }
+}
+
+/// Bounded inspection for the child transcript. Only batches containing a
+/// unified diff need digest validation, so unrelated asset-backed batches can
+/// be skipped without reading their image files.
+pub(crate) fn saved_tool_diffs(
+    path: &Path,
+    session_id: &str,
+) -> Option<std::collections::HashMap<String, crate::history::SavedToolDiff>> {
+    use super::projection::{SurfaceFileChange, SurfaceToolResultKind};
+    use crate::history::SavedToolDiff;
+    use crate::thread_store::{
+        HydrateImages, INDEX_BUDGET, SessionRecord, SessionRecords, StoredSessionHealth,
+    };
+
+    let mut records = SessionRecords::open(path, Some(INDEX_BUDGET), HydrateImages::None).ok()?;
+    let SessionRecord::Meta(meta) = records.next()?.ok()? else {
+        return None;
+    };
+    if meta.session_id != session_id {
+        return None;
+    }
+    let mut pending = BTreeMap::new();
+    let mut committed = BTreeSet::new();
+    let mut diffs = std::collections::HashMap::new();
+    for record in records.by_ref() {
+        match record.ok()? {
+            SessionRecord::SurfaceCommitPrepared {
+                commit_id,
+                event_count,
+                batch_digest,
+                cursor_before,
+                cursor_after,
+                durable_revision,
+                batch: Some(stored),
+            } => {
+                let entries = stored
+                    .events
+                    .iter()
+                    .filter_map(|envelope| {
+                        let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) =
+                            &envelope.event
+                        else {
+                            return None;
+                        };
+                        let Some(SurfaceFileChange::UnifiedDiff { text, .. }) = &result.file_change
+                        else {
+                            return None;
+                        };
+                        (result.terminal.kind == SurfaceToolResultKind::Success).then(|| {
+                            (
+                                result.tool_call_id.as_str().to_owned(),
+                                SavedToolDiff {
+                                    tool_name: result.name.as_str().to_owned(),
+                                    text: text.as_str().to_owned(),
+                                },
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if entries.is_empty() {
+                    continue;
+                }
+                let batch = stored.into_live().ok()?;
+                let header = SurfaceCommitHeader::from_batch(&batch);
+                if canonical_id(SurfaceCommitIndex::commit_id(&batch)) != commit_id
+                    || canonical_id(&batch.cursor_before.thread_id) != session_id
+                    || cursor_before != header.cursor_before.next_seq.get()
+                    || !header.matches_receipt(
+                        event_count,
+                        &batch_digest,
+                        cursor_after,
+                        durable_revision,
+                    )
+                {
+                    return None;
+                }
+                if let Some(existing) = pending.get(&commit_id) {
+                    let (existing_header, _) = existing;
+                    if existing_header != &header {
+                        return None;
+                    }
+                } else if !committed.contains(&commit_id) {
+                    pending.insert(commit_id, (header, entries));
+                }
+            }
+            SessionRecord::SurfaceCommitCommitted {
+                commit_id,
+                event_count,
+                batch_digest,
+                cursor_after,
+                durable_revision,
+            } => {
+                let Some((header, entries)) = pending.remove(&commit_id) else {
+                    continue;
+                };
+                if !header.matches_receipt(
+                    event_count,
+                    &batch_digest,
+                    cursor_after,
+                    durable_revision,
+                ) {
+                    return None;
+                }
+                committed.insert(commit_id);
+                for (call, diff) in entries {
+                    if diffs.insert(call, diff).is_some() {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (records.health == StoredSessionHealth::Healthy).then_some(diffs)
