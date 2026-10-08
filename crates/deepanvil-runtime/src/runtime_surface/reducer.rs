@@ -5623,3 +5623,806 @@ fn apply_interaction_patch(
         }
         | InteractionPatch::ContinuationDispatchStarted {
             interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        }
+        | InteractionPatch::ContinuationDispatchConsumed {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        }
+        | InteractionPatch::Cancelled {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        }
+        | InteractionPatch::Expired {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        }
+        | InteractionPatch::Transferred {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        } => (interaction_id, *expected_revision, *next_revision),
+    };
+    let interaction_position = snapshot
+        .interactions
+        .iter()
+        .position(|interaction| interaction.interaction_id == *interaction_id)
+        .ok_or_else(|| {
+            event_error(
+                envelope,
+                SurfaceReducerErrorCode::MissingIdentity,
+                "interaction does not exist",
+            )
+        })?;
+    let current = &snapshot.interactions[interaction_position];
+    let scope_matches = match patch {
+        InteractionPatch::Transferred {
+            background_fence, ..
+        } => {
+            !interaction_is_child_permission(current)
+                && background_fence.operation_fence == current.fence
+                && event_scope_owns_generation(snapshot, envelope, &current.fence)
+        }
+        InteractionPatch::ContinuationDispatchStarted { .. }
+        | InteractionPatch::ContinuationDispatchConsumed { .. } => {
+            matches!(envelope.scope, SurfaceScope::Thread)
+        }
+        _ if interaction_is_child_permission(current) => {
+            let same_batch_request = matches!(patch, InteractionPatch::Cancelled { .. })
+                && batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Interaction(InteractionPatch::Requested {
+                            interaction,
+                        }) if interaction.interaction_id == *interaction_id
+                    )
+                });
+            match child_permission_owner_scope_matches(snapshot, current, true, same_batch_request)
+            {
+                Some(ChildPermissionOwnerScope::Detached) => {
+                    matches!(envelope.scope, SurfaceScope::Thread)
+                }
+                Some(ChildPermissionOwnerScope::Generation) => {
+                    interaction_generation_scope_matches(snapshot, &envelope.scope, &current.fence)
+                }
+                None => false,
+            }
+        }
+        _ => match &current.lifecycle {
+            SurfaceInteractionLifecycle::Transferred { background_fence } => matches!(
+                &envelope.scope,
+                SurfaceScope::Background { fence } if fence == background_fence
+            ),
+            _ => event_scope_owns_generation(snapshot, envelope, &current.fence),
+        },
+    };
+    if !scope_matches {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::ScopeMismatch,
+            "interaction owner fence is stale",
+        ));
+    }
+    let interaction = &mut snapshot.interactions[interaction_position];
+    if interaction.revision != expected_revision
+        || !interaction_revision_is_contiguous(expected_revision, next_revision)
+    {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::StaleRevision,
+            "interaction revision is not contiguous",
+        ));
+    }
+    let open = match patch {
+        InteractionPatch::ContinuationDispatchStarted { .. }
+        | InteractionPatch::ContinuationDispatchConsumed { .. } => matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Resolved { .. }
+        ),
+        _ => matches!(
+            interaction.lifecycle,
+            SurfaceInteractionLifecycle::Requested
+                | SurfaceInteractionLifecycle::Transferred { .. }
+        ),
+    };
+    if !open {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::IllegalTransition,
+            "terminal interaction is absorbing",
+        ));
+    }
+    match patch {
+        InteractionPatch::RouteChanged { route, .. } => {
+            let current_epoch = interaction_route_epoch(&interaction.route);
+            if !current_epoch
+                .get()
+                .checked_add(1)
+                .is_some_and(|expected| interaction_route_epoch(route).get() == expected)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "interaction route epoch is not contiguous",
+                ));
+            }
+            interaction.route = route.clone();
+        }
+        InteractionPatch::Resolved {
+            receipt,
+            continuation,
+            ..
+        } => {
+            if receipt.kind != interaction.kind
+                || !interaction_safe_projection_matches_kind(receipt.kind, &receipt.safe_projection)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "interaction receipt kind or safe projection is invalid",
+                ));
+            }
+            if let Some(continuation) = continuation {
+                let capsule = interaction
+                    .recovery_disposition
+                    .restartable_continuation_turn_capsule()
+                    .ok()
+                    .flatten();
+                if capsule
+                    .as_ref()
+                    .is_none_or(|capsule| continuation.validate(capsule, receipt).is_err())
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "interaction continuation answer does not match its durable request",
+                    ));
+                }
+            }
+            interaction.lifecycle = SurfaceInteractionLifecycle::Resolved {
+                receipt: receipt.clone(),
+            }
+        }
+        InteractionPatch::ContinuationDispatchStarted {
+            receipt_id,
+            dispatch_id,
+            operation_id,
+            turn_id,
+            ..
+        } => {
+            let identity = match &interaction.lifecycle {
+                SurfaceInteractionLifecycle::Resolved { receipt }
+                    if &receipt.receipt_id == receipt_id =>
+                {
+                    DurableInteractionContinuationOperationIdentity::try_new(
+                        &interaction.interaction_id,
+                        receipt,
+                    )
+                    .ok()
+                }
+                _ => None,
+            };
+            if identity.as_ref().is_none_or(|identity| {
+                identity.dispatch_id() != dispatch_id
+                    || identity.operation_id() != operation_id
+                    || identity.turn_id() != turn_id
+            }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "continuation dispatch start does not match the stable resolution identity",
+                ));
+            }
+        }
+        InteractionPatch::ContinuationDispatchConsumed {
+            receipt_id,
+            dispatch_id,
+            operation_id,
+            turn_id,
+            ..
+        } => {
+            let identity = match &interaction.lifecycle {
+                SurfaceInteractionLifecycle::Resolved { receipt }
+                    if &receipt.receipt_id == receipt_id =>
+                {
+                    DurableInteractionContinuationOperationIdentity::try_new(
+                        &interaction.interaction_id,
+                        receipt,
+                    )
+                    .ok()
+                }
+                _ => None,
+            };
+            if identity.as_ref().is_none_or(|identity| {
+                identity.dispatch_id() != dispatch_id
+                    || identity.operation_id() != operation_id
+                    || identity.turn_id() != turn_id
+            }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "continuation dispatch consumption does not match the stable resolution identity",
+                ));
+            }
+            let operation_has_taken_over = snapshot
+                .foreground_operation
+                .iter()
+                .chain(snapshot.queued_operations.iter())
+                .chain(snapshot.operation_history.iter())
+                .find(|operation| &operation.operation_id == operation_id)
+                .is_some_and(|operation| {
+                    operation.agent_loop_turns.iter().any(|turn| {
+                        &turn.turn_id == turn_id && turn.fence.operation_id == *operation_id
+                    }) || operation.terminal.is_some()
+                });
+            if !operation_has_taken_over {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "continuation dispatch consumption precedes operation takeover",
+                ));
+            }
+        }
+        InteractionPatch::Cancelled { reason, .. } => {
+            if !interaction_cancel_reason_matches_disposition(
+                &interaction.recovery_disposition,
+                reason,
+            ) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "interaction cancellation reason does not match its recovery disposition",
+                ));
+            }
+            interaction.lifecycle = SurfaceInteractionLifecycle::Cancelled {
+                reason: reason.clone(),
+            }
+        }
+        InteractionPatch::Expired { deadline, .. } => {
+            if !matches!(
+                &interaction.recovery_disposition,
+                InteractionUnavailableDisposition::AwaitCapableAttachment {
+                    deadline: persisted,
+                } if persisted == deadline
+            ) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "interaction expiry lacks its persisted deadline",
+                ));
+            }
+            interaction.lifecycle = SurfaceInteractionLifecycle::Expired {
+                deadline: deadline.clone(),
+            }
+        }
+        InteractionPatch::Transferred {
+            background_fence,
+            route,
+            ..
+        } => {
+            if background_fence.operation_fence != interaction.fence {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::ScopeMismatch,
+                    "interaction transfer fence differs",
+                ));
+            }
+            let current_epoch = interaction_route_epoch(&interaction.route);
+            if !current_epoch
+                .get()
+                .checked_add(1)
+                .is_some_and(|expected| interaction_route_epoch(route).get() == expected)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "interaction transfer route epoch is not contiguous",
+                ));
+            }
+            interaction.route = route.clone();
+            interaction.lifecycle = SurfaceInteractionLifecycle::Transferred {
+                background_fence: background_fence.clone(),
+            };
+        }
+        InteractionPatch::Requested { .. } => unreachable!(),
+    }
+    interaction.revision = next_revision;
+    Ok(())
+}
+
+fn operation_position(
+    snapshot: &SurfaceSnapshot,
+    operation_id: &SurfaceOperationId,
+) -> Option<usize> {
+    snapshot
+        .queued_operations
+        .iter()
+        .position(|operation| operation.operation_id == *operation_id)
+}
+
+fn foreground_operation_mut<'a>(
+    snapshot: &'a mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    operation_id: &SurfaceOperationId,
+) -> Result<&'a mut OperationRecord, SurfaceReducerError> {
+    snapshot
+        .foreground_operation
+        .as_mut()
+        .filter(|operation| operation.operation_id == *operation_id)
+        .ok_or_else(|| {
+            event_error(
+                envelope,
+                SurfaceReducerErrorCode::MissingIdentity,
+                "foreground operation does not exist",
+            )
+        })
+}
+
+fn operation_record_mut<'a>(
+    snapshot: &'a mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    operation_id: &SurfaceOperationId,
+) -> Result<&'a mut OperationRecord, SurfaceReducerError> {
+    if let Some(position) = operation_position(snapshot, operation_id) {
+        return Ok(&mut snapshot.queued_operations[position]);
+    }
+    if snapshot
+        .foreground_operation
+        .as_ref()
+        .is_some_and(|operation| operation.operation_id == *operation_id)
+    {
+        return Ok(snapshot.foreground_operation.as_mut().unwrap());
+    }
+    snapshot
+        .operation_history
+        .iter_mut()
+        .find(|operation| operation.operation_id == *operation_id && operation.terminal.is_none())
+        .ok_or_else(|| {
+            event_error(
+                envelope,
+                SurfaceReducerErrorCode::MissingIdentity,
+                "active operation does not exist",
+            )
+        })
+}
+
+fn ensure_background_owner(
+    snapshot: &SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    operation_id: &SurfaceOperationId,
+) -> Result<(), SurfaceReducerError> {
+    let background = snapshot
+        .background_operations
+        .iter()
+        .find(|operation| operation.operation_id == *operation_id);
+    match (&envelope.scope, background) {
+        (SurfaceScope::Background { fence }, Some(background)) if fence == &background.fence => {
+            Ok(())
+        }
+        (SurfaceScope::Background { .. }, _) | (_, Some(_)) => Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::ScopeMismatch,
+            "background operation owner fence is missing or stale",
+        )),
+        (_, None) => Ok(()),
+    }
+}
+
+fn generation_mut<'a>(
+    snapshot: &'a mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    fence: &SurfaceOperationFence,
+) -> Result<&'a mut GenerationRecord, SurfaceReducerError> {
+    let operation = if snapshot
+        .foreground_operation
+        .as_ref()
+        .is_some_and(|operation| operation.operation_id == fence.operation_id)
+    {
+        snapshot.foreground_operation.as_mut().unwrap()
+    } else if let Some(operation) = snapshot.operation_history.iter_mut().find(|operation| {
+        operation.operation_id == fence.operation_id && operation.terminal.is_none()
+    }) {
+        operation
+    } else {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::MissingIdentity,
+            "active operation does not exist",
+        ));
+    };
+    operation
+        .generations
+        .iter_mut()
+        .find(|generation| generation.fence == *fence)
+        .ok_or_else(|| {
+            event_error(
+                envelope,
+                SurfaceReducerErrorCode::MissingIdentity,
+                "generation fence does not exist",
+            )
+        })
+}
+
+fn operation_terminal_state_is_consistent(operation: &OperationRecord) -> bool {
+    matches!(operation.phase, OperationPhase::Terminal) == operation.terminal.is_some()
+}
+
+fn snapshot_operation_terminals_are_consistent(snapshot: &SurfaceSnapshot) -> bool {
+    snapshot
+        .queued_operations
+        .iter()
+        .chain(snapshot.foreground_operation.iter())
+        .chain(snapshot.operation_history.iter())
+        .all(operation_terminal_state_is_consistent)
+}
+
+fn generation_input_item_id(input: &GenerationInputState) -> Option<&SurfaceItemId> {
+    match input {
+        GenerationInputState::Pending { input_item_id, .. }
+        | GenerationInputState::Resolved { input_item_id, .. }
+        | GenerationInputState::Failed { input_item_id, .. } => Some(input_item_id),
+        GenerationInputState::NotApplicable => None,
+    }
+}
+
+fn goal_generation_identity_matches(
+    goal: Option<&SurfaceGoal>,
+    operation: &OperationRecord,
+    generation: &GenerationRecord,
+) -> bool {
+    let OperationKind::GoalRun {
+        goal_id,
+        goal_run_id,
+        initial_objective_revision,
+    } = &operation.intent.kind
+    else {
+        return generation.goal_identity.is_none();
+    };
+    let Some(identity) = generation.goal_identity.as_ref() else {
+        return false;
+    };
+    let objective_matches = if generation.fence.generation_id.get() == 0 {
+        identity.objective_revision == *initial_objective_revision
+    } else {
+        goal.is_none_or(|goal| identity.objective_revision == goal.objective_revision)
+    };
+    let run_matches = goal.is_none_or(|goal| {
+        goal.goal_id == *goal_id
+            && goal.current_run.as_ref().is_some_and(|run| {
+                run.goal_run_id == *goal_run_id && run.operation_id == operation.operation_id
+            })
+    });
+    identity.goal_id == *goal_id
+        && identity.goal_run_id == *goal_run_id
+        && identity.operation_fence == generation.fence
+        && identity.logical_turn_id == generation.logical_turn_id
+        && generation_input_item_id(&generation.input) == Some(&identity.canonical_input_item_id)
+        && identity.predecessor_fence == generation.predecessor
+        && identity.attempt == generation.attempt
+        && objective_matches
+        && run_matches
+        && identity.outer_turn_count > 0
+}
+
+fn apply_operation_patch(
+    state: &mut SurfaceReducerState,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+    patch: &OperationPatch,
+) -> Result<(), SurfaceReducerError> {
+    let SurfaceReducerState {
+        snapshot,
+        applied_control_intents,
+        degraded_finalizations,
+        ..
+    } = state;
+    if !snapshot_operation_terminals_are_consistent(snapshot) {
+        return Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::IllegalTransition,
+            "operation phase and terminal record are inconsistent",
+        ));
+    }
+    match patch {
+        OperationPatch::Requested { operation } => {
+            let exists = snapshot
+                .foreground_operation
+                .iter()
+                .chain(snapshot.queued_operations.iter())
+                .chain(snapshot.operation_history.iter())
+                .any(|existing| existing.operation_id == operation.operation_id);
+            if exists {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "operation identity already exists",
+                ));
+            }
+            if !matches!(operation.phase, OperationPhase::Requested)
+                || !operation.generations.is_empty()
+                || operation.finalization.is_some()
+                || operation.terminal.is_some()
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "requested operation is not canonical",
+                ));
+            }
+            snapshot.queued_operations.push(operation.clone());
+            snapshot
+                .queued_operations
+                .sort_by_key(|queued| queued.reservation.reservation_sequence);
+            Ok(())
+        }
+        OperationPatch::ReservationQueueChanged {
+            operation_id,
+            reservation_sequence,
+            ready_for_admission,
+            queue_position,
+        } => {
+            let Some(position) = operation_position(snapshot, operation_id) else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "queued operation does not exist",
+                ));
+            };
+            if !matches!(
+                snapshot.queued_operations[position].phase,
+                OperationPhase::Requested
+            ) || *queue_position as usize >= snapshot.queued_operations.len()
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "reservation queue position is invalid",
+                ));
+            }
+            let mut operation = snapshot.queued_operations.remove(position);
+            operation.reservation.reservation_sequence = *reservation_sequence;
+            operation.ready_for_admission = *ready_for_admission;
+            snapshot
+                .queued_operations
+                .insert(*queue_position as usize, operation);
+            Ok(())
+        }
+        OperationPatch::Admitted {
+            operation_id,
+            logical_turn_id,
+            input,
+            first_generation,
+        } => {
+            if snapshot.foreground_operation.is_some() {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "another foreground operation is already admitted",
+                ));
+            }
+            let Some(position) = operation_position(snapshot, operation_id) else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "queued operation does not exist",
+                ));
+            };
+            let operation = &snapshot.queued_operations[position];
+            let expected_input = match input {
+                AdmittedInput::NotApplicable => GenerationInputState::NotApplicable,
+                AdmittedInput::PendingUser {
+                    item_id,
+                    presentation,
+                    correlation_id,
+                } => GenerationInputState::Pending {
+                    input_item_id: item_id.clone(),
+                    presentation: presentation.clone(),
+                    correlation_id: correlation_id.clone(),
+                },
+            };
+            if !matches!(operation.phase, OperationPhase::Requested)
+                || first_generation.fence.operation_id != *operation_id
+                || first_generation.fence.thread_id != snapshot.thread.thread_id
+                || first_generation.fence.thread_owner_epoch != snapshot.thread.owner_epoch
+                || first_generation.fence.generation_id.get() != 0
+                || first_generation.logical_turn_id != *logical_turn_id
+                || first_generation.phase != GenerationPhase::Reserved
+                || first_generation.input != expected_input
+                || first_generation.replayability != operation.intent.initial_replayability
+                || first_generation.required_capabilities != operation.intent.required_capabilities
+                || first_generation.capability_fingerprint
+                    != operation.intent.capability_fingerprint
+                || !goal_generation_identity_matches(
+                    snapshot.goal.as_ref(),
+                    operation,
+                    first_generation,
+                )
+                || first_generation.started_witness.is_some()
+                || first_generation.stop_reason.is_some()
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "operation admission identity or initial generation is invalid",
+                ));
+            }
+            let mut operation = snapshot.queued_operations.remove(position);
+            operation.phase = OperationPhase::Admitted;
+            operation.initial_logical_turn_id = Some(logical_turn_id.clone());
+            operation.initial_input_item_id = match input {
+                AdmittedInput::NotApplicable => None,
+                AdmittedInput::PendingUser { item_id, .. } => Some(item_id.clone()),
+            };
+            operation.generations.push(first_generation.clone());
+            snapshot.foreground_operation = Some(operation);
+            Ok(())
+        }
+        OperationPatch::InputBindingsResolved {
+            fence,
+            input_item_id,
+            fact,
+        } => {
+            let paired = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Item(ItemPatch::InputResolved {
+                        item_id,
+                        fact: item_fact,
+                    }) if item_id == input_item_id && item_fact == fact
+                )
+            });
+            let generation = generation_mut(snapshot, envelope, fence)?;
+            if generation.phase != GenerationPhase::Started || !paired {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "input resolution lacks a started generation or matching item patch",
+                ));
+            }
+            let GenerationInputState::Pending {
+                input_item_id: pending_item,
+                ..
+            } = &generation.input
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "generation input is not pending",
+                ));
+            };
+            if pending_item != input_item_id {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "input resolution item differs from generation gate",
+                ));
+            }
+            generation.input = GenerationInputState::Resolved {
+                input_item_id: input_item_id.clone(),
+                fact: fact.clone(),
+            };
+            Ok(())
+        }
+        OperationPatch::InputBindingsFailed {
+            fence,
+            input_item_id,
+            code,
+            message,
+        } => {
+            let paired_item = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Item(ItemPatch::InputResolutionFailed {
+                        item_id,
+                        code: item_code,
+                        message: item_message,
+                    }) if item_id == input_item_id && item_code == code && item_message == message
+                )
+            });
+            let paired_stop = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                        fence: stopped_fence,
+                        reason: GenerationStopReason::ExecutionFailed {
+                            class: GenerationExecutionFailureClass::InputResolution,
+                            message: stopped_message,
+                        },
+                        usage_delta,
+                    }) if stopped_fence == fence
+                        && stopped_message == message
+                        && usage_delta.is_empty()
+                )
+            });
+            let paired_finalization = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                        operation_id,
+                        ..
+                    }) if operation_id == &fence.operation_id
+                )
+            });
+            let generation = generation_mut(snapshot, envelope, fence)?;
+            if generation.phase != GenerationPhase::Started
+                || !paired_item
+                || !paired_stop
+                || !paired_finalization
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "input failure batch is not crash-complete",
+                ));
+            }
+            if !matches!(
+                &generation.input,
+                GenerationInputState::Pending { input_item_id: pending, .. } if pending == input_item_id
+            ) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "generation input is not the matching pending item",
+                ));
+            }
+            generation.input = GenerationInputState::Failed {
+                input_item_id: input_item_id.clone(),
+                code: *code,
+            };
+            Ok(())
+        }
+        OperationPatch::ControlIntentCommitted {
+            operation_id,
+            request_id,
+            intent,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let identity_matches = operation.request_id == *request_id
+                && match intent {
+                    PendingControlIntent::Interrupt { generation_fence }
+                    | PendingControlIntent::ResumeStarting { generation_fence }
+                    | PendingControlIntent::ResumeAfterInterruptedStop { generation_fence } => {
+                        generation_fence.operation_id == *operation_id
+                            && operation
+                                .generations
+                                .iter()
+                                .any(|generation| generation.fence == *generation_fence)
+                    }
+                    PendingControlIntent::Terminalize {
+                        operation_id: intent_operation,
+                        ..
+                    }
+                    | PendingControlIntent::BackgroundOnStart {
+                        operation_id: intent_operation,
+                        ..
+                    } => intent_operation == operation_id,
+                };
+            let replaces_pending = matches!(
+                (&operation.pending_control, intent),
+                (
+                    Some(PendingControlIntent::Interrupt {
+                        generation_fence: interrupted,
+                    }),
+                    PendingControlIntent::ResumeAfterInterruptedStop {
+                        generation_fence: resumed,
+                    },
+                ) if interrupted == resumed
+            ) || matches!(
+                (&operation.pending_control, intent),
+                (
+                    Some(PendingControlIntent::ResumeAfterInterruptedStop {
+                        generation_fence: interrupted,
+                    }),
+                    PendingControlIntent::ResumeStarting {
+                        generation_fence: successor,
+                    },
