@@ -4820,3 +4820,806 @@ fn apply_tool_patch(
     patch: &ToolPatch,
 ) -> Result<(), SurfaceReducerError> {
     let SurfaceReducerState {
+        snapshot,
+        live_tool_argument_progress,
+        ..
+    } = state;
+    match patch {
+        ToolPatch::Requested { request } => {
+            let fence = generation_fence_for_turn(snapshot, &request.turn_id).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "tool request turn does not exist",
+                )
+            })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            if let Some(source_response_id) = request.source_response_id.as_ref() {
+                let paired = batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted { response })
+                            if &response.response_id == source_response_id
+                                && response.turn_id == request.turn_id
+                                && response.tool_calls.iter().any(|raw_call| {
+                                    raw_call.id == request.tool_call_id
+                                        && raw_call.name == request.name
+                                        && raw_call.raw_arguments == request.raw_arguments
+                                        && raw_call.arguments_digest == request.arguments_digest
+                                })
+                    )
+                });
+                if !paired {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "provider tool request lacks its matching response in the same batch",
+                    ));
+                }
+            }
+            if snapshot
+                .tools
+                .iter()
+                .any(|tool| tool.request.tool_call_id == request.tool_call_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "tool call identity already exists",
+                ));
+            }
+            let final_arguments_bytes = ByteCount::new(request.raw_arguments.as_str().len() as u64);
+            if let Some(progress) = live_tool_argument_progress.remove(&request.tool_call_id) {
+                if progress.fence != fence
+                    || final_arguments_bytes.get() < progress.arguments_bytes.get()
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "tool request does not consume its exact argument progress lane",
+                    ));
+                }
+            }
+            snapshot.tools.push(SurfaceToolView {
+                request: request.clone(),
+                state: SurfaceToolViewState::Requested,
+                invocation_started: None,
+                arguments_bytes: final_arguments_bytes,
+                output_bytes: ByteCount::new(0),
+                streamed_output: DisplayText::new(""),
+                streamed_output_truncated: false,
+                result: None,
+                capability_calls: Vec::new(),
+                terminal_leases: Vec::new(),
+            });
+            Ok(())
+        }
+        ToolPatch::ArgumentsProgress {
+            tool_call_id,
+            arguments_bytes,
+        } => {
+            let existing_turn_id = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == *tool_call_id)
+                .map(|tool| tool.request.turn_id.clone());
+            let fence = if let Some(turn_id) = existing_turn_id {
+                generation_fence_for_turn(snapshot, &turn_id).ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "tool request turn does not exist",
+                    )
+                })?
+            } else {
+                let scoped_fence = match &envelope.scope {
+                    SurfaceScope::Generation { fence } => fence.clone(),
+                    SurfaceScope::Background { fence } => fence.operation_fence.clone(),
+                    _ => unreachable!("tool scope class is validated before reduction"),
+                };
+                if snapshot_generation(snapshot, &scoped_fence).is_none() {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "pre-request tool argument progress generation does not exist",
+                    ));
+                }
+                scoped_fence
+            };
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            if let Some(tool) = snapshot
+                .tools
+                .iter_mut()
+                .find(|tool| tool.request.tool_call_id == *tool_call_id)
+            {
+                if tool.state == SurfaceToolViewState::Completed
+                    || arguments_bytes.get() < tool.arguments_bytes.get()
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "tool argument progress regressed or followed terminal",
+                    ));
+                }
+                tool.arguments_bytes = *arguments_bytes;
+                return Ok(());
+            }
+            if !matches!(batch.commit_class, CommitClass::Ephemeral { .. }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::CommitClassMismatch,
+                    "pre-request tool argument progress must be ephemeral",
+                ));
+            }
+            if let Some(progress) = live_tool_argument_progress.get_mut(tool_call_id) {
+                if progress.fence != fence || arguments_bytes.get() < progress.arguments_bytes.get()
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "pre-request tool argument progress changed owner or regressed",
+                    ));
+                }
+                progress.arguments_bytes = *arguments_bytes;
+            } else {
+                live_tool_argument_progress.insert(
+                    tool_call_id.clone(),
+                    LiveToolArgumentProgress {
+                        fence,
+                        arguments_bytes: *arguments_bytes,
+                    },
+                );
+            }
+            Ok(())
+        }
+        ToolPatch::OutputDelta {
+            tool_call_id,
+            offset,
+            chunk,
+        } => {
+            let turn_id = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == *tool_call_id)
+                .map(|tool| tool.request.turn_id.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "tool call does not exist",
+                    )
+                })?;
+            let fence = generation_fence_for_turn(snapshot, &turn_id).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "tool request turn does not exist",
+                )
+            })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let tool = snapshot
+                .tools
+                .iter_mut()
+                .find(|tool| tool.request.tool_call_id == *tool_call_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "tool call does not exist",
+                    )
+                })?;
+            if tool.state == SurfaceToolViewState::Completed
+                || tool.output_bytes.get() != offset.get()
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "tool output offset is not contiguous",
+                ));
+            }
+            tool.streamed_output = DisplayText::new(format!(
+                "{}{}",
+                tool.streamed_output.as_str(),
+                chunk.as_str()
+            ));
+            tool.output_bytes = ByteCount::new(offset.get() + chunk.as_str().len() as u64);
+            tool.state = SurfaceToolViewState::Running;
+            Ok(())
+        }
+        ToolPatch::InvocationStartedV1 { receipt } => {
+            if !matches!(batch.commit_class, CommitClass::Recorded { .. }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::CommitClassMismatch,
+                    "tool invocation start receipt must be durable",
+                ));
+            }
+            let turn_id = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == *receipt.invocation_id())
+                .map(|tool| tool.request.turn_id.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "tool invocation start receipt has no matching request",
+                    )
+                })?;
+            let fence = generation_fence_for_turn(snapshot, &turn_id).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "tool invocation start receipt generation does not exist",
+                )
+            })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let tool = snapshot
+                .tools
+                .iter_mut()
+                .find(|tool| tool.request.tool_call_id == *receipt.invocation_id())
+                .expect("tool request was resolved before mutable projection update");
+            if receipt.fence() != &fence
+                || receipt.revision().get() != 1
+                || tool.invocation_started.is_some()
+                || tool.state != SurfaceToolViewState::Requested
+                || tool.result.is_some()
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "tool invocation start receipt is stale, duplicated, or follows execution",
+                ));
+            }
+            tool.invocation_started = Some(receipt.clone());
+            tool.state = SurfaceToolViewState::Running;
+            Ok(())
+        }
+        ToolPatch::Completed { result } => {
+            let turn_id = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == result.tool_call_id)
+                .map(|tool| tool.request.turn_id.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "tool call does not exist",
+                    )
+                })?;
+            let fence = generation_fence_for_turn(snapshot, &turn_id).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "tool request turn does not exist",
+                )
+            })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let tool = snapshot
+                .tools
+                .iter_mut()
+                .find(|tool| tool.request.tool_call_id == result.tool_call_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "tool call does not exist",
+                    )
+                })?;
+            let paired_item = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Item(ItemPatch::Added {
+                        item: SurfaceItem::ToolResultMessage {
+                            turn_id,
+                            tool_call_id,
+                            content,
+                            terminal,
+                            ..
+                        }
+                    }) if turn_id == &tool.request.turn_id
+                        && tool_call_id == &result.tool_call_id
+                        && terminal == &result.terminal
+                        && result.output.as_ref().or(result.error.as_ref()) == Some(content)
+                )
+            });
+            let capability_calls_settled = tool
+                .capability_calls
+                .iter()
+                .all(|call| capability_state_terminal(&call.state));
+            let terminal_valid = result.name == tool.request.name
+                && tool.state != SurfaceToolViewState::Completed
+                && capability_calls_settled
+                && (!matches!(result.terminal.kind, SurfaceToolResultKind::Success)
+                    || result.error.is_none())
+                && (!matches!(
+                    result.terminal.kind,
+                    SurfaceToolResultKind::Denied | SurfaceToolResultKind::InvalidArguments
+                ) || result.terminal.invocation_started == ToolInvocationStarted::No)
+                && (result.exit_code.is_none() || tool.request.action == SurfaceToolAction::Shell)
+                && (result.file_change.is_none()
+                    || tool.request.action == SurfaceToolAction::Write);
+            if !terminal_valid || !paired_item {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "tool terminal, capability settlement, or matching result item is invalid",
+                ));
+            }
+            tool.state = SurfaceToolViewState::Completed;
+            tool.result = Some(result.clone());
+            Ok(())
+        }
+        ToolPatch::CapabilityCallChanged { call } => {
+            let turn_id = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == call.owning_tool_call_id)
+                .map(|tool| tool.request.turn_id.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "owning tool call does not exist",
+                    )
+                })?;
+            let fence = generation_fence_for_turn(snapshot, &turn_id).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "owning tool call turn does not exist",
+                )
+            })?;
+            if call.fence != fence {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::ScopeMismatch,
+                    "capability call fence does not own the tool generation",
+                ));
+            }
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let tool = snapshot
+                .tools
+                .iter_mut()
+                .find(|tool| tool.request.tool_call_id == call.owning_tool_call_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "owning tool call does not exist",
+                    )
+                })?;
+            if let Some(current) = tool
+                .capability_calls
+                .iter_mut()
+                .find(|current| current.call_id == call.call_id)
+            {
+                if current.acp_session_id != call.acp_session_id
+                    || current.fence != call.fence
+                    || current.capability_revision != call.capability_revision
+                    || current.policy_epoch != call.policy_epoch
+                    || current.kind != call.kind
+                    || current.arguments_digest != call.arguments_digest
+                    || current.owning_tool_call_id != call.owning_tool_call_id
+                    || capability_state_terminal(&current.state)
+                    || !capability_transition_allowed(call.kind, &current.state, &call.state)
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "capability call identity changed or terminal escaped",
+                    ));
+                }
+                current.state = call.state.clone();
+            } else {
+                if !matches!(call.state, SurfaceCapabilityCallState::Prepared) {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "capability call must begin prepared",
+                    ));
+                }
+                tool.capability_calls.push(call.clone());
+            }
+            Ok(())
+        }
+        ToolPatch::RemoteTerminalLeaseChanged { lease } => {
+            let turn_id = snapshot
+                .tools
+                .iter()
+                .find(|tool| tool.request.tool_call_id == lease.owning_tool_call_id)
+                .map(|tool| tool.request.turn_id.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "owning tool call does not exist",
+                    )
+                })?;
+            let fence = generation_fence_for_turn(snapshot, &turn_id).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "tool request turn does not exist",
+                )
+            })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let tool = snapshot
+                .tools
+                .iter_mut()
+                .find(|tool| tool.request.tool_call_id == lease.owning_tool_call_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "owning tool call does not exist",
+                    )
+                })?;
+            if let Some(current) = tool
+                .terminal_leases
+                .iter_mut()
+                .find(|current| current.lease_id == lease.lease_id)
+            {
+                if current.owning_tool_call_id != lease.owning_tool_call_id
+                    || !remote_terminal_lease_transition_allowed(
+                        &fence,
+                        Some(&current.state),
+                        &lease.state,
+                    )
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "terminal lease identity changed or terminal escaped",
+                    ));
+                }
+                current.state = lease.state.clone();
+            } else {
+                if !remote_terminal_lease_transition_allowed(&fence, None, &lease.state) {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "terminal lease must begin with an owned live or degraded identity",
+                    ));
+                }
+                tool.terminal_leases.push(lease.clone());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn interaction_kind_matches_request(
+    kind: SurfaceInteractionKind,
+    request: &SurfaceInteractionRequest,
+) -> bool {
+    matches!(
+        (kind, request),
+        (
+            SurfaceInteractionKind::ToolApproval,
+            SurfaceInteractionRequest::ToolApproval { .. }
+        ) | (
+            SurfaceInteractionKind::PermissionRequest,
+            SurfaceInteractionRequest::PermissionRequest { .. }
+        ) | (
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionRequest::UserInput { .. }
+                | SurfaceInteractionRequest::UserQuestionnaire { .. }
+        ) | (
+            SurfaceInteractionKind::McpElicitation,
+            SurfaceInteractionRequest::McpElicitation { .. }
+        ) | (
+            SurfaceInteractionKind::BackgroundApproval,
+            SurfaceInteractionRequest::BackgroundApproval { .. }
+        )
+    )
+}
+
+fn snapshot_operation_record<'a>(
+    snapshot: &'a SurfaceSnapshot,
+    operation_id: &SurfaceOperationId,
+) -> Option<&'a OperationRecord> {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == *operation_id)
+}
+
+fn interaction_authority_matches(
+    snapshot: &SurfaceSnapshot,
+    fence: &SurfaceOperationFence,
+    authority: &AuthorityFingerprint,
+) -> bool {
+    let Some(operation) = snapshot_operation_record(snapshot, &fence.operation_id) else {
+        return false;
+    };
+    let Some(generation) = snapshot_generation_record(snapshot, fence) else {
+        return false;
+    };
+    let generation_policy_epoch = generation
+        .started_witness
+        .as_ref()
+        .map_or(operation.intent.policy_epoch, |witness| {
+            witness.policy_epoch
+        });
+    if authority.operation_id() != &fence.operation_id
+        || authority.policy_epoch() != operation.intent.policy_epoch
+        || authority.policy_epoch() != generation_policy_epoch
+        || authority.capability_digest() != &generation.capability_fingerprint
+    {
+        return false;
+    }
+    match &generation.replayability {
+        Replayability::Replayable {
+            request_digest,
+            cwd,
+            workspace_roots,
+            policy_epoch,
+            tool_schema_digest,
+            ..
+        } => {
+            request_digest.as_ref() == Some(authority.request_digest())
+                && authority.cwd() == cwd
+                && authority.workspace_roots_digest()
+                    == &sha256(&serde_json::to_vec(workspace_roots).unwrap_or_default())
+                && authority.policy_epoch() == *policy_epoch
+                && authority.tool_digest() == tool_schema_digest
+        }
+        Replayability::NonReplayable { .. } => false,
+    }
+}
+
+fn interaction_tool_authority_matches(
+    tool: &SurfaceToolRequest,
+    authority: &AuthorityFingerprint,
+) -> bool {
+    authority.executable_generation() == &sha256(&serde_json::to_vec(tool).unwrap_or_default())
+        && authority.artifact_generation() == &tool.arguments_digest
+}
+
+fn interaction_tool_matches(
+    snapshot: &SurfaceSnapshot,
+    fence: &SurfaceOperationFence,
+    requested: &SurfaceToolRequest,
+) -> bool {
+    snapshot.tools.iter().any(|tool| tool.request == *requested)
+        && generation_fence_for_turn(snapshot, &requested.turn_id).as_ref() == Some(fence)
+}
+
+fn interaction_task_fence_matches(snapshot: &SurfaceSnapshot, fence: &SurfaceTaskFence) -> bool {
+    snapshot.tasks.iter().any(|task| {
+        task.task_id == fence.task_id
+            && task.revision == fence.task_revision
+            && task.backgrounded == fence.background_owner.is_some()
+            && task.background_fence == fence.background_owner
+    })
+}
+
+fn interaction_request_matches_snapshot(
+    snapshot: &SurfaceSnapshot,
+    interaction: &SurfaceInteractionView,
+) -> bool {
+    match &interaction.request {
+        SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } => {
+            if !interaction_authority_matches(snapshot, &interaction.fence, authority) {
+                return false;
+            }
+            if interaction_tool_matches(snapshot, &interaction.fence, tool)
+                && interaction_tool_authority_matches(tool, authority)
+            {
+                return true;
+            }
+            // A resolved computer target is presentation, not a replacement
+            // provider identity. Only the private, validated checkpoint can
+            // bind that descriptor to the committed call and its authority.
+            let Ok(Some(capsule)) = interaction
+                .recovery_disposition
+                .restartable_tool_approval_capsule()
+            else {
+                return false;
+            };
+            let Some(super::interaction::DurableInteractionContinuationIntent::ToolInvocation(
+                intent,
+            )) = capsule.intent()
+            else {
+                return false;
+            };
+            capsule.interaction_id() == &interaction.interaction_id
+                && capsule.fence() == &interaction.fence
+                && capsule.request().to_surface_request() == interaction.request
+                && intent.authority() == authority
+                && intent.approval_tool().as_ref() == Ok(tool)
+                && interaction_tool_matches(snapshot, &interaction.fence, intent.request())
+                && interaction_tool_authority_matches(intent.request(), authority)
+        }
+        SurfaceInteractionRequest::PermissionRequest {
+            tool_call_id,
+            context: _,
+            authority,
+            ..
+        } => {
+            if interaction_is_child_permission(interaction) {
+                // Child tool calls are sourced from the child activity stream,
+                // so requiring a foreground provider tool here would reject a
+                // valid child request (and invite adapters to fabricate one).
+                child_permission_owner_scope_matches(snapshot, interaction, false, false).is_some()
+            } else {
+                snapshot
+                    .tools
+                    .iter()
+                    .find(|tool| tool.request.tool_call_id == *tool_call_id)
+                    .is_some_and(|tool| {
+                        generation_fence_for_turn(snapshot, &tool.request.turn_id).as_ref()
+                            == Some(&interaction.fence)
+                            && interaction_authority_matches(
+                                snapshot,
+                                &interaction.fence,
+                                authority,
+                            )
+                            && interaction_tool_authority_matches(&tool.request, authority)
+                    })
+            }
+        }
+        SurfaceInteractionRequest::BackgroundApproval {
+            task,
+            tool,
+            authority,
+            ..
+        } => {
+            interaction_task_fence_matches(snapshot, task)
+                && interaction_tool_matches(snapshot, &interaction.fence, tool)
+                && interaction_authority_matches(snapshot, &interaction.fence, authority)
+                && interaction_tool_authority_matches(tool, authority)
+        }
+        SurfaceInteractionRequest::UserInput { .. }
+        | SurfaceInteractionRequest::UserQuestionnaire { .. }
+        | SurfaceInteractionRequest::McpElicitation { .. } => true,
+    }
+}
+
+fn interaction_route_epoch(route: &SurfaceInteractionRoute) -> ResponseRouteEpoch {
+    match route {
+        SurfaceInteractionRoute::Unassigned { epoch }
+        | SurfaceInteractionRoute::Exclusive { epoch, .. }
+        | SurfaceInteractionRoute::SharedFirstCommitWins { epoch, .. } => *epoch,
+    }
+}
+
+fn interaction_safe_projection_matches_kind(
+    kind: SurfaceInteractionKind,
+    projection: &SurfaceInteractionSafeProjection,
+) -> bool {
+    matches!(
+        (kind, projection),
+        (
+            SurfaceInteractionKind::ToolApproval,
+            SurfaceInteractionSafeProjection::ToolApproval { .. }
+        ) | (
+            SurfaceInteractionKind::PermissionRequest,
+            SurfaceInteractionSafeProjection::PermissionRequest { .. }
+        ) | (
+            SurfaceInteractionKind::UserInput,
+            SurfaceInteractionSafeProjection::UserInput { .. }
+        ) | (
+            SurfaceInteractionKind::McpElicitation,
+            SurfaceInteractionSafeProjection::McpElicitation { .. }
+        ) | (
+            SurfaceInteractionKind::BackgroundApproval,
+            SurfaceInteractionSafeProjection::BackgroundApproval { .. }
+        )
+    )
+}
+
+fn interaction_revision_is_contiguous(
+    expected: InteractionRevision,
+    next: InteractionRevision,
+) -> bool {
+    expected
+        .get()
+        .checked_add(1)
+        .is_some_and(|expected_next| next.get() == expected_next)
+}
+
+fn interaction_cancel_reason_matches_disposition(
+    disposition: &InteractionUnavailableDisposition,
+    reason: &InteractionCancelReason,
+) -> bool {
+    match reason {
+        InteractionCancelReason::OperationCancelled { .. }
+        | InteractionCancelReason::HostShutdown
+        | InteractionCancelReason::ThreadClose => true,
+        InteractionCancelReason::CapabilityUnavailable => {
+            matches!(
+                disposition,
+                InteractionUnavailableDisposition::FailOperation
+                    | InteractionUnavailableDisposition::RestartableToolApproval { .. }
+                    | InteractionUnavailableDisposition::RestartablePermissionRequest { .. }
+                    | InteractionUnavailableDisposition::RestartableUserInput { .. }
+                    | InteractionUnavailableDisposition::RestartableMcpElicitation { .. }
+            )
+        }
+        InteractionCancelReason::ExpiryAuthorityUnavailable { deadline, failure } => {
+            let InteractionUnavailableDisposition::AwaitCapableAttachment {
+                deadline: persisted,
+            } = disposition
+            else {
+                return false;
+            };
+            if persisted != deadline {
+                return false;
+            }
+            match failure {
+                InteractionExpiryAuthorityFailure::ClockIdMismatch { expected, observed } => {
+                    expected == &deadline.expires_at.clock_id && expected != observed
+                }
+                InteractionExpiryAuthorityFailure::TickArithmeticOverflow { clock_id } => {
+                    clock_id == &deadline.expires_at.clock_id
+                }
+                InteractionExpiryAuthorityFailure::IssuingHostLost {
+                    clock_id,
+                    issuing_host_incarnation,
+                } => {
+                    clock_id == &deadline.expires_at.clock_id
+                        && issuing_host_incarnation == &deadline.issuing_host_incarnation
+                }
+            }
+        }
+    }
+}
+
+fn apply_interaction_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+    patch: &InteractionPatch,
+) -> Result<(), SurfaceReducerError> {
+    if let InteractionPatch::Requested { interaction } = patch {
+        if !interaction_scope_matches_event(snapshot, batch, &envelope.scope, patch) {
+            return Err(event_error(
+                envelope,
+                SurfaceReducerErrorCode::ScopeMismatch,
+                "interaction request owner scope is stale or unauthorized",
+            ));
+        }
+        if interaction.revision.get() != 1
+            || !matches!(
+                interaction.lifecycle,
+                SurfaceInteractionLifecycle::Requested
+            )
+            || !interaction_kind_matches_request(interaction.kind, &interaction.request)
+            || !interaction_request_matches_snapshot(snapshot, interaction)
+            || snapshot
+                .interactions
+                .iter()
+                .any(|value| value.interaction_id == interaction.interaction_id)
+        {
+            return Err(event_error(
+                envelope,
+                SurfaceReducerErrorCode::IllegalTransition,
+                "interaction request is not canonical or unique",
+            ));
+        }
+        snapshot.interactions.push(interaction.clone());
+        return Ok(());
+    }
+    let (interaction_id, expected_revision, next_revision) = match patch {
+        InteractionPatch::Requested { .. } => unreachable!(),
+        InteractionPatch::RouteChanged {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        }
+        | InteractionPatch::Resolved {
+            interaction_id,
+            expected_revision,
+            next_revision,
+            ..
+        }
+        | InteractionPatch::ContinuationDispatchStarted {
+            interaction_id,
