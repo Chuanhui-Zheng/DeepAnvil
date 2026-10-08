@@ -2410,3 +2410,807 @@ fn validate_batch_pairings(
                             && operation_message == message
                     )
                 });
+                if count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "input failure item lacks exactly one operation pair",
+                    ));
+                }
+            }
+            SurfaceEvent::Tool(ToolPatch::Completed { result }) => {
+                let count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Item(ItemPatch::Added {
+                            item: SurfaceItem::ToolResultMessage {
+                                turn_id,
+                                tool_call_id,
+                                content,
+                                terminal,
+                                ..
+                            }
+                        }) if result_turn_id(state, &result.tool_call_id) == Some(turn_id)
+                            && tool_call_id == &result.tool_call_id
+                            && terminal == &result.terminal
+                            && result.output.as_ref().or(result.error.as_ref()) == Some(content)
+                    )
+                });
+                if count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "tool completion must pair with exactly one result item",
+                    ));
+                }
+            }
+            SurfaceEvent::Item(ItemPatch::Added {
+                item:
+                    SurfaceItem::ToolResultMessage {
+                        turn_id,
+                        tool_call_id,
+                        content,
+                        terminal,
+                        ..
+                    },
+            }) => {
+                let count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Tool(ToolPatch::Completed { result })
+                            if result.tool_call_id == *tool_call_id
+                                && result.terminal == *terminal
+                                && result.output.as_ref().or(result.error.as_ref()) == Some(content)
+                                && result_turn_id(state, &result.tool_call_id) == Some(turn_id)
+                    )
+                });
+                if count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "tool result item lacks exactly one completion pair",
+                    ));
+                }
+            }
+            SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged { call }) => {
+                let matching_lease_count = match &call.state {
+                    SurfaceCapabilityCallState::Completed {
+                        result: CapabilityCallResult::TerminalCreated { terminal_id },
+                        ..
+                    } => batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                                lease: SurfaceRemoteTerminalLease {
+                                    owning_tool_call_id,
+                                    state: SurfaceRemoteTerminalLeaseState::Live {
+                                        terminal_id: lease_terminal_id,
+                                        owner_fence,
+                                    },
+                                    ..
+                                }
+                            }) if owning_tool_call_id == &call.owning_tool_call_id
+                                && lease_terminal_id == terminal_id
+                                && owner_fence == &call.fence
+                        )
+                    }),
+                    SurfaceCapabilityCallState::Completed {
+                        result: CapabilityCallResult::TerminalKillAcknowledged,
+                        ..
+                    } => batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                                lease: SurfaceRemoteTerminalLease {
+                                    owning_tool_call_id,
+                                    state: SurfaceRemoteTerminalLeaseState::ReleasePending {
+                                        owner_fence,
+                                        ..
+                                    },
+                                    ..
+                                }
+                            }) if owning_tool_call_id == &call.owning_tool_call_id
+                                && owner_fence == &call.fence
+                        )
+                    }),
+                    SurfaceCapabilityCallState::Completed {
+                        result: CapabilityCallResult::TerminalReleaseAcknowledged,
+                        ..
+                    } => batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                                lease: SurfaceRemoteTerminalLease {
+                                    owning_tool_call_id,
+                                    state: SurfaceRemoteTerminalLeaseState::Released,
+                                    ..
+                                }
+                            }) if owning_tool_call_id == &call.owning_tool_call_id
+                        )
+                    }),
+                    SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                        effect_kind: ExternalEffectKind::TerminalCreate,
+                        ..
+                    } => batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                                lease: SurfaceRemoteTerminalLease {
+                                    owning_tool_call_id,
+                                    state: SurfaceRemoteTerminalLeaseState::IdentityUnknown {
+                                        create_call_id,
+                                    },
+                                    ..
+                                }
+                            }) if owning_tool_call_id == &call.owning_tool_call_id
+                                && create_call_id == &call.call_id
+                        )
+                    }),
+                    SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                        effect_kind:
+                            ExternalEffectKind::TerminalKill | ExternalEffectKind::TerminalRelease,
+                        ..
+                    } => batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                                lease: SurfaceRemoteTerminalLease {
+                                    owning_tool_call_id,
+                                    state: SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                        terminal_id: Some(terminal_id),
+                                        owner_fence,
+                                    },
+                                    ..
+                                }
+                            }) if owning_tool_call_id == &call.owning_tool_call_id
+                                && owner_fence == &call.fence
+                                && call.arguments_digest
+                                    == Sha256Digest::new(
+                                        sha2::Sha256::digest(
+                                            terminal_id.as_str().as_bytes()
+                                        ).into()
+                                    )
+                        )
+                    }),
+                    _ => continue,
+                };
+                if matching_lease_count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "terminal capability settlement lacks exactly one lease fact",
+                    ));
+                }
+            }
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                lease:
+                    SurfaceRemoteTerminalLease {
+                        owning_tool_call_id,
+                        state: SurfaceRemoteTerminalLeaseState::IdentityUnknown { create_call_id },
+                        ..
+                    },
+            }) => {
+                let matching_create_count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged {
+                            call: SurfaceCapabilityCall {
+                                call_id,
+                                owning_tool_call_id: call_tool_id,
+                                kind: SurfaceCapabilityCallKind::TerminalCreate,
+                                state: SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                    effect_kind: ExternalEffectKind::TerminalCreate,
+                                    ..
+                                },
+                                ..
+                            }
+                        }) if call_id == create_call_id && call_tool_id == owning_tool_call_id
+                    )
+                });
+                if matching_create_count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "identity-unknown lease lacks its terminal-create ambiguity",
+                    ));
+                }
+            }
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                lease:
+                    SurfaceRemoteTerminalLease {
+                        owning_tool_call_id,
+                        state:
+                            SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                                terminal_id: Some(terminal_id),
+                                owner_fence,
+                            },
+                        ..
+                    },
+            }) => {
+                let matching_cleanup_count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged {
+                            call: SurfaceCapabilityCall {
+                                owning_tool_call_id: call_tool_id,
+                                fence: call_fence,
+                                arguments_digest,
+                                kind,
+                                state: SurfaceCapabilityCallState::ExternalEffectAmbiguous {
+                                    effect_kind,
+                                    ..
+                                },
+                                ..
+                            }
+                        }) if call_tool_id == owning_tool_call_id
+                            && call_fence == owner_fence
+                            && arguments_digest
+                                == &Sha256Digest::new(
+                                    sha2::Sha256::digest(
+                                        terminal_id.as_str().as_bytes()
+                                    ).into()
+                                )
+                            && matches!(
+                                (kind, effect_kind),
+                                (
+                                    SurfaceCapabilityCallKind::TerminalKill,
+                                    ExternalEffectKind::TerminalKill
+                                ) | (
+                                    SurfaceCapabilityCallKind::TerminalRelease,
+                                    ExternalEffectKind::TerminalRelease
+                                )
+                            )
+                    )
+                });
+                if matching_cleanup_count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "cleanup-ambiguous lease lacks its terminal cleanup ambiguity",
+                    ));
+                }
+            }
+            SurfaceEvent::Tool(ToolPatch::RemoteTerminalLeaseChanged {
+                lease:
+                    SurfaceRemoteTerminalLease {
+                        owning_tool_call_id,
+                        state: SurfaceRemoteTerminalLeaseState::Released,
+                        ..
+                    },
+            }) => {
+                let release_ack_count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged {
+                            call: SurfaceCapabilityCall {
+                                owning_tool_call_id: call_tool_id,
+                                kind: SurfaceCapabilityCallKind::TerminalRelease,
+                                state: SurfaceCapabilityCallState::Completed {
+                                    result: CapabilityCallResult::TerminalReleaseAcknowledged,
+                                    ..
+                                },
+                                ..
+                            }
+                        }) if call_tool_id == owning_tool_call_id
+                    )
+                });
+                if release_ack_count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "released terminal lease lacks exactly one release acknowledgement",
+                    ));
+                }
+            }
+            SurfaceEvent::Goal(GoalPatchEnvelope {
+                patch:
+                    GoalPatch::ContinuationDecided {
+                        predecessor,
+                        decision,
+                        ..
+                    },
+                ..
+            }) => {
+                let stopped_count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                            fence,
+                            ..
+                        }) if fence == &predecessor.operation_fence
+                    )
+                });
+                let settled_count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Goal(GoalPatchEnvelope {
+                            patch: GoalPatch::OuterTurnFinished { identity, .. },
+                            ..
+                        }) if identity == predecessor
+                    )
+                });
+                if stopped_count != 1 || settled_count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "goal continuation lacks its exact stop and outer-turn settlement",
+                    ));
+                }
+                match decision {
+                    GoalContinuationDecision::Admitted { successor, .. } => {
+                        let successful_stop_count = batch_event_count(batch, |event| {
+                            matches!(
+                                event,
+                                SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                                    fence,
+                                    reason: GenerationStopReason::Completed {
+                                        status:
+                                            GenerationCompletionStatus::Success
+                                            | GenerationCompletionStatus::BudgetExhausted {
+                                                budget:
+                                                    OperationBudget::TurnRequests {
+                                                        scope:
+                                                            TurnRequestBudgetScope::AgentLoop,
+                                                        ..
+                                                    },
+                                            },
+                                    },
+                                    ..
+                                }) if fence == &predecessor.operation_fence
+                            )
+                        });
+                        if successful_stop_count != 1 {
+                            return Err(event_error(
+                                envelope,
+                                SurfaceReducerErrorCode::InvalidOrdering,
+                                "admitted goal continuation requires a resumable predecessor stop",
+                            ));
+                        }
+                        let reserved_count = batch_event_count(batch, |event| {
+                            matches!(
+                                event,
+                                SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                                    generation
+                                }) if generation.fence == successor.operation_fence
+                                    && generation.goal_identity.as_ref() == Some(successor)
+                            )
+                        });
+                        let finalization_count = batch_event_count(batch, |event| {
+                            matches!(
+                                event,
+                                SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                                    operation_id,
+                                    ..
+                                }) if operation_id == &predecessor.operation_fence.operation_id
+                            )
+                        });
+                        if reserved_count != 1 || finalization_count != 0 {
+                            return Err(event_error(
+                                envelope,
+                                SurfaceReducerErrorCode::InvalidOrdering,
+                                "admitted goal continuation lacks its unique successor reservation",
+                            ));
+                        }
+                    }
+                    GoalContinuationDecision::Stopped {
+                        reason,
+                        goal_state,
+                        terminal,
+                        ..
+                    } => {
+                        let finalization_count = batch_event_count(batch, |event| {
+                            matches!(
+                                event,
+                                SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                                    operation_id,
+                                    ..
+                                }) if operation_id == &predecessor.operation_fence.operation_id
+                            )
+                        });
+                        let matching_finalization_count = batch_event_count(batch, |event| {
+                            matches!(
+                                event,
+                                SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                                    operation_id,
+                                    selected_cause,
+                                    ..
+                                }) if operation_id == &predecessor.operation_fence.operation_id
+                                    && goal_stop_terminal_matches(selected_cause, terminal)
+                                    && goal_stop_terminal_binding_matches(
+                                        reason,
+                                        goal_state,
+                                        terminal,
+                                    )
+                            )
+                        });
+                        let reserved_count = batch_event_count(batch, |event| {
+                            matches!(
+                                event,
+                                SurfaceEvent::Operation(OperationPatch::GenerationReserved {
+                                    generation
+                                }) if generation.predecessor.as_ref() == Some(&predecessor.operation_fence)
+                            )
+                        });
+                        if finalization_count != 1 || reserved_count != 0 {
+                            return Err(event_error(
+                                envelope,
+                                SurfaceReducerErrorCode::InvalidOrdering,
+                                "stopped goal continuation lacks its unique finalization",
+                            ));
+                        }
+                        if matching_finalization_count != 1 {
+                            return Err(event_error(
+                                envelope,
+                                SurfaceReducerErrorCode::GoalReceiptMismatch,
+                                "stopped goal continuation terminal mapping is invalid",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pair every identity-bearing Goal generation fact with the complete operation view that
+    // survived this batch. Goal facts cannot temporarily exist without their GenerationRecord.
+    for envelope in batch.events.as_slice() {
+        let identity = match &envelope.event {
+            SurfaceEvent::Goal(GoalPatchEnvelope {
+                patch:
+                    GoalPatch::OuterTurnStarted { identity }
+                    | GoalPatch::OuterTurnFinished { identity, .. }
+                    | GoalPatch::VerificationCompleted { identity, .. },
+                ..
+            }) => Some(identity),
+            _ => None,
+        };
+        if let Some(identity) = identity {
+            let generation =
+                snapshot_generation_record(state.snapshot(), &identity.operation_fence);
+            if generation
+                .is_none_or(|generation| generation.goal_identity.as_ref() != Some(identity))
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal generation fact lacks its exact operation generation",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn result_turn_id<'a>(
+    state: &'a SurfaceReducerState,
+    tool_call_id: &SurfaceToolCallId,
+) -> Option<&'a SurfaceTurnId> {
+    state
+        .snapshot()
+        .tools
+        .iter()
+        .find(|tool| &tool.request.tool_call_id == tool_call_id)
+        .map(|tool| &tool.request.turn_id)
+}
+
+fn goal_stop_terminal_matches(
+    cause: &OperationFinalizationCause,
+    terminal: &OperationTerminal,
+) -> bool {
+    match (cause, terminal) {
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::Success,
+            }),
+            OperationTerminal::Succeeded { .. },
+        ) => true,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::BudgetExhausted { budget },
+            }),
+            OperationTerminal::BudgetExhausted {
+                budget: terminal_budget,
+            },
+        ) => budget == terminal_budget,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::VerificationFailed { message },
+            }),
+            OperationTerminal::Failed {
+                class: FailureClass::Verification,
+                message: terminal_message,
+            },
+        ) => message == terminal_message,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::UserCancel,
+            }),
+            OperationTerminal::Cancelled {
+                reason: CancelReason::User,
+            },
+        ) => true,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::GoalPause,
+            }),
+            OperationTerminal::Cancelled {
+                reason: CancelReason::GoalPause,
+            },
+        ) => true,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::HostShutdown,
+            }),
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::HostShutdown,
+            },
+        ) => true,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::Cancelled {
+                cause: TerminalizationCause::ThreadClose,
+            }),
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::ThreadClose,
+            },
+        ) => true,
+        (
+            OperationFinalizationCause::GenerationStop(GenerationStopReason::ExecutionFailed {
+                class,
+                message,
+            }),
+            OperationTerminal::Failed {
+                class: terminal_class,
+                message: terminal_message,
+            },
+        ) => {
+            generation_failure_maps_to_terminal(*class, terminal_class)
+                && message == terminal_message
+        }
+        _ => false,
+    }
+}
+
+fn goal_stop_terminal_binding_matches(
+    reason: &GoalContinuationStopReason,
+    goal_state: &SurfaceGoalState,
+    terminal: &OperationTerminal,
+) -> bool {
+    let succeeded = matches!(terminal, OperationTerminal::Succeeded { .. });
+    match reason {
+        GoalContinuationStopReason::GoalInactive { state } => match state {
+            SurfaceGoalState::Paused {
+                reason: SurfaceGoalPauseReason::UsageLimit,
+                ..
+            } => {
+                state == goal_state
+                    && matches!(
+                        terminal,
+                        OperationTerminal::BudgetExhausted {
+                            budget: OperationBudget::MonetaryBudgetUsdMicros { .. },
+                        }
+                    )
+            }
+            SurfaceGoalState::Paused { .. }
+            | SurfaceGoalState::Blocked { .. }
+            | SurfaceGoalState::Complete { .. } => state == goal_state && succeeded,
+            SurfaceGoalState::BudgetLimited => {
+                matches!(goal_state, SurfaceGoalState::BudgetLimited)
+                    && matches!(terminal, OperationTerminal::BudgetExhausted { .. })
+            }
+            SurfaceGoalState::Active => false,
+        },
+        GoalContinuationStopReason::BudgetLimited { budget } => {
+            matches!(goal_state, SurfaceGoalState::BudgetLimited)
+                && matches!(
+                    terminal,
+                    OperationTerminal::BudgetExhausted { budget: terminal_budget }
+                        if terminal_budget == budget.as_budget()
+                )
+        }
+        GoalContinuationStopReason::PredecessorNotSuccessful {
+            terminal: predecessor_terminal,
+            ..
+        } => terminal == predecessor_terminal && !matches!(goal_state, SurfaceGoalState::Active),
+        GoalContinuationStopReason::TerminalizingControl { cause } => match cause {
+            TerminalizationCause::UserCancel => {
+                matches!(
+                    (goal_state, terminal),
+                    (
+                        SurfaceGoalState::Paused {
+                            reason: SurfaceGoalPauseReason::User,
+                            ..
+                        },
+                        OperationTerminal::Cancelled {
+                            reason: CancelReason::User,
+                        }
+                    )
+                )
+            }
+            TerminalizationCause::GoalPause => {
+                matches!(
+                    (goal_state, terminal),
+                    (
+                        SurfaceGoalState::Paused {
+                            reason: SurfaceGoalPauseReason::User,
+                            ..
+                        },
+                        OperationTerminal::Cancelled {
+                            reason: CancelReason::GoalPause,
+                        }
+                    )
+                )
+            }
+            TerminalizationCause::HostShutdown => {
+                matches!(
+                    (goal_state, terminal),
+                    (
+                        SurfaceGoalState::Paused {
+                            reason: SurfaceGoalPauseReason::Infrastructure,
+                            ..
+                        },
+                        OperationTerminal::Shutdown {
+                            reason: SurfaceShutdownReason::HostShutdown,
+                        }
+                    )
+                )
+            }
+            TerminalizationCause::ThreadClose => {
+                matches!(
+                    (goal_state, terminal),
+                    (
+                        SurfaceGoalState::Paused {
+                            reason: SurfaceGoalPauseReason::Infrastructure,
+                            ..
+                        },
+                        OperationTerminal::Shutdown {
+                            reason: SurfaceShutdownReason::ThreadClose,
+                        }
+                    )
+                )
+            }
+        },
+        GoalContinuationStopReason::QueuedUserInput { .. }
+        | GoalContinuationStopReason::PendingInteraction { .. } => {
+            let expected_pause = match reason {
+                GoalContinuationStopReason::QueuedUserInput { .. } => SurfaceGoalPauseReason::User,
+                GoalContinuationStopReason::PendingInteraction { .. } => {
+                    SurfaceGoalPauseReason::Infrastructure
+                }
+                _ => unreachable!(),
+            };
+            matches!(
+                goal_state,
+                SurfaceGoalState::Paused { reason, .. } if *reason == expected_pause
+            ) && succeeded
+        }
+        GoalContinuationStopReason::WorkflowOwned { .. } => {
+            matches!(
+                goal_state,
+                SurfaceGoalState::Paused {
+                    reason: SurfaceGoalPauseReason::WaitingForWorkflow,
+                    ..
+                }
+            ) && succeeded
+        }
+        GoalContinuationStopReason::PlanModeDisallowsContinuation
+        | GoalContinuationStopReason::VerificationPending => {
+            matches!(
+                goal_state,
+                SurfaceGoalState::Paused {
+                    reason: SurfaceGoalPauseReason::NoProgress,
+                    ..
+                }
+            ) && succeeded
+        }
+        GoalContinuationStopReason::RuntimeFailure { class, message } => {
+            matches!(
+                (goal_state, terminal),
+                (
+                    SurfaceGoalState::Paused {
+                        reason: SurfaceGoalPauseReason::Infrastructure,
+                        ..
+                    },
+                    OperationTerminal::Failed {
+                        class: terminal_class,
+                        message: terminal_message,
+                    }
+                ) if terminal_class == class && terminal_message == message
+            )
+        }
+    }
+}
+
+fn generation_failure_maps_to_terminal(
+    class: GenerationExecutionFailureClass,
+    terminal_class: &FailureClass,
+) -> bool {
+    matches!(
+        (class, terminal_class),
+        (
+            GenerationExecutionFailureClass::Provider,
+            FailureClass::Provider
+        ) | (GenerationExecutionFailureClass::Tool, FailureClass::Tool)
+            | (GenerationExecutionFailureClass::Hook, FailureClass::Hook)
+            | (
+                GenerationExecutionFailureClass::Workflow,
+                FailureClass::Workflow
+            )
+            | (
+                GenerationExecutionFailureClass::InputResolution,
+                FailureClass::InputResolution
+            )
+            | (
+                GenerationExecutionFailureClass::ClientCapabilityUnavailable,
+                FailureClass::ClientCapabilityUnavailable
+            )
+            | (
+                GenerationExecutionFailureClass::LegacyApprovalRequired,
+                FailureClass::LegacyApprovalRequired
+            )
+            | (
+                GenerationExecutionFailureClass::RuntimeInvariant,
+                FailureClass::RuntimeInvariant
+            )
+            | (
+                GenerationExecutionFailureClass::ExternalEffectAmbiguous,
+                FailureClass::ExternalEffectAmbiguous
+            )
+            | (
+                GenerationExecutionFailureClass::RemoteResourceCleanupAmbiguous,
+                FailureClass::RemoteResourceCleanupAmbiguous
+            )
+    )
+}
+
+fn terminalization_cause_matches_terminal(
+    cause: TerminalizationCause,
+    terminal: &OperationTerminal,
+) -> bool {
+    matches!(
+        (cause, terminal),
+        (
+            TerminalizationCause::UserCancel,
+            OperationTerminal::Cancelled {
+                reason: CancelReason::User,
+            }
+        ) | (
+            TerminalizationCause::GoalPause,
+            OperationTerminal::Cancelled {
+                reason: CancelReason::GoalPause,
+            }
+        ) | (
+            TerminalizationCause::HostShutdown,
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::HostShutdown,
+            }
+        ) | (
+            TerminalizationCause::ThreadClose,
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::ThreadClose,
+            }
+        )
+    )
+}
+
+fn operation_replayability_is_not_current(
+    snapshot: &SurfaceSnapshot,
+    operation: &OperationRecord,
+) -> bool {
+    let replayability = operation
+        .generations
+        .last()
+        .map(|generation| &generation.replayability)
+        .unwrap_or(&operation.intent.initial_replayability);
+    matches!(
+        replayability,
+        Replayability::NonReplayable {
+            live_capsule: LiveOperationCapsule::Unavailable,
+            ..
+        }
+    ) || matches!(
+        replayability,
+        Replayability::NonReplayable {
+            live_capsule: LiveOperationCapsule::Available { incarnation },
+            ..
+        } if incarnation != &snapshot.cursor.incarnation
