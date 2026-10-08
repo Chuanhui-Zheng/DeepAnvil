@@ -1606,3 +1606,807 @@ fn interaction_scope_matches_event(
                 // Preserve the reducer's historical error classification for
                 // a missing interaction: scope validation should only narrow
                 // child-owned events, while `apply_interaction_patch` still
+                // reports the missing identity itself.
+                return matches!(
+                    scope,
+                    SurfaceScope::Generation { .. } | SurfaceScope::Background { .. }
+                );
+            };
+            if interaction_is_child_permission(interaction) {
+                let same_batch_request = matches!(patch, InteractionPatch::Cancelled { .. })
+                    && batch.events.as_slice().iter().any(|envelope| {
+                        matches!(
+                            &envelope.event,
+                            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                                interaction: requested,
+                            }) if requested.interaction_id == interaction.interaction_id
+                        )
+                    });
+                if matches!(patch, InteractionPatch::Cancelled { .. })
+                    && detached_child_permission_interaction_terminal_matches(snapshot, interaction)
+                {
+                    return matches!(scope, SurfaceScope::Thread);
+                }
+                return match child_permission_owner_scope_matches(
+                    snapshot,
+                    interaction,
+                    true,
+                    same_batch_request,
+                ) {
+                    Some(ChildPermissionOwnerScope::Generation) => {
+                        interaction_generation_scope_matches(snapshot, scope, &interaction.fence)
+                    }
+                    Some(ChildPermissionOwnerScope::Detached) => {
+                        matches!(scope, SurfaceScope::Thread)
+                    }
+                    None => false,
+                };
+            }
+            matches!(
+                scope,
+                SurfaceScope::Generation { .. } | SurfaceScope::Background { .. }
+            )
+        }
+    }
+}
+
+fn scope_matches_event(
+    snapshot: &SurfaceSnapshot,
+    batch: &SurfaceCommitBatch,
+    scope: &SurfaceScope,
+    event: &SurfaceEvent,
+) -> bool {
+    match event {
+        SurfaceEvent::Plan(_)
+        | SurfaceEvent::Usage(_)
+        | SurfaceEvent::Settings(_)
+        | SurfaceEvent::McpCatalog(_)
+        | SurfaceEvent::PinnedContext(_)
+        | SurfaceEvent::Session(_) => matches!(scope, SurfaceScope::Thread),
+        SurfaceEvent::Context(_) => matches!(
+            scope,
+            SurfaceScope::Thread | SurfaceScope::Generation { .. }
+        ),
+        SurfaceEvent::Task(patch) => match (scope, patch) {
+            (SurfaceScope::Thread, _) => true,
+            (
+                SurfaceScope::Background { fence: scope_fence },
+                TaskPatch::OwnershipChanged {
+                    background_fence: Some(patch_fence),
+                    ..
+                },
+            ) => scope_fence == patch_fence,
+            _ => false,
+        },
+        SurfaceEvent::Goal(envelope) => {
+            let goal_id = goal_patch_id(&envelope.patch);
+            let causative_generation = match &envelope.patch {
+                GoalPatch::OuterTurnStarted { identity }
+                | GoalPatch::OuterTurnFinished { identity, .. }
+                | GoalPatch::VerificationCompleted { identity, .. } => {
+                    Some(&identity.operation_fence)
+                }
+                GoalPatch::ContinuationDecided { predecessor, .. } => {
+                    Some(&predecessor.operation_fence)
+                }
+                _ => None,
+            };
+            matches!(
+                scope,
+                SurfaceScope::Goal {
+                    goal_id: scoped,
+                    causative_generation: scoped_generation,
+                } if scoped == goal_id && scoped_generation.as_ref() == causative_generation
+            )
+        }
+        SurfaceEvent::Operation(patch) => match (scope, patch) {
+            (
+                SurfaceScope::Operation {
+                    operation_id: scoped,
+                },
+                OperationPatch::Requested { operation },
+            ) => scoped == &operation.operation_id,
+            (
+                SurfaceScope::Operation {
+                    operation_id: scoped,
+                },
+                OperationPatch::ReservationQueueChanged { operation_id, .. }
+                | OperationPatch::Admitted { operation_id, .. }
+                | OperationPatch::ControlIntentCommitted { operation_id, .. }
+                | OperationPatch::SuspensionRebasedAfterUnstartedResume { operation_id, .. }
+                | OperationPatch::RecoveryRequired { operation_id, .. }
+                | OperationPatch::FinalizationStarted { operation_id, .. }
+                | OperationPatch::FinalizationSettlementRecorded { operation_id, .. }
+                | OperationPatch::FinalizationDegraded { operation_id, .. },
+            ) => scoped == operation_id,
+            (
+                SurfaceScope::Operation {
+                    operation_id: scoped,
+                },
+                OperationPatch::Suspended { operation_id, .. },
+            ) => scoped == operation_id,
+            (
+                SurfaceScope::Background { fence: scoped },
+                OperationPatch::Suspended { operation_id, .. },
+            ) => &scoped.operation_fence.operation_id == operation_id,
+            (
+                SurfaceScope::Operation {
+                    operation_id: scoped,
+                },
+                OperationPatch::Terminal { record },
+            ) => scoped == &record.operation_id,
+            (
+                SurfaceScope::Generation { fence: scoped },
+                OperationPatch::GenerationReserved { generation },
+            ) => scoped == &generation.fence,
+            (
+                SurfaceScope::Background { fence: scoped },
+                OperationPatch::GenerationReserved { generation },
+            ) => {
+                scoped.operation_fence.operation_id == generation.fence.operation_id
+                    && generation.predecessor.as_ref() == Some(&scoped.operation_fence)
+            }
+            (
+                SurfaceScope::Generation { fence: scoped },
+                OperationPatch::GenerationStarted { fence, .. }
+                | OperationPatch::InputBindingsResolved { fence, .. }
+                | OperationPatch::InputBindingsFailed { fence, .. }
+                | OperationPatch::ModelRouteSelected { fence, .. }
+                | OperationPatch::VerificationStarted { fence, .. }
+                | OperationPatch::VerificationCompleted { fence, .. }
+                | OperationPatch::GenerationTransferred { fence, .. },
+            ) => scoped == fence,
+            (
+                SurfaceScope::Generation { fence: scoped },
+                OperationPatch::AgentLoopTurnStarted { turn },
+            ) => scoped == &turn.fence,
+            (
+                SurfaceScope::Generation { fence: scoped },
+                OperationPatch::GenerationStopped { fence, .. },
+            ) => scoped == fence,
+            (
+                SurfaceScope::Background { fence: scoped },
+                OperationPatch::GenerationStopped { fence, .. },
+            ) => &scoped.operation_fence == fence,
+            (
+                SurfaceScope::Background { fence: scoped },
+                OperationPatch::ControlIntentCommitted { operation_id, .. },
+            ) => &scoped.operation_fence.operation_id == operation_id,
+            (
+                SurfaceScope::Background { fence: scoped },
+                OperationPatch::FinalizationStarted { operation_id, .. }
+                | OperationPatch::FinalizationSettlementRecorded { operation_id, .. }
+                | OperationPatch::FinalizationDegraded { operation_id, .. },
+            ) => &scoped.operation_fence.operation_id == operation_id,
+            (SurfaceScope::Background { fence: scoped }, OperationPatch::Terminal { record }) => {
+                scoped.operation_fence.operation_id == record.operation_id
+            }
+            _ => false,
+        },
+        SurfaceEvent::Item(_) | SurfaceEvent::Tool(_) => matches!(
+            scope,
+            SurfaceScope::Generation { .. } | SurfaceScope::Background { .. }
+        ),
+        SurfaceEvent::Assistant(AssistantPatch::StreamOpened { stream }) => matches!(
+            scope,
+            SurfaceScope::Generation { fence } if fence == &stream.fence
+        ),
+        SurfaceEvent::Assistant(_) => matches!(
+            scope,
+            SurfaceScope::Generation { .. } | SurfaceScope::Background { .. }
+        ),
+        SurfaceEvent::Interaction(patch) => {
+            interaction_scope_matches_event(snapshot, batch, scope, patch)
+        }
+        SurfaceEvent::Workflow(_) => matches!(scope, SurfaceScope::Thread),
+        SurfaceEvent::Subagent(SubagentPatch::Started { subagent, .. }) => {
+            match (scope, &subagent.as_subagent().owner) {
+                (
+                    SurfaceScope::Generation { fence },
+                    SurfaceSubagentOwner::Generation { fence: owner },
+                ) => fence == owner,
+                (SurfaceScope::Thread, SurfaceSubagentOwner::DetachedTask { .. }) => true,
+                _ => false,
+            }
+        }
+        SurfaceEvent::Subagent(SubagentPatch::ChildThreadBound { owner, .. })
+        | SurfaceEvent::Subagent(SubagentPatch::Progress { owner, .. })
+        | SurfaceEvent::Subagent(SubagentPatch::Completed { owner, .. })
+        | SurfaceEvent::Subagent(SubagentPatch::Stopped { owner, .. })
+        | SurfaceEvent::Subagent(SubagentPatch::Settled { owner, .. }) => match (scope, owner) {
+            (
+                SurfaceScope::Generation { fence },
+                SurfaceSubagentOwner::Generation { fence: owner },
+            ) => fence == owner,
+            (SurfaceScope::Thread, SurfaceSubagentOwner::DetachedTask { .. }) => true,
+            _ => false,
+        },
+    }
+}
+
+fn validate_batch_structure(
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> Result<(), SurfaceReduceResult> {
+    let events = batch.events.as_slice();
+    if batch.event_count as usize != events.len() {
+        return Err(batch_error(
+            batch,
+            SurfaceReducerErrorCode::InvalidOrdering,
+            "event count does not match batch membership",
+        ));
+    }
+    if canonical_batch_digest(batch) != batch.batch_digest {
+        return Err(batch_error(
+            batch,
+            SurfaceReducerErrorCode::InvalidOrdering,
+            "batch digest is not canonical",
+        ));
+    }
+    validate_cursor_and_commit(state, batch)?;
+    let mut event_ids = HashSet::with_capacity(events.len());
+    for (expected_ordinal, envelope) in events.iter().enumerate() {
+        if envelope.commit_class != batch.commit_class {
+            return Err(SurfaceReduceResult::Rejected {
+                error: event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::CommitClassMismatch,
+                    "event commit class differs from batch",
+                ),
+            });
+        }
+        if envelope.ordinal != expected_ordinal as u32 {
+            return Err(SurfaceReduceResult::Rejected {
+                error: event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "event ordinal is not contiguous",
+                ),
+            });
+        }
+        if !event_ids.insert(envelope.event_id.clone()) {
+            return Err(SurfaceReduceResult::Rejected {
+                error: event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "event id repeats in one batch",
+                ),
+            });
+        }
+        if state
+            .applied
+            .any_key(|(event_id, _)| event_id == &envelope.event_id)
+        {
+            return Err(SurfaceReduceResult::Rejected {
+                error: event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "event id was already applied by another commit",
+                ),
+            });
+        }
+        if !scope_matches_event(state.snapshot(), batch, &envelope.scope, &envelope.event) {
+            return Err(SurfaceReduceResult::Rejected {
+                error: event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::ScopeMismatch,
+                    "event scope does not match payload identity",
+                ),
+            });
+        }
+    }
+    if manual_compaction_rebuild_batch(batch)
+        && !super::commit::manual_compaction_item_rebuild_paired(state.snapshot(), batch)
+    {
+        return Err(batch_error(
+            batch,
+            SurfaceReducerErrorCode::InvalidOrdering,
+            "manual compaction item rebuild is not exact",
+        ));
+    }
+    Ok(())
+}
+
+fn manual_compaction_rebuild_batch(batch: &SurfaceCommitBatch) -> bool {
+    batch.events.as_slice().iter().any(|event| {
+        matches!(
+            &event.event,
+            SurfaceEvent::Context(SurfaceContextSnapshot {
+                compaction: CompactionState::Completed {
+                    reason: CompactionReason::Manual,
+                    ..
+                },
+                ..
+            })
+        )
+    })
+}
+
+pub fn reduce_batch(
+    mode: SurfaceReduceMode,
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> SurfaceReduceResult {
+    if let SurfaceCommitBatchPreflightResult::Rejected { .. } = preflight_batch(batch) {
+        return batch_error(
+            batch,
+            SurfaceReducerErrorCode::InvalidOrdering,
+            "oversized batches must be rejected before reduction",
+        );
+    }
+    if let Some(result) = duplicate_result(mode, state, batch) {
+        return result;
+    }
+    if let Err(result) = validate_batch_structure(state, batch) {
+        return result;
+    }
+
+    let mut candidate = state.clone();
+    for envelope in batch.events.as_slice() {
+        if let Err(error) = apply_event(&mut candidate, envelope, batch) {
+            return SurfaceReduceResult::Rejected { error };
+        }
+    }
+    if let Err(error) = validate_batch_pairings(&candidate, batch) {
+        return SurfaceReduceResult::Rejected { error };
+    }
+    candidate.snapshot.cursor = batch.cursor_after.clone();
+
+    let id = commit_id(&batch.commit_class).clone();
+    let ordered_events = batch
+        .events
+        .as_slice()
+        .iter()
+        .map(|envelope| {
+            let event_digest = canonical_event_digest(envelope);
+            candidate.applied.insert(
+                (envelope.event_id.clone(), id.clone()),
+                AppliedTransitionRecord {
+                    event_id: envelope.event_id.clone(),
+                    commit_id: id.clone(),
+                    event_digest: event_digest.clone(),
+                    ordinal: envelope.ordinal,
+                    batch_cursor_after: batch.cursor_after.clone(),
+                },
+            );
+            (envelope.event_id.clone(), event_digest)
+        })
+        .collect();
+    candidate.applied_batches.insert(
+        id,
+        AppliedBatchRecord {
+            commit_class: batch.commit_class.clone(),
+            event_count: batch.event_count,
+            batch_digest: batch.batch_digest.clone(),
+            cursor_before: batch.cursor_before.clone(),
+            cursor_after: batch.cursor_after.clone(),
+            ordered_events,
+        },
+    );
+    SurfaceReduceResult::Applied { state: candidate }
+}
+
+fn transcript_position(
+    batch: &SurfaceCommitBatch,
+    envelope: &SurfaceEventEnvelope,
+) -> SequenceNumber {
+    SequenceNumber::new(
+        batch
+            .cursor_before
+            .next_seq
+            .get()
+            .saturating_add(u64::from(envelope.ordinal)),
+    )
+}
+
+fn record_item_position(
+    snapshot: &mut SurfaceSnapshot,
+    item: &SurfaceItem,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+) {
+    Arc::make_mut(&mut snapshot.transcript_positions)
+        .entry(format!("item:{}", surface_item_id(item).as_str()))
+        .or_insert_with(|| transcript_position(batch, envelope));
+}
+
+fn apply_event(
+    state: &mut SurfaceReducerState,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+) -> Result<(), SurfaceReducerError> {
+    match &envelope.event {
+        SurfaceEvent::Operation(patch) => apply_operation_patch(state, envelope, batch, patch),
+        SurfaceEvent::Item(patch) => apply_item_patch(&mut state.snapshot, envelope, batch, patch),
+        SurfaceEvent::Assistant(patch) => {
+            apply_assistant_patch(&mut state.snapshot, envelope, batch, patch)
+        }
+        SurfaceEvent::Tool(patch) => apply_tool_patch(state, envelope, batch, patch),
+        SurfaceEvent::Plan(plan) => {
+            if state.snapshot.plan.revision.get().checked_add(1) != Some(plan.revision.get()) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "plan revision is not contiguous",
+                ));
+            }
+            state.snapshot.plan = plan.clone();
+            Ok(())
+        }
+        SurfaceEvent::Usage(usage) => {
+            if state.snapshot.usage.revision.get().checked_add(1) != Some(usage.revision.get()) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "usage revision is not contiguous",
+                ));
+            }
+            state.snapshot.usage = usage.clone();
+            Ok(())
+        }
+        SurfaceEvent::Context(context) => {
+            let mut context = context.clone();
+            if context.window_id.is_legacy_unspecified() {
+                context.window_id = match (&state.snapshot.context.compaction, &context.compaction)
+                {
+                    (
+                        CompactionState::Running {
+                            operation_id: before,
+                            ..
+                        },
+                        CompactionState::Completed {
+                            operation_id: after,
+                            ..
+                        },
+                    ) if before == after => {
+                        ContextWindowId::for_compaction(&state.snapshot.context.window_id, after)
+                    }
+                    _ => state.snapshot.context.window_id.clone(),
+                };
+            }
+            if state.snapshot.context.revision.get().checked_add(1) != Some(context.revision.get())
+                || context.used_tokens > context.limit_tokens
+                || !context_window_transition_valid(&state.snapshot.context, &context)
+                || matches!(
+                    context.compaction,
+                    CompactionState::Completed {
+                        before_messages,
+                        after_messages,
+                        collapsed_messages,
+                        ..
+                    } if after_messages > before_messages
+                        || collapsed_messages != before_messages - after_messages
+                )
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "context revision or counters are invalid",
+                ));
+            }
+            state.snapshot.context = context;
+            Ok(())
+        }
+        SurfaceEvent::Task(patch) => apply_task_patch(&mut state.snapshot, envelope, patch),
+        SurfaceEvent::Interaction(patch) => {
+            apply_interaction_patch(&mut state.snapshot, envelope, batch, patch)
+        }
+        SurfaceEvent::Workflow(patch) => apply_workflow_patch(&mut state.snapshot, envelope, patch),
+        SurfaceEvent::Subagent(patch) => {
+            apply_subagent_patch(&mut state.snapshot, envelope, patch)?;
+            let key = match patch {
+                SubagentPatch::Started { subagent, .. } => Some(format!(
+                    "start:{}",
+                    subagent.as_subagent().subagent_id.as_str()
+                )),
+                SubagentPatch::Completed { subagent_id, .. }
+                | SubagentPatch::Stopped { subagent_id, .. }
+                | SubagentPatch::Settled { subagent_id, .. } => {
+                    Some(format!("end:{}", subagent_id.as_str()))
+                }
+                SubagentPatch::ChildThreadBound { .. } | SubagentPatch::Progress { .. } => None,
+            };
+            if let Some(key) = key {
+                Arc::make_mut(&mut state.snapshot.transcript_positions)
+                    .insert(key, transcript_position(batch, envelope));
+            }
+            Ok(())
+        }
+        SurfaceEvent::Goal(goal) => {
+            apply_goal_patch(state, envelope, goal)?;
+            state.applied_goal_receipts.insert((
+                goal.receipt.store_commit_id.clone(),
+                goal.receipt.receipt_digest.clone(),
+            ));
+            Ok(())
+        }
+        SurfaceEvent::Settings(patch) => apply_settings_patch(&mut state.snapshot, envelope, patch),
+        SurfaceEvent::McpCatalog(patch) => {
+            apply_mcp_catalog_patch(&mut state.snapshot, envelope, patch)
+        }
+        SurfaceEvent::PinnedContext(patch) => {
+            apply_pinned_context_patch(&mut state.snapshot, envelope, patch)
+        }
+        SurfaceEvent::Session(patch) => apply_session_patch(state, envelope, patch),
+    }
+}
+
+fn context_window_transition_valid(
+    current: &SurfaceContextSnapshot,
+    next: &SurfaceContextSnapshot,
+) -> bool {
+    let advances_window = matches!(
+        (&current.compaction, &next.compaction),
+        (
+            CompactionState::Running {
+                operation_id: before,
+                ..
+            },
+            CompactionState::Completed {
+                operation_id: after,
+                ..
+            }
+        ) if before == after
+    );
+    if advances_window {
+        current.window_id != next.window_id
+    } else {
+        current.window_id == next.window_id
+    }
+}
+
+fn batch_event_count(
+    batch: &SurfaceCommitBatch,
+    predicate: impl Fn(&SurfaceEvent) -> bool,
+) -> usize {
+    batch
+        .events
+        .as_slice()
+        .iter()
+        .filter(|envelope| predicate(&envelope.event))
+        .count()
+}
+
+fn validate_batch_pairings(
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> Result<(), SurfaceReducerError> {
+    for envelope in batch.events.as_slice() {
+        match &envelope.event {
+            SurfaceEvent::Interaction(InteractionPatch::ContinuationDispatchStarted {
+                interaction_id,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+                ..
+            }) => {
+                let identity = state
+                    .snapshot
+                    .interactions
+                    .iter()
+                    .find(|interaction| &interaction.interaction_id == interaction_id)
+                    .and_then(|interaction| match &interaction.lifecycle {
+                        SurfaceInteractionLifecycle::Resolved { receipt }
+                            if &receipt.receipt_id == receipt_id =>
+                        {
+                            DurableInteractionContinuationOperationIdentity::try_new(
+                                interaction_id,
+                                receipt,
+                            )
+                            .ok()
+                        }
+                        _ => None,
+                    });
+                let Some(identity) = identity else {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "continuation dispatch start lacks its durable resolution identity",
+                    ));
+                };
+                if identity.dispatch_id() != dispatch_id
+                    || identity.operation_id() != operation_id
+                    || identity.turn_id() != turn_id
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "continuation dispatch start changed its stable operation identity",
+                    ));
+                }
+                let paired_operation = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Operation(OperationPatch::Requested { operation })
+                            if &operation.operation_id == identity.operation_id()
+                                && &operation.request_id == identity.request_id()
+                                && operation.intent.kind == OperationKind::UserTurn
+                                && operation.ready_for_admission
+                    )
+                });
+                if paired_operation != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "continuation dispatch start must atomically create its stable operation",
+                    ));
+                }
+            }
+            SurfaceEvent::Operation(OperationPatch::Admitted { input, .. }) => match input {
+                AdmittedInput::PendingUser {
+                    item_id,
+                    presentation,
+                    correlation_id,
+                } => {
+                    let count = batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Item(ItemPatch::Added {
+                                item: SurfaceItem::UserMessage {
+                                    id,
+                                    turn_id,
+                                    input: SurfaceUserInputState::Pending {
+                                        presentation: item_presentation,
+                                        correlation_id: item_correlation_id,
+                                    },
+                                    origin: SurfaceItemOrigin::UserInput,
+                                    ..
+                                }
+                            }) if id == item_id
+                                && item_presentation == presentation
+                                && item_correlation_id == correlation_id
+                        )
+                    });
+                    if count != 1 {
+                        return Err(event_error(
+                            envelope,
+                            SurfaceReducerErrorCode::InvalidOrdering,
+                            "pending admission must pair with exactly one user input item",
+                        ));
+                    }
+                }
+                AdmittedInput::NotApplicable => {
+                    if batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Item(ItemPatch::Added {
+                                item: SurfaceItem::UserMessage { .. }
+                            })
+                        )
+                    }) != 0
+                    {
+                        return Err(event_error(
+                            envelope,
+                            SurfaceReducerErrorCode::InvalidOrdering,
+                            "non-input admission cannot pair with a user input item",
+                        ));
+                    }
+                }
+            },
+            SurfaceEvent::Operation(OperationPatch::GenerationReserved { generation }) => {
+                if let GenerationInputState::Pending {
+                    input_item_id,
+                    presentation,
+                    correlation_id,
+                } = &generation.input
+                {
+                    let count = batch_event_count(batch, |event| {
+                        matches!(
+                            event,
+                            SurfaceEvent::Item(ItemPatch::Added {
+                                item: SurfaceItem::UserMessage {
+                                    id,
+                                    turn_id,
+                                    input: SurfaceUserInputState::Pending {
+                                        presentation: item_presentation,
+                                        correlation_id: item_correlation_id,
+                                    },
+                                    origin: SurfaceItemOrigin::GoalContinuation,
+                                    ..
+                                }
+                            }) if id == input_item_id
+                                && item_presentation == presentation
+                                && item_correlation_id == correlation_id
+                                && turn_id == &generation.logical_turn_id
+                        )
+                    });
+                    let invalid_goal_pairing = generation.goal_identity.is_some()
+                        && match generation.attempt {
+                            GenerationAttempt::Initial => count != 1,
+                            GenerationAttempt::RecoveryReplacement => count != 0,
+                        };
+                    if invalid_goal_pairing {
+                        return Err(event_error(
+                            envelope,
+                            SurfaceReducerErrorCode::InvalidOrdering,
+                            "goal generation reservation has an invalid pending item pairing",
+                        ));
+                    }
+                }
+            }
+            SurfaceEvent::Operation(OperationPatch::InputBindingsResolved {
+                input_item_id,
+                fact,
+                ..
+            }) => {
+                let count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Item(ItemPatch::InputResolved {
+                            item_id,
+                            fact: item_fact,
+                        }) if item_id == input_item_id && item_fact == fact
+                    )
+                });
+                if count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "input resolution operation fact lacks exactly one item pair",
+                    ));
+                }
+            }
+            SurfaceEvent::Operation(OperationPatch::InputBindingsFailed {
+                input_item_id,
+                code,
+                message,
+                ..
+            }) => {
+                let count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Item(ItemPatch::InputResolutionFailed {
+                            item_id,
+                            code: item_code,
+                            message: item_message,
+                        }) if item_id == input_item_id
+                            && item_code == code
+                            && item_message == message
+                    )
+                });
+                if count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "input failure operation fact lacks exactly one item pair",
+                    ));
+                }
+            }
+            SurfaceEvent::Item(ItemPatch::InputResolved { item_id, fact }) => {
+                let count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Operation(OperationPatch::InputBindingsResolved {
+                            input_item_id,
+                            fact: operation_fact,
+                            ..
+                        }) if input_item_id == item_id && operation_fact == fact
+                    )
+                });
+                if count != 1 {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "input item resolution lacks exactly one operation pair",
+                    ));
+                }
+            }
+            SurfaceEvent::Item(ItemPatch::InputResolutionFailed {
+                item_id,
+                code,
+                message,
+            }) => {
+                let count = batch_event_count(batch, |event| {
+                    matches!(
+                        event,
+                        SurfaceEvent::Operation(OperationPatch::InputBindingsFailed {
+                            input_item_id,
+                            code: operation_code,
+                            message: operation_message,
+                            ..
+                        }) if input_item_id == item_id
+                            && operation_code == code
+                            && operation_message == message
+                    )
+                });
