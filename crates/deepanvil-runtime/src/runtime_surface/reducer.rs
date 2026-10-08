@@ -10441,3 +10441,806 @@ pub(crate) mod tests {
         DurableInteractionContinuationOperationIdentity,
     ) {
         let interaction_id = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(seed)).unwrap();
+        let receipt = SurfaceInteractionResolutionReceipt {
+            response_id: super::super::identity::SurfaceResponseId::try_from_bytes(uuid_v7_bytes(
+                seed + 1,
+            ))
+            .unwrap(),
+            receipt_id: super::super::identity::SurfaceResponseReceiptId::try_from_bytes(
+                uuid_v7_bytes(seed + 2),
+            )
+            .unwrap(),
+            kind: SurfaceInteractionKind::UserInput,
+            safe_projection: SurfaceInteractionSafeProjection::UserInput { answered: true },
+        };
+        let identity =
+            DurableInteractionContinuationOperationIdentity::try_new(&interaction_id, &receipt)
+                .unwrap();
+        (
+            SurfaceInteractionView {
+                interaction_id,
+                revision: InteractionRevision::try_new(2).unwrap(),
+                fence: operation_fence(),
+                kind: SurfaceInteractionKind::UserInput,
+                request: SurfaceInteractionRequest::UserInput {
+                    question: NonEmptyText::try_new("continue?").unwrap(),
+                    suggestions: Vec::new(),
+                },
+                route: SurfaceInteractionRoute::Unassigned {
+                    epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+                },
+                lifecycle: SurfaceInteractionLifecycle::Resolved {
+                    receipt: receipt.clone(),
+                },
+                recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+            },
+            receipt,
+            identity,
+        )
+    }
+
+    #[test]
+    fn continuation_started_without_atomic_operation_is_rejected() {
+        let (interaction, receipt, identity) = resolved_continuation_interaction(90);
+        let mut snapshot = reducer_snapshot();
+        snapshot.interactions.push(interaction.clone());
+        snapshot.operation_history.push(started_operation());
+        let state = SurfaceReducerState::new(snapshot);
+        let invalid = reducer_batch(
+            &state,
+            93,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(InteractionPatch::ContinuationDispatchStarted {
+                interaction_id: interaction.interaction_id,
+                expected_revision: InteractionRevision::try_new(2).unwrap(),
+                next_revision: InteractionRevision::try_new(3).unwrap(),
+                receipt_id: receipt.receipt_id,
+                dispatch_id: identity.dispatch_id().clone(),
+                operation_id: identity.operation_id().clone(),
+                turn_id: identity.turn_id().clone(),
+            }),
+        );
+
+        match reduce_batch(SurfaceReduceMode::Live, &state, &invalid) {
+            SurfaceReduceResult::Rejected { error } => {
+                assert_eq!(error.code, SurfaceReducerErrorCode::InvalidOrdering)
+            }
+            _ => panic!("continuation start without operation unexpectedly applied"),
+        }
+    }
+
+    #[test]
+    fn continuation_consumed_before_operation_takeover_is_rejected() {
+        let (interaction, receipt, identity) = resolved_continuation_interaction(100);
+        let historical_operation = started_operation();
+        let mut operation = historical_operation.clone();
+        operation.operation_id = identity.operation_id().clone();
+        operation.request_id = identity.request_id().clone();
+        operation.intent.kind = OperationKind::UserTurn;
+        operation.phase = OperationPhase::Admitted;
+        operation.initial_logical_turn_id = Some(identity.turn_id().clone());
+        operation.agent_loop_turns.clear();
+        operation.terminal = None;
+        let mut snapshot = reducer_snapshot();
+        snapshot.interactions.push(interaction.clone());
+        snapshot.operation_history.push(historical_operation);
+        snapshot.queued_operations.push(operation);
+        let state = SurfaceReducerState::new(snapshot);
+        let invalid = reducer_batch(
+            &state,
+            103,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(InteractionPatch::ContinuationDispatchConsumed {
+                interaction_id: interaction.interaction_id,
+                expected_revision: InteractionRevision::try_new(2).unwrap(),
+                next_revision: InteractionRevision::try_new(3).unwrap(),
+                receipt_id: receipt.receipt_id,
+                dispatch_id: identity.dispatch_id().clone(),
+                operation_id: identity.operation_id().clone(),
+                turn_id: identity.turn_id().clone(),
+            }),
+        );
+
+        match reduce_batch(SurfaceReduceMode::Live, &state, &invalid) {
+            SurfaceReduceResult::Rejected { error } => {
+                assert_eq!(error.code, SurfaceReducerErrorCode::InvalidOrdering)
+            }
+            _ => panic!("continuation consumption before takeover unexpectedly applied"),
+        }
+    }
+
+    #[test]
+    fn assistant_delta_append_counts_only_delta_bytes() {
+        let mut text = DisplayText::new("");
+        DisplayText::reset_appended_byte_count();
+        for _ in 0..1_000 {
+            text.push_str("0123456789");
+        }
+        assert_eq!(text.as_str().len(), 10_000);
+        assert_eq!(DisplayText::appended_byte_count(), 10_000);
+    }
+
+    #[test]
+    fn canonical_digest_covers_background_owner_token() {
+        let first_event = background_event(20);
+        let second_event = background_event(21);
+        assert_ne!(
+            canonical_event_digest(&first_event),
+            canonical_event_digest(&second_event)
+        );
+
+        let first_batch = batch(first_event);
+        let second_batch = batch(second_event);
+        assert_ne!(
+            canonical_batch_digest(&first_batch),
+            canonical_batch_digest(&second_batch)
+        );
+    }
+
+    #[test]
+    fn canonical_digest_covers_authority_fingerprint_and_is_stable() {
+        let event = authority_event(30);
+        let identical = event.clone();
+        let changed = authority_event(31);
+        assert_eq!(
+            canonical_event_digest(&event),
+            canonical_event_digest(&identical)
+        );
+        assert_ne!(
+            canonical_event_digest(&event),
+            canonical_event_digest(&changed)
+        );
+
+        let original_batch = batch(event);
+        let identical_batch = batch(identical);
+        let changed_batch = batch(changed);
+        assert_eq!(
+            canonical_batch_digest(&original_batch),
+            canonical_batch_digest(&identical_batch)
+        );
+        assert_ne!(
+            canonical_batch_digest(&original_batch),
+            canonical_batch_digest(&changed_batch)
+        );
+        assert_eq!(
+            canonical_batch_encoded_bytes(&original_batch),
+            canonical_batch_encoded_bytes(&identical_batch)
+        );
+    }
+
+    /// v0.6.5 reads a saved batch without the records of what was typed,
+    /// which it does not know, recomputes the batch's digest and refuses the
+    /// conversation unless it finds the saved one.
+    #[test]
+    fn a_saved_batch_digests_as_v065_reads_it_without_the_typed_record() {
+        fn as_v065_reads<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+            fn leave_out_typed(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::Object(fields) => {
+                        fields.remove("typed");
+                        fields.values_mut().for_each(leave_out_typed);
+                    }
+                    serde_json::Value::Array(items) => items.iter_mut().for_each(leave_out_typed),
+                    _ => {}
+                }
+            }
+            let mut json = serde_json::to_value(value).unwrap();
+            leave_out_typed(&mut json);
+            serde_json::from_value(json).unwrap()
+        }
+        let typed = Some(deepanvil_core::conversation::TypedParts::one(0..5));
+        let mut operation = started_operation();
+        let replayability = Replayability::Replayable {
+            capsule_digest: digest(200),
+            request: Some(SurfaceInputRequest {
+                typed: typed.clone(),
+                ..SurfaceInputRequest::prompt("check\n\n<file path=\"memo\">", None, [])
+            }),
+            request_digest: Some(digest(201)),
+            cwd: super::super::identity::test_canonical_path("deepanvil-surface"),
+            workspace_roots: Vec::new(),
+            settings_revision: SettingsRevision::try_new(1).unwrap(),
+            policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+            tool_schema_digest: digest(202),
+        };
+        operation.intent.initial_replayability = replayability.clone();
+        let fact = SurfaceResolvedInputFact::Replayable {
+            input: SurfaceInput {
+                blocks: NonEmptyVec::try_new(vec![SurfaceInputBlock::Text {
+                    text: DisplayText::new("check\n\n<file path=\"memo\">"),
+                }])
+                .unwrap(),
+                canonical_text: DisplayText::new("check\n\n<file path=\"memo\">"),
+                typed,
+                bindings_digest: digest(203),
+            },
+            request_digest: digest(201),
+        };
+        let mut generation = operation.generations[0].clone();
+        generation.replayability = replayability;
+        let input_item_id = SurfaceItemId::new();
+        generation.input = GenerationInputState::Resolved {
+            input_item_id: input_item_id.clone(),
+            fact: fact.clone(),
+        };
+        operation.generations[0] = generation.clone();
+        let events = [
+            OperationPatch::Requested {
+                operation: operation.clone(),
+            },
+            OperationPatch::Admitted {
+                operation_id: operation.operation_id.clone(),
+                logical_turn_id: generation.logical_turn_id.clone(),
+                input: AdmittedInput::NotApplicable,
+                first_generation: generation.clone(),
+            },
+            OperationPatch::InputBindingsResolved {
+                fence: generation.fence.clone(),
+                input_item_id,
+                fact: fact.clone(),
+            },
+            OperationPatch::GenerationReserved {
+                generation: generation.clone(),
+            },
+        ];
+        for (name, patch) in [
+            "Requested",
+            "Admitted",
+            "InputBindingsResolved",
+            "GenerationReserved",
+        ]
+        .into_iter()
+        .zip(events)
+        {
+            let read = match &patch {
+                OperationPatch::Requested { operation } => OperationPatch::Requested {
+                    operation: as_v065_reads(operation),
+                },
+                OperationPatch::Admitted {
+                    operation_id,
+                    logical_turn_id,
+                    input,
+                    first_generation,
+                } => OperationPatch::Admitted {
+                    operation_id: operation_id.clone(),
+                    logical_turn_id: logical_turn_id.clone(),
+                    input: input.clone(),
+                    first_generation: as_v065_reads(first_generation),
+                },
+                OperationPatch::InputBindingsResolved {
+                    fence,
+                    input_item_id,
+                    fact,
+                } => OperationPatch::InputBindingsResolved {
+                    fence: fence.clone(),
+                    input_item_id: input_item_id.clone(),
+                    fact: as_v065_reads(fact),
+                },
+                OperationPatch::GenerationReserved { generation } => {
+                    OperationPatch::GenerationReserved {
+                        generation: as_v065_reads(generation),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            assert!(read != patch, "{name} saves the record");
+            let saved = batch(envelope(SurfaceEvent::Operation(patch)));
+            let as_read = batch(envelope(SurfaceEvent::Operation(read)));
+            assert_eq!(
+                canonical_batch_digest(&saved),
+                canonical_batch_digest(&as_read),
+                "v0.6.5 finds another digest for {name}"
+            );
+        }
+    }
+
+    /// v0.6.5 does not know that the MCP tool of an approval changed, and
+    /// reads a saved card without it: the batch's digest must be the one it
+    /// finds.
+    #[test]
+    fn a_saved_changed_tool_card_digests_as_v065_reads_it() {
+        // The fixture names a new turn each time: one event is changed.
+        let as_v065_reads = authority_event(30);
+        let card = |change: Option<(&str, &str)>, parked: bool| {
+            let mut event = as_v065_reads.clone();
+            let SurfaceEvent::Interaction(InteractionPatch::Requested { interaction }) =
+                &mut event.event
+            else {
+                unreachable!("the fixture asks for an approval");
+            };
+            let SurfaceInteractionRequest::ToolApproval {
+                tool,
+                authority,
+                mcp_definition_changed,
+                ..
+            } = &mut interaction.request
+            else {
+                unreachable!("the fixture asks for a tool approval");
+            };
+            if !parked {
+                *mcp_definition_changed = change.is_some();
+                return event;
+            }
+            interaction.kind = SurfaceInteractionKind::BackgroundApproval;
+            interaction.request = SurfaceInteractionRequest::BackgroundApproval {
+                task: SurfaceTaskFence {
+                    task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+                    task_revision: TaskRevision::try_new(1).unwrap(),
+                    background_owner: None,
+                },
+                tool: tool.clone(),
+                authority: authority.clone(),
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+                mcp_definition_change: change.map(|(_, note)| DisplayText::new(note)),
+            };
+            event
+        };
+        let change = Some((
+            "digest-of-the-change",
+            "Changed since 2026-12-21: description.",
+        ));
+        assert_eq!(
+            canonical_batch_digest(&batch(card(change, false))),
+            canonical_batch_digest(&batch(as_v065_reads.clone())),
+            "v0.6.5 finds another digest for a changed tool's approval"
+        );
+        assert_eq!(
+            canonical_batch_digest(&batch(card(change, true))),
+            canonical_batch_digest(&batch(card(None, true))),
+            "v0.6.5 finds another digest for a parked card of a changed tool"
+        );
+        let catalog = |change: Option<(&str, &str)>| {
+            let mut snapshot = reducer_snapshot().mcp_catalog;
+            snapshot.tools = vec![crate::runtime_surface::SurfaceMcpTool {
+                id: crate::runtime_surface::SurfaceCatalogEntryId::try_new(
+                    "mcp-tool:mcp__docs__echo",
+                )
+                .unwrap(),
+                server: NonEmptyText::try_new("docs").unwrap(),
+                name: NonEmptyText::try_new("echo").unwrap(),
+                schema_name: NonEmptyText::try_new("mcp__docs__echo").unwrap(),
+                description: Some(DisplayText::new("Echo the text.")),
+                input_schema: crate::runtime_surface::SurfaceSchema::Boolean {
+                    title: None,
+                    description: None,
+                },
+                read_only: true,
+                definition_change: change.map(|(_, note)| DisplayText::new(note)),
+                definition_digest: change.map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+            }];
+            envelope(SurfaceEvent::McpCatalog(McpCatalogPatch::Reconciled {
+                previous_revision: snapshot.revision,
+                snapshot,
+            }))
+        };
+        assert_eq!(
+            canonical_batch_digest(&batch(catalog(change))),
+            canonical_batch_digest(&batch(catalog(None))),
+            "v0.6.5 finds another digest for the catalog of a changed tool"
+        );
+    }
+
+    #[test]
+    fn partial_batch_replay_requires_both_complete_indices() {
+        let initial = SurfaceReducerState::new(reducer_snapshot());
+        let applied_batch = reducer_batch(
+            &initial,
+            60,
+            SurfaceScope::Thread,
+            SurfaceEvent::Plan(SurfacePlanSnapshot {
+                revision: PlanRevision::try_new(2).unwrap(),
+                explanation: Some(DisplayText::new("partial replay")),
+                items: Vec::new(),
+                causative_generation: None,
+            }),
+        );
+        let SurfaceReduceResult::Applied { state: applied } =
+            reduce_batch(SurfaceReduceMode::Live, &initial, &applied_batch)
+        else {
+            panic!("expected initial application");
+        };
+        let commit_id = commit_id(&applied_batch.commit_class).clone();
+        let event_id = applied_batch.events.as_slice()[0].event_id.clone();
+
+        let mut missing_event = applied.clone();
+        missing_event.applied.remove(&(event_id, commit_id.clone()));
+        assert!(matches!(
+            reduce_batch(
+                SurfaceReduceMode::Rematerialization,
+                &missing_event,
+                &applied_batch
+            ),
+            SurfaceReduceResult::Rejected {
+                error: SurfaceReducerError {
+                    code: SurfaceReducerErrorCode::PartialBatchReplay,
+                    location: SurfaceReducerErrorLocation::Batch { .. },
+                    ..
+                }
+            }
+        ));
+
+        let mut missing_batch = applied;
+        missing_batch.applied_batches.remove(&commit_id);
+        assert!(matches!(
+            reduce_batch(
+                SurfaceReduceMode::Rematerialization,
+                &missing_batch,
+                &applied_batch
+            ),
+            SurfaceReduceResult::Rejected {
+                error: SurfaceReducerError {
+                    code: SurfaceReducerErrorCode::PartialBatchReplay,
+                    location: SurfaceReducerErrorLocation::Batch { .. },
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn reducer_clone_shares_unmodified_applied_history_shards() {
+        let initial = SurfaceReducerState::new(reducer_snapshot());
+        let batch = reducer_batch(
+            &initial,
+            61,
+            SurfaceScope::Thread,
+            SurfaceEvent::Plan(SurfacePlanSnapshot {
+                revision: PlanRevision::try_new(2).unwrap(),
+                explanation: Some(DisplayText::new("copy on write history")),
+                items: Vec::new(),
+                causative_generation: None,
+            }),
+        );
+
+        let SurfaceReduceResult::Applied { state: applied } =
+            reduce_batch(SurfaceReduceMode::Live, &initial, &batch)
+        else {
+            panic!("expected initial application");
+        };
+
+        assert!(
+            initial.applied.shared_shard_count(&applied.applied) >= APPLIED_HISTORY_SHARD_COUNT - 1
+        );
+        assert!(
+            initial
+                .applied_batches
+                .shared_shard_count(&applied.applied_batches)
+                >= APPLIED_HISTORY_SHARD_COUNT - 1
+        );
+    }
+
+    #[test]
+    fn tool_approval_request_requires_the_exact_persisted_tool_identity() {
+        let operation = started_operation();
+        let generation = operation.generations[0].clone();
+        let persisted_tool = SurfaceToolRequest {
+            tool_call_id: SurfaceToolCallId::try_new("persisted-tool").unwrap(),
+            source_response_id: None,
+            turn_id: generation.logical_turn_id.clone(),
+            name: NonEmptyText::try_new("bash").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: Some(DisplayText::new("cargo test")),
+            raw_arguments: DisplayText::new("{}"),
+            arguments_digest: digest(51),
+        };
+        let mut forged_tool = persisted_tool.clone();
+        forged_tool.tool_call_id = SurfaceToolCallId::try_new("forged-tool").unwrap();
+        let authority = AuthorityFingerprint::new(
+            operation.operation_id.clone(),
+            digest(52),
+            digest(53),
+            reducer_snapshot().settings.effective.cwd.clone(),
+            digest(54),
+            operation.intent.policy_epoch,
+            digest(55),
+            digest(56),
+            generation.capability_fingerprint.clone(),
+        );
+        let mut snapshot = reducer_snapshot();
+        snapshot.foreground_operation = Some(operation);
+        snapshot.tools.push(SurfaceToolView {
+            request: persisted_tool,
+            state: SurfaceToolViewState::Running,
+            invocation_started: None,
+            arguments_bytes: ByteCount::new(2),
+            output_bytes: ByteCount::new(0),
+            streamed_output: DisplayText::new(""),
+            streamed_output_truncated: false,
+            result: None,
+            capability_calls: Vec::new(),
+            terminal_leases: Vec::new(),
+        });
+        let initial = SurfaceReducerState::new(snapshot);
+        let invalid = reducer_batch(
+            &initial,
+            61,
+            SurfaceScope::Generation {
+                fence: generation.fence.clone(),
+            },
+            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                interaction: SurfaceInteractionView {
+                    interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(62))
+                        .unwrap(),
+                    revision: InteractionRevision::try_new(1).unwrap(),
+                    fence: generation.fence,
+                    kind: SurfaceInteractionKind::ToolApproval,
+                    request: SurfaceInteractionRequest::ToolApproval {
+                        tool: forged_tool,
+                        description: DisplayText::new("run tests"),
+                        preview: None,
+                        authority,
+                        mcp_definition_changed: false,
+                    },
+                    route: SurfaceInteractionRoute::Unassigned {
+                        epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+                    },
+                    lifecycle: SurfaceInteractionLifecycle::Requested,
+                    recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+                },
+            }),
+        );
+
+        assert!(matches!(
+            reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            SurfaceReduceResult::Rejected {
+                error: SurfaceReducerError {
+                    code: SurfaceReducerErrorCode::IllegalTransition,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn tool_approval_rejects_a_wrong_executable_authority_generation() {
+        let mut operation = started_operation();
+        let request_digest = digest(57);
+        let tool_schema_digest = digest(58);
+        let cwd = reducer_snapshot().settings.effective.cwd.clone();
+        let workspace_roots = vec![cwd.clone()];
+        let replayability = Replayability::Replayable {
+            capsule_digest: digest(59),
+            request: None,
+            request_digest: Some(request_digest.clone()),
+            cwd: cwd.clone(),
+            workspace_roots: workspace_roots.clone(),
+            settings_revision: SettingsRevision::try_new(1).unwrap(),
+            policy_epoch: operation.intent.policy_epoch,
+            tool_schema_digest: tool_schema_digest.clone(),
+        };
+        operation.intent.initial_replayability = replayability.clone();
+        operation.generations[0].replayability = replayability;
+        let generation = operation.generations[0].clone();
+        let tool = SurfaceToolRequest {
+            tool_call_id: SurfaceToolCallId::try_new("persisted-effect").unwrap(),
+            source_response_id: None,
+            turn_id: generation.logical_turn_id.clone(),
+            name: NonEmptyText::try_new("bash").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: Some(DisplayText::new("cargo test")),
+            raw_arguments: DisplayText::new("{}"),
+            arguments_digest: digest(60),
+        };
+        let authority = AuthorityFingerprint::new(
+            operation.operation_id.clone(),
+            request_digest,
+            tool_schema_digest,
+            cwd,
+            sha256(&serde_json::to_vec(&workspace_roots).unwrap()),
+            operation.intent.policy_epoch,
+            digest(61),
+            tool.arguments_digest.clone(),
+            generation.capability_fingerprint.clone(),
+        );
+        let mut snapshot = reducer_snapshot();
+        snapshot.foreground_operation = Some(operation);
+        snapshot.tools.push(SurfaceToolView {
+            request: tool.clone(),
+            state: SurfaceToolViewState::Requested,
+            invocation_started: None,
+            arguments_bytes: ByteCount::new(2),
+            output_bytes: ByteCount::new(0),
+            streamed_output: DisplayText::new(""),
+            streamed_output_truncated: false,
+            result: None,
+            capability_calls: Vec::new(),
+            terminal_leases: Vec::new(),
+        });
+        let initial = SurfaceReducerState::new(snapshot);
+        let invalid = reducer_batch(
+            &initial,
+            63,
+            SurfaceScope::Generation {
+                fence: generation.fence.clone(),
+            },
+            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                interaction: SurfaceInteractionView {
+                    interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(64))
+                        .unwrap(),
+                    revision: InteractionRevision::try_new(1).unwrap(),
+                    fence: generation.fence,
+                    kind: SurfaceInteractionKind::ToolApproval,
+                    request: SurfaceInteractionRequest::ToolApproval {
+                        tool,
+                        description: DisplayText::new("run tests"),
+                        preview: None,
+                        authority,
+                        mcp_definition_changed: false,
+                    },
+                    route: SurfaceInteractionRoute::Unassigned {
+                        epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+                    },
+                    lifecycle: SurfaceInteractionLifecycle::Requested,
+                    recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+                },
+            }),
+        );
+
+        assert!(matches!(
+            reduce_batch(SurfaceReduceMode::Live, &initial, &invalid),
+            SurfaceReduceResult::Rejected {
+                error: SurfaceReducerError {
+                    code: SurfaceReducerErrorCode::IllegalTransition,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn generation_transfer_preserves_record_and_background_stop_absorbs() {
+        let operation = started_operation();
+        let fence = operation.generations[0].fence.clone();
+        let mut snapshot = reducer_snapshot();
+        snapshot.foreground_operation = Some(operation);
+        let initial = SurfaceReducerState::new(snapshot);
+        let background_fence = SurfaceBackgroundFence {
+            operation_fence: fence.clone(),
+            background_owner_token: SurfaceBackgroundOwnerToken::new([47; 32]),
+        };
+        let transfer = reducer_batch(
+            &initial,
+            70,
+            SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            SurfaceEvent::Operation(OperationPatch::GenerationTransferred {
+                fence: fence.clone(),
+                background_fence: background_fence.clone(),
+                task_id: None,
+            }),
+        );
+        let SurfaceReduceResult::Applied { state: transferred } =
+            reduce_batch(SurfaceReduceMode::Live, &initial, &transfer)
+        else {
+            panic!("expected generation transfer");
+        };
+        assert!(transferred.snapshot.foreground_operation.is_none());
+        assert_eq!(transferred.snapshot.background_operations.len(), 1);
+        assert_eq!(transferred.snapshot.operation_history.len(), 1);
+        assert_eq!(
+            transferred.snapshot.operation_history[0].generations[0].phase,
+            GenerationPhase::Transferred
+        );
+
+        let stale_owner = reducer_batch(
+            &transferred,
+            71,
+            SurfaceScope::Background {
+                fence: SurfaceBackgroundFence {
+                    operation_fence: fence.clone(),
+                    background_owner_token: SurfaceBackgroundOwnerToken::new([48; 32]),
+                },
+            },
+            SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                fence: fence.clone(),
+                reason: GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                },
+                usage_delta: UsageTotals::default(),
+            }),
+        );
+        assert!(matches!(
+            reduce_batch(SurfaceReduceMode::Live, &transferred, &stale_owner),
+            SurfaceReduceResult::Rejected {
+                error: SurfaceReducerError {
+                    code: SurfaceReducerErrorCode::ScopeMismatch,
+                    ..
+                }
+            }
+        ));
+        assert_eq!(
+            transferred.snapshot.operation_history[0].generations[0].phase,
+            GenerationPhase::Transferred
+        );
+
+        let stop = reducer_batch(
+            &transferred,
+            72,
+            SurfaceScope::Background {
+                fence: background_fence.clone(),
+            },
+            SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                fence: fence.clone(),
+                reason: GenerationStopReason::Completed {
+                    status: GenerationCompletionStatus::Success,
+                },
+                usage_delta: UsageTotals::default(),
+            }),
+        );
+        let SurfaceReduceResult::Applied { state: stopped } =
+            reduce_batch(SurfaceReduceMode::Live, &transferred, &stop)
+        else {
+            panic!("expected background generation stop");
+        };
+        assert_eq!(
+            stopped.snapshot.operation_history[0].generations[0].phase,
+            GenerationPhase::Stopped
+        );
+        assert_eq!(stopped.snapshot.background_operations.len(), 1);
+
+        let finalize_intent_id =
+            SurfaceFinalizeIntentId::try_from_bytes(uuid_v7_bytes(73)).unwrap();
+        let finalizing = reducer_batch(
+            &stopped,
+            74,
+            SurfaceScope::Background {
+                fence: background_fence.clone(),
+            },
+            SurfaceEvent::Operation(OperationPatch::FinalizationStarted {
+                operation_id: fence.operation_id.clone(),
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(76)).unwrap(),
+                selected_cause: OperationFinalizationCause::GenerationStop(
+                    GenerationStopReason::Completed {
+                        status: GenerationCompletionStatus::Success,
+                    },
+                ),
+                suspended_cause: None,
+                expected_settlements: Vec::new(),
+            }),
+        );
+        let SurfaceReduceResult::Applied { state: finalizing } =
+            reduce_batch(SurfaceReduceMode::Live, &stopped, &finalizing)
+        else {
+            panic!("expected background finalization start");
+        };
+        let terminal = reducer_batch(
+            &finalizing,
+            76,
+            SurfaceScope::Background {
+                fence: background_fence,
+            },
+            SurfaceEvent::Operation(OperationPatch::Terminal {
+                record: OperationTerminalRecord {
+                    operation_id: fence.operation_id,
+                    finalize_intent_id,
+                    terminal: OperationTerminal::Succeeded {
+                        usage: UsageTotals::default(),
+                    },
+                    usage: UsageTotals::default(),
+                    source_diagnostic_digest: None,
+                    settlement_receipts: Vec::new(),
+                    completion_proof: super::super::SurfaceOperationCompletionProof::unverified(
+                        "test terminal has no verifier proof",
+                    ),
+                    committed_at: UnixMillis::new(5),
+                },
+            }),
+        );
+        let SurfaceReduceResult::Applied { state: terminal } =
+            reduce_batch(SurfaceReduceMode::Live, &finalizing, &terminal)
+        else {
+            panic!("expected background terminal");
+        };
+        assert!(terminal.snapshot.background_operations.is_empty());
+        assert_eq!(terminal.snapshot.operation_history.len(), 1);
+        assert!(matches!(
+            terminal.snapshot.operation_history[0].phase,
+            OperationPhase::Terminal
+        ));
+        assert!(terminal.snapshot.operation_history[0].terminal.is_some());
+    }
+}
