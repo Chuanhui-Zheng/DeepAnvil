@@ -6426,3 +6426,806 @@ fn apply_operation_patch(
                     PendingControlIntent::ResumeStarting {
                         generation_fence: successor,
                     },
+                ) if successor.operation_id == interrupted.operation_id
+                    && successor.generation_id.get()
+                        == interrupted.generation_id.get().saturating_add(1)
+                    && operation.generations.last().is_some_and(|generation| {
+                        generation.fence == *successor
+                            && generation.predecessor.as_ref() == Some(interrupted)
+                    })
+            );
+            if !identity_matches || (operation.pending_control.is_some() && !replaces_pending) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "control intent identity is invalid or another intent is pending",
+                ));
+            }
+            operation.pending_control = Some(intent.clone());
+            applied_control_intents.push(AppliedControlIntentRecord {
+                operation_id: operation_id.clone(),
+                intent: intent.clone(),
+                event_id: envelope.event_id.clone(),
+                cursor: batch.cursor_after.clone(),
+                commit_class: batch.commit_class.clone(),
+            });
+            Ok(())
+        }
+        OperationPatch::GenerationReserved { generation } => {
+            ensure_background_owner(snapshot, envelope, &generation.fence.operation_id)?;
+            let resumed_background_fence = match &envelope.scope {
+                SurfaceScope::Background { fence } => Some(fence.clone()),
+                _ => None,
+            };
+            let thread_id = snapshot.thread.thread_id.clone();
+            let owner_epoch = snapshot.thread.owner_epoch;
+            let goal = snapshot.goal.clone();
+            let operation =
+                operation_record_mut(snapshot, envelope, &generation.fence.operation_id)?;
+            let next_generation_id = operation.generations.last().map_or(Some(0), |previous| {
+                previous.fence.generation_id.get().checked_add(1)
+            });
+            let predecessor_matches = operation.generations.last().is_some_and(|previous| {
+                generation.predecessor.as_ref() == Some(&previous.fence)
+                    && previous.phase == GenerationPhase::Stopped
+            });
+            if !matches!(
+                operation.phase,
+                OperationPhase::Admitted | OperationPhase::Suspended { .. }
+            ) || generation.fence.thread_id != thread_id
+                || generation.fence.thread_owner_epoch != owner_epoch
+                || Some(generation.fence.generation_id.get()) != next_generation_id
+                || generation.phase != GenerationPhase::Reserved
+                || generation.started_witness.is_some()
+                || generation.stop_reason.is_some()
+                || !predecessor_matches
+                || !goal_generation_identity_matches(goal.as_ref(), operation, generation)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "reserved generation identity or phase is invalid",
+                ));
+            }
+            operation.generations.push(generation.clone());
+            if let Some(background_fence) = resumed_background_fence {
+                if snapshot.foreground_operation.is_some() {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "background resume cannot replace an active foreground operation",
+                    ));
+                }
+                let background_position = snapshot
+                    .background_operations
+                    .iter()
+                    .position(|background| background.fence == background_fence)
+                    .ok_or_else(|| {
+                        event_error(
+                            envelope,
+                            SurfaceReducerErrorCode::MissingIdentity,
+                            "background resume owner disappeared",
+                        )
+                    })?;
+                let operation_position = snapshot
+                    .operation_history
+                    .iter()
+                    .position(|operation| operation.operation_id == generation.fence.operation_id)
+                    .ok_or_else(|| {
+                        event_error(
+                            envelope,
+                            SurfaceReducerErrorCode::MissingIdentity,
+                            "background resume operation disappeared",
+                        )
+                    })?;
+                snapshot.background_operations.remove(background_position);
+                snapshot.foreground_operation =
+                    Some(snapshot.operation_history.remove(operation_position));
+            }
+            Ok(())
+        }
+        OperationPatch::GenerationStarted { fence, witness } => {
+            let operation = foreground_operation_mut(snapshot, envelope, &fence.operation_id)?;
+            let suspended = matches!(operation.phase, OperationPhase::Suspended { .. });
+            if !matches!(
+                operation.phase,
+                OperationPhase::Admitted | OperationPhase::Suspended { .. }
+            ) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "operation cannot start a generation from its current phase",
+                ));
+            }
+            let generation = operation
+                .generations
+                .iter_mut()
+                .find(|generation| generation.fence == *fence)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "generation fence does not exist",
+                    )
+                })?;
+            if generation.phase != GenerationPhase::Reserved
+                || generation.started_witness.is_some()
+                || generation.stop_reason.is_some()
+                || witness.started_commit_id != *commit_id(&batch.commit_class)
+                || witness.settings_revision != operation.intent.settings_revision
+                || witness.policy_epoch != operation.intent.policy_epoch
+                || witness.durable_replayability_digest
+                    != canonical_replayability_digest(&generation.replayability)
+                || witness.capability_fingerprint != generation.capability_fingerprint
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "generation start witness or phase is invalid",
+                ));
+            }
+            if suspended {
+                if !matches!(
+                    operation.pending_control,
+                    Some(PendingControlIntent::ResumeStarting {
+                        ref generation_fence
+                    }) if generation_fence == fence
+                ) {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "suspended operation lacks the matching resume intent",
+                    ));
+                }
+                operation.phase = OperationPhase::Admitted;
+                operation.pending_control = None;
+            }
+            generation.phase = GenerationPhase::Started;
+            generation.started_witness = Some(witness.clone());
+            Ok(())
+        }
+        OperationPatch::AgentLoopTurnStarted { turn } => {
+            ensure_background_owner(snapshot, envelope, &turn.fence.operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, &turn.fence.operation_id)?;
+            let generation = operation
+                .generations
+                .iter()
+                .find(|generation| generation.fence == turn.fence)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "agent-loop generation does not exist",
+                    )
+                })?;
+            let next_ordinal = operation
+                .agent_loop_turns
+                .iter()
+                .filter(|existing| existing.fence == turn.fence)
+                .count() as u32;
+            if generation.phase != GenerationPhase::Started
+                || !matches!(
+                    generation.input,
+                    GenerationInputState::NotApplicable | GenerationInputState::Resolved { .. }
+                )
+                || turn.ordinal != next_ordinal
+                || operation.agent_loop_turns.iter().any(|existing| {
+                    existing.fence == turn.fence && existing.turn_id == turn.turn_id
+                })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "agent-loop turn is not the next executable turn",
+                ));
+            }
+            operation.agent_loop_turns.push(turn.clone());
+            Ok(())
+        }
+        OperationPatch::ModelRouteSelected { fence, .. } => {
+            let generation = generation_mut(snapshot, envelope, fence)?;
+            if generation.phase != GenerationPhase::Started {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "model route requires a started generation",
+                ));
+            }
+            Ok(())
+        }
+        OperationPatch::VerificationStarted {
+            fence,
+            verification_id,
+            command,
+        } => {
+            let generation = generation_mut(snapshot, envelope, fence)?;
+            let completion_matches = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Operation(OperationPatch::VerificationCompleted {
+                        fence: completed_fence,
+                        verification_id: completed_id,
+                        result,
+                    }) if completed_fence == fence
+                        && completed_id == verification_id
+                        && &result.command == command
+                )
+            });
+            if generation.phase != GenerationPhase::Started || !completion_matches {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "verification start lacks its same-batch completion",
+                ));
+            }
+            Ok(())
+        }
+        OperationPatch::VerificationCompleted {
+            fence,
+            verification_id,
+            result,
+        } => {
+            let generation = generation_mut(snapshot, envelope, fence)?;
+            let start_matches = batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SurfaceEvent::Operation(OperationPatch::VerificationStarted {
+                        fence: started_fence,
+                        verification_id: started_id,
+                        command,
+                    }) if started_fence == fence
+                        && started_id == verification_id
+                        && command == &result.command
+                )
+            });
+            if generation.phase != GenerationPhase::Started || !start_matches {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "verification completion lacks its same-batch start",
+                ));
+            }
+            result.validate().map_err(|error| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    format!("verification result exceeds completion proof bounds: {error}"),
+                )
+            })?;
+            Ok(())
+        }
+        OperationPatch::GenerationStopped {
+            fence,
+            reason,
+            usage_delta,
+        } => {
+            if let Some(background) = snapshot
+                .background_operations
+                .iter()
+                .find(|operation| operation.operation_id == fence.operation_id)
+            {
+                if !matches!(
+                    &envelope.scope,
+                    SurfaceScope::Background { fence: scoped } if scoped == &background.fence
+                ) {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::ScopeMismatch,
+                        "background generation owner fence is stale",
+                    ));
+                }
+            }
+            {
+                let generation = generation_mut(snapshot, envelope, fence)?;
+                let allowed = match generation.phase {
+                    GenerationPhase::Reserved => {
+                        matches!(reason, GenerationStopReason::NotStarted { .. })
+                    }
+                    GenerationPhase::Started | GenerationPhase::Transferred => {
+                        !matches!(reason, GenerationStopReason::NotStarted { .. })
+                    }
+                    GenerationPhase::Stopped => false,
+                };
+                if !allowed {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "generation stop is not allowed from its current phase",
+                    ));
+                }
+                generation.phase = GenerationPhase::Stopped;
+                generation.stop_reason = Some(reason.clone());
+            }
+            // A generation's stop is the only carrier of the tokens and cost it
+            // spent; no other production event publishes a Usage snapshot. Fold
+            // it into the thread total so the surface (and every reader: ACP
+            // usage updates, the TUI status bar, `/status`) sees cumulative
+            // accounting. Recovery stops carry a zero delta, which must not move
+            // the revision.
+            if !usage_delta.is_empty() {
+                let next_revision = snapshot
+                    .usage
+                    .revision
+                    .get()
+                    .checked_add(1)
+                    .and_then(|revision| UsageRevision::try_new(revision).ok())
+                    .ok_or_else(|| {
+                        event_error(
+                            envelope,
+                            SurfaceReducerErrorCode::StaleRevision,
+                            "usage revision is exhausted",
+                        )
+                    })?;
+                snapshot.usage.thread_total = snapshot.usage.thread_total.plus(usage_delta);
+                snapshot.usage.revision = next_revision;
+            }
+            Ok(())
+        }
+        OperationPatch::GenerationTransferred {
+            fence,
+            background_fence,
+            task_id,
+        } => {
+            if background_fence.operation_fence != *fence
+                || snapshot
+                    .background_operations
+                    .iter()
+                    .any(|operation| operation.operation_id == fence.operation_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "background transfer fence is invalid or already active",
+                ));
+            }
+            let operation = foreground_operation_mut(snapshot, envelope, &fence.operation_id)?;
+            if !matches!(operation.phase, OperationPhase::Admitted) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "only an admitted operation can transfer",
+                ));
+            }
+            let generation = operation
+                .generations
+                .iter_mut()
+                .find(|generation| generation.fence == *fence)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "generation fence does not exist",
+                    )
+                })?;
+            if generation.phase != GenerationPhase::Started {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "only a started generation can transfer",
+                ));
+            }
+            generation.phase = GenerationPhase::Transferred;
+            let operation = snapshot.foreground_operation.take().unwrap();
+            snapshot.operation_history.push(operation);
+            snapshot
+                .background_operations
+                .push(SurfaceBackgroundOperation {
+                    operation_id: fence.operation_id.clone(),
+                    fence: background_fence.clone(),
+                    task_id: task_id.clone(),
+                    transferred_at: batch.cursor_after.clone(),
+                    finalizing_degraded: false,
+                });
+            Ok(())
+        }
+        OperationPatch::Suspended {
+            operation_id,
+            cause,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let generation_id = match cause {
+                SuspensionCause::Interrupted { generation_id }
+                | SuspensionCause::RecoveryRequired { generation_id }
+                | SuspensionCause::ProviderSuspended { generation_id } => generation_id,
+            };
+            let generation = operation
+                .generations
+                .iter()
+                .find(|generation| generation.fence.generation_id == *generation_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "suspension generation does not exist",
+                    )
+                })?;
+            let reason_matches = matches!(
+                (cause, generation.stop_reason.as_ref()),
+                (
+                    SuspensionCause::Interrupted { .. },
+                    Some(GenerationStopReason::InterruptedResumable)
+                ) | (
+                    SuspensionCause::RecoveryRequired { .. },
+                    Some(
+                        GenerationStopReason::RuntimeRestart
+                            | GenerationStopReason::NotStarted {
+                                reason: NotStartedReason::RuntimeRestart,
+                            },
+                    )
+                ) | (
+                    SuspensionCause::ProviderSuspended { .. },
+                    Some(GenerationStopReason::ProviderSuspended)
+                )
+            );
+            if !matches!(operation.phase, OperationPhase::Admitted)
+                || generation.phase != GenerationPhase::Stopped
+                || !reason_matches
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "operation cannot suspend without its exact stopped generation",
+                ));
+            }
+            if matches!(cause, SuspensionCause::Interrupted { .. }) {
+                let plain_interrupt = matches!(
+                    &operation.pending_control,
+                    Some(PendingControlIntent::Interrupt { generation_fence })
+                        if generation_fence == &generation.fence
+                );
+                let queued_resume = matches!(
+                    &operation.pending_control,
+                    Some(PendingControlIntent::ResumeAfterInterruptedStop {
+                        generation_fence,
+                    }) if generation_fence == &generation.fence
+                );
+                if !plain_interrupt && !queued_resume {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "interrupted suspension lacks the matching durable control intent",
+                    ));
+                }
+                if plain_interrupt {
+                    operation.pending_control = None;
+                }
+            }
+            operation.phase = OperationPhase::Suspended {
+                cause: cause.clone(),
+            };
+            Ok(())
+        }
+        OperationPatch::SuspensionRebasedAfterUnstartedResume {
+            operation_id,
+            previous_cause,
+            replacement_fence,
+            rebased_cause,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let current_cause_matches = matches!(
+                &operation.phase,
+                OperationPhase::Suspended { cause } if cause == previous_cause
+            );
+            let pending_matches = matches!(
+                &operation.pending_control,
+                Some(PendingControlIntent::ResumeStarting { generation_fence })
+                    if generation_fence == replacement_fence
+            );
+            let replacement = operation
+                .generations
+                .iter()
+                .find(|generation| generation.fence == *replacement_fence)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "resume replacement generation does not exist",
+                    )
+                })?;
+            let stopped_unstarted = matches!(
+                replacement.stop_reason,
+                Some(GenerationStopReason::NotStarted {
+                    reason: NotStartedReason::Interrupted | NotStartedReason::RuntimeRestart
+                })
+            );
+            let rebased_generation = match rebased_cause {
+                SuspensionCause::Interrupted { generation_id }
+                | SuspensionCause::RecoveryRequired { generation_id }
+                | SuspensionCause::ProviderSuspended { generation_id } => generation_id,
+            };
+            if !current_cause_matches
+                || !pending_matches
+                || replacement.phase != GenerationPhase::Stopped
+                || !stopped_unstarted
+                || *rebased_generation != replacement_fence.generation_id
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "suspension rebase witnesses do not match",
+                ));
+            }
+            operation.phase = OperationPhase::Suspended {
+                cause: rebased_cause.clone(),
+            };
+            operation.pending_control = None;
+            Ok(())
+        }
+        OperationPatch::RecoveryRequired {
+            operation_id,
+            last_generation,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let generation = operation.generations.last().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "recovery operation has no generation",
+                )
+            })?;
+            if generation.fence.generation_id != *last_generation
+                || generation.phase != GenerationPhase::Stopped
+                || !matches!(
+                    generation.stop_reason,
+                    Some(GenerationStopReason::RuntimeRestart)
+                )
+                || !matches!(operation.phase, OperationPhase::Admitted)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "recovery witness is not the stopped last generation",
+                ));
+            }
+            operation.phase = OperationPhase::Suspended {
+                cause: SuspensionCause::RecoveryRequired {
+                    generation_id: *last_generation,
+                },
+            };
+            Ok(())
+        }
+        OperationPatch::FinalizationStarted {
+            operation_id,
+            finalize_intent_id,
+            terminal_commit_id,
+            selected_cause,
+            suspended_cause,
+            expected_settlements,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let phase_allowed = match operation.phase {
+                OperationPhase::Requested => operation.generations.is_empty(),
+                OperationPhase::Admitted => operation
+                    .generations
+                    .iter()
+                    .all(|generation| generation.phase == GenerationPhase::Stopped),
+                OperationPhase::Suspended { .. } => true,
+                OperationPhase::Finalizing { .. }
+                | OperationPhase::FinalizingDegraded { .. }
+                | OperationPhase::Terminal => false,
+            };
+            let suspended_matches = match (&operation.phase, selected_cause, suspended_cause) {
+                (
+                    OperationPhase::Suspended { .. },
+                    OperationFinalizationCause::Suspended(selected),
+                    Some(suspended),
+                ) => selected == suspended,
+                (OperationPhase::Requested | OperationPhase::Admitted, selected, None) => {
+                    !matches!(selected, OperationFinalizationCause::Suspended(_))
+                }
+                _ => false,
+            };
+            let unique_settlements = expected_settlements.iter().collect::<HashSet<_>>().len()
+                == expected_settlements.len();
+            let consumes_terminalize_control = matches!(
+                (&operation.pending_control, selected_cause),
+                (
+                    Some(PendingControlIntent::Terminalize {
+                        operation_id: control_operation,
+                        cause: control_cause,
+                    }),
+                    OperationFinalizationCause::GenerationStop(
+                        GenerationStopReason::Cancelled {
+                            cause: selected_cause,
+                        },
+                    ),
+                ) if control_operation == operation_id && control_cause == selected_cause
+            ) || matches!(
+                (&operation.pending_control, selected_cause),
+                (
+                    Some(PendingControlIntent::Terminalize {
+                        operation_id: control_operation,
+                        cause: control_cause,
+                    }),
+                    OperationFinalizationCause::Suspended(
+                        SuspendedFinalizationCause::Terminalization(selected_cause),
+                    ),
+                ) if control_operation == operation_id && control_cause == selected_cause
+            );
+            if !phase_allowed
+                || !suspended_matches
+                || !unique_settlements
+                || operation.finalization.is_some()
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "operation cannot enter finalization",
+                ));
+            }
+            operation.phase = OperationPhase::Finalizing {
+                finalize_intent_id: finalize_intent_id.clone(),
+            };
+            operation.finalization = Some(OperationFinalizationRecord {
+                finalize_intent_id: finalize_intent_id.clone(),
+                terminal_commit_id: terminal_commit_id.clone(),
+                started_at: FinalizationStartedAtCursor {
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    terminal_commit_id: terminal_commit_id.clone(),
+                    event_id: envelope.event_id.clone(),
+                    cursor: batch.cursor_after.clone(),
+                    commit_class: batch.commit_class.clone(),
+                    batch_digest: batch.batch_digest.clone(),
+                },
+                selected_cause: selected_cause.clone(),
+                suspended_cause: suspended_cause.clone(),
+                expected_settlements: expected_settlements.clone(),
+                settled: Vec::new(),
+            });
+            if consumes_terminalize_control {
+                operation.pending_control = None;
+            }
+            Ok(())
+        }
+        OperationPatch::FinalizationSettlementRecorded {
+            operation_id,
+            finalize_intent_id,
+            receipt,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let Some(finalization) = operation.finalization.as_mut() else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "operation finalization does not exist",
+                ));
+            };
+            if finalization.finalize_intent_id != *finalize_intent_id
+                || !finalization
+                    .expected_settlements
+                    .contains(&receipt.settlement_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "settlement does not belong to this finalization",
+                ));
+            }
+            if let Some(applied) = finalization
+                .settled
+                .iter()
+                .find(|applied| applied.settlement_id == receipt.settlement_id)
+            {
+                if applied == receipt {
+                    return Ok(());
+                }
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "settlement identity has a different receipt",
+                ));
+            }
+            finalization.settled.push(receipt.clone());
+            finalization.settled.sort_by_key(|settled| {
+                finalization
+                    .expected_settlements
+                    .iter()
+                    .position(|expected| expected == &settled.settlement_id)
+                    .unwrap_or(usize::MAX)
+            });
+            Ok(())
+        }
+        OperationPatch::FinalizationDegraded {
+            operation_id,
+            finalize_intent_id,
+            cause,
+            last_error: _,
+        } => {
+            ensure_background_owner(snapshot, envelope, operation_id)?;
+            let operation = operation_record_mut(snapshot, envelope, operation_id)?;
+            let Some(finalization) = operation.finalization.as_ref() else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "operation finalization does not exist",
+                ));
+            };
+            let cause_matches = match cause {
+                FinalizationDegradedCause::MissingFinalization {
+                    terminal_commit_id,
+                    missing_settlements,
+                    ..
+                } => {
+                    let missing = finalization
+                        .expected_settlements
+                        .iter()
+                        .filter(|expected| {
+                            !finalization
+                                .settled
+                                .iter()
+                                .any(|settled| &settled.settlement_id == *expected)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    *terminal_commit_id == finalization.terminal_commit_id
+                        && missing_settlements.as_slice() == missing
+                }
+                FinalizationDegradedCause::TerminalProjectionPending {
+                    terminal_commit_id, ..
+                } => *terminal_commit_id == finalization.terminal_commit_id,
+            };
+            if !matches!(operation.phase, OperationPhase::Finalizing { .. })
+                || finalization.finalize_intent_id != *finalize_intent_id
+                || !cause_matches
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "finalization degradation proof does not match",
+                ));
+            }
+            let proof = AppliedFinalizationDegradedProof {
+                finalize_intent_id: finalize_intent_id.clone(),
+                selected_cause: finalization.selected_cause.clone(),
+                cause: cause.clone(),
+            };
+            operation.phase = OperationPhase::FinalizingDegraded {
+                finalize_intent_id: finalize_intent_id.clone(),
+            };
+            if let Some(background) = snapshot
+                .background_operations
+                .iter_mut()
+                .find(|background| background.operation_id == *operation_id)
+            {
+                background.finalizing_degraded = true;
+            }
+            degraded_finalizations.insert(operation_id.clone(), proof);
+            Ok(())
+        }
+        OperationPatch::Terminal { record } => {
+            let queued_position = operation_position(snapshot, &record.operation_id);
+            let in_foreground = snapshot
+                .foreground_operation
+                .as_ref()
+                .is_some_and(|operation| operation.operation_id == record.operation_id);
+            let background_position = snapshot
+                .background_operations
+                .iter()
+                .position(|operation| operation.operation_id == record.operation_id);
+            if let Some(position) = background_position {
+                if !matches!(
+                    &envelope.scope,
+                    SurfaceScope::Background { fence }
+                        if fence == &snapshot.background_operations[position].fence
+                ) {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::ScopeMismatch,
+                        "background terminal owner fence is stale",
+                    ));
+                }
+            }
+            let background_history_position = background_position.and_then(|_| {
+                snapshot.operation_history.iter().position(|operation| {
+                    operation.operation_id == record.operation_id && operation.terminal.is_none()
+                })
+            });
+            let operation = if let Some(position) = queued_position {
+                &snapshot.queued_operations[position]
+            } else if in_foreground {
