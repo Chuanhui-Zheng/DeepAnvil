@@ -4208,3 +4208,845 @@ impl JsonlSurfaceCommitLedger {
     }
 
     #[cfg(test)]
+    pub(crate) fn inject_workflow_completion_append_failures(
+        path: impl Into<PathBuf>,
+        count: usize,
+    ) {
+        WORKFLOW_COMPLETION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn take_terminal_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let is_terminal = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::Terminal { .. })
+            )
+        });
+        if !is_terminal {
+            return false;
+        }
+        let mut failures = TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(left) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        *left -= 1;
+        if *left == 0 {
+            failures.remove(&self.path);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_terminal_task_reconciliation_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let reconciles_terminal_tasks = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Task(TaskPatch::Reconciled { .. })
+            )
+        });
+        if !reconciles_terminal_tasks {
+            return false;
+        }
+        let mut failures = TERMINAL_TASK_RECONCILIATION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_active_task_adoption_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let events = batch.events.as_slice();
+        let is_active_task_adoption = !events.is_empty()
+            && events.len() % 5 == 0
+            && events.chunks_exact(5).all(|group| {
+                matches!(
+                    (
+                        &group[0].event,
+                        &group[1].event,
+                        &group[2].event,
+                        &group[3].event,
+                        &group[4].event,
+                    ),
+                    (
+                        SurfaceEvent::Operation(OperationPatch::Requested { .. }),
+                        SurfaceEvent::Operation(OperationPatch::Admitted { .. }),
+                        SurfaceEvent::Operation(OperationPatch::GenerationStarted { .. }),
+                        SurfaceEvent::Task(TaskPatch::Upserted {
+                            task: SurfaceTask {
+                                task_type: SurfaceTaskType::MainSession,
+                                status: SurfaceTaskStatus::Running,
+                                backgrounded: true,
+                                ..
+                            },
+                            ..
+                        }),
+                        SurfaceEvent::Operation(OperationPatch::GenerationTransferred { .. }),
+                    )
+                )
+            });
+        if !is_active_task_adoption {
+            return false;
+        }
+        let mut failures = ACTIVE_TASK_ADOPTION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_goal_continuation_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let is_goal_continuation = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                    patch: super::GoalPatch::ContinuationDecided { .. },
+                    ..
+                })
+            )
+        });
+        is_goal_continuation
+            && GOAL_CONTINUATION_APPEND_FAILURES
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_interaction_route_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let changes_route = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Interaction(InteractionPatch::RouteChanged { .. })
+            )
+        });
+        changes_route
+            && INTERACTION_ROUTE_APPEND_FAILURES
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_interaction_request_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let requests_interaction = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Interaction(InteractionPatch::Requested { .. })
+            )
+        });
+        requests_interaction
+            && INTERACTION_REQUEST_APPEND_FAILURES
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_generation_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let starts_generation = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::GenerationStarted { .. })
+            )
+        });
+        starts_generation
+            && GENERATION_APPEND_FAILURES
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_item_removal_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let removes_items = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Item(super::ItemPatch::Removed { .. })
+            )
+        });
+        if !removes_items {
+            return false;
+        }
+        let mut failures = ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_admission_repair_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let repairs_admission = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(
+                    OperationPatch::GenerationStopped { .. }
+                        | OperationPatch::FinalizationStarted { .. }
+                )
+            )
+        }) && batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::GenerationStopped { .. })
+            )
+        });
+        if !repairs_admission {
+            return false;
+        }
+        let mut failures = ADMISSION_REPAIR_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn arm_terminal_checkpoint_failure(&self, batch: &SurfaceCommitBatch) {
+        let is_terminal = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(
+                    OperationPatch::Terminal { .. }
+                        | OperationPatch::ControlIntentCommitted {
+                            intent: super::PendingControlIntent::Terminalize { .. },
+                            ..
+                        }
+                ) | SurfaceEvent::Goal(super::GoalPatchEnvelope {
+                    patch: super::GoalPatch::OuterTurnFinished { .. },
+                    ..
+                })
+            )
+        });
+        if !is_terminal {
+            return;
+        }
+        let count = TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.path);
+        if let Some(count) = count {
+            PENDING_TERMINAL_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(self.path.clone())
+                .and_modify(|pending| *pending += count)
+                .or_insert(count);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_pending_terminal_checkpoint_failure(&self) -> bool {
+        let should_fail = {
+            let mut failures = PENDING_TERMINAL_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(count) = failures.get_mut(&self.path) else {
+                return false;
+            };
+            if *count <= 1 {
+                failures.remove(&self.path);
+            } else {
+                *count -= 1;
+            }
+            true
+        };
+        if should_fail {
+            let (observed, changed) = OBSERVED_TERMINAL_CHECKPOINT_FAILURES
+                .get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()));
+            observed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.path.clone());
+            changed.notify_all();
+        }
+        should_fail
+    }
+
+    #[cfg(test)]
+    fn take_manual_compaction_completion_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let completes_manual_compaction = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Context(SurfaceContextSnapshot {
+                    compaction: CompactionState::Completed {
+                        reason: CompactionReason::Automatic,
+                        status_text,
+                        ..
+                    },
+                    ..
+                }) if status_text.as_str() == "compacted context manually"
+            )
+        });
+        if !completes_manual_compaction {
+            return false;
+        }
+        let mut failures = MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_workflow_completion_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let completes_workflow = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Workflow(
+                    WorkflowPatch::Completed { .. }
+                        | WorkflowPatch::Failed { .. }
+                        | WorkflowPatch::Stopped { .. }
+                        | WorkflowPatch::Cancelled { .. }
+                )
+            )
+        });
+        if !completes_workflow {
+            return false;
+        }
+        let mut failures = WORKFLOW_COMPLETION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_admission_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_ADMISSION_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn arm_background_transfer_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        let is_background_transfer = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::GenerationTransferred { .. })
+            )
+        });
+        if !is_background_transfer {
+            return;
+        }
+        let mut failures = BACKGROUND_TRANSFER_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_BACKGROUND_TRANSFER_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.path.clone(), count);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_background_transfer_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_BACKGROUND_TRANSFER_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn arm_provider_completion_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        let is_provider_completion = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::GenerationStopped {
+                    reason: GenerationStopReason::ProviderSuspended
+                        | GenerationStopReason::ExecutionFailed {
+                            class: GenerationExecutionFailureClass::LegacyApprovalRequired,
+                            ..
+                        },
+                    ..
+                })
+            )
+        });
+        if !is_provider_completion {
+            return;
+        }
+        let mut failures = PROVIDER_COMPLETION_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_PROVIDER_COMPLETION_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.path.clone(), count);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_provider_completion_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_PROVIDER_COMPLETION_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn arm_background_approval_resume_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        let is_background_approval_resume = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::ControlIntentCommitted {
+                    intent: PendingControlIntent::ResumeStarting { .. },
+                    ..
+                })
+            )
+        });
+        if !is_background_approval_resume {
+            return;
+        }
+        let mut failures = BACKGROUND_APPROVAL_RESUME_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_BACKGROUND_APPROVAL_RESUME_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.path.clone(), count);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_background_approval_resume_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_BACKGROUND_APPROVAL_RESUME_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_provider_completion_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let is_provider_completion = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                (&event.scope, &event.event),
+                (
+                    SurfaceScope::Background { .. },
+                    SurfaceEvent::Operation(OperationPatch::GenerationStopped { .. })
+                )
+            )
+        }) && !batch
+            .events
+            .as_slice()
+            .iter()
+            .any(|event| matches!(event.event, SurfaceEvent::Workflow(_)));
+        if !is_provider_completion {
+            return false;
+        }
+        let mut failures = PROVIDER_COMPLETION_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_provider_terminal_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let is_provider_terminal = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                (&event.scope, &event.event),
+                (
+                    SurfaceScope::Background { .. },
+                    SurfaceEvent::Operation(OperationPatch::Terminal { .. })
+                )
+            )
+        });
+        if !is_provider_terminal {
+            return false;
+        }
+        let mut failures = PROVIDER_TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn is_provider_response(batch: &SurfaceCommitBatch) -> bool {
+        batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Assistant(
+                    AssistantPatch::ResponseCompleted { .. } | AssistantPatch::ResponseKept { .. }
+                )
+            )
+        })
+    }
+
+    #[cfg(test)]
+    fn take_provider_response_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        Self::is_provider_response(batch)
+            && self.take_provider_response_fault(&PROVIDER_RESPONSE_APPEND_FAILURES)
+    }
+
+    #[cfg(test)]
+    fn arm_provider_response_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        if !Self::is_provider_response(batch) {
+            return;
+        }
+        let mut failures = PROVIDER_RESPONSE_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_PROVIDER_RESPONSE_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(self.path.clone())
+                .and_modify(|pending| *pending += count)
+                .or_insert(count);
+        }
+    }
+
+    #[cfg(test)]
+    fn arm_capability_delivery_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        let permits_delivery = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Tool(ToolPatch::CapabilityCallChanged {
+                    call: SurfaceCapabilityCall {
+                        kind: SurfaceCapabilityCallKind::WriteTextFile,
+                        state: SurfaceCapabilityCallState::DeliveryPossible,
+                        ..
+                    },
+                })
+            )
+        });
+        if !permits_delivery {
+            return;
+        }
+        let mut failures = CAPABILITY_DELIVERY_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_CAPABILITY_DELIVERY_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.path.clone(), count);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_capability_delivery_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_CAPABILITY_DELIVERY_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn arm_settings_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        if !batch
+            .events
+            .as_slice()
+            .iter()
+            .any(|event| matches!(&event.event, SurfaceEvent::Settings(_)))
+        {
+            return;
+        }
+        let mut failures = SETTINGS_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_SETTINGS_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(self.path.clone())
+                .and_modify(|pending| *pending += count)
+                .or_insert(count);
+        }
+    }
+
+    #[cfg(test)]
+    fn arm_task_ownership_checkpoint_failures(&self, batch: &SurfaceCommitBatch) {
+        if !batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Task(TaskPatch::OwnershipChanged { .. })
+            )
+        }) {
+            return;
+        }
+        let mut failures = TASK_OWNERSHIP_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = failures.remove(&self.path) {
+            PENDING_TASK_OWNERSHIP_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(self.path.clone())
+                .and_modify(|pending| *pending += count)
+                .or_insert(count);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_task_ownership_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_TASK_OWNERSHIP_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_settings_checkpoint_failure(&self) -> bool {
+        let mut failures = PENDING_SETTINGS_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn take_provider_response_checkpoint_failure(&self) -> bool {
+        self.take_provider_response_fault(&PENDING_PROVIDER_RESPONSE_CHECKPOINT_FAILURES)
+    }
+
+    #[cfg(test)]
+    fn take_provider_response_fault(
+        &self,
+        faults: &OnceLock<Mutex<HashMap<PathBuf, usize>>>,
+    ) -> bool {
+        let mut failures = faults
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
+    fn id_string(id: &SurfaceCommitId) -> String {
+        serde_json::to_value(id)
+            .expect("surface commit id serializes")
+            .as_str()
+            .expect("surface commit id is a string")
+            .to_owned()
+    }
+
+    fn io_error(_: std::io::Error) -> SurfaceLedgerError {
+        SurfaceLedgerError::AppendFailed
+    }
+
+    pub fn recover_batches(&self) -> Result<RecoveredSurfaceBatches, SurfaceLedgerError> {
+        let mut committed = Vec::new();
+        let mut prepared = None;
+        for entry in self.replay_batches()? {
+            let (is_committed, batch) = entry?;
+            if is_committed {
+                committed.push(batch);
+            } else {
+                prepared = Some(batch);
+            }
+        }
+        Ok(RecoveredSurfaceBatches {
+            committed,
+            prepared,
+        })
+    }
+
+    pub(crate) fn replay_batches(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        Ok(self
+            .replay_index(false, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
+    }
+
+    pub(crate) fn replay_batches_with_offsets(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        self.replay_index(false, true)
+    }
+
+    pub(crate) fn replay_for_cold_open(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        Ok(self
+            .replay_index(true, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
+    }
+
+    fn replay_index(
+        &self,
+        cold_open: bool,
+        load_tool_history: bool,
+    ) -> Result<
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        use crate::thread_store::SessionRecord;
