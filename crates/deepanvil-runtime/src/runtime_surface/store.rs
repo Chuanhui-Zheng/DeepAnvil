@@ -840,3 +840,845 @@ impl StoredOperationPatchV1 {
             Self::GenerationStarted { fence, witness } => {
                 OperationPatch::GenerationStarted { fence, witness }
             }
+            Self::AgentLoopTurnStarted { turn } => OperationPatch::AgentLoopTurnStarted { turn },
+            Self::ModelRouteSelected {
+                fence,
+                requested_model,
+                actual_model,
+                reason,
+            } => OperationPatch::ModelRouteSelected {
+                fence,
+                requested_model,
+                actual_model,
+                reason,
+            },
+            Self::VerificationStarted {
+                fence,
+                verification_id,
+                command,
+            } => OperationPatch::VerificationStarted {
+                fence,
+                verification_id,
+                command,
+            },
+            Self::VerificationCompleted {
+                fence,
+                verification_id,
+                result,
+            } => OperationPatch::VerificationCompleted {
+                fence,
+                verification_id,
+                result,
+            },
+            Self::GenerationStopped {
+                fence,
+                reason,
+                usage_delta,
+            } => OperationPatch::GenerationStopped {
+                fence,
+                reason,
+                usage_delta,
+            },
+            Self::GenerationTransferred {
+                fence,
+                background_fence,
+                task_id,
+            } => OperationPatch::GenerationTransferred {
+                fence,
+                background_fence: background_fence.into_live(),
+                task_id,
+            },
+            Self::Suspended {
+                operation_id,
+                cause,
+            } => OperationPatch::Suspended {
+                operation_id,
+                cause,
+            },
+            Self::SuspensionRebasedAfterUnstartedResume {
+                operation_id,
+                previous_cause,
+                replacement_fence,
+                rebased_cause,
+            } => OperationPatch::SuspensionRebasedAfterUnstartedResume {
+                operation_id,
+                previous_cause,
+                replacement_fence,
+                rebased_cause,
+            },
+            Self::RecoveryRequired {
+                operation_id,
+                last_generation,
+            } => OperationPatch::RecoveryRequired {
+                operation_id,
+                last_generation,
+            },
+            Self::FinalizationStarted {
+                operation_id,
+                finalize_intent_id,
+                terminal_commit_id,
+                selected_cause,
+                suspended_cause,
+                expected_settlements,
+            } => OperationPatch::FinalizationStarted {
+                operation_id,
+                finalize_intent_id,
+                terminal_commit_id,
+                selected_cause,
+                suspended_cause,
+                expected_settlements,
+            },
+            Self::FinalizationSettlementRecorded {
+                operation_id,
+                finalize_intent_id,
+                receipt,
+            } => OperationPatch::FinalizationSettlementRecorded {
+                operation_id,
+                finalize_intent_id,
+                receipt,
+            },
+            Self::FinalizationDegraded {
+                operation_id,
+                finalize_intent_id,
+                cause,
+                last_error,
+            } => OperationPatch::FinalizationDegraded {
+                operation_id,
+                finalize_intent_id,
+                cause,
+                last_error,
+            },
+            Self::Terminal { record } => OperationPatch::Terminal { record },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredTaskV1 {
+    task_id: SurfaceTaskId,
+    revision: TaskRevision,
+    task_type: SurfaceTaskType,
+    status: SurfaceTaskStatus,
+    backgrounded: bool,
+    description: DisplayText,
+    created_at: UnixMillis,
+    started_at: Option<UnixMillis>,
+    completed_at: Option<UnixMillis>,
+    parent_operation: Option<SurfaceOperationId>,
+    parent_task_id: Option<SurfaceTaskId>,
+    background_fence: Option<StoredBackgroundFenceV1>,
+    workflow_run_id: Option<SurfaceWorkflowRunId>,
+    subagent_id: Option<SurfaceSubagentId>,
+    pending_interaction_id: Option<SurfaceInteractionId>,
+    usage: Option<UsageTotals>,
+    result: Option<DisplayText>,
+    error: Option<DisplayText>,
+    #[serde(default)]
+    retry_count: u32,
+    #[serde(default)]
+    output_truncated: bool,
+}
+
+impl StoredTaskV1 {
+    fn from_live(task: &SurfaceTask) -> Result<Self, SurfaceLedgerError> {
+        Ok(Self {
+            task_id: task.task_id.clone(),
+            revision: task.revision,
+            task_type: task.task_type,
+            status: task.status,
+            backgrounded: task.backgrounded,
+            description: task.description.clone(),
+            created_at: task.created_at,
+            started_at: task.started_at,
+            completed_at: task.completed_at,
+            parent_operation: task.parent_operation.clone(),
+            parent_task_id: task.parent_task_id.clone(),
+            background_fence: task
+                .background_fence
+                .as_ref()
+                .map(StoredBackgroundFenceV1::from_live)
+                .transpose()?,
+            workflow_run_id: task.workflow_run_id.clone(),
+            subagent_id: task.subagent_id.clone(),
+            pending_interaction_id: task.pending_interaction_id.clone(),
+            usage: task.usage.clone(),
+            result: task.result.clone(),
+            error: task.error.clone(),
+            retry_count: task.retry_count,
+            output_truncated: task.output_truncated,
+        })
+    }
+
+    fn into_live(self) -> SurfaceTask {
+        SurfaceTask {
+            task_id: self.task_id,
+            revision: self.revision,
+            task_type: self.task_type,
+            status: self.status,
+            backgrounded: self.backgrounded,
+            description: self.description,
+            created_at: self.created_at,
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+            parent_operation: self.parent_operation,
+            parent_task_id: self.parent_task_id,
+            background_fence: self
+                .background_fence
+                .map(StoredBackgroundFenceV1::into_live),
+            workflow_run_id: self.workflow_run_id,
+            subagent_id: self.subagent_id,
+            pending_interaction_id: self.pending_interaction_id,
+            usage: self.usage,
+            result: self.result,
+            error: self.error,
+            retry_count: self.retry_count,
+            output_truncated: self.output_truncated,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StoredTaskPatchV1 {
+    Upserted {
+        expected_revision: Option<TaskRevision>,
+        task: StoredTaskV1,
+    },
+    StatusChanged {
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+        next_revision: TaskRevision,
+        status: SurfaceTaskStatus,
+        completed_at: Option<UnixMillis>,
+        result: Option<DisplayText>,
+        error: Option<DisplayText>,
+    },
+    InteractionChanged {
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+        next_revision: TaskRevision,
+        status: SurfaceTaskStatus,
+        pending_interaction_id: Option<SurfaceInteractionId>,
+    },
+    OwnershipChanged {
+        task_id: SurfaceTaskId,
+        expected_revision: TaskRevision,
+        next_revision: TaskRevision,
+        backgrounded: bool,
+        background_fence: Option<StoredBackgroundFenceV1>,
+    },
+    Reconciled {
+        source_revision: TaskRevision,
+        tasks: Vec<StoredTaskV1>,
+    },
+}
+
+impl StoredTaskPatchV1 {
+    fn from_live(patch: &TaskPatch) -> Result<Self, SurfaceLedgerError> {
+        Ok(match patch {
+            TaskPatch::Upserted {
+                expected_revision,
+                task,
+            } => Self::Upserted {
+                expected_revision: *expected_revision,
+                task: StoredTaskV1::from_live(task)?,
+            },
+            TaskPatch::StatusChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                status,
+                completed_at,
+                result,
+                error,
+            } => Self::StatusChanged {
+                task_id: task_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                status: *status,
+                completed_at: *completed_at,
+                result: result.clone(),
+                error: error.clone(),
+            },
+            TaskPatch::InteractionChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                status,
+                pending_interaction_id,
+            } => Self::InteractionChanged {
+                task_id: task_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                status: *status,
+                pending_interaction_id: pending_interaction_id.clone(),
+            },
+            TaskPatch::OwnershipChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                backgrounded,
+                background_fence,
+            } => Self::OwnershipChanged {
+                task_id: task_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                backgrounded: *backgrounded,
+                background_fence: background_fence
+                    .as_ref()
+                    .map(StoredBackgroundFenceV1::from_live)
+                    .transpose()?,
+            },
+            TaskPatch::Reconciled {
+                source_revision,
+                tasks,
+            } => Self::Reconciled {
+                source_revision: *source_revision,
+                tasks: tasks
+                    .iter()
+                    .map(StoredTaskV1::from_live)
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+        })
+    }
+
+    fn into_live(self) -> TaskPatch {
+        match self {
+            Self::Upserted {
+                expected_revision,
+                task,
+            } => TaskPatch::Upserted {
+                expected_revision,
+                task: task.into_live(),
+            },
+            Self::StatusChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                status,
+                completed_at,
+                result,
+                error,
+            } => TaskPatch::StatusChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                status,
+                completed_at,
+                result,
+                error,
+            },
+            Self::InteractionChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                status,
+                pending_interaction_id,
+            } => TaskPatch::InteractionChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                status,
+                pending_interaction_id,
+            },
+            Self::OwnershipChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                backgrounded,
+                background_fence,
+            } => TaskPatch::OwnershipChanged {
+                task_id,
+                expected_revision,
+                next_revision,
+                backgrounded,
+                background_fence: background_fence.map(StoredBackgroundFenceV1::into_live),
+            },
+            Self::Reconciled {
+                source_revision,
+                tasks,
+            } => TaskPatch::Reconciled {
+                source_revision,
+                tasks: tasks.into_iter().map(StoredTaskV1::into_live).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredAuthorityFingerprintV1 {
+    operation_id: SurfaceOperationId,
+    request_digest: Sha256Digest,
+    tool_digest: Sha256Digest,
+    cwd: CanonicalPath,
+    workspace_roots_digest: Sha256Digest,
+    policy_epoch: PolicyEpoch,
+    executable_generation: Sha256Digest,
+    artifact_generation: Sha256Digest,
+    capability_digest: Sha256Digest,
+}
+
+impl StoredAuthorityFingerprintV1 {
+    fn from_live(authority: &AuthorityFingerprint) -> Self {
+        Self {
+            operation_id: authority.operation_id().clone(),
+            request_digest: authority.request_digest().clone(),
+            tool_digest: authority.tool_digest().clone(),
+            cwd: authority.cwd().clone(),
+            workspace_roots_digest: authority.workspace_roots_digest().clone(),
+            policy_epoch: authority.policy_epoch(),
+            executable_generation: authority.executable_generation().clone(),
+            artifact_generation: authority.artifact_generation().clone(),
+            capability_digest: authority.capability_digest().clone(),
+        }
+    }
+
+    fn into_live(self) -> AuthorityFingerprint {
+        AuthorityFingerprint::new(
+            self.operation_id,
+            self.request_digest,
+            self.tool_digest,
+            self.cwd,
+            self.workspace_roots_digest,
+            self.policy_epoch,
+            self.executable_generation,
+            self.artifact_generation,
+            self.capability_digest,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredTaskFenceV1 {
+    task_id: SurfaceTaskId,
+    task_revision: TaskRevision,
+    background_owner: Option<StoredBackgroundFenceV1>,
+}
+
+impl StoredTaskFenceV1 {
+    fn from_live(fence: &SurfaceTaskFence) -> Result<Self, SurfaceLedgerError> {
+        Ok(Self {
+            task_id: fence.task_id.clone(),
+            task_revision: fence.task_revision,
+            background_owner: fence
+                .background_owner
+                .as_ref()
+                .map(StoredBackgroundFenceV1::from_live)
+                .transpose()?,
+        })
+    }
+
+    fn into_live(self) -> SurfaceTaskFence {
+        SurfaceTaskFence {
+            task_id: self.task_id,
+            task_revision: self.task_revision,
+            background_owner: self
+                .background_owner
+                .map(StoredBackgroundFenceV1::into_live),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StoredInteractionRequestV1 {
+    ToolApproval {
+        tool: SurfaceToolRequest,
+        description: DisplayText,
+        preview: Option<DisplayText>,
+        authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
+    },
+    PermissionRequest {
+        tool_call_id: SurfaceToolCallId,
+        context: SurfacePermissionContext,
+        reason: Option<DisplayText>,
+        permissions: SurfacePermissionProfile,
+        authority: StoredAuthorityFingerprintV1,
+    },
+    UserInput {
+        question: NonEmptyText,
+        suggestions: Vec<DisplayText>,
+    },
+    UserQuestionnaire {
+        questionnaire: SurfaceUserInputQuestionnaire,
+    },
+    McpElicitation {
+        server_name: NonEmptyText,
+        server_request_id: NonEmptyText,
+        message: DisplayText,
+        request: SurfaceMcpElicitationRequest,
+    },
+    BackgroundApproval {
+        task: StoredTaskFenceV1,
+        tool: SurfaceToolRequest,
+        authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_digest: Option<NonEmptyText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_change: Option<DisplayText>,
+    },
+}
+
+impl StoredInteractionRequestV1 {
+    fn from_live(request: &SurfaceInteractionRequest) -> Result<Self, SurfaceLedgerError> {
+        Ok(match request {
+            SurfaceInteractionRequest::ToolApproval {
+                tool,
+                description,
+                preview,
+                authority,
+                mcp_definition_changed,
+            } => Self::ToolApproval {
+                tool: tool.clone(),
+                description: description.clone(),
+                preview: preview.clone(),
+                authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
+            },
+            SurfaceInteractionRequest::PermissionRequest {
+                tool_call_id,
+                context,
+                reason,
+                permissions,
+                authority,
+            } => Self::PermissionRequest {
+                tool_call_id: tool_call_id.clone(),
+                context: context.clone(),
+                reason: reason.clone(),
+                permissions: permissions.clone(),
+                authority: StoredAuthorityFingerprintV1::from_live(authority),
+            },
+            SurfaceInteractionRequest::UserInput {
+                question,
+                suggestions,
+            } => Self::UserInput {
+                question: question.clone(),
+                suggestions: suggestions.clone(),
+            },
+            SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+                Self::UserQuestionnaire {
+                    questionnaire: questionnaire.clone(),
+                }
+            }
+            SurfaceInteractionRequest::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            } => Self::McpElicitation {
+                server_name: server_name.clone(),
+                server_request_id: server_request_id.clone(),
+                message: message.clone(),
+                request: request.clone(),
+            },
+            SurfaceInteractionRequest::BackgroundApproval {
+                task,
+                tool,
+                authority,
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
+            } => Self::BackgroundApproval {
+                task: StoredTaskFenceV1::from_live(task)?,
+                tool: tool.clone(),
+                authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
+                mcp_definition_digest: mcp_definition_digest.clone(),
+                mcp_definition_change: mcp_definition_change.clone(),
+            },
+        })
+    }
+
+    fn into_live(self) -> SurfaceInteractionRequest {
+        match self {
+            Self::ToolApproval {
+                tool,
+                description,
+                preview,
+                authority,
+                mcp_definition_changed,
+            } => SurfaceInteractionRequest::ToolApproval {
+                tool,
+                description,
+                preview,
+                authority: authority.into_live(),
+                mcp_definition_changed,
+            },
+            Self::PermissionRequest {
+                tool_call_id,
+                context,
+                reason,
+                permissions,
+                authority,
+            } => SurfaceInteractionRequest::PermissionRequest {
+                tool_call_id,
+                context,
+                reason,
+                permissions,
+                authority: authority.into_live(),
+            },
+            Self::UserInput {
+                question,
+                suggestions,
+            } => SurfaceInteractionRequest::UserInput {
+                question,
+                suggestions,
+            },
+            Self::UserQuestionnaire { questionnaire } => {
+                SurfaceInteractionRequest::UserQuestionnaire { questionnaire }
+            }
+            Self::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            } => SurfaceInteractionRequest::McpElicitation {
+                server_name,
+                server_request_id,
+                message,
+                request,
+            },
+            Self::BackgroundApproval {
+                task,
+                tool,
+                authority,
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
+            } => SurfaceInteractionRequest::BackgroundApproval {
+                task: task.into_live(),
+                tool,
+                authority: authority.into_live(),
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StoredInteractionLifecycleV1 {
+    Requested,
+    Resolved {
+        receipt: SurfaceInteractionResolutionReceipt,
+    },
+    Cancelled {
+        reason: InteractionCancelReason,
+    },
+    Expired {
+        deadline: InteractionExpiryDeadline,
+    },
+    Transferred {
+        background_fence: StoredBackgroundFenceV1,
+    },
+}
+
+impl StoredInteractionLifecycleV1 {
+    fn from_live(lifecycle: &SurfaceInteractionLifecycle) -> Result<Self, SurfaceLedgerError> {
+        Ok(match lifecycle {
+            SurfaceInteractionLifecycle::Requested => Self::Requested,
+            SurfaceInteractionLifecycle::Resolved { receipt } => Self::Resolved {
+                receipt: receipt.clone(),
+            },
+            SurfaceInteractionLifecycle::Cancelled { reason } => Self::Cancelled {
+                reason: reason.clone(),
+            },
+            SurfaceInteractionLifecycle::Expired { deadline } => Self::Expired {
+                deadline: deadline.clone(),
+            },
+            SurfaceInteractionLifecycle::Transferred { background_fence } => Self::Transferred {
+                background_fence: StoredBackgroundFenceV1::from_live(background_fence)?,
+            },
+        })
+    }
+
+    fn into_live(self) -> SurfaceInteractionLifecycle {
+        match self {
+            Self::Requested => SurfaceInteractionLifecycle::Requested,
+            Self::Resolved { receipt } => SurfaceInteractionLifecycle::Resolved { receipt },
+            Self::Cancelled { reason } => SurfaceInteractionLifecycle::Cancelled { reason },
+            Self::Expired { deadline } => SurfaceInteractionLifecycle::Expired { deadline },
+            Self::Transferred { background_fence } => SurfaceInteractionLifecycle::Transferred {
+                background_fence: background_fence.into_live(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredInteractionViewV1 {
+    interaction_id: SurfaceInteractionId,
+    revision: InteractionRevision,
+    fence: SurfaceOperationFence,
+    kind: SurfaceInteractionKind,
+    request: StoredInteractionRequestV1,
+    route: SurfaceInteractionRoute,
+    lifecycle: StoredInteractionLifecycleV1,
+    recovery_disposition: InteractionUnavailableDisposition,
+}
+
+impl StoredInteractionViewV1 {
+    fn from_live(interaction: &SurfaceInteractionView) -> Result<Self, SurfaceLedgerError> {
+        Ok(Self {
+            interaction_id: interaction.interaction_id.clone(),
+            revision: interaction.revision,
+            fence: interaction.fence.clone(),
+            kind: interaction.kind,
+            request: StoredInteractionRequestV1::from_live(&interaction.request)?,
+            route: interaction.route.clone(),
+            lifecycle: StoredInteractionLifecycleV1::from_live(&interaction.lifecycle)?,
+            recovery_disposition: interaction.recovery_disposition.clone(),
+        })
+    }
+
+    fn into_live(self) -> SurfaceInteractionView {
+        SurfaceInteractionView {
+            interaction_id: self.interaction_id,
+            revision: self.revision,
+            fence: self.fence,
+            kind: self.kind,
+            request: self.request.into_live(),
+            route: self.route,
+            lifecycle: self.lifecycle.into_live(),
+            recovery_disposition: self.recovery_disposition,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StoredInteractionPatchV1 {
+    Requested {
+        interaction: StoredInteractionViewV1,
+    },
+    RouteChanged {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        route: SurfaceInteractionRoute,
+    },
+    Resolved {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt: SurfaceInteractionResolutionReceipt,
+        #[serde(default)]
+        continuation: Option<DurableInteractionContinuationAnswer>,
+    },
+    ContinuationDispatchStarted {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt_id: super::SurfaceResponseReceiptId,
+        dispatch_id: SurfaceSettlementId,
+        operation_id: SurfaceOperationId,
+        turn_id: SurfaceTurnId,
+    },
+    ContinuationDispatchConsumed {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        receipt_id: super::SurfaceResponseReceiptId,
+        dispatch_id: SurfaceSettlementId,
+        operation_id: SurfaceOperationId,
+        turn_id: SurfaceTurnId,
+    },
+    Cancelled {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        reason: InteractionCancelReason,
+    },
+    Expired {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        deadline: InteractionExpiryDeadline,
+    },
+    Transferred {
+        interaction_id: SurfaceInteractionId,
+        expected_revision: InteractionRevision,
+        next_revision: InteractionRevision,
+        background_fence: StoredBackgroundFenceV1,
+        route: SurfaceInteractionRoute,
+    },
+}
+
+impl StoredInteractionPatchV1 {
+    fn from_live(patch: &InteractionPatch) -> Result<Self, SurfaceLedgerError> {
+        Ok(match patch {
+            InteractionPatch::Requested { interaction } => Self::Requested {
+                interaction: StoredInteractionViewV1::from_live(interaction)?,
+            },
+            InteractionPatch::RouteChanged {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                route,
+            } => Self::RouteChanged {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                route: route.clone(),
+            },
+            InteractionPatch::Resolved {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt,
+                continuation,
+            } => Self::Resolved {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                receipt: receipt.clone(),
+                continuation: continuation.clone(),
+            },
+            InteractionPatch::ContinuationDispatchStarted {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            } => Self::ContinuationDispatchStarted {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                receipt_id: receipt_id.clone(),
+                dispatch_id: dispatch_id.clone(),
+                operation_id: operation_id.clone(),
+                turn_id: turn_id.clone(),
+            },
+            InteractionPatch::ContinuationDispatchConsumed {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            } => Self::ContinuationDispatchConsumed {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                receipt_id: receipt_id.clone(),
+                dispatch_id: dispatch_id.clone(),
+                operation_id: operation_id.clone(),
+                turn_id: turn_id.clone(),
+            },
+            InteractionPatch::Cancelled {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                reason,
+            } => Self::Cancelled {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                reason: reason.clone(),
+            },
+            InteractionPatch::Expired {
