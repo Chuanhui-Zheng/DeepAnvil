@@ -788,3 +788,792 @@ fn terminal_service<W: io::Write>(
 /// either answered in this turn or refused, never accepted and left over.
 fn steer_awaits_answer(
     terminal: &deepanvil_core::budget::OperationTerminal,
+    steer: Option<&ThreadSteerHandle>,
+) -> bool {
+    let Some(steer) = steer else {
+        return false;
+    };
+    if matches!(
+        terminal,
+        deepanvil_core::budget::OperationTerminal::Completed { .. }
+    ) {
+        steer.close_unless_pending()
+    } else {
+        steer.close();
+        false
+    }
+}
+
+fn child_execution_is_indeterminate(task: &crate::tasks::TaskRecord, now_ms: i64) -> bool {
+    let has_live_lease = task.lease_owner.is_some()
+        && task
+            .lease_expires_at_ms
+            .is_some_and(|expires| expires > now_ms);
+    task.continuation_indeterminate && !(task.status.is_active() && has_live_lease)
+}
+
+fn settle_children_before_return<W: io::Write>(
+    input: &mut RuntimeTurnLoopInput<'_, '_, W>,
+) -> io::Result<bool> {
+    let registry = input.loop_state.runtime.task_registry;
+    let owner = input
+        .request
+        .turn_context
+        .task_id
+        .as_deref()
+        .or(input.request.turn_context.root_task_id)
+        .map(str::to_owned);
+    let live_children = || -> io::Result<Vec<String>> {
+        let records = registry.records_snapshot().map_err(io::Error::other)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(task) = records.iter().find(|task| {
+            task.task_type == deepanvil_core::task_types::TaskType::Subagent
+                && task.parent_task_id.as_deref() == owner.as_deref()
+                // An in-flight tool also fences replay until its checkpoint.
+                // Wait for its live worker before judging the terminal receipt.
+                && child_execution_is_indeterminate(task, now_ms)
+        }) {
+            return Err(io::Error::other(format!(
+                "child {} has indeterminate execution; its reservation is retained and queued siblings cannot be assumed runnable",
+                task.id
+            )));
+        }
+        Ok(records
+            .iter()
+            .filter(|task| {
+                task.task_type == deepanvil_core::task_types::TaskType::Subagent
+                    && task.status.is_active()
+                    && task.parent_task_id.as_deref() == owner.as_deref()
+            })
+            .map(|task| task.id.clone())
+            .collect())
+    };
+    let children = live_children()?;
+    if deliver_loop_notices(input, false)? {
+        input.operation.refresh_child_budgets()?;
+        return Ok(true);
+    }
+    let waited = !children.is_empty();
+    if waited {
+        if let Some(id) = input.request.turn_context.task_id.as_deref() {
+            registry
+                .set_pending_wait(
+                    id,
+                    Some(crate::tasks::PendingTaskWait {
+                        tool_call_id: format!("finish-children:{id}"),
+                        task_ids: children,
+                        deadline_at_ms: i64::MAX,
+                        any: true,
+                        state_change: false,
+                        baseline: Vec::new(),
+                        result: None,
+                        observed_shell_completions: Vec::new(),
+                    }),
+                )
+                .map_err(io::Error::other)?;
+            park_pending_task_wait(input)?;
+        } else {
+            // The root holds no child execution lease. Keeping its operation
+            // alive also keeps the durable parent fence valid for queued work.
+            let scope = registry.execution_scope(&input.policy.config.subagents.limits);
+            let alarms = input
+                .loop_state
+                .runtime
+                .extensions
+                .extension_context()
+                .stores()
+                .thread_store()
+                .get::<Arc<AlarmStore>>();
+            loop {
+                let still_live = live_children()?;
+                if children.iter().any(|id| !still_live.contains(id)) {
+                    break;
+                }
+                if input.loop_state.runtime.cancel.is_cancelled()
+                    || input
+                        .request
+                        .turn_context
+                        .steer_handle
+                        .is_some_and(ThreadSteerHandle::has_pending)
+                    || input.operation.sync_wall_time()?.is_err()
+                    || alarms
+                        .as_ref()
+                        .is_some_and(|store| store.try_count_due_wake())
+                {
+                    break;
+                }
+                scope.stop_expired(chrono::Utc::now().timestamp_millis());
+                scope.wait_for_capacity(
+                    Some(input.loop_state.runtime.cancel),
+                    std::time::Duration::from_millis(50),
+                );
+            }
+        }
+    }
+    input.operation.refresh_child_budgets()?;
+    let delivered_children = deliver_loop_notices(input, false)?;
+    Ok(delivered_children || waited)
+}
+
+/// A wait owns no execution slot after its tool boundary is durably settled.
+fn park_pending_task_wait<W: io::Write>(
+    input: &mut RuntimeTurnLoopInput<'_, '_, W>,
+) -> io::Result<()> {
+    let Some(task_id) = input.request.turn_context.task_id.as_deref() else {
+        return Ok(());
+    };
+    let registry = input.loop_state.runtime.task_registry;
+    let Some(mut wait) = registry.get(task_id).and_then(|record| record.pending_wait) else {
+        return Ok(());
+    };
+    if conversation_has_open_tool_calls(input.prepared_conversation.checkpoint_parts().0) {
+        return Ok(());
+    }
+    emit_safe_child_checkpoint(
+        input.prepared_conversation,
+        input.operation.controller.usage(),
+    )?;
+    registry.requeue_for_resume(task_id, crate::task_view::WaitReason::Dependency);
+    let scope = registry.execution_scope(&input.policy.config.subagents.limits);
+    if wait.result.is_none() {
+        let (observations, reason) = loop {
+            let observations: Vec<_> = wait
+                .task_ids
+                .iter()
+                .map(|id| crate::task_view::TaskView::lookup(registry, id))
+                .collect();
+            let terminals: Vec<_> = observations
+                .iter()
+                .map(|view| view.as_ref().is_some_and(|view| view.is_terminal()))
+                .collect();
+            let completed = if wait.any {
+                terminals.iter().any(|value| *value)
+            } else {
+                terminals.iter().all(|value| *value)
+            };
+            let changed = wait.state_change
+                && wait
+                    .task_ids
+                    .iter()
+                    .zip(&wait.baseline)
+                    .any(|(id, before)| {
+                        registry
+                            .get(id)
+                            .is_none_or(|record| record.publication_revision != *before)
+                    });
+            let now = chrono::Utc::now().timestamp_millis();
+            if registry.deadline_expired(task_id) {
+                let _ = registry.request_stop_tree(task_id);
+            }
+            let reason = if input.loop_state.runtime.cancel.is_cancelled()
+                || registry.is_cancelled(task_id)
+            {
+                Some("wait_cancelled")
+            } else if observations.iter().any(Option::is_none) {
+                Some("target_unavailable")
+            } else if completed {
+                Some("target_reached_terminal")
+            } else if changed {
+                Some("state_changed")
+            } else if input
+                .request
+                .turn_context
+                .steer_handle
+                .is_some_and(ThreadSteerHandle::has_pending)
+            {
+                Some("steer_pending")
+            } else if now >= wait.deadline_at_ms {
+                Some("wait_elapsed")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                break (observations, reason);
+            }
+            scope.wait_for_capacity(
+                Some(input.loop_state.runtime.cancel),
+                std::time::Duration::from_millis(50),
+            );
+        };
+        wait.observed_shell_completions = observations
+            .iter()
+            .flatten()
+            .filter(|view| {
+                view.task_type == deepanvil_core::task_types::TaskType::Shell && view.is_terminal()
+            })
+            .map(|view| view.task_id.clone())
+            .collect();
+        wait.result = Some(format!(
+            "[Task wait result id={}] {}",
+            wait.tool_call_id,
+            serde_json::json!({"return_reason": reason, "tasks": observations.into_iter()
+            .map(|view| view.map(|view| view.to_json())).collect::<Vec<_>>() })
+        ));
+        registry
+            .set_pending_wait(task_id, Some(wait.clone()))
+            .map_err(io::Error::other)?;
+    }
+    // Persist the exact observation before delivery, so replay cannot change
+    // timing fields and inject a second copy after a crash before acknowledgement.
+    registry.requeue_for_resume(task_id, crate::task_view::WaitReason::ExecutionCapacity);
+    while !input.loop_state.runtime.cancel.is_cancelled() && !registry.is_cancelled(task_id) {
+        if scope.acquire(task_id, chrono::Utc::now().timestamp_millis())
+            == crate::execution_scope::Admission::Started
+        {
+            break;
+        }
+        scope.wait_for_capacity(
+            Some(input.loop_state.runtime.cancel),
+            std::time::Duration::from_millis(50),
+        );
+    }
+    let content = wait.result.expect("settled wait has a durable observation");
+    let (conversation, mut writer) = input.prepared_conversation.parts_mut();
+    let present = conversation.messages.iter().any(|message|
+        matches!(message, deepanvil_core::conversation::Message::System { content: text, .. } if text == &content));
+    let _appended = match writer.as_deref_mut() {
+        Some(writer) => writer.append_system_delivery_once(&content)?,
+        None => !present,
+    };
+    if !present {
+        conversation.add_system(content);
+    }
+    emit_safe_child_checkpoint(
+        input.prepared_conversation,
+        input.operation.controller.usage(),
+    )?;
+    if let Some(service) = terminal_service(input) {
+        service.observe_completions(wait.observed_shell_completions);
+    }
+    registry
+        .set_pending_wait(task_id, None)
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Emits a checkpoint only after one production child iteration has fully
+/// settled. It reports this operation's current cumulative usage and derived
+/// trustworthy tool boundary, performs no action without an observer, and
+/// propagates validation or persistence failures as explicit I/O errors.
+fn emit_safe_child_checkpoint(
+    prepared_conversation: &RuntimePreparedConversation<'_>,
+    usage: deepanvil_core::budget::BudgetUsage,
+) -> io::Result<()> {
+    let (conversation, observer) = prepared_conversation.checkpoint_parts();
+    checkpoint_child(conversation, observer, usage)
+}
+
+fn checkpoint_child(
+    conversation: &Conversation,
+    observer: Option<&dyn crate::child_agent_types::ChildAgentCheckpointSink>,
+    usage: deepanvil_core::budget::BudgetUsage,
+) -> io::Result<()> {
+    let Some(observer) = observer else {
+        return Ok(());
+    };
+    let last_tool_boundary =
+        try_last_settled_tool_boundary(conversation).map_err(child_checkpoint_error)?;
+    observer
+        .checkpoint(ChildAgentCheckpointObservation {
+            conversation,
+            turn: usage.turns,
+            usage,
+            last_tool_boundary,
+        })
+        .map_err(child_checkpoint_error)
+}
+
+fn child_checkpoint_error(error: crate::agent_continuation::AgentContinuationError) -> io::Error {
+    io::Error::other(format!(
+        "child checkpoint failed [{}]: {error}",
+        error.contract_code()
+    ))
+}
+
+impl<'a, 'runtime, W: io::Write> RuntimeAgentTurnLoopInput<'a, 'runtime, W> {
+    fn into_turn_loop_input(self) -> RuntimeTurnLoopInput<'a, 'runtime, W> {
+        RuntimeTurnLoopInput::new(
+            self.actor,
+            self.operation,
+            self.provider_context,
+            self.request,
+            self.deps,
+            self.output,
+            self.prepared_conversation,
+            self.loop_state,
+            self.policy,
+            self.workflow,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepanvil_core::approval_types::ApprovalMode;
+    use deepanvil_core::config::{
+        HistoryMode, OutputFormat, ProviderKind, RunConfig, ThemeName, ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::conversation::Conversation;
+    use deepanvil_core::event_sink::EventSink;
+    use deepanvil_core::external_config::ExternalToolConfig;
+    use deepanvil_core::hook_types::HookConfig;
+    use deepanvil_core::mcp_types::McpServerConfig;
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::provider_types::{ProviderResponse, ProviderStep};
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use deepanvil_core::subagent_types::SubagentType;
+    use deepanvil_mcp::McpRegistry;
+
+    use crate::cost::CostTracker;
+    use crate::hooks::HookRunner;
+    use crate::instructions::ProjectInstructions;
+    use crate::lifecycle::{RuntimeSessionLifecycle, RuntimeTurnDeps, RuntimeTurnState};
+    use crate::memory::MemoryBlock;
+    use crate::runtime_conversation_bootstrap::{
+        AgentConversationContext, RuntimeConversationBootstrapStep,
+    };
+    use crate::tasks::TaskRegistry;
+    use crate::tool_execution::policy_for_tool_execution;
+
+    #[test]
+    fn a_failed_append_leaves_the_alarm_due() {
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(cwd.path());
+        let mut writer = crate::thread_store::SessionWriter::start(
+            cwd.path(),
+            "mock",
+            None,
+            "fail an alarm notice append",
+        )
+        .unwrap();
+        let path = writer.path().to_path_buf();
+        let store = AlarmStore::restore(Some(&path));
+        let now = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let clock = now.clone();
+        store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+        let alarm = store.set(60_000, "check CI").unwrap();
+        let later = store.set(120_000, "check the release").unwrap();
+        *now.lock().unwrap() = later.due_at_ms;
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let mut conversation = Conversation::new();
+        let registry = TaskRegistry::new("failed-alarm-append".into());
+        let result = deliver_boundary_notices(
+            &mut conversation,
+            Some(&mut writer),
+            &registry,
+            None,
+            NoticeReader::ThisTurn,
+            BoundaryNoticeSources {
+                alarms: Some(&store),
+                ..Default::default()
+            },
+            |_| Ok(()),
+        );
+
+        assert!(result.is_err());
+        assert!(conversation.messages.is_empty());
+        assert_eq!(store.due(), [alarm, later]);
+    }
+
+    #[test]
+    fn settle_children_indeterminate_requires_a_live_lease_to_wait() {
+        let registry = TaskRegistry::new("indeterminate-children".into());
+        let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+        for (expires, expected) in [(1001, false), (999, true), (1000, true)] {
+            let id = registry
+                .execution_scope(&limits)
+                .submit_subagent("child".into(), None, None, 1)
+                .unwrap()
+                .task_id;
+            let mut task = registry.get(&id).unwrap();
+            task.status = deepanvil_core::task_types::TaskStatus::Running;
+            task.continuation_indeterminate = true;
+            task.lease_owner = Some("worker".into());
+            task.lease_expires_at_ms = Some(expires);
+            assert_eq!(child_execution_is_indeterminate(&task, 1000), expected);
+            task.lease_owner = None;
+            assert!(child_execution_is_indeterminate(&task, 1000));
+        }
+    }
+
+    fn config() -> RunConfig {
+        RunConfig {
+            app_version: "0.0.0-test".to_string(),
+            prompt: String::new(),
+            cwd: None,
+            output_format: OutputFormat::Text,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).unwrap(),
+            model_runtime: Default::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            budget: deepanvil_core::config::BudgetConfig::default(),
+            mcp_servers: Vec::<McpServerConfig>::new(),
+            mcp_credentials_path: None,
+            external_tools: Vec::<ExternalToolConfig>::new(),
+            hooks: Vec::<HookConfig>::new(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::Dark,
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+
+    fn exercise_pending_wait(task_registry: &TaskRegistry, task_id: &str) {
+        let config = config();
+        let cwd = tempfile::tempdir().expect("cwd");
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &config.model_runtime,
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let policy = policy_for_tool_execution(&config);
+        let subagent_type = SubagentType::General;
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let mut cost_tracker = CostTracker::new(None);
+        let loop_state =
+            RuntimeTurnState::new(&mut cost_tracker, &cancel, &task_registry).into_loop_state();
+        let mut lifecycle = RuntimeSessionLifecycle::new("turn-loop-continuation");
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut events = EventFactory::new("turn-loop-continuation".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut conversation = Conversation::new();
+        let mut prepared_conversation = RuntimeConversationBootstrapStep::new().prepare(
+            AgentConversationContext::borrowed(&mut conversation, None, false),
+            cwd.path(),
+            "continue",
+            0,
+            &subagent_type,
+            &instructions,
+            &config,
+            &memory,
+            None,
+        );
+        let mut background_workflows = Vec::new();
+        let mut input = RuntimeTurnLoopInput {
+            actor: &mut actor,
+            operation: &mut crate::operation_context::OperationContext::for_tests(
+                deepanvil_core::budget::BudgetSpec::default(),
+                "turn-loop-input-test",
+            ),
+            provider_context: RuntimeTurnProviderContext::new(
+                ProviderKind::DeepSeek,
+                &context_config,
+                &provider_config,
+                &config.model,
+            ),
+            request: RuntimeTurnRequestContext::new(
+                RuntimeTurnContext::new(cwd.path(), "wait", 1, true, &subagent_type)
+                    .with_task_id(Some(task_id)),
+            ),
+            deps: RuntimeTurnDeps::new(&instructions, &memory, &mcp_registry, &hooks),
+            output: RuntimeTurnOutputContext::new(&mut events, &mut sink),
+            prepared_conversation: &mut prepared_conversation,
+            loop_state,
+            policy: RuntimeTurnPolicyContext::new(
+                &config,
+                AgentToolPolicyContext::unrestricted(),
+                &policy,
+            ),
+            workflow: RuntimeTurnWorkflowContext::new(&mut background_workflows, None),
+        };
+        park_pending_task_wait(&mut input).unwrap();
+        assert!(task_registry.get(task_id).unwrap().pending_wait.is_none());
+        let transcript = input
+            .prepared_conversation
+            .checkpoint_parts()
+            .0
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                deepanvil_core::conversation::Message::System { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            transcript.contains("target_reached_terminal"),
+            "{transcript}"
+        );
+    }
+
+    #[test]
+    fn thirty_two_parent_loops_release_and_reacquire_leases_while_waiting() {
+        let registry = TaskRegistry::new("model-wait-scope".into());
+        let limits = deepanvil_core::subagent_config::SubagentLimits::default();
+        let parents: Vec<_> = (0..32)
+            .map(|i| {
+                registry
+                    .execution_scope(&limits)
+                    .submit_subagent(format!("parent-{i}"), None, None, 1)
+                    .unwrap()
+                    .task_id
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(33));
+        let (done, completed) = std::sync::mpsc::channel();
+        let workers: Vec<_> = parents
+            .into_iter()
+            .map(|parent| {
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let child = registry
+                        .execution_scope(&limits)
+                        .submit_subagent("child".into(), None, Some(parent.clone()), 2)
+                        .unwrap();
+                    assert_eq!(child.admission, crate::execution_scope::Admission::Queued);
+                    let child_id = child.task_id.clone();
+                    let child_registry = registry.clone();
+                    registry
+                        .scope_arbiter()
+                        .enqueue(registry.clone(), child.task_id.clone(), limits, move || {
+                            assert!(child_registry.execution_scope(&limits).running() <= 32);
+                            child_registry
+                                .complete_with_usage(&child_id, "done".into(), None)
+                                .unwrap();
+                        })
+                        .unwrap();
+                    registry
+                        .set_pending_wait(
+                            &parent,
+                            Some(crate::tasks::PendingTaskWait {
+                                tool_call_id: format!("wait-{parent}"),
+                                task_ids: vec![child.task_id],
+                                deadline_at_ms: chrono::Utc::now().timestamp_millis() + 10_000,
+                                any: false,
+                                state_change: false,
+                                baseline: Vec::new(),
+                                result: None,
+                                observed_shell_completions: Vec::new(),
+                            }),
+                        )
+                        .unwrap();
+                    barrier.wait();
+                    exercise_pending_wait(&registry, &parent);
+                    assert_eq!(
+                        registry.get(&parent).unwrap().status,
+                        deepanvil_core::task_types::TaskStatus::Running
+                    );
+                    assert!(registry.execution_scope(&limits).running() <= 32);
+                    registry
+                        .complete_with_usage(&parent, "integrated".into(), None)
+                        .unwrap();
+                    done.send(()).unwrap();
+                })
+            })
+            .collect();
+        barrier.wait();
+        for _ in 0..32 {
+            completed
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(registry.execution_scope(&limits).live(), 0);
+    }
+
+    #[test]
+    fn a_turn_that_ended_on_its_own_continues_while_steer_input_is_pending() {
+        use deepanvil_core::budget::{BudgetUsage, FailureClass, OperationTerminal};
+
+        let completed = OperationTerminal::Completed {
+            usage: BudgetUsage::default(),
+        };
+        let steer = ThreadSteerHandle::default();
+        assert!(!steer_awaits_answer(&completed, None));
+
+        assert!(steer.push("one more thing"));
+        let failed = OperationTerminal::Failed {
+            class: FailureClass::Provider,
+            message: "down".to_string(),
+        };
+        assert!(
+            !steer_awaits_answer(&failed, Some(&steer)),
+            "a failed turn ends; the operation requeues the steer instead"
+        );
+        assert!(steer_awaits_answer(&completed, Some(&steer)));
+    }
+
+    #[test]
+    fn a_turn_that_ends_refuses_steer_input_until_the_next_generation() {
+        use deepanvil_core::budget::{BudgetUsage, OperationTerminal};
+
+        let completed = OperationTerminal::Completed {
+            usage: BudgetUsage::default(),
+        };
+        let steer = ThreadSteerHandle::default();
+        assert!(!steer_awaits_answer(&completed, Some(&steer)));
+
+        // Input that arrives after the turn decided to end would never reach
+        // the model; the sender hears so instead of it running as a later turn.
+        assert!(!steer.push("too late"));
+        assert!(!steer.has_pending());
+
+        steer.reopen();
+        assert!(steer.push("for the next generation"));
+        assert_eq!(steer.drain(), vec!["for the next generation".to_string()]);
+    }
+
+    #[test]
+    fn turn_loop_input_passes_continuation_to_first_iteration_only() {
+        let config = config();
+        let cwd = tempfile::tempdir().expect("cwd");
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(deepanvil_core::model::FLASH_MODEL),
+            &config.model_runtime,
+            deepanvil_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(deepanvil_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let policy = policy_for_tool_execution(&config);
+        let subagent_type = SubagentType::General;
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("turn-loop-continuation".to_string());
+        let mut cost_tracker = CostTracker::new(None);
+        let loop_state =
+            RuntimeTurnState::new(&mut cost_tracker, &cancel, &task_registry).into_loop_state();
+        let mut lifecycle = RuntimeSessionLifecycle::new("turn-loop-continuation");
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let mut events = EventFactory::new("turn-loop-continuation".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut conversation = Conversation::new();
+        let mut prepared_conversation = RuntimeConversationBootstrapStep::new().prepare(
+            AgentConversationContext::borrowed(&mut conversation, None, false),
+            cwd.path(),
+            "continue",
+            0,
+            &subagent_type,
+            &instructions,
+            &config,
+            &memory,
+            None,
+        );
+        let mut background_workflows = Vec::new();
+        let response = ProviderResponse {
+            steps: vec![ProviderStep::MessageDelta("continued".to_string())],
+            assistant_content: Some("continued".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        };
+        let continuation = crate::background_turn::RuntimeTurnContinuation {
+            response: crate::model_response::RuntimeModelResponse::new(
+                response,
+                deepanvil_core::thread_identity::TurnId::new(),
+            ),
+            preapproved_tool_call_id: Some("tool-1".to_string()),
+            preapproved_kind: None,
+        };
+        let mut input = RuntimeTurnLoopInput {
+            actor: &mut actor,
+            operation: &mut crate::operation_context::OperationContext::for_tests(
+                deepanvil_core::budget::BudgetSpec::default(),
+                "turn-loop-input-test",
+            ),
+            provider_context: RuntimeTurnProviderContext::new(
+                ProviderKind::DeepSeek,
+                &context_config,
+                &provider_config,
+                &config.model,
+            ),
+            request: RuntimeTurnRequestContext::new(
+                RuntimeTurnContext::new(cwd.path(), "continue", 0, true, &subagent_type)
+                    .with_continuation(continuation),
+            ),
+            deps: RuntimeTurnDeps::new(&instructions, &memory, &mcp_registry, &hooks),
+            output: RuntimeTurnOutputContext::new(&mut events, &mut sink),
+            prepared_conversation: &mut prepared_conversation,
+            loop_state,
+            policy: RuntimeTurnPolicyContext::new(
+                &config,
+                AgentToolPolicyContext::unrestricted(),
+                &policy,
+            ),
+            workflow: RuntimeTurnWorkflowContext::new(&mut background_workflows, None),
+        };
+
+        {
+            let first_iteration = input.iteration_input(None);
+            assert_eq!(
+                first_iteration
+                    .request
+                    .turn_context
+                    .continuation
+                    .as_ref()
+                    .and_then(|continuation| {
+                        continuation.response.response.assistant_content.as_deref()
+                    }),
+                Some("continued")
+            );
+            assert_eq!(
+                first_iteration
+                    .request
+                    .turn_context
+                    .continuation
+                    .as_ref()
+                    .and_then(|continuation| continuation.preapproved_tool_call_id()),
+                Some("tool-1")
+            );
+        }
+        {
+            let second_iteration = input.iteration_input(None);
+            assert!(second_iteration.request.turn_context.continuation.is_none());
+        }
+    }
+}
