@@ -4017,3 +4017,806 @@ fn snapshot_generation<'a>(
     fence: &SurfaceOperationFence,
 ) -> Option<&'a GenerationRecord> {
     snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(
+            snapshot
+                .operation_history
+                .iter()
+                .filter(|operation| operation.terminal.is_none()),
+        )
+        .flat_map(|operation| operation.generations.iter())
+        .find(|generation| generation.fence == *fence)
+}
+
+fn snapshot_generation_record<'a>(
+    snapshot: &'a SurfaceSnapshot,
+    fence: &SurfaceOperationFence,
+) -> Option<&'a GenerationRecord> {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .flat_map(|operation| operation.generations.iter())
+        .find(|generation| generation.fence == *fence)
+}
+
+fn generation_fence_for_turn(
+    snapshot: &SurfaceSnapshot,
+    turn_id: &SurfaceTurnId,
+) -> Option<SurfaceOperationFence> {
+    snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(
+            snapshot
+                .operation_history
+                .iter()
+                .filter(|operation| operation.terminal.is_none()),
+        )
+        .flat_map(|operation| operation.generations.iter())
+        .filter(|generation| generation.logical_turn_id == *turn_id)
+        .last()
+        .map(|generation| generation.fence.clone())
+}
+
+fn event_scope_owns_generation(
+    snapshot: &SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    fence: &SurfaceOperationFence,
+) -> bool {
+    if snapshot_generation(snapshot, fence).is_none() {
+        return false;
+    }
+    match &envelope.scope {
+        SurfaceScope::Generation { fence: scoped } => {
+            scoped == fence
+                && !snapshot
+                    .background_operations
+                    .iter()
+                    .any(|operation| operation.operation_id == fence.operation_id)
+        }
+        SurfaceScope::Background { fence: scoped } => {
+            scoped.operation_fence == *fence
+                && snapshot
+                    .background_operations
+                    .iter()
+                    .any(|operation| operation.fence == *scoped)
+        }
+        _ => false,
+    }
+}
+
+fn require_event_scope_owns_generation(
+    snapshot: &SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    fence: &SurfaceOperationFence,
+) -> Result<(), SurfaceReducerError> {
+    if event_scope_owns_generation(snapshot, envelope, fence) {
+        Ok(())
+    } else {
+        Err(event_error(
+            envelope,
+            SurfaceReducerErrorCode::ScopeMismatch,
+            "event generation owner fence is stale",
+        ))
+    }
+}
+
+fn apply_item_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+    patch: &ItemPatch,
+) -> Result<(), SurfaceReducerError> {
+    let scoped_fence = match &envelope.scope {
+        SurfaceScope::Generation { fence } => fence,
+        SurfaceScope::Background { fence } => &fence.operation_fence,
+        _ => unreachable!("item scope class is validated before reduction"),
+    };
+    require_event_scope_owns_generation(snapshot, envelope, scoped_fence)?;
+    match patch {
+        ItemPatch::Added { item } => {
+            if snapshot
+                .items
+                .iter()
+                .any(|existing| surface_item_id(existing) == surface_item_id(item))
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "item identity already exists",
+                ));
+            }
+            let paired = match item {
+                SurfaceItem::AssistantMessage {
+                    id,
+                    turn_id,
+                    text,
+                    pinned,
+                    cut_short: None,
+                } => batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted { response })
+                            if response.message_item.as_ref().is_some_and(|value|
+                                value.id == *id
+                                    && value.turn_id == *turn_id
+                                    && value.text == *text
+                                    && value.pinned == *pinned)
+                    )
+                }),
+                SurfaceItem::AssistantMessage {
+                    cut_short: Some(_), ..
+                } => false,
+                SurfaceItem::AssistantReasoning {
+                    id,
+                    turn_id,
+                    summary,
+                    content,
+                    pinned,
+                } => batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted { response })
+                            if response.reasoning_item.as_ref().is_some_and(|value|
+                                value.id == *id
+                                    && value.turn_id == *turn_id
+                                    && value.summary == *summary
+                                    && value.content == *content
+                                    && value.pinned == *pinned)
+                    )
+                }),
+                SurfaceItem::AssistantPlan {
+                    id,
+                    turn_id,
+                    text,
+                    message_offset,
+                    pinned,
+                    cut_short: None,
+                } => batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted { response })
+                            if response.plan_item.as_ref().is_some_and(|value|
+                                value.id == *id
+                                    && value.turn_id == *turn_id
+                                    && value.text == *text
+                                    && value.message_offset == *message_offset
+                                    && value.pinned == *pinned)
+                    )
+                }),
+                SurfaceItem::AssistantPlan {
+                    cut_short: Some(_), ..
+                } => false,
+                SurfaceItem::ToolResultMessage {
+                    turn_id,
+                    tool_call_id,
+                    content,
+                    terminal,
+                    ..
+                } => batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Tool(ToolPatch::Completed { result })
+                            if result.tool_call_id == *tool_call_id
+                                && result.terminal == *terminal
+                                && snapshot.tools.iter().any(|tool|
+                                    tool.request.tool_call_id == *tool_call_id
+                                        && tool.request.turn_id == *turn_id)
+                                && result.output.as_ref().or(result.error.as_ref()) == Some(content)
+                    )
+                }),
+                SurfaceItem::UserMessage { .. } | SurfaceItem::SystemMessage { .. } => true,
+            };
+            let paired = paired
+                || compaction_item_replacement_paired(snapshot, batch, item)
+                || manual_compaction_rebuild_batch(batch);
+            if !paired {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "derived item lacks its matching typed patch",
+                ));
+            }
+            record_item_position(snapshot, item, envelope, batch);
+            snapshot.items.push(item.clone());
+            Ok(())
+        }
+        ItemPatch::InputResolved { item_id, fact } => {
+            let item = snapshot
+                .items
+                .iter_mut()
+                .find(|item| surface_item_id(item) == item_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "input item does not exist",
+                    )
+                })?;
+            let SurfaceItem::UserMessage { input, .. } = item else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "only a user input item can resolve",
+                ));
+            };
+            if !matches!(input, SurfaceUserInputState::Pending { .. }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "input item is not pending",
+                ));
+            }
+            *input = SurfaceUserInputState::Resolved { fact: fact.clone() };
+            Ok(())
+        }
+        ItemPatch::InputResolutionFailed {
+            item_id,
+            code,
+            message,
+        } => {
+            let item = snapshot
+                .items
+                .iter_mut()
+                .find(|item| surface_item_id(item) == item_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "input item does not exist",
+                    )
+                })?;
+            let SurfaceItem::UserMessage { input, .. } = item else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "only a user input item can fail resolution",
+                ));
+            };
+            let SurfaceUserInputState::Pending {
+                presentation,
+                correlation_id,
+            } = input
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "input item is not pending",
+                ));
+            };
+            *input = SurfaceUserInputState::ResolutionFailed {
+                presentation: presentation.clone(),
+                correlation_id: correlation_id.clone(),
+                code: *code,
+                message: message.clone(),
+            };
+            Ok(())
+        }
+        ItemPatch::Removed { item_id, .. } => {
+            let position = snapshot
+                .items
+                .iter()
+                .position(|item| surface_item_id(item) == item_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "item does not exist",
+                    )
+                })?;
+            snapshot.items.remove(position);
+            // Compaction can remove and re-add a retained item in one batch.
+            if !batch.events.as_slice().iter().any(|event| {
+                event.ordinal > envelope.ordinal
+                    && matches!(&event.event, SurfaceEvent::Item(ItemPatch::Added { item })
+                        if surface_item_id(item) == item_id)
+            }) {
+                Arc::make_mut(&mut snapshot.transcript_positions)
+                    .remove(&format!("item:{}", item_id.as_str()));
+                Arc::make_mut(&mut snapshot.background_reply_items).remove(item_id);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn compaction_item_replacement_paired(
+    snapshot: &SurfaceSnapshot,
+    batch: &SurfaceCommitBatch,
+    added: &SurfaceItem,
+) -> bool {
+    let SurfaceItem::ToolResultMessage {
+        tool_call_id: added_tool_call_id,
+        ..
+    } = added
+    else {
+        return false;
+    };
+    let completes_manual_compaction = batch.events.as_slice().iter().any(|event| {
+        matches!(
+            &event.event,
+            SurfaceEvent::Context(SurfaceContextSnapshot {
+                compaction: CompactionState::Completed {
+                    reason: CompactionReason::Manual,
+                    ..
+                },
+                ..
+            })
+        )
+    });
+    completes_manual_compaction
+        && snapshot.items.iter().any(|item| {
+            let SurfaceItem::ToolResultMessage {
+                id, tool_call_id, ..
+            } = item
+            else {
+                return false;
+            };
+            tool_call_id == added_tool_call_id
+                && batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Item(ItemPatch::Removed {
+                            item_id,
+                            reason: ItemRemovalReason::Compacted,
+                        }) if item_id == id
+                    )
+                })
+        })
+}
+
+fn assistant_item_text<'a>(
+    response: &'a SurfaceCompletedModelResponse,
+    channel: AssistantChannel,
+    item_id: &SurfaceItemId,
+) -> Option<&'a DisplayText> {
+    match channel {
+        AssistantChannel::Message => response
+            .message_item
+            .as_ref()
+            .filter(|item| item.id == *item_id)
+            .map(|item| &item.text),
+        AssistantChannel::Reasoning => response
+            .reasoning_item
+            .as_ref()
+            .filter(|item| item.id == *item_id)
+            .map(|item| &item.content),
+        AssistantChannel::Plan => response
+            .plan_item
+            .as_ref()
+            .filter(|item| item.id == *item_id)
+            .map(|item| &item.text),
+    }
+}
+
+fn apply_assistant_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+    patch: &AssistantPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        AssistantPatch::StreamOpened { stream } => {
+            require_event_scope_owns_generation(snapshot, envelope, &stream.fence)?;
+            if stream.state != SurfaceAssistantStreamState::Open
+                || stream.next_offset.get() != stream.text.as_str().len() as u64
+                || snapshot
+                    .assistant_streams
+                    .iter()
+                    .any(|value| value.stream_id == stream.stream_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "assistant stream is not a unique canonical open stream",
+                ));
+            }
+            snapshot.assistant_streams.push(stream.clone());
+            Ok(())
+        }
+        AssistantPatch::Delta {
+            stream_id,
+            offset,
+            text,
+        } => {
+            let fence = snapshot
+                .assistant_streams
+                .iter()
+                .find(|stream| stream.stream_id == *stream_id)
+                .map(|stream| stream.fence.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "assistant stream does not exist",
+                    )
+                })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let stream = snapshot
+                .assistant_streams
+                .iter_mut()
+                .find(|stream| stream.stream_id == *stream_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "assistant stream does not exist",
+                    )
+                })?;
+            if stream.state != SurfaceAssistantStreamState::Open || stream.next_offset != *offset {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "assistant delta offset is not contiguous",
+                ));
+            }
+            stream.text.push_str(text.as_str());
+            stream.next_offset = ByteOffset::new(offset.get() + text.as_str().len() as u64);
+            Ok(())
+        }
+        AssistantPatch::ResponseCompleted { response }
+        | AssistantPatch::ResponseKept { response, .. } => {
+            let cut_short = match patch {
+                AssistantPatch::ResponseKept { reason, .. } => Some(*reason),
+                _ => None,
+            };
+            if cut_short.is_some()
+                && (!response.tool_calls.is_empty()
+                    || (response.message_item.is_none() && response.plan_item.is_none()))
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "a kept assistant response needs visible text and no tool calls",
+                ));
+            }
+            let fence =
+                generation_fence_for_turn(snapshot, &response.turn_id).ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "assistant response turn does not exist",
+                    )
+                })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let background_reply = response.tool_calls.is_empty()
+                && (response.message_item.is_some() || response.plan_item.is_some())
+                && matches!(&envelope.scope, SurfaceScope::Background { fence }
+                    if snapshot.tasks.iter().any(|task| task.backgrounded
+                        && task.task_type == SurfaceTaskType::MainSession
+                        && task.parent_operation.as_ref() == Some(&fence.operation_fence.operation_id)));
+            for stream in snapshot.assistant_streams.iter_mut().filter(|stream| {
+                stream.turn_id == response.turn_id
+                    && stream.state == SurfaceAssistantStreamState::Open
+            }) {
+                let Some(completed_text) =
+                    assistant_item_text(response, stream.channel, &stream.item_id)
+                else {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "open assistant stream lacks a completed response item",
+                    ));
+                };
+                if &stream.text != completed_text {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "assistant stream text differs from completed response",
+                    ));
+                }
+                stream.state = SurfaceAssistantStreamState::Completed;
+            }
+            for raw_call in &response.tool_calls {
+                let paired = batch.events.as_slice().iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        SurfaceEvent::Tool(ToolPatch::Requested { request })
+                            if request.source_response_id.as_ref() == Some(&response.response_id)
+                                && request.turn_id == response.turn_id
+                                && request.tool_call_id == raw_call.id
+                                && request.name == raw_call.name
+                                && request.raw_arguments == raw_call.raw_arguments
+                                && request.arguments_digest == raw_call.arguments_digest
+                    )
+                });
+                if !paired {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::InvalidOrdering,
+                        "completed response tool call lacks a matching tool request",
+                    ));
+                }
+            }
+            let items = [
+                response
+                    .message_item
+                    .as_ref()
+                    .map(|item| SurfaceItem::AssistantMessage {
+                        id: item.id.clone(),
+                        turn_id: item.turn_id.clone(),
+                        text: item.text.clone(),
+                        cut_short,
+                        pinned: item.pinned,
+                    }),
+                response
+                    .reasoning_item
+                    .as_ref()
+                    .map(|item| SurfaceItem::AssistantReasoning {
+                        id: item.id.clone(),
+                        turn_id: item.turn_id.clone(),
+                        summary: item.summary.clone(),
+                        content: item.content.clone(),
+                        pinned: item.pinned,
+                    }),
+                response
+                    .plan_item
+                    .as_ref()
+                    .map(|item| SurfaceItem::AssistantPlan {
+                        id: item.id.clone(),
+                        turn_id: item.turn_id.clone(),
+                        text: item.text.clone(),
+                        message_offset: item.message_offset,
+                        cut_short: cut_short.filter(|_| response.message_item.is_none()),
+                        pinned: item.pinned,
+                    }),
+            ];
+            for item in items.into_iter().flatten() {
+                if snapshot
+                    .items
+                    .iter()
+                    .any(|existing| surface_item_id(existing) == surface_item_id(&item))
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::DuplicateTransition,
+                        "completed assistant item already exists",
+                    ));
+                }
+                record_item_position(snapshot, &item, envelope, batch);
+                if background_reply {
+                    Arc::make_mut(&mut snapshot.background_reply_items)
+                        .insert(surface_item_id(&item).clone());
+                }
+                snapshot.items.push(item);
+            }
+            Ok(())
+        }
+        AssistantPatch::StreamDiscarded { stream_id, .. } => {
+            let fence = snapshot
+                .assistant_streams
+                .iter()
+                .find(|stream| stream.stream_id == *stream_id)
+                .map(|stream| stream.fence.clone())
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "assistant stream does not exist",
+                    )
+                })?;
+            require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let stream = snapshot
+                .assistant_streams
+                .iter_mut()
+                .find(|stream| stream.stream_id == *stream_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "assistant stream does not exist",
+                    )
+                })?;
+            if stream.state != SurfaceAssistantStreamState::Open {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "closed assistant stream is absorbing",
+                ));
+            }
+            stream.state = SurfaceAssistantStreamState::Discarded;
+            Ok(())
+        }
+    }
+}
+
+fn capability_state_terminal(state: &SurfaceCapabilityCallState) -> bool {
+    matches!(
+        state,
+        SurfaceCapabilityCallState::Completed { .. }
+            | SurfaceCapabilityCallState::FailedBeforeWrite { .. }
+            | SurfaceCapabilityCallState::ObservationUnavailable { .. }
+            | SurfaceCapabilityCallState::ExternalEffectAmbiguous { .. }
+    )
+}
+
+fn capability_external_effect(kind: SurfaceCapabilityCallKind) -> Option<ExternalEffectKind> {
+    match kind {
+        SurfaceCapabilityCallKind::WriteTextFile => Some(ExternalEffectKind::FileWrite),
+        SurfaceCapabilityCallKind::TerminalCreate => Some(ExternalEffectKind::TerminalCreate),
+        SurfaceCapabilityCallKind::TerminalKill => Some(ExternalEffectKind::TerminalKill),
+        SurfaceCapabilityCallKind::TerminalRelease => Some(ExternalEffectKind::TerminalRelease),
+        SurfaceCapabilityCallKind::ReadTextFile
+        | SurfaceCapabilityCallKind::TerminalOutput
+        | SurfaceCapabilityCallKind::TerminalWaitForExit => None,
+    }
+}
+
+fn capability_result_matches_kind(
+    kind: SurfaceCapabilityCallKind,
+    result: &CapabilityCallResult,
+) -> bool {
+    matches!(result, CapabilityCallResult::RemoteError { .. })
+        || matches!(
+            (kind, result),
+            (
+                SurfaceCapabilityCallKind::ReadTextFile,
+                CapabilityCallResult::ReadTextFile { .. }
+            ) | (
+                SurfaceCapabilityCallKind::WriteTextFile,
+                CapabilityCallResult::WriteTextFileAcknowledged
+            ) | (
+                SurfaceCapabilityCallKind::TerminalCreate,
+                CapabilityCallResult::TerminalCreated { .. }
+            ) | (
+                SurfaceCapabilityCallKind::TerminalOutput,
+                CapabilityCallResult::TerminalOutputObserved { .. }
+            ) | (
+                SurfaceCapabilityCallKind::TerminalWaitForExit,
+                CapabilityCallResult::TerminalExitObserved { .. }
+            ) | (
+                SurfaceCapabilityCallKind::TerminalKill,
+                CapabilityCallResult::TerminalKillAcknowledged
+            ) | (
+                SurfaceCapabilityCallKind::TerminalRelease,
+                CapabilityCallResult::TerminalReleaseAcknowledged
+            )
+        )
+}
+
+fn capability_transition_allowed(
+    kind: SurfaceCapabilityCallKind,
+    from: &SurfaceCapabilityCallState,
+    to: &SurfaceCapabilityCallState,
+) -> bool {
+    match (from, to, capability_external_effect(kind)) {
+        (
+            SurfaceCapabilityCallState::Prepared,
+            SurfaceCapabilityCallState::DeliveryPossible,
+            Some(_),
+        )
+        | (
+            SurfaceCapabilityCallState::Prepared,
+            SurfaceCapabilityCallState::WrittenAwaitingResponse,
+            None,
+        )
+        | (
+            SurfaceCapabilityCallState::Prepared,
+            SurfaceCapabilityCallState::FailedBeforeWrite { .. },
+            _,
+        )
+        | (
+            SurfaceCapabilityCallState::DeliveryPossible,
+            SurfaceCapabilityCallState::WrittenAwaitingResponse,
+            Some(_),
+        ) => true,
+        (
+            SurfaceCapabilityCallState::DeliveryPossible
+            | SurfaceCapabilityCallState::WrittenAwaitingResponse,
+            SurfaceCapabilityCallState::ExternalEffectAmbiguous { effect_kind, .. },
+            Some(expected),
+        ) => *effect_kind == expected,
+        (
+            SurfaceCapabilityCallState::WrittenAwaitingResponse,
+            SurfaceCapabilityCallState::ObservationUnavailable { .. },
+            None,
+        ) => true,
+        (
+            SurfaceCapabilityCallState::WrittenAwaitingResponse,
+            SurfaceCapabilityCallState::Completed { result, .. },
+            _,
+        ) => capability_result_matches_kind(kind, result),
+        _ => false,
+    }
+}
+
+fn remote_terminal_lease_transition_allowed(
+    owner_fence: &SurfaceOperationFence,
+    from: Option<&SurfaceRemoteTerminalLeaseState>,
+    to: &SurfaceRemoteTerminalLeaseState,
+) -> bool {
+    match (from, to) {
+        (
+            None,
+            SurfaceRemoteTerminalLeaseState::Live {
+                owner_fence: next_owner,
+                ..
+            },
+        ) => next_owner == owner_fence,
+        (
+            None,
+            SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                terminal_id: Some(_),
+                owner_fence: next_owner,
+            },
+        ) => next_owner == owner_fence,
+        (None, SurfaceRemoteTerminalLeaseState::IdentityUnknown { .. }) => true,
+        (
+            Some(SurfaceRemoteTerminalLeaseState::Live {
+                terminal_id,
+                owner_fence: current_owner,
+            }),
+            SurfaceRemoteTerminalLeaseState::KillPending {
+                terminal_id: next_terminal,
+                owner_fence: next_owner,
+            }
+            | SurfaceRemoteTerminalLeaseState::ReleasePending {
+                terminal_id: next_terminal,
+                owner_fence: next_owner,
+            },
+        ) => {
+            current_owner == owner_fence
+                && next_owner == current_owner
+                && next_terminal == terminal_id
+        }
+        (
+            Some(
+                SurfaceRemoteTerminalLeaseState::Live {
+                    terminal_id,
+                    owner_fence: current_owner,
+                }
+                | SurfaceRemoteTerminalLeaseState::KillPending {
+                    terminal_id,
+                    owner_fence: current_owner,
+                }
+                | SurfaceRemoteTerminalLeaseState::ReleasePending {
+                    terminal_id,
+                    owner_fence: current_owner,
+                },
+            ),
+            SurfaceRemoteTerminalLeaseState::CleanupAmbiguous {
+                terminal_id: next_terminal,
+                owner_fence: next_owner,
+            },
+        ) => {
+            current_owner == owner_fence
+                && next_owner == current_owner
+                && next_terminal.as_ref() == Some(terminal_id)
+        }
+        (
+            Some(SurfaceRemoteTerminalLeaseState::KillPending {
+                terminal_id,
+                owner_fence: current_owner,
+            }),
+            SurfaceRemoteTerminalLeaseState::ReleasePending {
+                terminal_id: next_terminal,
+                owner_fence: next_owner,
+            },
+        ) => {
+            current_owner == owner_fence
+                && next_owner == current_owner
+                && next_terminal == terminal_id
+        }
+        (
+            Some(SurfaceRemoteTerminalLeaseState::ReleasePending {
+                owner_fence: current_owner,
+                ..
+            }),
+            SurfaceRemoteTerminalLeaseState::Released,
+        ) => current_owner == owner_fence,
+        _ => false,
+    }
+}
+
+fn apply_tool_patch(
+    state: &mut SurfaceReducerState,
+    envelope: &SurfaceEventEnvelope,
+    batch: &SurfaceCommitBatch,
+    patch: &ToolPatch,
+) -> Result<(), SurfaceReducerError> {
+    let SurfaceReducerState {
