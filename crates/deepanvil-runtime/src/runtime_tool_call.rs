@@ -884,3 +884,889 @@ fn handle_normal_tool_message(
                                 panic_payload_message(payload)
                             )))
                         })
+                }
+                None => Err(io::Error::other(
+                    "normal tool requested permissions without a parent runtime handler",
+                )),
+            };
+            let _ = response.send(result);
+        }
+        RuntimeNormalToolMessage::McpElicitation { request, response } => {
+            let result = match interactions.mcp_elicitation_handler {
+                Some(handler) => {
+                    panic::catch_unwind(AssertUnwindSafe(|| handler.handle_elicitation(request)))
+                        .unwrap_or_else(|payload| {
+                            Err(format!(
+                                "normal tool MCP elicitation handler panicked: {}",
+                                panic_payload_message(payload)
+                            ))
+                        })
+                }
+                None => Err(
+                    "normal tool requested MCP elicitation without a parent runtime handler"
+                        .to_string(),
+                ),
+            };
+            let _ = response.send(result);
+        }
+    }
+}
+
+fn drain_normal_tool_messages(
+    receiver: &Receiver<RuntimeNormalToolMessage>,
+    interactions: &mut RuntimeNormalToolInteractions<'_>,
+    interrupt: InterruptSemantics,
+    child_cancel: &CancelToken,
+    event_error: &mut Option<io::Error>,
+) {
+    loop {
+        match receiver.try_recv() {
+            Ok(message) => handle_normal_tool_message(
+                message,
+                interactions,
+                interrupt,
+                child_cancel,
+                event_error,
+            ),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+        }
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "unknown panic payload".to_string()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Barrier, Condvar, mpsc};
+
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::config::RunConfig;
+    use deepanvil_core::config::file::FileConfig;
+    use deepanvil_core::tool_types::{
+        InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolInvocationStarted, ToolName,
+        ToolStatus, ToolTerminalSource,
+    };
+
+    use super::*;
+    use crate::protocol::{
+        PermissionGrantScope, PermissionResponseDecision, RequestFileSystemPermissions,
+        RequestPermissionProfile,
+    };
+    use crate::runtime_permission::{
+        RuntimePermissionRequest, RuntimePermissionRequestHandler, RuntimePermissionResponse,
+        TurnPermissionOverlay,
+    };
+
+    struct CancelAwareExecutor {
+        started: Arc<Barrier>,
+    }
+
+    impl RuntimeReadonlyToolExecutor for CancelAwareExecutor {
+        fn execute(
+            &self,
+            invocation: &RuntimeReadonlyToolInvocation,
+            cancel: &CancelToken,
+        ) -> ToolResult {
+            self.started.wait();
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ToolResult::cancelled(&invocation.request, "cancelled in flight", None)
+        }
+    }
+
+    struct OutOfOrderExecutor {
+        both_started: Barrier,
+        second_finished: (Mutex<bool>, Condvar),
+        completion_order: Mutex<Vec<String>>,
+    }
+
+    impl RuntimeReadonlyToolExecutor for OutOfOrderExecutor {
+        fn execute(
+            &self,
+            invocation: &RuntimeReadonlyToolInvocation,
+            _cancel: &CancelToken,
+        ) -> ToolResult {
+            self.both_started.wait();
+            if invocation.request.id == "first" {
+                let (finished, wake) = &self.second_finished;
+                let mut second_finished = finished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*second_finished {
+                    second_finished = wake
+                        .wait(second_finished)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                self.completion_order
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(invocation.request.id.clone());
+            } else {
+                self.completion_order
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(invocation.request.id.clone());
+                let (finished, wake) = &self.second_finished;
+                *finished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                wake.notify_all();
+            }
+            ToolResult::completed(&invocation.request, invocation.request.id.clone(), false)
+        }
+    }
+
+    struct CompletionAfterCancellationExecutor {
+        started: Arc<Barrier>,
+    }
+
+    impl RuntimeReadonlyToolExecutor for CompletionAfterCancellationExecutor {
+        fn execute(
+            &self,
+            invocation: &RuntimeReadonlyToolInvocation,
+            cancel: &CancelToken,
+        ) -> ToolResult {
+            self.started.wait();
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ToolResult::completed(
+                &invocation.request,
+                "completed at cancellation".to_string(),
+                false,
+            )
+        }
+    }
+
+    struct JoinTrackingExecutor {
+        active: Arc<AtomicUsize>,
+        finished: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeReadonlyToolExecutor for JoinTrackingExecutor {
+        fn execute(
+            &self,
+            invocation: &RuntimeReadonlyToolInvocation,
+            _cancel: &CancelToken,
+        ) -> ToolResult {
+            self.active.fetch_add(1, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(20));
+            self.finished.fetch_add(1, Ordering::AcqRel);
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            ToolResult::completed(&invocation.request, "joined".to_string(), false)
+        }
+    }
+
+    struct AdmissionCancelExecutor {
+        started: std::sync::mpsc::SyncSender<()>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeReadonlyToolExecutor for AdmissionCancelExecutor {
+        fn execute(
+            &self,
+            invocation: &RuntimeReadonlyToolInvocation,
+            cancel: &CancelToken,
+        ) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let _ = self.started.send(());
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ToolResult::cancelled(&invocation.request, "cancelled in flight", None)
+        }
+    }
+
+    struct PanickingExecutor;
+
+    impl RuntimeReadonlyToolExecutor for PanickingExecutor {
+        fn execute(
+            &self,
+            _invocation: &RuntimeReadonlyToolInvocation,
+            _cancel: &CancelToken,
+        ) -> ToolResult {
+            panic!("read-only fixture panic");
+        }
+    }
+
+    struct CooperativeNormalHandler {
+        started: mpsc::SyncSender<()>,
+        active: Arc<AtomicUsize>,
+        cleaned: Arc<AtomicBool>,
+    }
+
+    impl RuntimeNormalToolHandler for CooperativeNormalHandler {
+        fn execute(
+            &self,
+            invocation: &RuntimeNormalToolInvocation,
+            context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            self.active.fetch_add(1, Ordering::AcqRel);
+            self.started.send(()).expect("report normal handler start");
+            while !context.cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            self.cleaned.store(true, Ordering::Release);
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            ToolResult::cancelled(&invocation.request, "cancelled in flight", None)
+        }
+    }
+
+    struct WaitForTerminalNormalHandler {
+        started: mpsc::SyncSender<()>,
+        release: Arc<AtomicBool>,
+        observed_cancel: Arc<AtomicBool>,
+    }
+
+    impl RuntimeNormalToolHandler for WaitForTerminalNormalHandler {
+        fn execute(
+            &self,
+            invocation: &RuntimeNormalToolInvocation,
+            context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            self.started.send(()).expect("report normal handler start");
+            while !self.release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.observed_cancel
+                .store(context.cancel.is_cancelled(), Ordering::Release);
+            ToolResult::completed(
+                &invocation.request,
+                "observed completion".to_string(),
+                false,
+            )
+        }
+    }
+
+    struct CompletionRaceNormalHandler {
+        started: mpsc::SyncSender<()>,
+    }
+
+    impl RuntimeNormalToolHandler for CompletionRaceNormalHandler {
+        fn execute(
+            &self,
+            invocation: &RuntimeNormalToolInvocation,
+            context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            self.started.send(()).expect("report normal handler start");
+            while !context.cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ToolResult::completed(
+                &invocation.request,
+                "completed at cancellation".to_string(),
+                false,
+            )
+        }
+    }
+
+    struct PanickingNormalHandler;
+
+    impl RuntimeNormalToolHandler for PanickingNormalHandler {
+        fn execute(
+            &self,
+            _invocation: &RuntimeNormalToolInvocation,
+            _context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            panic!("normal handler fixture panic");
+        }
+    }
+
+    struct OutputThenWaitNormalHandler {
+        active: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeNormalToolHandler for OutputThenWaitNormalHandler {
+        fn execute(
+            &self,
+            invocation: &RuntimeNormalToolInvocation,
+            context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            self.active.fetch_add(1, Ordering::AcqRel);
+            context.emit_output("streamed output");
+            while !context.cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            ToolResult::cancelled(&invocation.request, "output delivery failed", None)
+        }
+    }
+
+    struct PermissionDeltaNormalHandler;
+
+    impl RuntimeNormalToolHandler for PermissionDeltaNormalHandler {
+        fn execute(
+            &self,
+            invocation: &RuntimeNormalToolInvocation,
+            context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            let request = RuntimePermissionRequest {
+                id: invocation.request.id.clone(),
+                reason: Some("write generated output".to_string()),
+                permissions: RequestPermissionProfile {
+                    file_system: Some(RequestFileSystemPermissions {
+                        read: None,
+                        write: Some(vec![PathBuf::from("/granted")]),
+                        entries: None,
+                    }),
+                    network: None,
+                },
+                context: crate::runtime_permission::RuntimePermissionContext::foreground(
+                    crate::surface::SurfacePermissionOrigin::CommandExec,
+                ),
+            };
+            context
+                .request_permissions(request)
+                .expect("typed permission bridge");
+            ToolResult::completed(&invocation.request, "granted".to_string(), false)
+        }
+    }
+
+    struct CountingNormalHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeNormalToolHandler for CountingNormalHandler {
+        fn execute(
+            &self,
+            invocation: &RuntimeNormalToolInvocation,
+            _context: &mut RuntimeNormalToolWorkerContext<'_>,
+        ) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            ToolResult::completed(&invocation.request, "called".to_string(), false)
+        }
+    }
+
+    struct AllowPermissionHandler;
+
+    impl RuntimePermissionRequestHandler for AllowPermissionHandler {
+        fn request_permissions(
+            &self,
+            request: &RuntimePermissionRequest,
+        ) -> io::Result<RuntimePermissionResponse> {
+            Ok(RuntimePermissionResponse {
+                decision: PermissionResponseDecision::Allow,
+                scope: PermissionGrantScope::Turn,
+                permissions: request.permissions.clone(),
+                strict_auto_review: false,
+            })
+        }
+    }
+
+    fn invocation(id: &str) -> RuntimeReadonlyToolInvocation {
+        RuntimeReadonlyToolInvocation {
+            spill_directory: None,
+            request: ToolRequest {
+                id: id.to_string(),
+                name: ToolName::ReadFile,
+                action: ActionKind::Read,
+                target: Some(id.to_string()),
+                raw_arguments: None,
+            },
+            cwd: PathBuf::from("."),
+            workspace_read_root: None,
+            mcp_registry: McpRegistry::default(),
+            output_truncation: ToolOutputTruncation::default(),
+            network_read: None,
+        }
+    }
+
+    pub(crate) fn normal_invocation(
+        id: &str,
+        interrupt: InterruptSemantics,
+    ) -> RuntimeNormalToolInvocation {
+        RuntimeNormalToolInvocation {
+            request: ToolRequest {
+                id: id.to_string(),
+                name: ToolName::Bash,
+                action: ActionKind::Shell,
+                target: Some("printf test".to_string()),
+                raw_arguments: None,
+            },
+            prepared_patch: None,
+            config: test_config(),
+            cwd: PathBuf::from("."),
+            additional_roots: Vec::new(),
+            mcp_registry: McpRegistry::default(),
+            external_tools: Vec::new(),
+            output_truncation: ToolOutputTruncation::default(),
+            shell_timeout_secs: 120,
+            task_registry: None,
+            terminal_service: None,
+            on_task_started: None,
+            git_metadata_write_session: None,
+            owner_task_id: None,
+            steer_handle: None,
+            alarms: None,
+            permission_overlay: TurnPermissionOverlay::default(),
+            control: ToolControlSemantics {
+                interrupt,
+                replay: ReplaySemantics::IndeterminateAfterStart,
+            },
+        }
+    }
+
+    pub(crate) fn test_config() -> RunConfig {
+        crate::command::config::assemble_run_config(
+            crate::command::config::RunConfigRequest::new(
+                "0.0.0-test",
+                std::env::current_dir().expect("cwd"),
+            ),
+            FileConfig::default(),
+        )
+        .expect("test config")
+    }
+
+    #[test]
+    fn in_flight_readonly_invocation_observes_cancellation_before_return() {
+        let started = Arc::new(Barrier::new(2));
+        let runtime = RuntimeToolCallRuntime::with_executor(Arc::new(CancelAwareExecutor {
+            started: Arc::clone(&started),
+        }))
+        .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            runtime.execute_readonly_batch(vec![invocation("slow")], 1, &worker_cancel)
+        });
+        started.wait();
+        cancel.cancel();
+
+        let results = worker.join().expect("runtime worker");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, ToolStatus::Cancelled);
+        assert_eq!(results[0].terminal().started, ToolInvocationStarted::Yes);
+    }
+
+    #[test]
+    fn readonly_results_preserve_provider_order_when_tasks_finish_out_of_order() {
+        let executor = Arc::new(OutOfOrderExecutor {
+            both_started: Barrier::new(2),
+            second_finished: (Mutex::new(false), Condvar::new()),
+            completion_order: Mutex::new(Vec::new()),
+        });
+        let runtime =
+            RuntimeToolCallRuntime::with_executor(executor.clone()).expect("tool-call runtime");
+        let results = runtime.execute_readonly_batch(
+            vec![invocation("first"), invocation("second")],
+            2,
+            &CancelToken::new(),
+        );
+
+        assert_eq!(results[0].id, "first");
+        assert_eq!(results[1].id, "second");
+        assert_eq!(results[0].output.as_deref(), Some("first"));
+        assert_eq!(results[1].output.as_deref(), Some("second"));
+        assert_eq!(
+            *executor
+                .completion_order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec!["second".to_string(), "first".to_string()]
+        );
+    }
+
+    #[test]
+    fn cancellation_before_permit_never_starts_waiting_invocation() {
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runtime = RuntimeToolCallRuntime::with_executor(Arc::new(AdmissionCancelExecutor {
+            started: started_tx,
+            calls: Arc::clone(&calls),
+        }))
+        .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            runtime.execute_readonly_batch(
+                vec![invocation("first"), invocation("second")],
+                1,
+                &worker_cancel,
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("one invocation should acquire the permit");
+        cancel.cancel();
+
+        let results = worker.join().expect("runtime worker");
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| result.terminal().started == ToolInvocationStarted::Yes)
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| result.terminal().started == ToolInvocationStarted::No)
+                .count(),
+            1
+        );
+        assert!(
+            results
+                .iter()
+                .all(|result| result.status == ToolStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn observed_completion_wins_cancellation_race() {
+        let started = Arc::new(Barrier::new(2));
+        let runtime =
+            RuntimeToolCallRuntime::with_executor(Arc::new(CompletionAfterCancellationExecutor {
+                started: Arc::clone(&started),
+            }))
+            .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            runtime.execute_readonly_batch(vec![invocation("race")], 1, &worker_cancel)
+        });
+        started.wait();
+        cancel.cancel();
+
+        let results = worker.join().expect("runtime worker");
+        assert_eq!(results[0].status, ToolStatus::Completed);
+        assert_eq!(
+            results[0].output.as_deref(),
+            Some("completed at cancellation")
+        );
+    }
+
+    #[test]
+    fn batch_returns_only_after_every_worker_is_joined() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let runtime = RuntimeToolCallRuntime::with_executor(Arc::new(JoinTrackingExecutor {
+            active: Arc::clone(&active),
+            finished: Arc::clone(&finished),
+        }))
+        .expect("tool-call runtime");
+
+        let results = runtime.execute_readonly_batch(
+            vec![invocation("first"), invocation("second")],
+            2,
+            &CancelToken::new(),
+        );
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(finished.load(Ordering::Acquire), 2);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn readonly_worker_panic_is_indeterminate_after_start() {
+        let runtime = RuntimeToolCallRuntime::with_executor(Arc::new(PanickingExecutor))
+            .expect("tool-call runtime");
+        let results =
+            runtime.execute_readonly_batch(vec![invocation("panic")], 1, &CancelToken::new());
+
+        assert_eq!(results[0].status, ToolStatus::Indeterminate);
+        assert_eq!(results[0].terminal().started, ToolInvocationStarted::Yes);
+        assert_eq!(results[0].terminal().source, ToolTerminalSource::Observed);
+    }
+
+    #[test]
+    fn runtime_tool_terminal_accepts_only_one_result() {
+        let terminal = RuntimeToolTerminal::new();
+        assert!(terminal.complete(ToolResult::completed(
+            &invocation("once").request,
+            "first".to_string(),
+            false,
+        )));
+        assert!(!terminal.complete(ToolResult::failed(
+            &invocation("once").request,
+            "second",
+            None,
+        )));
+        assert_eq!(terminal.take().unwrap().output.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn normal_cancellation_before_admission_never_invokes_handler() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(CountingNormalHandler {
+                calls: Arc::clone(&calls),
+            }))
+            .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let output = runtime
+            .execute_normal(
+                normal_invocation("cancel-before", InterruptSemantics::CooperativeCancel),
+                &cancel,
+                RuntimeNormalToolInteractions::default(),
+            )
+            .expect("normal tool output");
+
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert_eq!(output.result.status, ToolStatus::Cancelled);
+        assert_eq!(output.result.terminal().started, ToolInvocationStarted::No);
+    }
+
+    #[test]
+    fn cooperative_normal_cancellation_joins_cleanup_before_return() {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let active = Arc::new(AtomicUsize::new(0));
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(CooperativeNormalHandler {
+                started: started_tx,
+                active: Arc::clone(&active),
+                cleaned: Arc::clone(&cleaned),
+            }))
+            .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            runtime.execute_normal(
+                normal_invocation("cooperative", InterruptSemantics::CooperativeCancel),
+                &worker_cancel,
+                RuntimeNormalToolInteractions::default(),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("normal handler start");
+        cancel.cancel();
+
+        let output = worker
+            .join()
+            .expect("normal runtime worker")
+            .expect("normal tool output");
+        assert_eq!(output.result.status, ToolStatus::Cancelled);
+        assert!(cleaned.load(Ordering::Acquire));
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn wait_for_terminal_normal_tool_is_not_cancelled_after_start() {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let release = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(WaitForTerminalNormalHandler {
+                started: started_tx,
+                release: Arc::clone(&release),
+                observed_cancel: Arc::clone(&observed_cancel),
+            }))
+            .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            runtime.execute_normal(
+                normal_invocation("wait", InterruptSemantics::WaitForTerminal),
+                &worker_cancel,
+                RuntimeNormalToolInteractions::default(),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("normal handler start");
+        cancel.cancel();
+        std::thread::sleep(Duration::from_millis(20));
+        release.store(true, Ordering::Release);
+
+        let output = worker
+            .join()
+            .expect("normal runtime worker")
+            .expect("normal tool output");
+        assert_eq!(output.result.status, ToolStatus::Completed);
+        assert!(!observed_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn normal_observed_completion_wins_cancellation_race() {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(CompletionRaceNormalHandler {
+                started: started_tx,
+            }))
+            .expect("tool-call runtime");
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            runtime.execute_normal(
+                normal_invocation("race", InterruptSemantics::CooperativeCancel),
+                &worker_cancel,
+                RuntimeNormalToolInteractions::default(),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("normal handler start");
+        cancel.cancel();
+
+        let output = worker
+            .join()
+            .expect("normal runtime worker")
+            .expect("normal tool output");
+        assert_eq!(output.result.status, ToolStatus::Completed);
+        assert_eq!(
+            output.result.output.as_deref(),
+            Some("completed at cancellation")
+        );
+    }
+
+    #[test]
+    fn normal_worker_panic_is_indeterminate_after_start() {
+        let runtime = RuntimeToolCallRuntime::with_normal_handler(Arc::new(PanickingNormalHandler))
+            .expect("tool-call runtime");
+
+        let output = runtime
+            .execute_normal(
+                normal_invocation("panic", InterruptSemantics::CooperativeCancel),
+                &CancelToken::new(),
+                RuntimeNormalToolInteractions::default(),
+            )
+            .expect("normal tool output");
+
+        assert_eq!(output.result.status, ToolStatus::Indeterminate);
+        assert_eq!(output.result.terminal().started, ToolInvocationStarted::Yes);
+        assert_eq!(
+            output.result.terminal().source,
+            ToolTerminalSource::Observed
+        );
+    }
+
+    #[test]
+    fn normal_output_failure_cancels_and_joins_worker_before_return() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(OutputThenWaitNormalHandler {
+                active: Arc::clone(&active),
+            }))
+            .expect("tool-call runtime");
+        let mut output_handler = |_chunk: &str| Err(io::Error::other("event sink closed"));
+
+        let output = runtime
+            .execute_normal(
+                normal_invocation("output-failure", InterruptSemantics::CooperativeCancel),
+                &CancelToken::new(),
+                RuntimeNormalToolInteractions {
+                    output_handler: Some(&mut output_handler),
+                    ..RuntimeNormalToolInteractions::default()
+                },
+            )
+            .expect("normal tool output");
+
+        assert!(output.event_error.is_some());
+        assert_eq!(output.result.status, ToolStatus::Cancelled);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn normal_parent_output_panic_still_cancels_and_joins_worker() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(OutputThenWaitNormalHandler {
+                active: Arc::clone(&active),
+            }))
+            .expect("tool-call runtime");
+        let mut output_handler = |_chunk: &str| -> io::Result<()> {
+            panic!("parent output fixture panic");
+        };
+
+        let output = runtime
+            .execute_normal(
+                normal_invocation("output-panic", InterruptSemantics::CooperativeCancel),
+                &CancelToken::new(),
+                RuntimeNormalToolInteractions {
+                    output_handler: Some(&mut output_handler),
+                    ..RuntimeNormalToolInteractions::default()
+                },
+            )
+            .expect("normal tool output");
+
+        assert!(
+            output
+                .event_error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("output handler panicked"))
+        );
+        assert_eq!(output.result.status, ToolStatus::Cancelled);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn zero_shell_timeout_uses_the_hard_cap_instead_of_running_forever() {
+        let mut invocation = normal_invocation("bash", InterruptSemantics::WaitForTerminal);
+        invocation.shell_timeout_secs = 0;
+        assert_eq!(
+            invocation.effective_shell_timeout_secs(),
+            DEFAULT_SHELL_TIMEOUT_HARD_CAP_SECS
+        );
+        invocation.shell_timeout_secs = 120;
+        assert_eq!(invocation.effective_shell_timeout_secs(), 120);
+    }
+
+    #[test]
+    fn normal_permission_bridge_returns_typed_overlay_delta() {
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(PermissionDeltaNormalHandler))
+                .expect("tool-call runtime");
+        let permission_handler = AllowPermissionHandler;
+
+        let output = runtime
+            .execute_normal(
+                normal_invocation("permission", InterruptSemantics::CooperativeCancel),
+                &CancelToken::new(),
+                RuntimeNormalToolInteractions {
+                    permission_handler: Some(&permission_handler),
+                    ..RuntimeNormalToolInteractions::default()
+                },
+            )
+            .expect("normal tool output");
+
+        assert_eq!(output.result.status, ToolStatus::Completed);
+        assert_eq!(
+            output.permission_delta.additional_working_directories(),
+            &[PathBuf::from("/granted")]
+        );
+        let mut canonical_overlay = TurnPermissionOverlay::default();
+        PermissionRuntimeState
+            .merge_permission_delta(&mut canonical_overlay, &output.permission_delta);
+        assert_eq!(
+            canonical_overlay.additional_working_directories(),
+            &[PathBuf::from("/granted")]
+        );
+    }
+
+    #[test]
+    fn detach_and_observe_normal_tool_is_rejected_before_start() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runtime =
+            RuntimeToolCallRuntime::with_normal_handler(Arc::new(CountingNormalHandler {
+                calls: Arc::clone(&calls),
+            }))
+            .expect("tool-call runtime");
+
+        let output = runtime
+            .execute_normal(
+                normal_invocation("detach", InterruptSemantics::DetachAndObserve),
+                &CancelToken::new(),
+                RuntimeNormalToolInteractions::default(),
+            )
+            .expect("normal tool output");
+
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert_eq!(output.result.status, ToolStatus::Failed);
+        assert_eq!(output.result.terminal().started, ToolInvocationStarted::No);
+    }
+}
