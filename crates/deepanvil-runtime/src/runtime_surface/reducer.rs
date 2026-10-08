@@ -8835,3 +8835,806 @@ fn apply_workflow_patch(
                     SurfaceReducerErrorCode::MissingIdentity,
                     "workflow result does not exist",
                 ));
+            };
+            if result.result_id != *result_id || result.acknowledged_by_operation.is_some() {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "workflow result acknowledgement conflicts",
+                ));
+            }
+            result.acknowledged_by_operation = Some(operation_id.clone());
+            workflow.revision = *next_revision;
+            Ok(())
+        }
+    }
+}
+
+fn apply_subagent_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    patch: &SubagentPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        SubagentPatch::Started { subagent, .. } => {
+            let subagent = subagent.as_subagent();
+            if snapshot
+                .subagents
+                .iter()
+                .any(|value| value.subagent_id == subagent.subagent_id)
+                || subagent.revision.get() != 1
+                || subagent.source.source_sequence != 1
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "subagent start transition is not allowed",
+                ));
+            }
+            if !subagent_source_matches_owner(&subagent.owner, &subagent.source) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::ScopeMismatch,
+                    "subagent source cursor does not match its owner",
+                ));
+            }
+            if let SurfaceSubagentOwner::DetachedTask { owner } = &subagent.owner {
+                let Some(task) = snapshot
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_id == owner.task_id)
+                else {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "detached subagent owner task does not exist",
+                    ));
+                };
+                if task.task_type != SurfaceTaskType::Subagent
+                    || task.subagent_id.as_ref() != Some(&subagent.subagent_id)
+                    || task.revision < owner.task_revision
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::ScopeMismatch,
+                        "detached subagent owner task binding is invalid",
+                    ));
+                }
+            }
+            snapshot.subagents.push(subagent.clone());
+            Ok(())
+        }
+        SubagentPatch::Progress {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            source,
+            activity,
+            turn,
+            usage,
+            subagent_activity_history,
+            continuation,
+        } => {
+            if subagent_activity_history.len()
+                > deepanvil_core::task_types::MAX_SUBAGENT_ACTIVITY_HISTORY
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "subagent activity history exceeds the bounded limit",
+                ));
+            }
+            let Some(subagent) = snapshot
+                .subagents
+                .iter_mut()
+                .find(|value| value.subagent_id == *subagent_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "subagent does not exist",
+                ));
+            };
+            if subagent.revision != *expected_revision
+                || !expected_revision
+                    .get()
+                    .checked_add(1)
+                    .is_some_and(|expected_next| next_revision.get() == expected_next)
+                || subagent.owner != *owner
+                || !subagent_source_is_next(&subagent.source, source)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "subagent fence or revision is stale",
+                ));
+            }
+            if subagent.status != SurfaceSubagentStatus::Running {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "terminal subagent is absorbing",
+                ));
+            }
+            subagent.revision = *next_revision;
+            subagent.source = source.clone();
+            subagent.activity = Some(activity.clone());
+            subagent.turn = *turn;
+            subagent.usage = usage.clone();
+            subagent.subagent_activity_history = subagent_activity_history.clone();
+            subagent.continuation = continuation.clone();
+            Ok(())
+        }
+        SubagentPatch::ChildThreadBound {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            source,
+            thread_id,
+        } => {
+            let Some(subagent) = snapshot
+                .subagents
+                .iter_mut()
+                .find(|value| value.subagent_id == *subagent_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "subagent does not exist",
+                ));
+            };
+            if subagent.revision != *expected_revision
+                || !expected_revision
+                    .get()
+                    .checked_add(1)
+                    .is_some_and(|expected_next| next_revision.get() == expected_next)
+                || subagent.owner != *owner
+                || !subagent_source_is_next(&subagent.source, source)
+                || subagent.status != SurfaceSubagentStatus::Running
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "subagent thread binding is stale",
+                ));
+            }
+            subagent.revision = *next_revision;
+            subagent.source = source.clone();
+            subagent.child_thread_id = Some(thread_id.clone());
+            Ok(())
+        }
+        SubagentPatch::Completed {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            source,
+            status,
+            output,
+            error,
+            usage,
+            subagent_activity_history,
+            continuation,
+        } => {
+            if subagent_activity_history.len()
+                > deepanvil_core::task_types::MAX_SUBAGENT_ACTIVITY_HISTORY
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "subagent activity history exceeds the bounded limit",
+                ));
+            }
+            let Some(subagent) = snapshot
+                .subagents
+                .iter_mut()
+                .find(|value| value.subagent_id == *subagent_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "absent subagent cannot complete",
+                ));
+            };
+            if subagent.revision != *expected_revision
+                || !expected_revision
+                    .get()
+                    .checked_add(1)
+                    .is_some_and(|expected_next| next_revision.get() == expected_next)
+                || subagent.owner != *owner
+                || !subagent_source_is_next(&subagent.source, source)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "subagent fence or revision is stale",
+                ));
+            }
+            if subagent.status != SurfaceSubagentStatus::Running {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "terminal subagent is absorbing",
+                ));
+            }
+            subagent.revision = *next_revision;
+            subagent.source = source.clone();
+            subagent.status = match status {
+                SurfaceSubagentTerminalStatus::Completed => SurfaceSubagentStatus::Completed,
+                SurfaceSubagentTerminalStatus::Failed => SurfaceSubagentStatus::Failed,
+                SurfaceSubagentTerminalStatus::Blocked => SurfaceSubagentStatus::Blocked,
+                SurfaceSubagentTerminalStatus::Cancelled => SurfaceSubagentStatus::Cancelled,
+            };
+            subagent.output = output.clone();
+            subagent.error = error.clone();
+            subagent.usage = usage.clone();
+            subagent.subagent_activity_history = subagent_activity_history.clone();
+            subagent.continuation = continuation.clone();
+            Ok(())
+        }
+        SubagentPatch::Stopped {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            subagent_activity_history,
+            continuation,
+        } => {
+            if subagent_activity_history.len()
+                > deepanvil_core::task_types::MAX_SUBAGENT_ACTIVITY_HISTORY
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "subagent activity history exceeds the bounded limit",
+                ));
+            }
+            let Some(subagent) = snapshot
+                .subagents
+                .iter_mut()
+                .find(|value| value.subagent_id == *subagent_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "absent subagent cannot be stopped",
+                ));
+            };
+            if subagent.revision != *expected_revision
+                || !expected_revision
+                    .get()
+                    .checked_add(1)
+                    .is_some_and(|expected_next| next_revision.get() == expected_next)
+                || subagent.owner != *owner
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "subagent owner or revision is stale",
+                ));
+            }
+            if subagent.status != SurfaceSubagentStatus::Running {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "terminal subagent is absorbing",
+                ));
+            }
+            subagent.revision = *next_revision;
+            subagent.status = SurfaceSubagentStatus::Cancelled;
+            subagent.activity = Some(DisplayText::new("stopped by user"));
+            subagent.subagent_activity_history = subagent_activity_history.clone();
+            subagent.continuation = continuation.clone();
+            Ok(())
+        }
+        SubagentPatch::Settled {
+            subagent_id,
+            expected_revision,
+            next_revision,
+            owner,
+            status,
+            output,
+            error,
+            usage,
+            subagent_activity_history,
+            continuation,
+        } => {
+            if subagent_activity_history.len()
+                > deepanvil_core::task_types::MAX_SUBAGENT_ACTIVITY_HISTORY
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::InvalidOrdering,
+                    "subagent activity history exceeds the bounded limit",
+                ));
+            }
+            let Some(subagent) = snapshot
+                .subagents
+                .iter_mut()
+                .find(|value| value.subagent_id == *subagent_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "absent subagent cannot be settled",
+                ));
+            };
+            if subagent.revision != *expected_revision
+                || !expected_revision
+                    .get()
+                    .checked_add(1)
+                    .is_some_and(|expected_next| next_revision.get() == expected_next)
+                || subagent.owner != *owner
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "subagent owner or revision is stale",
+                ));
+            }
+            if subagent.status != SurfaceSubagentStatus::Running {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "terminal subagent is absorbing",
+                ));
+            }
+            subagent.revision = *next_revision;
+            subagent.status = match status {
+                SurfaceSubagentTerminalStatus::Completed => SurfaceSubagentStatus::Completed,
+                SurfaceSubagentTerminalStatus::Failed => SurfaceSubagentStatus::Failed,
+                SurfaceSubagentTerminalStatus::Blocked => SurfaceSubagentStatus::Blocked,
+                SurfaceSubagentTerminalStatus::Cancelled => SurfaceSubagentStatus::Cancelled,
+            };
+            subagent.output = output.clone();
+            subagent.error = error.clone();
+            subagent.usage = usage.clone();
+            subagent.subagent_activity_history = subagent_activity_history.clone();
+            subagent.continuation = continuation.clone();
+            Ok(())
+        }
+    }
+}
+
+fn subagent_source_matches_owner(
+    owner: &super::projection::SurfaceSubagentOwner,
+    source: &SurfaceSubagentSource,
+) -> bool {
+    source.source_sequence > 0
+        && match owner {
+            SurfaceSubagentOwner::Generation { .. } => true,
+            SurfaceSubagentOwner::DetachedTask { owner } => source.attempt_id == owner.attempt_id,
+        }
+}
+
+fn subagent_source_is_next(previous: &SurfaceSubagentSource, next: &SurfaceSubagentSource) -> bool {
+    previous.attempt_id == next.attempt_id
+        && previous.turn_id == next.turn_id
+        && previous
+            .source_sequence
+            .checked_add(1)
+            .is_some_and(|expected| expected == next.source_sequence)
+        && next.source_commit_id != previous.source_commit_id
+}
+
+fn task_status_transition_allowed(
+    task_type: SurfaceTaskType,
+    from: SurfaceTaskStatus,
+    to: SurfaceTaskStatus,
+) -> bool {
+    use SurfaceTaskStatus::*;
+    let manifest_transition = matches!(
+        (from, to),
+        (
+            Queued,
+            Running | Paused | Stopping | Stopped | Failed | Blocked | Cancelled
+        ) | (
+            Running,
+            Paused
+                | Stopping
+                | Stopped
+                | Completed
+                | Failed
+                | Blocked
+                | ApprovalRequired
+                | Cancelled
+        ) | (
+            ApprovalRequired,
+            Running | Stopping | Stopped | Failed | Blocked | Cancelled
+        ) | (
+            Paused,
+            Running | Stopping | Stopped | Failed | Blocked | Cancelled
+        ) | (Stopping, Stopped | Failed | Blocked | Cancelled)
+    );
+    manifest_transition
+        || (task_type == SurfaceTaskType::Subagent && from == Running && to == Running)
+}
+
+fn task_revision_is_contiguous(expected: TaskRevision, next: TaskRevision) -> bool {
+    expected.get().checked_add(1) == Some(next.get())
+}
+
+fn historical_terminal_task_creation_allowed(task: &SurfaceTask) -> bool {
+    task.revision.get() == 1
+        && task.task_type == SurfaceTaskType::MainSession
+        && matches!(
+            task.status,
+            SurfaceTaskStatus::Completed
+                | SurfaceTaskStatus::Stopped
+                | SurfaceTaskStatus::Cancelled
+        )
+        && task.completed_at.is_some()
+        && !task.backgrounded
+        && task.parent_operation.is_none()
+        && task.parent_task_id.is_none()
+        && task.background_fence.is_none()
+        && task.workflow_run_id.is_none()
+        && task.subagent_id.is_none()
+        && task.pending_interaction_id.is_none()
+}
+
+fn validate_task_parent_graph(
+    tasks: &[SurfaceTask],
+    envelope: &SurfaceEventEnvelope,
+) -> Result<(), SurfaceReducerError> {
+    for task in tasks {
+        let mut current = task;
+        let mut seen = HashSet::new();
+        let mut depth = 0_u8;
+        loop {
+            if !seen.insert(current.task_id.clone()) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task parent graph contains a cycle",
+                ));
+            }
+            let Some(parent_task_id) = current.parent_task_id.as_ref() else {
+                break;
+            };
+            depth = depth.checked_add(1).ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task parent depth overflow",
+                )
+            })?;
+            if depth > 32 {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task parent depth exceeds 32",
+                ));
+            }
+            current = tasks
+                .iter()
+                .find(|candidate| candidate.task_id == *parent_task_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "task parent does not exist",
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_task_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    patch: &TaskPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        TaskPatch::Upserted {
+            expected_revision,
+            task,
+        } => {
+            if expected_revision.is_some() {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "live upsert with expected revision is not creation",
+                ));
+            }
+            if snapshot
+                .tasks
+                .iter()
+                .any(|value| value.task_id == task.task_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "task already exists",
+                ));
+            }
+            let mut candidate_tasks = snapshot.tasks.clone();
+            candidate_tasks.push(task.clone());
+            validate_task_parent_graph(&candidate_tasks, envelope)?;
+            if task.revision.get() != 1
+                || !matches!(
+                    task.status,
+                    SurfaceTaskStatus::Queued | SurfaceTaskStatus::Running
+                )
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task creation transition is not allowed",
+                ));
+            }
+            snapshot.tasks.push(task.clone());
+            Ok(())
+        }
+        TaskPatch::StatusChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status,
+            completed_at,
+            result,
+            error,
+        } => {
+            let Some(task) = snapshot
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == *task_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "task does not exist",
+                ));
+            };
+            if task.revision != *expected_revision
+                || !task_revision_is_contiguous(*expected_revision, *next_revision)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "task revision is stale or noncontiguous",
+                ));
+            }
+            if !task_status_transition_allowed(task.task_type, task.status, *status) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task status transition is not allowed",
+                ));
+            }
+            task.revision = *next_revision;
+            task.status = *status;
+            task.completed_at = *completed_at;
+            task.result = result.clone();
+            task.error = error.clone();
+            if matches!(
+                status,
+                SurfaceTaskStatus::Stopped
+                    | SurfaceTaskStatus::Completed
+                    | SurfaceTaskStatus::Failed
+                    | SurfaceTaskStatus::Blocked
+                    | SurfaceTaskStatus::Cancelled
+            ) {
+                task.pending_interaction_id = None;
+            }
+            Ok(())
+        }
+        TaskPatch::InteractionChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            status,
+            pending_interaction_id,
+        } => {
+            let Some(task) = snapshot
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == *task_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "task does not exist",
+                ));
+            };
+            if task.revision != *expected_revision
+                || !task_revision_is_contiguous(*expected_revision, *next_revision)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "task interaction revision is stale or noncontiguous",
+                ));
+            }
+            if !task_status_transition_allowed(task.task_type, task.status, *status) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task interaction status transition is not allowed",
+                ));
+            }
+            let valid_request = task.pending_interaction_id.is_none()
+                && pending_interaction_id.is_some()
+                && *status == SurfaceTaskStatus::ApprovalRequired;
+            let valid_resolution = task.pending_interaction_id.is_some()
+                && pending_interaction_id.is_none()
+                && *status == SurfaceTaskStatus::Running;
+            if !valid_request && !valid_resolution {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task interaction transition is not a request or resolution",
+                ));
+            }
+            task.revision = *next_revision;
+            task.status = *status;
+            task.pending_interaction_id = pending_interaction_id.clone();
+            Ok(())
+        }
+        TaskPatch::OwnershipChanged {
+            task_id,
+            expected_revision,
+            next_revision,
+            backgrounded,
+            background_fence,
+        } => {
+            let Some(task) = snapshot
+                .tasks
+                .iter_mut()
+                .find(|task| task.task_id == *task_id)
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "task does not exist",
+                ));
+            };
+            if task.revision != *expected_revision
+                || !task_revision_is_contiguous(*expected_revision, *next_revision)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "task revision is stale or noncontiguous",
+                ));
+            }
+            if matches!(
+                task.status,
+                SurfaceTaskStatus::Stopped
+                    | SurfaceTaskStatus::Completed
+                    | SurfaceTaskStatus::Failed
+                    | SurfaceTaskStatus::Blocked
+                    | SurfaceTaskStatus::Cancelled
+            ) || (*backgrounded != background_fence.is_some())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task ownership transition is not allowed",
+                ));
+            }
+            task.revision = *next_revision;
+            task.backgrounded = *backgrounded;
+            task.background_fence = background_fence.clone();
+            Ok(())
+        }
+        TaskPatch::Reconciled {
+            source_revision,
+            tasks,
+        } => {
+            let unique_task_ids = tasks
+                .iter()
+                .map(|task| &task.task_id)
+                .collect::<HashSet<_>>()
+                .len()
+                == tasks.len();
+            if !unique_task_ids {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "task reconciliation contains duplicate identities",
+                ));
+            }
+            if tasks.iter().any(|task| task.revision > *source_revision) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "task reconciliation source revision is stale",
+                ));
+            }
+            if snapshot.tasks.iter().any(|current| {
+                tasks.iter().find(|next| next.task_id == current.task_id) != Some(current)
+            }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "task reconciliation cannot omit or change existing tasks",
+                ));
+            }
+            for next in tasks {
+                let already_present = snapshot
+                    .tasks
+                    .iter()
+                    .any(|current| current.task_id == next.task_id);
+                if !already_present
+                    && !((next.revision.get() == 1
+                        && matches!(
+                            next.status,
+                            SurfaceTaskStatus::Queued | SurfaceTaskStatus::Running
+                        ))
+                        || historical_terminal_task_creation_allowed(next))
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "task reconciliation creation is not allowed",
+                    ));
+                }
+            }
+            validate_task_parent_graph(tasks, envelope)?;
+            snapshot.tasks = tasks.clone();
+            Ok(())
+        }
+    }
+}
+
+fn goal_patch_id(patch: &GoalPatch) -> &SurfaceGoalId {
+    match patch {
+        GoalPatch::Created { goal } => &goal.goal_id,
+        GoalPatch::Edited { goal_id, .. }
+        | GoalPatch::Removed { goal_id, .. }
+        | GoalPatch::RunStarted { goal_id, .. }
+        | GoalPatch::IntentRequested { goal_id, .. }
+        | GoalPatch::IntentAcknowledged { goal_id, .. }
+        | GoalPatch::Transitioned { goal_id, .. }
+        | GoalPatch::ContinuationDecided { goal_id, .. }
+        | GoalPatch::Paused { goal_id, .. }
+        | GoalPatch::Recovered { goal_id, .. }
+        | GoalPatch::Completed { goal_id, .. } => goal_id,
+        GoalPatch::OuterTurnStarted { identity }
+        | GoalPatch::OuterTurnFinished { identity, .. }
+        | GoalPatch::VerificationCompleted { identity, .. } => &identity.goal_id,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::runtime_surface::identity::{
+        ContextRevision, DurableRevision, HostIncarnation, HostMonotonicClockId,
+        McpCatalogRevision, MonotonicInstant, MonotonicTick, NonEmptyVec, PinnedContextRevision,
+        PlanRevision, PolicyEpoch, SessionHealthRevision, SessionMetadataRevision,
+        SettingsRevision, SurfaceAdmissionLeaseId, SurfaceBackgroundFence,
+        SurfaceBackgroundOwnerToken, SurfaceIncarnation, SurfaceThreadId, UsageRevision,
+    };
+    use crate::runtime_surface::operation::{
+        BusyDisposition, InterruptSettlement, LegacyVisibility, ManualCompactionReason,
+        OperationIntent, OperationOrigin, OperationSettingsPreparationReceipt, ReservationLease,
+        SurfaceApprovalMode, SurfaceInput, SurfaceInputBlock, SurfaceInputRequest,
+        SurfaceNetworkPermissions, SurfacePermissionRuleSet, SurfaceReasoningEffort,
+        SurfaceRuntimeSettings,
+    };
+    use crate::runtime_surface::projection::{
+        ProviderReplayHealth, SurfaceMcpCatalogSnapshot, SurfacePinnedContextSnapshot,
+        SurfaceSessionHealth, SurfaceSettingsSnapshot, SurfaceThreadSnapshot, ThreadPersistence,
+    };
+    use std::collections::BTreeSet;
+
+    pub(crate) fn uuid_v7_bytes(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
+
+    #[test]
+    fn context_window_identity_advances_only_after_successful_compaction() {
+        let operation_id = SurfaceOperationId::try_from_bytes(uuid_v7_bytes(91)).unwrap();
+        let window_id = ContextWindowId::new();
+        let current = SurfaceContextSnapshot {
+            revision: ContextRevision::try_new(1).unwrap(),
+            window_id: window_id.clone(),
+            used_tokens: 100,
