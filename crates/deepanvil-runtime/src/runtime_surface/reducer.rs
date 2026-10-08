@@ -802,3 +802,807 @@ pub struct SurfaceReducerState {
 
 impl SurfaceReducerState {
     pub fn new(snapshot: SurfaceSnapshot) -> Self {
+        Self {
+            snapshot,
+            applied: CowShardedBTreeMap::default(),
+            applied_batches: CowShardedBTreeMap::default(),
+            applied_control_intents: Vec::new(),
+            applied_goal_receipts: HashSet::new(),
+            goal_recoveries: Vec::new(),
+            goal_successor_authorizations: Vec::new(),
+            degraded_finalizations: BTreeMap::new(),
+            session_close: None,
+            live_tool_argument_progress: BTreeMap::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> &SurfaceSnapshot {
+        &self.snapshot
+    }
+
+    pub(crate) fn control_intent_acknowledgement(
+        &self,
+        operation_id: &SurfaceOperationId,
+        intent: &PendingControlIntent,
+    ) -> Option<MutationCommitAck> {
+        self.applied_control_intents
+            .iter()
+            .rev()
+            .find(|record| &record.operation_id == operation_id && &record.intent == intent)
+            .map(|record| MutationCommitAck::ThreadLocalCursor {
+                cursor: record.cursor.clone(),
+                family: SurfaceFactFamily::Operation,
+                event_id: record.event_id.clone(),
+                commit_class: record.commit_class.clone(),
+            })
+    }
+
+    pub(crate) fn align_rematerialization_baseline(
+        &mut self,
+        cursor: SurfaceCursor,
+        owner_epoch: ThreadOwnerEpoch,
+    ) {
+        debug_assert!(self.applied.is_empty());
+        debug_assert!(self.applied_batches.is_empty());
+        debug_assert_eq!(cursor.next_seq.get(), 0);
+        self.snapshot.cursor = cursor;
+        self.snapshot.thread.owner_epoch = owner_epoch;
+    }
+
+    pub(crate) fn finalization_degraded_cause(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Option<&FinalizationDegradedCause> {
+        self.degraded_finalizations
+            .get(operation_id)
+            .map(|proof| &proof.cause)
+    }
+
+    pub(crate) fn has_goal_store_receipt(
+        &self,
+        store_commit_id: &SurfaceCommitId,
+        receipt_digest: &Sha256Digest,
+    ) -> bool {
+        self.applied_goal_receipts
+            .contains(&(store_commit_id.clone(), receipt_digest.clone()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceReduceMode {
+    Live,
+    Rematerialization,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum SurfaceReduceResult {
+    Applied {
+        state: SurfaceReducerState,
+    },
+    AlreadyApplied {
+        cursor: SurfaceCursor,
+        commit_id: SurfaceCommitId,
+    },
+    Rejected {
+        error: SurfaceReducerError,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SurfaceReducerErrorCode {
+    CursorMismatch,
+    ScopeMismatch,
+    CommitClassMismatch,
+    StaleRevision,
+    IllegalTransition,
+    MissingIdentity,
+    DuplicateTransition,
+    InvalidOrdering,
+    PartialBatchReplay,
+    GoalReceiptMismatch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SurfaceReducerErrorLocation {
+    Batch {
+        commit_id: SurfaceCommitId,
+    },
+    Event {
+        event_id: SurfaceEventId,
+        ordinal: u32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceReducerError {
+    pub code: SurfaceReducerErrorCode,
+    pub location: SurfaceReducerErrorLocation,
+    pub message: DisplayText,
+}
+
+pub fn preflight_batch(batch: &SurfaceCommitBatch) -> SurfaceCommitBatchPreflightResult {
+    let observed_event_count = batch.events.as_slice().len() as u64;
+    let observed_canonical_encoded_bytes = canonical_batch_encoded_bytes(batch);
+    if observed_event_count > SURFACE_COMMIT_BATCH_EVENT_LIMIT
+        || observed_canonical_encoded_bytes > SURFACE_COMMIT_BATCH_BYTE_LIMIT
+    {
+        return SurfaceCommitBatchPreflightResult::Rejected {
+            code: SurfaceCommitBatchPreflightErrorCode::CommitBatchTooLarge,
+            observed_event_count,
+            observed_canonical_encoded_bytes,
+            event_limit: SURFACE_COMMIT_BATCH_EVENT_LIMIT,
+            byte_limit: SURFACE_COMMIT_BATCH_BYTE_LIMIT,
+        };
+    }
+    SurfaceCommitBatchPreflightResult::Ready {
+        event_count: observed_event_count as u32,
+        canonical_encoded_bytes: observed_canonical_encoded_bytes,
+        batch_digest: canonical_batch_digest(batch),
+    }
+}
+
+fn commit_id(commit_class: &CommitClass) -> &SurfaceCommitId {
+    match commit_class {
+        CommitClass::Recorded { commit_id, .. } | CommitClass::Ephemeral { commit_id, .. } => {
+            commit_id
+        }
+    }
+}
+
+fn batch_error(
+    batch: &SurfaceCommitBatch,
+    code: SurfaceReducerErrorCode,
+    message: &'static str,
+) -> SurfaceReduceResult {
+    SurfaceReduceResult::Rejected {
+        error: SurfaceReducerError {
+            code,
+            location: SurfaceReducerErrorLocation::Batch {
+                commit_id: commit_id(&batch.commit_class).clone(),
+            },
+            message: DisplayText::new(message),
+        },
+    }
+}
+
+fn event_error(
+    envelope: &SurfaceEventEnvelope,
+    code: SurfaceReducerErrorCode,
+    message: impl Into<String>,
+) -> SurfaceReducerError {
+    SurfaceReducerError {
+        code,
+        location: SurfaceReducerErrorLocation::Event {
+            event_id: envelope.event_id.clone(),
+            ordinal: envelope.ordinal,
+        },
+        message: DisplayText::new(message),
+    }
+}
+
+fn duplicate_result(
+    mode: SurfaceReduceMode,
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> Option<SurfaceReduceResult> {
+    let id = commit_id(&batch.commit_class);
+    if let Some(record) = state.applied_batches.get(id) {
+        if record.commit_class != batch.commit_class {
+            return Some(batch_error(
+                batch,
+                SurfaceReducerErrorCode::CommitClassMismatch,
+                "commit class differs from applied batch",
+            ));
+        }
+        let ordered_events = batch
+            .events
+            .as_slice()
+            .iter()
+            .map(|event| (event.event_id.clone(), canonical_event_digest(event)))
+            .collect::<Vec<_>>();
+        if record.event_count != batch.event_count
+            || record.batch_digest != batch.batch_digest
+            || record.cursor_before != batch.cursor_before
+            || record.cursor_after != batch.cursor_after
+            || record.ordered_events != ordered_events
+        {
+            return Some(batch_error(
+                batch,
+                SurfaceReducerErrorCode::DuplicateTransition,
+                "applied batch identity differs",
+            ));
+        }
+        let complete = ordered_events
+            .iter()
+            .enumerate()
+            .all(|(ordinal, (event_id, digest))| {
+                state
+                    .applied
+                    .get(&(event_id.clone(), id.clone()))
+                    .is_some_and(|event| {
+                        event.event_id == *event_id
+                            && event.commit_id == *id
+                            && event.event_digest == *digest
+                            && event.ordinal == ordinal as u32
+                            && event.batch_cursor_after == batch.cursor_after
+                    })
+            });
+        if !complete {
+            return Some(batch_error(
+                batch,
+                SurfaceReducerErrorCode::PartialBatchReplay,
+                "applied batch index is incomplete",
+            ));
+        }
+        return Some(match mode {
+            SurfaceReduceMode::Rematerialization => SurfaceReduceResult::AlreadyApplied {
+                cursor: record.cursor_after.clone(),
+                commit_id: id.clone(),
+            },
+            SurfaceReduceMode::Live => batch_error(
+                batch,
+                SurfaceReducerErrorCode::DuplicateTransition,
+                "live application cannot repeat an applied batch",
+            ),
+        });
+    }
+
+    if state
+        .applied
+        .any_key(|(_, applied_commit_id)| applied_commit_id == id)
+    {
+        return Some(batch_error(
+            batch,
+            SurfaceReducerErrorCode::PartialBatchReplay,
+            "event records exist without an applied batch record",
+        ));
+    }
+    None
+}
+
+fn validate_cursor_and_commit(
+    state: &SurfaceReducerState,
+    batch: &SurfaceCommitBatch,
+) -> Result<(), SurfaceReduceResult> {
+    let before = &batch.cursor_before;
+    let after = &batch.cursor_after;
+    let cold_owner_takeover = matches!(
+        (
+            &batch.commit_class,
+            batch.events.as_slice(),
+        ),
+        (
+            CommitClass::Recorded {
+                thread_owner_epoch,
+                ..
+            },
+            [SurfaceEventEnvelope {
+                scope: SurfaceScope::Thread,
+                event: SurfaceEvent::Session(SessionPatch::OwnerEpochChanged { previous, next }),
+                ..
+            }]
+        ) if *previous == state.snapshot.thread.owner_epoch
+            && previous < next
+            && next == thread_owner_epoch
+            && after.incarnation != before.incarnation
+    );
+    if state.snapshot.cursor != *before
+        || before.thread_id != state.snapshot.thread.thread_id
+        || after.thread_id != before.thread_id
+        || (after.incarnation != before.incarnation && !cold_owner_takeover)
+        || after.next_seq.get()
+            != before
+                .next_seq
+                .get()
+                .checked_add(batch.event_count as u64)
+                .unwrap_or(u64::MAX)
+    {
+        return Err(batch_error(
+            batch,
+            SurfaceReducerErrorCode::CursorMismatch,
+            "batch cursor boundary is not continuous",
+        ));
+    }
+    let source_matches = match (&batch.commit_class, &after.source_revision) {
+        (
+            CommitClass::Recorded {
+                thread_owner_epoch,
+                durable_revision,
+                ..
+            },
+            CursorSourceRevision::Recorded {
+                durable_revision: cursor_revision,
+            },
+        ) => {
+            (*thread_owner_epoch == state.snapshot.thread.owner_epoch || cold_owner_takeover)
+                && durable_revision == cursor_revision
+        }
+        (
+            CommitClass::Ephemeral {
+                incarnation,
+                live_revision,
+                ..
+            },
+            CursorSourceRevision::Ephemeral {
+                live_revision: cursor_revision,
+            },
+        ) => incarnation == &before.incarnation && live_revision == cursor_revision,
+        _ => false,
+    };
+    if !source_matches {
+        return Err(batch_error(
+            batch,
+            SurfaceReducerErrorCode::StaleRevision,
+            "commit source revision is stale",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChildPermissionOwnerScope {
+    Generation,
+    Detached,
+}
+
+/// Return the interaction view addressed by a non-request patch.  A request
+/// and its immediate capability-unavailable cancellation may be committed in
+/// one batch, so the lookup also considers an earlier Requested event in that
+/// same batch.  The caller still validates the full owner tuple below.
+fn interaction_view_for_patch<'a>(
+    snapshot: &'a SurfaceSnapshot,
+    batch: &'a SurfaceCommitBatch,
+    patch: &InteractionPatch,
+) -> Option<&'a SurfaceInteractionView> {
+    let interaction_id = match patch {
+        InteractionPatch::Requested { .. } => return None,
+        InteractionPatch::RouteChanged { interaction_id, .. }
+        | InteractionPatch::Resolved { interaction_id, .. }
+        | InteractionPatch::ContinuationDispatchStarted { interaction_id, .. }
+        | InteractionPatch::ContinuationDispatchConsumed { interaction_id, .. }
+        | InteractionPatch::Cancelled { interaction_id, .. }
+        | InteractionPatch::Expired { interaction_id, .. }
+        | InteractionPatch::Transferred { interaction_id, .. } => interaction_id,
+    };
+    snapshot
+        .interactions
+        .iter()
+        .find(|interaction| interaction.interaction_id == *interaction_id)
+        .or_else(|| {
+            batch.events.as_slice().iter().find_map(|envelope| {
+                let SurfaceEvent::Interaction(InteractionPatch::Requested { interaction }) =
+                    &envelope.event
+                else {
+                    return None;
+                };
+                (interaction.interaction_id == *interaction_id).then_some(interaction)
+            })
+        })
+}
+
+fn child_permission_request(
+    interaction: &SurfaceInteractionView,
+) -> Option<(
+    &SurfacePermissionContext,
+    &SurfacePermissionOwnerRef,
+    &SurfaceToolCallId,
+    &AuthorityFingerprint,
+)> {
+    let SurfaceInteractionRequest::PermissionRequest {
+        tool_call_id,
+        context,
+        authority,
+        ..
+    } = &interaction.request
+    else {
+        return None;
+    };
+    let SurfacePermissionOwnerRef::Child { .. } = &context.owner else {
+        return None;
+    };
+    Some((context, &context.owner, tool_call_id, authority))
+}
+
+/// Rebuild the deterministic, non-provider tool identity used when the actor
+/// fingerprints a child capability request.  Child tools intentionally do not
+/// enter `snapshot.tools`, but the authority still commits to the requested
+/// capability shape so a caller cannot copy a valid generation fingerprint
+/// onto a different child request.
+fn child_permission_tool_authority_matches(
+    context: &SurfacePermissionContext,
+    reason: Option<&DisplayText>,
+    permissions: &super::interaction::SurfacePermissionProfile,
+    authority: &AuthorityFingerprint,
+) -> bool {
+    let SurfacePermissionOwnerRef::Child {
+        turn_id,
+        tool_call_id,
+        activity_id,
+        ..
+    } = &context.owner
+    else {
+        return false;
+    };
+    let action = if permissions.network.is_some() {
+        SurfaceToolAction::Network
+    } else if permissions.file_system.as_ref().is_some_and(|profile| {
+        profile
+            .write
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty())
+    }) {
+        SurfaceToolAction::Write
+    } else if permissions
+        .file_system
+        .as_ref()
+        .is_some_and(|profile| profile.read.as_ref().is_some_and(|paths| !paths.is_empty()))
+    {
+        SurfaceToolAction::Read
+    } else {
+        SurfaceToolAction::Shell
+    };
+    let raw_arguments = DisplayText::new("{}");
+    let tool = SurfaceToolRequest {
+        tool_call_id: tool_call_id.clone(),
+        source_response_id: None,
+        turn_id: turn_id.clone(),
+        name: NonEmptyText::try_new("child-permission")
+            .expect("child permission display name is non-empty"),
+        action,
+        target: reason.cloned(),
+        raw_arguments: raw_arguments.clone(),
+        arguments_digest: sha256(raw_arguments.as_str().as_bytes()),
+    };
+    context.validates_tool(&tool)
+        && activity_id.as_str() == tool_call_id.as_str()
+        && interaction_tool_authority_matches(&tool, authority)
+}
+
+/// Validate a child PermissionRequest against the durable task/subagent
+/// projection and return which scope is allowed to publish its interaction.
+///
+/// `task_revision` in the public child owner is deliberately an owner floor,
+/// not a CAS value: the actor may advance the task revision while the child
+/// request is crossing the relay.  Agent revision, turn, activity, and tool
+/// identity remain exact, and a detached owner is additionally fenced to its
+/// durable attempt.  `allow_running_without_pending` is reserved for the
+/// immediate Requested+Cancelled capability-unavailable batch; an already
+/// persisted interaction must have the exact ApprovalRequired task marker.
+/// No provider `snapshot.tools` entry is consulted here; child tools are
+/// emitted by the child activity stream.
+fn child_permission_owner_scope_matches(
+    snapshot: &SurfaceSnapshot,
+    interaction: &SurfaceInteractionView,
+    allow_pending_task: bool,
+    allow_running_without_pending: bool,
+) -> Option<ChildPermissionOwnerScope> {
+    let (context, owner, tool_call_id, authority) = child_permission_request(interaction)?;
+    let SurfaceInteractionRequest::PermissionRequest {
+        reason,
+        permissions,
+        ..
+    } = &interaction.request
+    else {
+        return None;
+    };
+    let SurfacePermissionOwnerRef::Child {
+        task_id,
+        task_revision,
+        agent_id,
+        agent_revision,
+        activity_id,
+        turn_id,
+        tool_call_id: owner_tool_call_id,
+    } = owner
+    else {
+        return None;
+    };
+    if context.origin != super::interaction::SurfacePermissionOrigin::ChildAgent
+        || owner_tool_call_id != tool_call_id
+        || activity_id.as_str() != tool_call_id.as_str()
+        || !child_permission_tool_authority_matches(
+            context,
+            reason.as_ref(),
+            permissions,
+            authority,
+        )
+    {
+        return None;
+    }
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == *task_id)?;
+    let subagent = snapshot
+        .subagents
+        .iter()
+        .find(|subagent| subagent.subagent_id == *agent_id)?;
+    if task.task_type != SurfaceTaskType::Subagent
+        || task.subagent_id.as_ref() != Some(agent_id)
+        || task_revision > &task.revision
+        || subagent.task_id != *task_id
+        // The activity relay and a permission mailbox are independent durable
+        // streams. The mailbox may refer to an earlier activity revision by
+        // the time the actor admits it, but it must never refer to a revision
+        // that the surface has not observed yet.
+        || subagent.revision < *agent_revision
+        || subagent.source.source_sequence < agent_revision.get()
+        || agent_revision.get() == 0
+        || subagent.status != SurfaceSubagentStatus::Running
+        || subagent.source.turn_id != *turn_id
+    {
+        return None;
+    }
+    let task_state_matches = if allow_pending_task {
+        (task.status == SurfaceTaskStatus::ApprovalRequired
+            && task.pending_interaction_id.as_ref() == Some(&interaction.interaction_id))
+            || (allow_running_without_pending
+                && task.status == SurfaceTaskStatus::Running
+                && task.pending_interaction_id.is_none())
+    } else {
+        task.status == SurfaceTaskStatus::Running && task.pending_interaction_id.is_none()
+    };
+    if !task_state_matches
+        || !interaction_authority_matches(snapshot, &interaction.fence, authority)
+    {
+        return None;
+    }
+    match &subagent.owner {
+        SurfaceSubagentOwner::Generation { fence } => {
+            if fence != &interaction.fence
+                || task.parent_operation.as_ref() != Some(&interaction.fence.operation_id)
+            {
+                return None;
+            }
+            Some(ChildPermissionOwnerScope::Generation)
+        }
+        SurfaceSubagentOwner::DetachedTask { owner } => {
+            if owner.task_id != *task_id
+                || owner.task_revision > *task_revision
+                || subagent.source.attempt_id != owner.attempt_id
+                || task.parent_operation.as_ref() != Some(&interaction.fence.operation_id)
+            {
+                return None;
+            }
+            Some(ChildPermissionOwnerScope::Detached)
+        }
+    }
+}
+
+/// Commit/recovery authorization needs the same owner validation as reducer
+/// scope checking, but must not depend on a caller being able to construct a
+/// `ChildPermissionOwnerScope`. Keep this narrow predicate private to the
+/// surface crate so actor/recovery code cannot accidentally broaden Thread
+/// scope to arbitrary child interactions.
+pub(crate) fn detached_child_permission_interaction_matches(
+    snapshot: &SurfaceSnapshot,
+    interaction: &SurfaceInteractionView,
+    allow_pending_task: bool,
+    allow_running_without_pending: bool,
+) -> bool {
+    matches!(
+        child_permission_owner_scope_matches(
+            snapshot,
+            interaction,
+            allow_pending_task,
+            allow_running_without_pending,
+        ),
+        Some(ChildPermissionOwnerScope::Detached)
+    )
+}
+
+/// Match a detached child permission interaction whose child task has already
+/// terminalized.  Terminal activity clears `pending_interaction_id` as part of
+/// the same durable projection, so the normal running/approval predicate can
+/// no longer classify the orphaned Requested interaction.  Cleanup still must
+/// prove the complete owner tuple before allowing a Thread-scoped cancellation.
+pub(crate) fn detached_child_permission_interaction_terminal_matches(
+    snapshot: &SurfaceSnapshot,
+    interaction: &SurfaceInteractionView,
+) -> bool {
+    if !matches!(
+        interaction.lifecycle,
+        SurfaceInteractionLifecycle::Requested
+    ) {
+        return false;
+    }
+    let (context, owner, tool_call_id, authority) = match child_permission_request(interaction) {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let SurfaceInteractionRequest::PermissionRequest {
+        reason,
+        permissions,
+        ..
+    } = &interaction.request
+    else {
+        return false;
+    };
+    let SurfacePermissionOwnerRef::Child {
+        task_id,
+        task_revision,
+        agent_id,
+        agent_revision,
+        activity_id,
+        turn_id,
+        tool_call_id: owner_tool_call_id,
+    } = owner
+    else {
+        return false;
+    };
+    if context.origin != super::interaction::SurfacePermissionOrigin::ChildAgent
+        || owner_tool_call_id != tool_call_id
+        || activity_id.as_str() != tool_call_id.as_str()
+        || !child_permission_tool_authority_matches(
+            context,
+            reason.as_ref(),
+            permissions,
+            authority,
+        )
+        || !interaction_authority_matches(snapshot, &interaction.fence, authority)
+        || agent_revision.get() == 0
+    {
+        return false;
+    }
+    let Some(task) = snapshot.tasks.iter().find(|task| task.task_id == *task_id) else {
+        return false;
+    };
+    let Some(subagent) = snapshot
+        .subagents
+        .iter()
+        .find(|subagent| subagent.subagent_id == *agent_id)
+    else {
+        return false;
+    };
+    if task.task_type != SurfaceTaskType::Subagent
+        || task.subagent_id.as_ref() != Some(agent_id)
+        || task_revision > &task.revision
+        || task.pending_interaction_id.is_some()
+        || !matches!(
+            task.status,
+            SurfaceTaskStatus::Stopped
+                | SurfaceTaskStatus::Completed
+                | SurfaceTaskStatus::Failed
+                | SurfaceTaskStatus::Blocked
+                | SurfaceTaskStatus::Cancelled
+        )
+        || task.completed_at.is_none()
+        || subagent.task_id != *task_id
+        || subagent.source.source_sequence < agent_revision.get()
+        || subagent.source.turn_id != *turn_id
+        || !matches!(
+            subagent.status,
+            SurfaceSubagentStatus::Completed
+                | SurfaceSubagentStatus::Failed
+                | SurfaceSubagentStatus::Blocked
+                | SurfaceSubagentStatus::Cancelled
+        )
+    {
+        return false;
+    }
+    let SurfaceSubagentOwner::DetachedTask { owner } = &subagent.owner else {
+        return false;
+    };
+    owner.task_id == *task_id
+        && owner.task_revision <= *task_revision
+        && subagent.source.attempt_id == owner.attempt_id
+        && task.parent_operation.as_ref() == Some(&interaction.fence.operation_id)
+}
+
+/// Counterpart to [`detached_child_permission_interaction_matches`] for the
+/// historical generation scope. Keeping both predicates beside the reducer's
+/// owner classifier prevents commit authorization from treating a malformed
+/// or detached child permission as an ordinary foreground interaction.
+pub(crate) fn generation_child_permission_interaction_matches(
+    snapshot: &SurfaceSnapshot,
+    interaction: &SurfaceInteractionView,
+    allow_pending_task: bool,
+    allow_running_without_pending: bool,
+) -> bool {
+    matches!(
+        child_permission_owner_scope_matches(
+            snapshot,
+            interaction,
+            allow_pending_task,
+            allow_running_without_pending,
+        ),
+        Some(ChildPermissionOwnerScope::Generation)
+    )
+}
+
+fn interaction_is_child_permission(interaction: &SurfaceInteractionView) -> bool {
+    matches!(
+        &interaction.request,
+        SurfaceInteractionRequest::PermissionRequest { context, .. }
+            if context.origin == super::interaction::SurfacePermissionOrigin::ChildAgent
+                || matches!(&context.owner, SurfacePermissionOwnerRef::Child { .. })
+    )
+}
+
+fn interaction_generation_scope_matches(
+    snapshot: &SurfaceSnapshot,
+    scope: &SurfaceScope,
+    fence: &SurfaceOperationFence,
+) -> bool {
+    matches!(scope, SurfaceScope::Generation { .. })
+        && interaction_scope_owns_generation(snapshot, scope, fence)
+}
+
+fn interaction_scope_owns_generation(
+    snapshot: &SurfaceSnapshot,
+    scope: &SurfaceScope,
+    fence: &SurfaceOperationFence,
+) -> bool {
+    if snapshot_generation(snapshot, fence).is_none() {
+        return false;
+    }
+    match scope {
+        SurfaceScope::Generation { fence: scoped } => {
+            scoped == fence
+                && !snapshot
+                    .background_operations
+                    .iter()
+                    .any(|operation| operation.operation_id == fence.operation_id)
+        }
+        SurfaceScope::Background { fence: scoped } => {
+            scoped.operation_fence == *fence
+                && snapshot
+                    .background_operations
+                    .iter()
+                    .any(|operation| operation.fence == *scoped)
+        }
+        _ => false,
+    }
+}
+
+fn interaction_scope_matches_event(
+    snapshot: &SurfaceSnapshot,
+    batch: &SurfaceCommitBatch,
+    scope: &SurfaceScope,
+    patch: &InteractionPatch,
+) -> bool {
+    match patch {
+        InteractionPatch::Requested { interaction } => {
+            if interaction_is_child_permission(interaction) {
+                return match child_permission_owner_scope_matches(
+                    snapshot,
+                    interaction,
+                    false,
+                    false,
+                ) {
+                    Some(ChildPermissionOwnerScope::Generation) => {
+                        interaction_generation_scope_matches(snapshot, scope, &interaction.fence)
+                    }
+                    Some(ChildPermissionOwnerScope::Detached) => {
+                        matches!(scope, SurfaceScope::Thread)
+                    }
+                    None => false,
+                };
+            }
+            interaction_scope_owns_generation(snapshot, scope, &interaction.fence)
+        }
+        InteractionPatch::Transferred {
+            interaction_id,
+            background_fence,
+            ..
+        } => {
+            let child = snapshot
+                .interactions
+                .iter()
+                .find(|interaction| interaction.interaction_id == *interaction_id)
+                .is_some_and(interaction_is_child_permission);
+            !child
+                && matches!(
+                    scope,
+                    SurfaceScope::Background { fence } if fence == background_fence
+                )
+        }
+        InteractionPatch::ContinuationDispatchStarted { .. }
+        | InteractionPatch::ContinuationDispatchConsumed { .. } => {
+            matches!(scope, SurfaceScope::Thread)
+        }
+        _ => {
+            let Some(interaction) = interaction_view_for_patch(snapshot, batch, patch) else {
+                // Preserve the reducer's historical error classification for
+                // a missing interaction: scope validation should only narrow
+                // child-owned events, while `apply_interaction_patch` still
