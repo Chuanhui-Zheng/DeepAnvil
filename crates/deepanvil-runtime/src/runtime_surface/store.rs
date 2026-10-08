@@ -1682,3 +1682,845 @@ impl StoredInteractionPatchV1 {
                 reason: reason.clone(),
             },
             InteractionPatch::Expired {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                deadline,
+            } => Self::Expired {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                deadline: deadline.clone(),
+            },
+            InteractionPatch::Transferred {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                background_fence,
+                route,
+            } => Self::Transferred {
+                interaction_id: interaction_id.clone(),
+                expected_revision: *expected_revision,
+                next_revision: *next_revision,
+                background_fence: StoredBackgroundFenceV1::from_live(background_fence)?,
+                route: route.clone(),
+            },
+        })
+    }
+
+    fn into_live(self) -> InteractionPatch {
+        match self {
+            Self::Requested { interaction } => InteractionPatch::Requested {
+                interaction: interaction.into_live(),
+            },
+            Self::RouteChanged {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                route,
+            } => InteractionPatch::RouteChanged {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                route,
+            },
+            Self::Resolved {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt,
+                continuation,
+            } => InteractionPatch::Resolved {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt,
+                continuation,
+            },
+            Self::ContinuationDispatchStarted {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            } => InteractionPatch::ContinuationDispatchStarted {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            },
+            Self::ContinuationDispatchConsumed {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            } => InteractionPatch::ContinuationDispatchConsumed {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                receipt_id,
+                dispatch_id,
+                operation_id,
+                turn_id,
+            },
+            Self::Cancelled {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                reason,
+            } => InteractionPatch::Cancelled {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                reason,
+            },
+            Self::Expired {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                deadline,
+            } => InteractionPatch::Expired {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                deadline,
+            },
+            Self::Transferred {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                background_fence,
+                route,
+            } => InteractionPatch::Transferred {
+                interaction_id,
+                expected_revision,
+                next_revision,
+                background_fence: background_fence.into_live(),
+                route,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum StoredSurfaceEventV1 {
+    Operation(StoredOperationPatchV1),
+    Item(ItemPatch),
+    Assistant(AssistantPatch),
+    Tool(ToolPatch),
+    Plan(SurfacePlanSnapshot),
+    Usage(SurfaceUsageSnapshot),
+    Context(SurfaceContextSnapshot),
+    Interaction(StoredInteractionPatchV1),
+    Task(StoredTaskPatchV1),
+    Workflow(WorkflowPatch),
+    Subagent(SubagentPatch),
+    Goal(GoalPatchEnvelope),
+    Settings(SettingsPatch),
+    McpCatalog(McpCatalogPatch),
+    PinnedContext(PinnedContextPatch),
+    Session(SessionPatch),
+}
+
+impl StoredSurfaceEventV1 {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Operation(StoredOperationPatchV1::GenerationStopped { .. }) => {
+                "GenerationStopped"
+            }
+            Self::Operation(_) => "Operation",
+            Self::Item(_) => "Item",
+            Self::Assistant(_) => "Assistant",
+            Self::Tool(_) => "Tool",
+            Self::Plan(_) => "Plan",
+            Self::Usage(_) => "Usage",
+            Self::Context(_) => "Context",
+            Self::Interaction(_) => "Interaction",
+            Self::Task(_) => "Task",
+            Self::Workflow(_) => "Workflow",
+            Self::Subagent(_) => "Subagent",
+            Self::Goal(_) => "Goal",
+            Self::Settings(_) => "Settings",
+            Self::McpCatalog(_) => "McpCatalog",
+            Self::PinnedContext(_) => "PinnedContext",
+            Self::Session(_) => "Session",
+        }
+    }
+
+    fn from_live(event: &SurfaceEvent) -> Result<Self, SurfaceLedgerError> {
+        Ok(match event {
+            SurfaceEvent::Operation(patch) => {
+                Self::Operation(StoredOperationPatchV1::from_live(patch)?)
+            }
+            SurfaceEvent::Item(patch) => Self::Item(patch.clone()),
+            SurfaceEvent::Assistant(patch) => Self::Assistant(patch.for_v1_event().into_owned()),
+            SurfaceEvent::Tool(patch) => Self::Tool(patch.clone()),
+            SurfaceEvent::Plan(snapshot) => Self::Plan(snapshot.clone()),
+            SurfaceEvent::Usage(snapshot) => Self::Usage(snapshot.clone()),
+            SurfaceEvent::Context(snapshot) => Self::Context(snapshot.clone()),
+            SurfaceEvent::Interaction(patch) => {
+                Self::Interaction(StoredInteractionPatchV1::from_live(patch)?)
+            }
+            SurfaceEvent::Task(patch) => Self::Task(StoredTaskPatchV1::from_live(patch)?),
+            SurfaceEvent::Workflow(patch) => Self::Workflow(patch.clone()),
+            SurfaceEvent::Subagent(patch) => Self::Subagent(patch.clone()),
+            SurfaceEvent::Goal(patch) => Self::Goal(patch.clone()),
+            SurfaceEvent::Settings(patch) => Self::Settings(patch.clone()),
+            SurfaceEvent::McpCatalog(patch) => Self::McpCatalog(patch.clone()),
+            SurfaceEvent::PinnedContext(patch) => Self::PinnedContext(patch.clone()),
+            SurfaceEvent::Session(patch) => Self::Session(patch.clone()),
+        })
+    }
+
+    fn into_live(self) -> SurfaceEvent {
+        match self {
+            Self::Operation(patch) => SurfaceEvent::Operation(patch.into_live()),
+            Self::Item(patch) => SurfaceEvent::Item(patch),
+            Self::Assistant(patch) => SurfaceEvent::Assistant(patch),
+            Self::Tool(patch) => SurfaceEvent::Tool(patch),
+            Self::Plan(snapshot) => SurfaceEvent::Plan(snapshot),
+            Self::Usage(snapshot) => SurfaceEvent::Usage(snapshot),
+            Self::Context(snapshot) => SurfaceEvent::Context(snapshot),
+            Self::Interaction(patch) => SurfaceEvent::Interaction(patch.into_live()),
+            Self::Task(patch) => SurfaceEvent::Task(patch.into_live()),
+            Self::Workflow(patch) => SurfaceEvent::Workflow(patch),
+            Self::Subagent(patch) => SurfaceEvent::Subagent(patch),
+            Self::Goal(patch) => SurfaceEvent::Goal(patch),
+            Self::Settings(patch) => SurfaceEvent::Settings(patch),
+            Self::McpCatalog(patch) => SurfaceEvent::McpCatalog(patch),
+            Self::PinnedContext(patch) => SurfaceEvent::PinnedContext(patch),
+            Self::Session(patch) => SurfaceEvent::Session(patch),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredSurfaceEventEnvelopeV1 {
+    ordinal: u32,
+    event_id: SurfaceEventId,
+    commit_class: CommitClass,
+    scope: StoredScopeV1,
+    event: StoredSurfaceEventV1,
+    // Keep this outside the event so older readers compute the same digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut_short: Option<deepanvil_core::conversation::CutShort>,
+    // History metadata stays outside the surface digest and client events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_tool_history: Option<StoredExternalToolHistory>,
+}
+
+/// Where the text of a tool result came from, so that a result restored after
+/// a crash is marked as the live one was.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredExternalToolHistory {
+    source: String,
+    /// The part that came from outside, when it is not the whole text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    span: Option<Range<usize>>,
+}
+
+impl StoredExternalToolHistory {
+    pub(crate) fn for_result(result: &ToolResult, saved: &str) -> Option<Self> {
+        use crate::agent_common::tool_external_span;
+        use crate::thread_store::redact_sensitive_text;
+
+        let source = result.external.as_ref()?.label().to_owned();
+        let text = result.output_preview().or(result.error.as_deref())?;
+        let span = tool_external_span(text, result.external_span.clone()).and_then(|span| {
+            if span == (0..text.len()) {
+                return None;
+            }
+            if saved.starts_with(text) {
+                return Some(span);
+            }
+            // The stored span is in redacted bytes. If redaction changed the
+            // framing across a span boundary, mark the entire saved text.
+            let before = redact_sensitive_text(&text[..span.start]);
+            let external = redact_sensitive_text(&text[span.clone()]);
+            let after = redact_sensitive_text(&text[span.end..]);
+            saved
+                .strip_prefix(&before)
+                .and_then(|rest| rest.strip_prefix(&external))
+                .filter(|rest| rest.starts_with(&after))
+                .map(|_| before.len()..before.len() + external.len())
+        });
+        Some(Self { source, span })
+    }
+
+    pub(crate) fn into_model_text(self, text: &str, is_error: bool) -> String {
+        let source = ExternalSource::from_saved_label(&self.source);
+        let marked = crate::agent_common::mark_external_tool_text(&source, text, self.span);
+        if is_error {
+            crate::agent_common::format_tool_error_for_model(marked)
+        } else {
+            marked
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_tool_history_tests {
+    use super::*;
+    use crate::agent_common::format_tool_result_for_model;
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::external_content::{marked_sources, outside_marked_blocks, unmark};
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+
+    #[test]
+    fn recovered_external_errors_keep_the_prefix_and_span() {
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadMcpResource,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("read_mcp_resource", Some("memo://example"));
+        let external = "the server said 世界";
+        let error = format!("warning: risky\n{external}\ntry again");
+        for span in [None, Some(15..15 + external.len())] {
+            let result = match span.clone() {
+                Some(span) => ToolResult::failed(&request, &error, None)
+                    .with_external_span(source.clone(), span),
+                None => ToolResult::failed(&request, &error, None).with_external(source.clone()),
+            };
+            let history = StoredExternalToolHistory::for_result(&result, &error).unwrap();
+            let saved = serde_json::to_value(history).unwrap();
+            assert_eq!(saved["source"], source.label());
+            assert_eq!(saved["span"], serde_json::json!(span));
+            let history: StoredExternalToolHistory = serde_json::from_value(saved).unwrap();
+            let recovered = history.into_model_text(&error, true);
+            let live = format_tool_result_for_model(&result);
+            assert_eq!(unmark(&recovered), unmark(&live));
+            assert_eq!(
+                outside_marked_blocks(&recovered),
+                outside_marked_blocks(&live)
+            );
+            assert_eq!(marked_sources(&recovered), std::slice::from_ref(&source));
+        }
+    }
+}
+
+impl StoredSurfaceEventEnvelopeV1 {
+    fn from_live(envelope: &SurfaceEventEnvelope) -> Result<Self, SurfaceLedgerError> {
+        Ok(Self {
+            ordinal: envelope.ordinal,
+            event_id: envelope.event_id.clone(),
+            commit_class: envelope.commit_class.clone(),
+            scope: StoredScopeV1::from_live(&envelope.scope)?,
+            event: StoredSurfaceEventV1::from_live(&envelope.event)?,
+            cut_short: match &envelope.event {
+                SurfaceEvent::Assistant(AssistantPatch::ResponseKept { reason, .. }) => {
+                    Some(*reason)
+                }
+                _ => None,
+            },
+            external_tool_history: None,
+        })
+    }
+
+    fn into_live(self) -> SurfaceEventEnvelope {
+        SurfaceEventEnvelope {
+            ordinal: self.ordinal,
+            event_id: self.event_id,
+            commit_class: self.commit_class,
+            scope: self.scope.into_live(),
+            event: self.event.into_live(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredSurfaceCommitBatchV1 {
+    version: u8,
+    cursor_before: SurfaceCursor,
+    cursor_after: SurfaceCursor,
+    commit_class: CommitClass,
+    event_count: u32,
+    batch_digest: Sha256Digest,
+    events: Vec<StoredSurfaceEventEnvelopeV1>,
+}
+
+impl StoredSurfaceCommitBatchV1 {
+    fn add_external_tool_history(
+        &mut self,
+        history: &[(SurfaceToolCallId, StoredExternalToolHistory)],
+    ) {
+        for event in &mut self.events {
+            if let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                && let Some((_, provenance)) =
+                    history.iter().find(|(id, _)| *id == result.tool_call_id)
+            {
+                event.external_tool_history = Some(provenance.clone());
+            }
+        }
+    }
+
+    fn take_external_tool_history(
+        &mut self,
+    ) -> Vec<(SurfaceToolCallId, StoredExternalToolHistory)> {
+        self.events
+            .iter_mut()
+            .filter_map(|event| {
+                let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                else {
+                    return None;
+                };
+                Some((
+                    result.tool_call_id.clone(),
+                    event.external_tool_history.take()?,
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn from_live(batch: &SurfaceCommitBatch) -> Result<Self, SurfaceLedgerError> {
+        Ok(Self {
+            version: 1,
+            cursor_before: batch.cursor_before.clone(),
+            cursor_after: batch.cursor_after.clone(),
+            commit_class: batch.commit_class.clone(),
+            event_count: batch.event_count,
+            batch_digest: batch.batch_digest.clone(),
+            events: batch
+                .events
+                .as_slice()
+                .iter()
+                .map(StoredSurfaceEventEnvelopeV1::from_live)
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+
+    pub(crate) fn into_live(self) -> Result<SurfaceCommitBatch, SurfaceLedgerError> {
+        if self.version != 1 {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        let mut cutoffs = Vec::new();
+        let events = NonEmptyVec::try_new(
+            self.events
+                .into_iter()
+                .enumerate()
+                .map(|(index, event)| {
+                    if let Some(reason) = event.cut_short {
+                        cutoffs.push((index, reason));
+                    }
+                    event.into_live()
+                })
+                .collect(),
+        )
+        .map_err(|_| SurfaceLedgerError::AppendFailed)?;
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: self.cursor_before,
+            cursor_after: self.cursor_after,
+            commit_class: self.commit_class,
+            event_count: self.event_count,
+            batch_digest: self.batch_digest,
+            events,
+        };
+        match preflight_batch(&batch) {
+            SurfaceCommitBatchPreflightResult::Ready {
+                event_count,
+                batch_digest,
+                ..
+            } if event_count == batch.event_count && batch_digest == batch.batch_digest => {}
+            _ => return Err(SurfaceLedgerError::AppendFailed),
+        }
+        for (index, reason) in cutoffs {
+            let event = &mut batch.events.as_mut_slice()[index].event;
+            let SurfaceEvent::Assistant(AssistantPatch::ResponseCompleted { response }) = event
+            else {
+                return Err(SurfaceLedgerError::AppendFailed);
+            };
+            *event = SurfaceEvent::Assistant(AssistantPatch::ResponseKept {
+                response: response.clone(),
+                reason,
+            });
+        }
+        Ok(batch)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoredShutdownBarrierRecordV1 {
+    version: u8,
+    plan: StoredShutdownBarrierPlanV1,
+    settled: Vec<StoredShutdownAckV1>,
+    state: StoredShutdownBarrierStateV1,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownBarrierPlanV1 {
+    CloseThread {
+        request_id: SurfaceRequestId,
+        host_incarnation: HostIncarnation,
+        thread: StoredShutdownThreadPlanV1,
+        barrier_id: SurfaceSettlementId,
+        closing_commit_id: SurfaceCommitId,
+        plan_digest: Sha256Digest,
+    },
+    ShutdownHost {
+        request_id: SurfaceRequestId,
+        host_incarnation: HostIncarnation,
+        threads: Vec<StoredShutdownThreadPlanV1>,
+        barrier_id: SurfaceSettlementId,
+        closing_commit_id: SurfaceCommitId,
+        final_host_lifecycle: StoredHostReceiptAckRequirementV1,
+        plan_digest: Sha256Digest,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownThreadPlanV1 {
+    Recorded {
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+        operations: Vec<StoredShutdownOperationPlanV1>,
+        session_closed: StoredThreadCursorAckRequirementV1,
+        catalog_closed: StoredHostReceiptAckRequirementV1,
+    },
+    Ephemeral {
+        thread_id: SurfaceThreadId,
+        owner_epoch: ThreadOwnerEpoch,
+        persistence: StoredEphemeralThreadPersistenceV1,
+        operations: Vec<StoredShutdownOperationPlanV1>,
+        session_closed: StoredThreadCursorAckRequirementV1,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredEphemeralThreadPersistenceV1 {
+    NonCataloguedOneShot {
+        close_after: FirstOperationCompletionPolicy,
+    },
+    Attached,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownOperationPlanV1 {
+    ExistingTerminal {
+        operation_id: SurfaceOperationId,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        terminal_commit_id: SurfaceCommitId,
+        requirement: StoredOperationTerminalAckRequirementV1,
+    },
+    PlannedFinalization {
+        operation_id: SurfaceOperationId,
+        source_phase: StoredShutdownOperationSourcePhaseV1,
+        finalize_intent_id: SurfaceFinalizeIntentId,
+        terminal_commit_id: SurfaceCommitId,
+        selected_cause: StoredShutdownSelectedCauseV1,
+        expected_settlements: Vec<SurfaceSettlementId>,
+        requirement: StoredOperationTerminalAckRequirementV1,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownOperationSourcePhaseV1 {
+    Requested,
+    AdmittedReserved,
+    AdmittedStarted,
+    Suspended,
+    BackgroundOwned,
+    Finalizing,
+    FinalizingDegraded,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownSelectedCauseV1 {
+    ExistingWinning { cause: OperationFinalizationCause },
+    Requested { host_shutdown: bool },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredThreadCursorAckRequirementV1 {
+    thread_id: SurfaceThreadId,
+    family: SurfaceFactFamily,
+    event_id: SurfaceEventId,
+    commit_id: SurfaceCommitId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredOperationTerminalAckRequirementV1 {
+    thread_id: SurfaceThreadId,
+    thread_owner_epoch: ThreadOwnerEpoch,
+    operation_id: SurfaceOperationId,
+    terminal_commit_id: SurfaceCommitId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredHostReceiptAckRequirementV1 {
+    host_incarnation: HostIncarnation,
+    identity: StoredShutdownHostRequirementIdentityV1,
+    commit_id: SurfaceCommitId,
+    receipt_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownHostRequirementIdentityV1 {
+    SessionCatalog {
+        thread_id: Option<SurfaceThreadId>,
+        revision: SessionCatalogRevision,
+    },
+    HostLifecycle {
+        host_incarnation: HostIncarnation,
+        revision: HostLifecycleRevision,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownBarrierStateV1 {
+    Closing,
+    Closed {
+        retained_output: StoredRetainedShutdownOutputV1,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredRetainedShutdownOutputV1 {
+    CloseThread {
+        output: StoredClosedThreadReceiptV1,
+    },
+    ShutdownHost {
+        host_incarnation: HostIncarnation,
+        host_receipt: StoredHostShutdownReceiptV1,
+        closed_threads: Vec<StoredClosedThreadReceiptV1>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredClosedThreadReceiptV1 {
+    Recorded {
+        thread_id: SurfaceThreadId,
+        operation_terminals: Vec<StoredOperationTerminalAtCursorV1>,
+        closed_cursor: SurfaceCursor,
+        catalog_receipt: StoredSessionCatalogReceiptV1,
+    },
+    Ephemeral {
+        thread_id: SurfaceThreadId,
+        persistence: StoredEphemeralThreadPersistenceV1,
+        operation_terminals: Vec<StoredOperationTerminalAtCursorV1>,
+        closed_cursor: SurfaceCursor,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredOperationTerminalAtCursorV1 {
+    operation_id: SurfaceOperationId,
+    terminal: OperationTerminal,
+    #[serde(default)]
+    completion_proof: super::SurfaceOperationCompletionProof,
+    cursor: SurfaceCursor,
+    commit_class: CommitClass,
+    batch_digest: Sha256Digest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredSessionCatalogReceiptV1 {
+    catalog_revision: SessionCatalogRevision,
+    thread_id: Option<SurfaceThreadId>,
+    action: StoredSessionCatalogActionV1,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredSessionCatalogActionV1 {
+    Created,
+    Opened,
+    Loaded,
+    Forked,
+    Closed,
+    Removed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct StoredHostShutdownReceiptV1 {
+    host_incarnation: HostIncarnation,
+    lifecycle_revision: HostLifecycleRevision,
+    barrier_id: SurfaceSettlementId,
+    shutdown_commit_id: SurfaceCommitId,
+    closed_at: UnixMillis,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum StoredShutdownAckV1 {
+    ThreadLocalCursor {
+        cursor: SurfaceCursor,
+        family: SurfaceFactFamily,
+        event_id: SurfaceEventId,
+        commit_class: CommitClass,
+    },
+    OperationTerminal {
+        thread_id: SurfaceThreadId,
+        thread_owner_epoch: ThreadOwnerEpoch,
+        operation_id: SurfaceOperationId,
+        value: StoredOperationTerminalAtCursorV1,
+    },
+    SessionCatalog {
+        host_incarnation: HostIncarnation,
+        thread_id: Option<SurfaceThreadId>,
+        revision: SessionCatalogRevision,
+        receipt: StoredSessionCatalogReceiptV1,
+        commit_id: SurfaceCommitId,
+        receipt_digest: Sha256Digest,
+    },
+    HostLifecycle {
+        host_incarnation: HostIncarnation,
+        revision: HostLifecycleRevision,
+        receipt: StoredHostShutdownReceiptV1,
+        commit_id: SurfaceCommitId,
+        receipt_digest: Sha256Digest,
+    },
+}
+
+impl StoredShutdownBarrierRecordV1 {
+    pub(crate) fn from_live(record: &ShutdownBarrierRecord) -> Result<Self, SurfaceLedgerError> {
+        Ok(Self {
+            version: 1,
+            plan: StoredShutdownBarrierPlanV1::from_live(&record.plan)?,
+            settled: record
+                .settled
+                .iter()
+                .map(StoredShutdownAckV1::from_live)
+                .collect::<Result<Vec<_>, _>>()?,
+            state: StoredShutdownBarrierStateV1::from_live(&record.state)?,
+        })
+    }
+
+    pub(crate) fn into_live(self) -> Result<ShutdownBarrierRecord, SurfaceLedgerError> {
+        if self.version != 1 {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        let record = ShutdownBarrierRecord {
+            plan: self.plan.into_live(),
+            settled: self
+                .settled
+                .into_iter()
+                .map(StoredShutdownAckV1::into_live)
+                .collect(),
+            state: self.state.into_live(),
+        };
+        ImmutableShutdownLedger::from_durable_record(record.clone())
+            .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
+        Ok(record)
+    }
+
+    pub(crate) fn barrier_id(&self) -> &SurfaceSettlementId {
+        match &self.plan {
+            StoredShutdownBarrierPlanV1::CloseThread { barrier_id, .. }
+            | StoredShutdownBarrierPlanV1::ShutdownHost { barrier_id, .. } => barrier_id,
+        }
+    }
+
+    pub(crate) fn plan_digest(&self) -> &Sha256Digest {
+        match &self.plan {
+            StoredShutdownBarrierPlanV1::CloseThread { plan_digest, .. }
+            | StoredShutdownBarrierPlanV1::ShutdownHost { plan_digest, .. } => plan_digest,
+        }
+    }
+}
+
+impl StoredShutdownBarrierPlanV1 {
+    fn from_live(plan: &ShutdownBarrierPlan) -> Result<Self, SurfaceLedgerError> {
+        Ok(match plan {
+            ShutdownBarrierPlan::CloseThread {
+                request_id,
+                host_incarnation,
+                thread,
+                barrier_id,
+                closing_commit_id,
+                plan_digest,
+            } => Self::CloseThread {
+                request_id: request_id.clone(),
+                host_incarnation: host_incarnation.clone(),
+                thread: StoredShutdownThreadPlanV1::from_live(thread)?,
+                barrier_id: barrier_id.clone(),
+                closing_commit_id: closing_commit_id.clone(),
+                plan_digest: plan_digest.clone(),
+            },
+            ShutdownBarrierPlan::ShutdownHost {
+                request_id,
+                host_incarnation,
+                threads,
+                barrier_id,
+                closing_commit_id,
+                final_host_lifecycle,
+                plan_digest,
+            } => Self::ShutdownHost {
+                request_id: request_id.clone(),
+                host_incarnation: host_incarnation.clone(),
+                threads: threads
+                    .iter()
+                    .map(StoredShutdownThreadPlanV1::from_live)
+                    .collect::<Result<Vec<_>, _>>()?,
+                barrier_id: barrier_id.clone(),
+                closing_commit_id: closing_commit_id.clone(),
+                final_host_lifecycle: StoredHostReceiptAckRequirementV1::from_live(
+                    final_host_lifecycle,
+                )?,
+                plan_digest: plan_digest.clone(),
+            },
+        })
+    }
+
+    fn into_live(self) -> ShutdownBarrierPlan {
+        match self {
+            Self::CloseThread {
+                request_id,
+                host_incarnation,
+                thread,
+                barrier_id,
+                closing_commit_id,
+                plan_digest,
+            } => ShutdownBarrierPlan::CloseThread {
+                request_id,
+                host_incarnation,
+                thread: thread.into_live(),
+                barrier_id,
+                closing_commit_id,
+                plan_digest,
+            },
+            Self::ShutdownHost {
+                request_id,
+                host_incarnation,
+                threads,
+                barrier_id,
+                closing_commit_id,
+                final_host_lifecycle,
+                plan_digest,
+            } => ShutdownBarrierPlan::ShutdownHost {
+                request_id,
+                host_incarnation,
+                threads: threads
+                    .into_iter()
+                    .map(StoredShutdownThreadPlanV1::into_live)
+                    .collect(),
+                barrier_id,
+                closing_commit_id,
+                final_host_lifecycle: final_host_lifecycle.into_live(),
+                plan_digest,
+            },
+        }
+    }
+}
+
+impl StoredShutdownThreadPlanV1 {
+    fn from_live(plan: &ShutdownThreadPlan) -> Result<Self, SurfaceLedgerError> {
+        Ok(match plan {
+            ShutdownThreadPlan::Recorded {
+                thread_id,
+                owner_epoch,
+                operations,
+                session_closed,
+                catalog_closed,
+            } => Self::Recorded {
+                thread_id: thread_id.clone(),
+                owner_epoch: *owner_epoch,
+                operations: operations
+                    .iter()
