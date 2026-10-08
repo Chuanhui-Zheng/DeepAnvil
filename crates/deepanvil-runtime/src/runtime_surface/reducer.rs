@@ -9638,3 +9638,806 @@ pub(crate) mod tests {
             revision: ContextRevision::try_new(1).unwrap(),
             window_id: window_id.clone(),
             used_tokens: 100,
+            limit_tokens: 1_000,
+            compaction: CompactionState::Running {
+                operation_id: operation_id.clone(),
+                reason: CompactionReason::Manual,
+                before_messages: 10,
+            },
+            fragments: Vec::new(),
+            provider_replay: ProviderReplayHealth::None,
+        };
+        let mut completed = current.clone();
+        completed.revision = ContextRevision::try_new(2).unwrap();
+        completed.compaction = CompactionState::Completed {
+            operation_id,
+            reason: CompactionReason::Manual,
+            strategy: NonEmptyText::try_new("remote_summary").unwrap(),
+            before_messages: 10,
+            after_messages: 4,
+            collapsed_messages: 6,
+            status_text: DisplayText::new("compacted"),
+        };
+
+        assert!(!context_window_transition_valid(&current, &completed));
+        completed.window_id = ContextWindowId::new();
+        assert!(context_window_transition_valid(&current, &completed));
+
+        let mut usage_update = completed.clone();
+        usage_update.revision = ContextRevision::try_new(3).unwrap();
+        assert!(context_window_transition_valid(&completed, &usage_update));
+        usage_update.window_id = ContextWindowId::new();
+        assert!(!context_window_transition_valid(&completed, &usage_update));
+    }
+
+    pub(crate) fn thread_id() -> SurfaceThreadId {
+        SurfaceThreadId::try_from_bytes([1; 16]).unwrap()
+    }
+
+    fn operation_id() -> SurfaceOperationId {
+        SurfaceOperationId::try_from_bytes(uuid_v7_bytes(2)).unwrap()
+    }
+
+    fn operation_fence() -> SurfaceOperationFence {
+        SurfaceOperationFence {
+            thread_id: thread_id(),
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            operation_id: operation_id(),
+            generation_id: SurfaceGenerationId::new(0),
+        }
+    }
+
+    pub(crate) fn digest(seed: u8) -> Sha256Digest {
+        Sha256Digest::new([seed; 32])
+    }
+
+    fn commit_class() -> CommitClass {
+        CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(1).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(3)).unwrap(),
+        }
+    }
+
+    fn envelope(event: SurfaceEvent) -> SurfaceEventEnvelope {
+        SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(4)).unwrap(),
+            commit_class: commit_class(),
+            scope: SurfaceScope::Thread,
+            event,
+        }
+    }
+
+    fn batch(event: SurfaceEventEnvelope) -> SurfaceCommitBatch {
+        let cursor_before = SurfaceCursor {
+            thread_id: thread_id(),
+            incarnation: SurfaceIncarnation::try_from_bytes(uuid_v7_bytes(5)).unwrap(),
+            next_seq: SequenceNumber::new(0),
+            source_revision: CursorSourceRevision::Recorded {
+                durable_revision: DurableRevision::try_new(1).unwrap(),
+            },
+        };
+        let cursor_after = SurfaceCursor {
+            next_seq: SequenceNumber::new(1),
+            ..cursor_before.clone()
+        };
+        SurfaceCommitBatch {
+            cursor_before,
+            cursor_after,
+            commit_class: commit_class(),
+            event_count: 1,
+            batch_digest: digest(0),
+            events: NonEmptyVec::try_new(vec![event]).unwrap(),
+        }
+    }
+
+    fn background_event(token: u8) -> SurfaceEventEnvelope {
+        envelope(SurfaceEvent::Task(TaskPatch::OwnershipChanged {
+            task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+            expected_revision: TaskRevision::try_new(1).unwrap(),
+            next_revision: TaskRevision::try_new(2).unwrap(),
+            backgrounded: true,
+            background_fence: Some(SurfaceBackgroundFence {
+                operation_fence: operation_fence(),
+                background_owner_token: SurfaceBackgroundOwnerToken::new([token; 32]),
+            }),
+        }))
+    }
+
+    fn authority_event(capability_digest: u8) -> SurfaceEventEnvelope {
+        let authority = AuthorityFingerprint::new(
+            operation_id(),
+            digest(10),
+            digest(11),
+            super::super::identity::test_canonical_path("deepanvil-surface"),
+            digest(12),
+            PolicyEpoch::try_new(1).unwrap(),
+            digest(13),
+            digest(14),
+            digest(capability_digest),
+        );
+        envelope(SurfaceEvent::Interaction(InteractionPatch::Requested {
+            interaction: SurfaceInteractionView {
+                interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(6)).unwrap(),
+                revision: InteractionRevision::try_new(1).unwrap(),
+                fence: operation_fence(),
+                kind: SurfaceInteractionKind::ToolApproval,
+                request: SurfaceInteractionRequest::ToolApproval {
+                    tool: SurfaceToolRequest {
+                        tool_call_id: SurfaceToolCallId::try_new("call-1").unwrap(),
+                        source_response_id: None,
+                        turn_id: SurfaceTurnId::new(),
+                        name: NonEmptyText::try_new("bash").unwrap(),
+                        action: SurfaceToolAction::Shell,
+                        target: Some(DisplayText::new("cargo test")),
+                        raw_arguments: DisplayText::new("{}"),
+                        arguments_digest: digest(15),
+                    },
+                    description: DisplayText::new("run tests"),
+                    preview: None,
+                    authority,
+                    mcp_definition_changed: false,
+                },
+                route: SurfaceInteractionRoute::Unassigned {
+                    epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+                },
+                lifecycle: SurfaceInteractionLifecycle::Requested,
+                recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+            },
+        }))
+    }
+
+    pub(crate) fn reducer_snapshot() -> SurfaceSnapshot {
+        let incarnation = SurfaceIncarnation::try_from_bytes(uuid_v7_bytes(5)).unwrap();
+        let path = super::super::identity::test_canonical_path("deepanvil-surface");
+        let usage = UsageTotals::default();
+        SurfaceSnapshot {
+            cursor: SurfaceCursor {
+                thread_id: thread_id(),
+                incarnation: incarnation.clone(),
+                next_seq: SequenceNumber::new(0),
+                source_revision: CursorSourceRevision::Recorded {
+                    durable_revision: DurableRevision::try_new(1).unwrap(),
+                },
+            },
+            thread: SurfaceThreadSnapshot {
+                thread_id: thread_id(),
+                owner_epoch: ThreadOwnerEpoch::new(1),
+                persistence: ThreadPersistence::RecordedCatalogued,
+                title: DisplayText::new("private reducer test"),
+                metadata_revision: SessionMetadataRevision::try_new(1).unwrap(),
+                created_at: UnixMillis::new(1),
+                updated_at: UnixMillis::new(1),
+                cwd: path.clone(),
+                workspace_roots: vec![path.clone()],
+                closed: false,
+            },
+            foreground_operation: None,
+            queued_operations: Vec::new(),
+            background_operations: Vec::new(),
+            operation_history: Vec::new(),
+            items: Vec::new(),
+            transcript_positions: Default::default(),
+            background_reply_items: Default::default(),
+            assistant_streams: Vec::new(),
+            tools: Vec::new(),
+            plan: SurfacePlanSnapshot {
+                revision: PlanRevision::try_new(1).unwrap(),
+                explanation: None,
+                items: Vec::new(),
+                causative_generation: None,
+            },
+            usage: SurfaceUsageSnapshot {
+                revision: UsageRevision::try_new(1).unwrap(),
+                thread_total: usage,
+                active_operation: None,
+                goal: None,
+                workflow: Vec::new(),
+            },
+            context: SurfaceContextSnapshot {
+                revision: ContextRevision::try_new(1).unwrap(),
+                window_id: ContextWindowId::initial_for_thread(&thread_id()),
+                used_tokens: 0,
+                limit_tokens: 128_000,
+                compaction: CompactionState::Idle,
+                fragments: Vec::new(),
+                provider_replay: ProviderReplayHealth::None,
+            },
+            interactions: Vec::new(),
+            tasks: Vec::new(),
+            workflows: Vec::new(),
+            subagents: Vec::new(),
+            goal: None,
+            settings: SurfaceSettingsSnapshot {
+                host_revision: SettingsRevision::try_new(1).unwrap(),
+                thread_revision: SettingsRevision::try_new(1).unwrap(),
+                effective: SurfaceRuntimeSettings {
+                    model: NonEmptyText::try_new("deepseek-v4").unwrap(),
+                    reasoning_effort: SurfaceReasoningEffort::High,
+                    approval_mode: SurfaceApprovalMode::AutoEdit,
+                    cwd: path.clone(),
+                    workspace_roots: vec![path],
+                    active_permission_profile: None,
+                    permission_rules: SurfacePermissionRuleSet {
+                        ordered_rules: Vec::new(),
+                        digest: digest(1),
+                    },
+                    additional_working_directories: Vec::new(),
+                    network_permissions: SurfaceNetworkPermissions {
+                        enabled: Some(true),
+                        domains: Vec::new(),
+                    },
+                    policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+                },
+                pending: None,
+                frozen_generation_revision: None,
+            },
+            mcp_catalog: SurfaceMcpCatalogSnapshot {
+                revision: McpCatalogRevision::try_new(1).unwrap(),
+                servers: Vec::new(),
+                tools: Vec::new(),
+                prompts: Vec::new(),
+                resources: Vec::new(),
+                resource_templates: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            pinned_context: SurfacePinnedContextSnapshot {
+                revision: PinnedContextRevision::try_new(1).unwrap(),
+                entries: Vec::new(),
+            },
+            session_health: SurfaceSessionHealth {
+                revision: SessionHealthRevision::try_new(1).unwrap(),
+                accepting_admission: true,
+                issues: Vec::new(),
+                closing: false,
+                closed: false,
+            },
+        }
+    }
+
+    fn reducer_batch(
+        state: &SurfaceReducerState,
+        seed: u8,
+        scope: SurfaceScope,
+        event: SurfaceEvent,
+    ) -> SurfaceCommitBatch {
+        let commit_class = CommitClass::Recorded {
+            thread_owner_epoch: ThreadOwnerEpoch::new(1),
+            durable_revision: DurableRevision::try_new(1).unwrap(),
+            commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+        };
+        let envelope = SurfaceEventEnvelope {
+            ordinal: 0,
+            event_id: SurfaceEventId::try_from_bytes(uuid_v7_bytes(seed.wrapping_add(1))).unwrap(),
+            commit_class: commit_class.clone(),
+            scope,
+            event,
+        };
+        let mut batch = SurfaceCommitBatch {
+            cursor_before: state.snapshot.cursor.clone(),
+            cursor_after: SurfaceCursor {
+                next_seq: SequenceNumber::new(state.snapshot.cursor.next_seq.get() + 1),
+                ..state.snapshot.cursor.clone()
+            },
+            commit_class,
+            event_count: 1,
+            batch_digest: digest(0),
+            events: NonEmptyVec::try_new(vec![envelope]).unwrap(),
+        };
+        batch.batch_digest = canonical_batch_digest(&batch);
+        batch
+    }
+
+    pub(crate) fn started_operation() -> OperationRecord {
+        let fence = operation_fence();
+        let incarnation = SurfaceIncarnation::try_from_bytes(uuid_v7_bytes(5)).unwrap();
+        let replayability = Replayability::NonReplayable {
+            reason: NonReplayableReason::HistoryDisabled,
+            live_capsule: LiveOperationCapsule::Available { incarnation },
+        };
+        OperationRecord {
+            operation_id: fence.operation_id.clone(),
+            request_id: SurfaceRequestId::try_from_bytes(uuid_v7_bytes(40)).unwrap(),
+            intent: OperationIntent {
+                origin: OperationOrigin::TuiUser,
+                kind: OperationKind::ManualCompaction {
+                    reason: ManualCompactionReason::Manual,
+                },
+                initial_replayability: replayability.clone(),
+                busy_disposition: BusyDisposition::Queue,
+                interrupt_settlement: InterruptSettlement::SuspendUntilExplicitControl,
+                legacy_visibility: LegacyVisibility::PublishAfterAdmitted,
+                settings_revision: SettingsRevision::try_new(1).unwrap(),
+                policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+                required_capabilities: BTreeSet::new(),
+                capability_fingerprint: digest(41),
+                settings_receipt: OperationSettingsPreparationReceipt::Current {
+                    settings_revision: SettingsRevision::try_new(1).unwrap(),
+                    policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+                },
+            },
+            phase: OperationPhase::Admitted,
+            reservation: ReservationLease::new(
+                SurfaceAdmissionLeaseId::try_from_bytes(uuid_v7_bytes(42)).unwrap(),
+                fence.operation_id.clone(),
+                SequenceNumber::new(1),
+                HostIncarnation::try_from_bytes(uuid_v7_bytes(43)).unwrap(),
+                MonotonicInstant {
+                    clock_id: HostMonotonicClockId::try_from_bytes(uuid_v7_bytes(44)).unwrap(),
+                    tick: MonotonicTick::new(1),
+                },
+            ),
+            ready_for_admission: true,
+            initial_logical_turn_id: Some(SurfaceTurnId::new()),
+            initial_input_item_id: None,
+            generations: vec![GenerationRecord {
+                fence,
+                logical_turn_id: SurfaceTurnId::new(),
+                input: GenerationInputState::NotApplicable,
+                predecessor: None,
+                attempt: GenerationAttempt::Initial,
+                goal_identity: None,
+                replayability,
+                required_capabilities: BTreeSet::new(),
+                capability_fingerprint: digest(41),
+                phase: GenerationPhase::Started,
+                started_witness: Some(GenerationStartedWitness {
+                    started_commit_id: SurfaceCommitId::try_from_bytes(uuid_v7_bytes(45)).unwrap(),
+                    settings_revision: SettingsRevision::try_new(1).unwrap(),
+                    policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+                    durable_replayability_digest: digest(46),
+                    capability_fingerprint: digest(41),
+                }),
+                stop_reason: None,
+            }],
+            agent_loop_turns: Vec::new(),
+            pending_control: None,
+            finalization: None,
+            terminal: None,
+        }
+    }
+
+    fn child_permission_fixture(
+        detached: bool,
+    ) -> (
+        SurfaceSnapshot,
+        SurfaceInteractionView,
+        SurfaceOperationFence,
+    ) {
+        let mut snapshot = reducer_snapshot();
+        let mut operation = started_operation();
+        let fence = operation.generations[0].fence.clone();
+        let cwd = snapshot.settings.effective.cwd.clone();
+        let workspace_roots = snapshot.thread.workspace_roots.clone();
+        let replayability = Replayability::Replayable {
+            capsule_digest: digest(200),
+            request: None,
+            request_digest: Some(digest(201)),
+            cwd: cwd.clone(),
+            workspace_roots: workspace_roots.clone(),
+            settings_revision: SettingsRevision::try_new(1).unwrap(),
+            policy_epoch: operation.intent.policy_epoch,
+            tool_schema_digest: digest(202),
+        };
+        operation.intent.initial_replayability = replayability.clone();
+        operation.generations[0].replayability = replayability;
+        let capability_digest = operation.generations[0].capability_fingerprint.clone();
+        let child_turn = SurfaceTurnId::new();
+        let task_id = SurfaceTaskId::try_new(if detached {
+            "detached-child-task"
+        } else {
+            "generation-child-task"
+        })
+        .unwrap();
+        let agent_id = SurfaceSubagentId::try_new(if detached {
+            "detached-child-agent"
+        } else {
+            "generation-child-agent"
+        })
+        .unwrap();
+        let task_revision = TaskRevision::try_new(1).unwrap();
+        let agent_revision = super::super::SubagentRevision::try_new(1).unwrap();
+        let attempt_id = crate::runtime_surface::SurfaceTaskAttemptId::try_new(if detached {
+            "detached-attempt"
+        } else {
+            "generation-attempt"
+        })
+        .unwrap();
+        let task_owner = SurfaceTaskOwnerRef::new(
+            task_id.clone(),
+            task_revision,
+            attempt_id.clone(),
+            digest(205),
+        );
+        let task = SurfaceTask {
+            task_id: task_id.clone(),
+            revision: task_revision,
+            task_type: SurfaceTaskType::Subagent,
+            status: SurfaceTaskStatus::Running,
+            backgrounded: false,
+            description: DisplayText::new("child task"),
+            created_at: UnixMillis::new(1),
+            started_at: Some(UnixMillis::new(1)),
+            completed_at: None,
+            // Detached permissions still need the historical parent
+            // operation as their authority anchor; the interaction itself is
+            // transported at Thread scope after that operation may finish.
+            parent_operation: Some(fence.operation_id.clone()),
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: Some(agent_id.clone()),
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        };
+        let owner = if detached {
+            SurfaceSubagentOwner::DetachedTask { owner: task_owner }
+        } else {
+            SurfaceSubagentOwner::Generation {
+                fence: fence.clone(),
+            }
+        };
+        let subagent = SurfaceSubagent {
+            subagent_id: agent_id.clone(),
+            task_id: task_id.clone(),
+            revision: agent_revision,
+            description: DisplayText::new("child agent"),
+            child_thread_id: None,
+            batch_id: NonEmptyText::try_new("batch-child").unwrap(),
+            batch_size: 1,
+            status: SurfaceSubagentStatus::Running,
+            activity: Some(DisplayText::new("bash")),
+            subagent_activity_history: Vec::new(),
+            turn: Some(1),
+            usage: None,
+            output: None,
+            error: None,
+            continuation: None,
+            owner,
+            source: SurfaceSubagentSource::new(
+                attempt_id,
+                child_turn.clone(),
+                1,
+                UnixMillis::new(1),
+                SurfaceCommitId::try_from_bytes(uuid_v7_bytes(206)).unwrap(),
+                digest(207),
+            ),
+        };
+        let tool_call_id = SurfaceToolCallId::try_new(if detached {
+            "detached-child-tool"
+        } else {
+            "generation-child-tool"
+        })
+        .unwrap();
+        let child_tool_raw_arguments = DisplayText::new("{}");
+        let child_tool = SurfaceToolRequest {
+            tool_call_id: tool_call_id.clone(),
+            source_response_id: None,
+            turn_id: child_turn.clone(),
+            name: NonEmptyText::try_new("child-permission").unwrap(),
+            action: SurfaceToolAction::Shell,
+            target: Some(DisplayText::new("child capability")),
+            raw_arguments: child_tool_raw_arguments.clone(),
+            arguments_digest: sha256(child_tool_raw_arguments.as_str().as_bytes()),
+        };
+        let permissions = super::super::SurfacePermissionProfile::empty();
+        let reason = Some(DisplayText::new("child capability"));
+        let authority = AuthorityFingerprint::new(
+            fence.operation_id.clone(),
+            digest(201),
+            digest(202),
+            cwd,
+            sha256(&serde_json::to_vec(&workspace_roots).unwrap()),
+            operation.intent.policy_epoch,
+            sha256(&serde_json::to_vec(&child_tool).unwrap()),
+            child_tool.arguments_digest.clone(),
+            capability_digest,
+        );
+        let interaction = SurfaceInteractionView {
+            interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(if detached {
+                208
+            } else {
+                209
+            }))
+            .unwrap(),
+            revision: InteractionRevision::try_new(1).unwrap(),
+            fence: fence.clone(),
+            kind: SurfaceInteractionKind::PermissionRequest,
+            request: SurfaceInteractionRequest::PermissionRequest {
+                tool_call_id: tool_call_id.clone(),
+                context: SurfacePermissionContext {
+                    owner: SurfacePermissionOwnerRef::Child {
+                        task_id,
+                        task_revision,
+                        agent_id,
+                        agent_revision,
+                        activity_id: super::super::SurfaceActivityId::try_new(
+                            tool_call_id.as_str(),
+                        )
+                        .unwrap(),
+                        turn_id: child_turn,
+                        tool_call_id,
+                    },
+                    origin: super::super::SurfacePermissionOrigin::ChildAgent,
+                },
+                reason,
+                permissions,
+                authority,
+            },
+            route: SurfaceInteractionRoute::Unassigned {
+                epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+            },
+            lifecycle: SurfaceInteractionLifecycle::Requested,
+            recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+        };
+        snapshot.foreground_operation = Some(operation);
+        snapshot.tasks.push(task);
+        snapshot.subagents.push(subagent);
+        (snapshot, interaction, fence)
+    }
+
+    #[test]
+    fn child_permission_request_is_bound_to_child_projection_not_provider_tools() {
+        let (snapshot, interaction, fence) = child_permission_fixture(false);
+        assert!(snapshot.tools.is_empty());
+        assert!(interaction_request_matches_snapshot(
+            &snapshot,
+            &interaction
+        ));
+
+        let state = SurfaceReducerState::new(snapshot);
+        let batch = reducer_batch(
+            &state,
+            210,
+            SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                interaction: interaction.clone(),
+            }),
+        );
+        let reduced = reduce_batch(SurfaceReduceMode::Live, &state, &batch);
+        assert!(matches!(reduced, SurfaceReduceResult::Applied { .. }));
+
+        let mut forged = interaction.clone();
+        let SurfaceInteractionRequest::PermissionRequest { context, .. } = &mut forged.request
+        else {
+            unreachable!("fixture is a permission request");
+        };
+        let SurfacePermissionOwnerRef::Child { activity_id, .. } = &mut context.owner else {
+            unreachable!("fixture is a child request");
+        };
+        *activity_id = super::super::SurfaceActivityId::try_new("different-activity").unwrap();
+        assert!(!interaction_request_matches_snapshot(
+            state.snapshot(),
+            &forged
+        ));
+
+        let mut forged_authority = interaction.clone();
+        let SurfaceInteractionRequest::PermissionRequest { authority, .. } =
+            &mut forged_authority.request
+        else {
+            unreachable!("fixture is a permission request");
+        };
+        *authority = AuthorityFingerprint::new(
+            authority.operation_id().clone(),
+            authority.request_digest().clone(),
+            authority.tool_digest().clone(),
+            authority.cwd().clone(),
+            authority.workspace_roots_digest().clone(),
+            authority.policy_epoch(),
+            digest(218),
+            authority.artifact_generation().clone(),
+            authority.capability_digest().clone(),
+        );
+        assert!(!interaction_request_matches_snapshot(
+            state.snapshot(),
+            &forged_authority
+        ));
+    }
+
+    #[test]
+    fn detached_child_permission_lifecycle_is_thread_scoped_and_attempt_fenced() {
+        let (mut snapshot, interaction, fence) = child_permission_fixture(true);
+        let state = SurfaceReducerState::new(snapshot.clone());
+        let request_batch = reducer_batch(
+            &state,
+            211,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                interaction: interaction.clone(),
+            }),
+        );
+        assert!(scope_matches_event(
+            &snapshot,
+            &request_batch,
+            &SurfaceScope::Thread,
+            &request_batch.events.as_slice()[0].event,
+        ));
+        assert!(!scope_matches_event(
+            &snapshot,
+            &request_batch,
+            &SurfaceScope::Generation {
+                fence: fence.clone(),
+            },
+            &request_batch.events.as_slice()[0].event,
+        ));
+        assert!(matches!(
+            reduce_batch(SurfaceReduceMode::Live, &state, &request_batch),
+            SurfaceReduceResult::Applied { .. }
+        ));
+
+        snapshot.interactions.push(interaction.clone());
+        let task = snapshot.tasks.first_mut().expect("fixture task");
+        task.revision = TaskRevision::try_new(2).unwrap();
+        task.status = SurfaceTaskStatus::ApprovalRequired;
+        task.pending_interaction_id = Some(interaction.interaction_id.clone());
+        let pending = SurfaceReducerState::new(snapshot.clone());
+        let resolved = InteractionPatch::Resolved {
+            interaction_id: interaction.interaction_id.clone(),
+            expected_revision: InteractionRevision::try_new(1).unwrap(),
+            next_revision: InteractionRevision::try_new(2).unwrap(),
+            receipt: SurfaceInteractionResolutionReceipt {
+                response_id: super::super::SurfaceResponseId::try_from_bytes(uuid_v7_bytes(212))
+                    .unwrap(),
+                receipt_id: super::super::SurfaceResponseReceiptId::try_from_bytes(uuid_v7_bytes(
+                    213,
+                ))
+                .unwrap(),
+                kind: SurfaceInteractionKind::PermissionRequest,
+                safe_projection: SurfaceInteractionSafeProjection::PermissionRequest {
+                    decision: super::super::SurfaceAllowDeny::Deny,
+                    scope: super::super::PermissionGrantScope::Turn,
+                    permissions: super::super::SurfacePermissionProfile {
+                        file_system: None,
+                        network: None,
+                    },
+                    strict_auto_review: false,
+                },
+            },
+            continuation: None,
+        };
+        let resolution_batch = reducer_batch(
+            &pending,
+            214,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(resolved),
+        );
+        assert!(scope_matches_event(
+            &snapshot,
+            &resolution_batch,
+            &SurfaceScope::Thread,
+            &resolution_batch.events.as_slice()[0].event,
+        ));
+        assert!(!scope_matches_event(
+            &snapshot,
+            &resolution_batch,
+            &SurfaceScope::Generation { fence },
+            &resolution_batch.events.as_slice()[0].event,
+        ));
+
+        let cancelled = InteractionPatch::Cancelled {
+            interaction_id: interaction.interaction_id.clone(),
+            expected_revision: InteractionRevision::try_new(1).unwrap(),
+            next_revision: InteractionRevision::try_new(2).unwrap(),
+            reason: InteractionCancelReason::HostShutdown,
+        };
+        let cancelled_batch = reducer_batch(
+            &pending,
+            215,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(cancelled),
+        );
+        assert!(scope_matches_event(
+            &snapshot,
+            &cancelled_batch,
+            &SurfaceScope::Thread,
+            &cancelled_batch.events.as_slice()[0].event,
+        ));
+
+        // Terminal activity clears the task's pending marker before the
+        // cleanup scan runs.  The exact detached owner tuple must still make
+        // the orphaned request cancellable at Thread scope.
+        let task = snapshot.tasks.first_mut().expect("fixture task");
+        task.status = SurfaceTaskStatus::Completed;
+        task.pending_interaction_id = None;
+        task.completed_at = Some(super::super::UnixMillis::new(2));
+        snapshot
+            .subagents
+            .first_mut()
+            .expect("fixture subagent")
+            .status = SurfaceSubagentStatus::Completed;
+        assert!(detached_child_permission_interaction_terminal_matches(
+            &snapshot,
+            &interaction,
+        ));
+        assert!(scope_matches_event(
+            &snapshot,
+            &cancelled_batch,
+            &SurfaceScope::Thread,
+            &cancelled_batch.events.as_slice()[0].event,
+        ));
+
+        snapshot
+            .subagents
+            .first_mut()
+            .expect("fixture subagent")
+            .source
+            .attempt_id =
+            crate::runtime_surface::SurfaceTaskAttemptId::try_new("superseded-attempt").unwrap();
+        assert!(!scope_matches_event(
+            &snapshot,
+            &cancelled_batch,
+            &SurfaceScope::Thread,
+            &cancelled_batch.events.as_slice()[0].event,
+        ));
+    }
+
+    #[test]
+    fn thread_scope_does_not_authorize_foreground_or_generation_permission_requests() {
+        let (snapshot, generation_interaction, fence) = child_permission_fixture(false);
+        let state = SurfaceReducerState::new(snapshot.clone());
+        let batch = reducer_batch(
+            &state,
+            216,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                interaction: generation_interaction.clone(),
+            }),
+        );
+        assert!(!scope_matches_event(
+            &snapshot,
+            &batch,
+            &SurfaceScope::Thread,
+            &batch.events.as_slice()[0].event,
+        ));
+
+        let mut foreground = generation_interaction;
+        let SurfaceInteractionRequest::PermissionRequest { context, .. } = &mut foreground.request
+        else {
+            unreachable!("fixture is a permission request");
+        };
+        context.owner = SurfacePermissionOwnerRef::Foreground {
+            turn_id: SurfaceTurnId::new(),
+            tool_call_id: SurfaceToolCallId::try_new("foreground-tool").unwrap(),
+        };
+        let foreground_batch = reducer_batch(
+            &state,
+            217,
+            SurfaceScope::Thread,
+            SurfaceEvent::Interaction(InteractionPatch::Requested {
+                interaction: foreground.clone(),
+            }),
+        );
+        assert!(!scope_matches_event(
+            &snapshot,
+            &foreground_batch,
+            &SurfaceScope::Thread,
+            &foreground_batch.events.as_slice()[0].event,
+        ));
+        assert!(!interaction_request_matches_snapshot(
+            &snapshot,
+            &foreground
+        ));
+        assert!(interaction_generation_scope_matches(
+            &snapshot,
+            &SurfaceScope::Generation {
+                fence: fence.clone()
+            },
+            &fence
+        ));
+    }
+
+    fn resolved_continuation_interaction(
+        seed: u8,
+    ) -> (
+        SurfaceInteractionView,
+        SurfaceInteractionResolutionReceipt,
+        DurableInteractionContinuationOperationIdentity,
+    ) {
+        let interaction_id = SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(seed)).unwrap();
