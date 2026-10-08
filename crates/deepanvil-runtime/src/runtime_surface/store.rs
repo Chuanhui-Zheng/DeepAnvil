@@ -5050,3 +5050,845 @@ impl JsonlSurfaceCommitLedger {
         SurfaceLedgerError,
     > {
         use crate::thread_store::SessionRecord;
+        let index = self.commit_index.as_ref().map_err(Clone::clone)?;
+        let mut records = index
+            .snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .records(crate::thread_store::HydrateImages::NotToolMessages)
+                    .map_err(Self::io_error)
+            })
+            .transpose()?;
+        let mut seen = BTreeSet::new();
+        let mut previous_cursor_after = None;
+        let records = std::iter::from_fn(move || {
+            let records = records.as_mut()?;
+            let record = records.next()?;
+            Some((record, records.current_line_range().end))
+        });
+        Ok(records.filter_map(move |(record, offset)| {
+            let record = match record {
+                Ok(record) => record,
+                Err(error) => return Some(Err(Self::io_error(error))),
+            };
+            let batch = match record {
+                SessionRecord::SurfaceCommitPrepared { batch, .. } => batch,
+                SessionRecord::MalformedSurfacePrepare(_) => None,
+                _ => return None,
+            };
+            // The index already validated every committed record. Leave an
+            // invalid last prepare for the cold owner to remove.
+            let invalid =
+                || (!cold_open).then_some(Err(SurfaceLedgerError::CommitIdentityConflict));
+            let Some(mut stored) = batch else {
+                return invalid();
+            };
+            let tool_history = if load_tool_history {
+                stored.take_external_tool_history()
+            } else {
+                Vec::new()
+            };
+            let Ok(batch) = stored.into_live() else {
+                return invalid();
+            };
+            let id = SurfaceCommitIndex::commit_id(&batch);
+            let Some(indexed) = index.get(id) else {
+                return invalid();
+            };
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            if batch.cursor_before.thread_id != self.cursor_template.thread_id
+                || previous_cursor_after.as_ref().map_or_else(
+                    || batch.cursor_before.incarnation != self.cursor_template.incarnation,
+                    |cursor| cursor != &batch.cursor_before,
+                )
+                || indexed.header != SurfaceCommitHeader::from_batch(&batch)
+            {
+                return if indexed.committed {
+                    Some(Err(SurfaceLedgerError::CommitIdentityConflict))
+                } else {
+                    invalid()
+                };
+            }
+            previous_cursor_after = Some(batch.cursor_after.clone());
+            Some(Ok(PositionedSurfaceBatch {
+                committed: indexed.committed,
+                batch,
+                offset,
+                tool_history,
+            }))
+        }))
+    }
+
+    /// Returns true if the recheck finds a receipt for this batch.
+    pub(crate) fn drop_prepared_on_cold_open(&mut self) -> Result<bool, SurfaceLedgerError> {
+        let _lock = crate::thread_store::acquire_file_lock(&self.path).map_err(Self::io_error)?;
+        let prepared = self
+            .commit_index
+            .as_mut()
+            .map_err(|error| error.clone())?
+            .prepared
+            .take()
+            .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
+        // Release the old file before replacing it. Recheck the exact record
+        // and its commit status on the current file under the append lock.
+        self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+        let index = SurfaceCommitIndex::load(&self.path)?;
+        if index.prepared.as_ref() != Some(&prepared) {
+            if index.prepared.is_none()
+                && prepared
+                    .line
+                    .commit_id
+                    .as_ref()
+                    .and_then(|id| index.get(id))
+                    .is_some_and(|entry| entry.committed)
+            {
+                self.commit_index = Ok(index);
+                return Ok(true);
+            }
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        drop(index);
+        let prepared = prepared.line;
+        crate::thread_store::remove_record_unlocked(&self.path, prepared.bytes)
+            .map_err(Self::io_error)?;
+        self.commit_index = Ok(SurfaceCommitIndex::load(&self.path)?);
+        tracing::warn!(
+            kind = prepared.kind,
+            "Dropped an unfinished surface batch on open"
+        );
+        Ok(false)
+    }
+
+    pub(crate) fn has_prepared_line(&self) -> bool {
+        self.commit_index
+            .as_ref()
+            .is_ok_and(|index| index.prepared.is_some())
+    }
+}
+
+impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
+    fn append_complete_batch(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+    ) -> Result<SurfaceBatchReceipt, SurfaceLedgerError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.take_terminal_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_goal_continuation_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_interaction_route_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_interaction_request_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_generation_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_admission_repair_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_item_removal_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_manual_compaction_completion_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_workflow_completion_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_provider_completion_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_provider_terminal_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_provider_response_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_terminal_task_reconciliation_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_active_task_adoption_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        let (commit_id, durable_revision) = match &batch.commit_class {
+            CommitClass::Recorded {
+                commit_id,
+                durable_revision,
+                ..
+            } => (commit_id.clone(), *durable_revision),
+            CommitClass::Ephemeral { .. } => return Err(SurfaceLedgerError::AppendFailed),
+        };
+        let index = self.commit_index.as_mut().map_err(|error| error.clone())?;
+        if let Some(existing) = index.get(&commit_id) {
+            if existing.header != SurfaceCommitHeader::from_batch(batch) {
+                return Err(SurfaceLedgerError::CommitIdentityConflict);
+            }
+            return Ok(SurfaceBatchReceipt::Recorded(DurableBatchReceipt {
+                commit_id,
+                durable_revision,
+                event_count: batch.event_count,
+                batch_digest: batch.batch_digest.clone(),
+                cursor_after: batch.cursor_after.clone(),
+            }));
+        }
+        let id = Self::id_string(&commit_id);
+        let mut stored = StoredSurfaceCommitBatchV1::from_live(batch)?;
+        if let Some(history) = &self.prepared_tool_history
+            && history.commit_id == commit_id
+        {
+            stored.add_external_tool_history(&history.results);
+        }
+        if let Err(error) = self.store.append_surface_commit_prepared(
+            &self.path,
+            id,
+            batch.event_count,
+            batch.batch_digest.as_bytes().to_vec(),
+            batch.cursor_before.next_seq.get(),
+            batch.cursor_after.next_seq.get(),
+            durable_revision.get(),
+            stored,
+        ) {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                // Only a new owner can recover an append with an uncertain tail.
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+                tracing::warn!(%error, "Could not restore the transcript after a failed prepare");
+            }
+            return Err(Self::io_error(error));
+        }
+        index.insert_prepared(batch);
+        index.snapshot = Some(
+            crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
+        );
+        #[cfg(test)]
+        if let Some(observers) = PREPARED_BATCH_OBSERVERS.get()
+            && let Some(observer) = observers.lock().unwrap().get(&self.path)
+        {
+            observer(batch);
+        }
+        let receipt = DurableBatchReceipt {
+            commit_id,
+            durable_revision,
+            event_count: batch.event_count,
+            batch_digest: batch.batch_digest.clone(),
+            cursor_after: batch.cursor_after.clone(),
+        };
+        #[cfg(test)]
+        self.arm_terminal_checkpoint_failure(batch);
+        #[cfg(test)]
+        self.arm_provider_response_checkpoint_failures(batch);
+        #[cfg(test)]
+        self.arm_capability_delivery_checkpoint_failures(batch);
+        #[cfg(test)]
+        self.arm_settings_checkpoint_failures(batch);
+        #[cfg(test)]
+        self.arm_task_ownership_checkpoint_failures(batch);
+        #[cfg(test)]
+        self.arm_background_transfer_checkpoint_failures(batch);
+        #[cfg(test)]
+        self.arm_provider_completion_checkpoint_failures(batch);
+        #[cfg(test)]
+        self.arm_background_approval_resume_checkpoint_failures(batch);
+        #[cfg(test)]
+        if batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Operation(OperationPatch::Admitted { .. })
+            )
+        }) {
+            let mut failures = ADMISSION_CHECKPOINT_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(count) = failures.remove(&self.path) {
+                PENDING_ADMISSION_CHECKPOINT_FAILURES
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .entry(self.path.clone())
+                    .and_modify(|pending| *pending += count)
+                    .or_insert(count);
+            }
+        }
+        Ok(SurfaceBatchReceipt::Recorded(receipt))
+    }
+
+    fn checkpoint(&mut self, receipt: &SurfaceBatchReceipt) -> Result<(), SurfaceLedgerError> {
+        self.checkpoint_write_error = None;
+        let SurfaceBatchReceipt::Recorded(receipt) = receipt else {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        };
+        if self.lookup_commit(&receipt.commit_id).as_ref()
+            == Some(&SurfaceBatchReceipt::Recorded(receipt.clone()))
+        {
+            return Ok(());
+        }
+        let index = self.commit_index.as_ref().map_err(Clone::clone)?;
+        let Some(indexed) = index.get(&receipt.commit_id) else {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        };
+        if !indexed.header.matches_receipt(
+            receipt.event_count,
+            receipt.batch_digest.as_bytes(),
+            receipt.cursor_after.next_seq.get(),
+            receipt.durable_revision.get(),
+        ) || indexed.header.cursor_after != receipt.cursor_after
+        {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        #[cfg(test)]
+        if self.take_admission_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_provider_response_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_capability_delivery_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_settings_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_task_ownership_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_background_transfer_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_provider_completion_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        #[cfg(test)]
+        if self.take_background_approval_resume_checkpoint_failure() {
+            return Err(SurfaceLedgerError::CheckpointFailed);
+        }
+        let write_checkpoint = || {
+            self.store.append_surface_commit_committed(
+                &self.path,
+                Self::id_string(&receipt.commit_id),
+                receipt.event_count,
+                receipt.batch_digest.as_bytes().to_vec(),
+                receipt.cursor_after.next_seq.get(),
+                receipt.durable_revision.get(),
+            )
+        };
+        #[cfg(test)]
+        let result = if self.take_pending_terminal_checkpoint_failure() {
+            Err(std::io::Error::other("injected checkpoint write failure"))
+        } else {
+            write_checkpoint()
+        };
+        #[cfg(not(test))]
+        let result = write_checkpoint();
+        result.map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+            }
+            self.checkpoint_write_error = Some(error);
+            SurfaceLedgerError::CheckpointFailed
+        })?;
+        let index = self.commit_index.as_mut().expect("validated commit index");
+        let indexed = index
+            .get_mut(&receipt.commit_id)
+            .expect("validated receipt");
+        indexed.committed = true;
+        index.prepared = None;
+        index.snapshot = Some(
+            crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
+        );
+        Ok(())
+    }
+
+    fn probe_commit(&self, commit_id: &SurfaceCommitId, digest: &Sha256Digest) -> CommitProbe {
+        let Ok(index) = self.commit_index.as_ref() else {
+            return CommitProbe::Absent;
+        };
+        let Some(indexed) = index.get(commit_id) else {
+            return CommitProbe::Absent;
+        };
+        let batch = &indexed.header;
+        if &batch.batch_digest != digest {
+            return CommitProbe::Conflict;
+        }
+        let CommitClass::Recorded {
+            durable_revision, ..
+        } = &batch.commit_class
+        else {
+            return CommitProbe::Conflict;
+        };
+        if indexed.committed {
+            CommitProbe::Present(SurfaceBatchReceipt::Recorded(DurableBatchReceipt {
+                commit_id: commit_id.clone(),
+                durable_revision: *durable_revision,
+                event_count: batch.event_count,
+                batch_digest: digest.clone(),
+                cursor_after: batch.cursor_after.clone(),
+            }))
+        } else {
+            CommitProbe::Prepared(PreparedSurfaceCommit {
+                commit_id: commit_id.clone(),
+                event_count: batch.event_count,
+                batch_digest: digest.clone(),
+                cursor_before: batch.cursor_before.clone(),
+                cursor_after: batch.cursor_after.clone(),
+            })
+        }
+    }
+
+    fn lookup_commit(&self, commit_id: &SurfaceCommitId) -> Option<SurfaceBatchReceipt> {
+        let index = self.commit_index.as_ref().ok()?;
+        let indexed = index.get(commit_id)?;
+        if !indexed.committed {
+            return None;
+        }
+        let CommitClass::Recorded {
+            durable_revision, ..
+        } = &indexed.header.commit_class
+        else {
+            return None;
+        };
+        Some(SurfaceBatchReceipt::Recorded(DurableBatchReceipt {
+            commit_id: commit_id.clone(),
+            durable_revision: *durable_revision,
+            event_count: indexed.header.event_count,
+            batch_digest: indexed.header.batch_digest,
+            cursor_after: indexed.header.cursor_after.clone(),
+        }))
+    }
+
+    fn lookup_subagent_source_digest(&self, commit_id: &SurfaceCommitId) -> Option<Sha256Digest> {
+        let index = self.commit_index.as_ref().ok()?;
+        let indexed = index.get(commit_id)?;
+        indexed
+            .committed
+            .then_some(indexed.header.subagent_source_digest)?
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SettlementError {
+    EmptyIntent,
+    DuplicateSettlement,
+    StoreUnavailable,
+    AmbiguousResult,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableFinalizeIntent {
+    pub finalize_intent_id: super::SurfaceFinalizeIntentId,
+    pub expected_settlements: Vec<super::SurfaceSettlementId>,
+}
+
+impl DurableFinalizeIntent {
+    pub fn new(
+        finalize_intent_id: super::SurfaceFinalizeIntentId,
+        expected_settlements: Vec<super::SurfaceSettlementId>,
+    ) -> Result<Self, SettlementError> {
+        if expected_settlements.is_empty() {
+            return Err(SettlementError::EmptyIntent);
+        }
+        let unique = expected_settlements
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if unique.len() != expected_settlements.len() {
+            return Err(SettlementError::DuplicateSettlement);
+        }
+        Ok(Self {
+            finalize_intent_id,
+            expected_settlements,
+        })
+    }
+}
+
+pub trait ExternalSettlementStore {
+    fn probe(&self, id: &super::SurfaceSettlementId) -> Option<super::SurfaceSettlementReceipt>;
+
+    fn apply_idempotent(
+        &mut self,
+        id: &super::SurfaceSettlementId,
+    ) -> Result<super::SurfaceSettlementReceipt, SettlementError>;
+}
+
+pub fn reconcile_finalize_intent<S: ExternalSettlementStore + ?Sized>(
+    intent: &DurableFinalizeIntent,
+    store: &mut S,
+) -> Result<Vec<super::SurfaceSettlementReceipt>, SettlementError> {
+    let mut receipts = Vec::with_capacity(intent.expected_settlements.len());
+    for settlement_id in &intent.expected_settlements {
+        let receipt = match store.probe(settlement_id) {
+            Some(receipt) => receipt,
+            None => store.apply_idempotent(settlement_id)?,
+        };
+        if receipt.settlement_id != *settlement_id {
+            return Err(SettlementError::AmbiguousResult);
+        }
+        receipts.push(receipt);
+    }
+    Ok(receipts)
+}
+
+pub trait InjectedRuntimeClock {
+    fn clock_id(&self) -> super::HostMonotonicClockId;
+    fn monotonic_tick(&self) -> u64;
+    fn wall_clock_ms(&self) -> i64;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerLeaseKind {
+    Thread,
+    Policy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OwnerLeaseError {
+    AlreadyOwned,
+    DurableEpochUnavailable,
+    EpochExhausted,
+    IdentityMismatch,
+}
+
+enum OwnerLeaseBackend {
+    Durable {
+        _lock: ExclusiveFileLock,
+        epoch_path: PathBuf,
+    },
+    ProcessLocalThread,
+}
+
+static PROCESS_LOCAL_THREAD_OWNERS: OnceLock<Mutex<BTreeSet<super::SurfaceThreadId>>> =
+    OnceLock::new();
+
+pub struct ExclusiveOwnerLease {
+    backend: OwnerLeaseBackend,
+    owner_epoch: u64,
+    kind: OwnerLeaseKind,
+    thread_id: Option<super::SurfaceThreadId>,
+    diagnostic_clock_id: super::HostMonotonicClockId,
+    diagnostic_tick: u64,
+    diagnostic_wall_ms: i64,
+}
+
+impl ExclusiveOwnerLease {
+    pub fn acquire(
+        lock_path: impl Into<PathBuf>,
+        epoch_path: impl Into<PathBuf>,
+        kind: OwnerLeaseKind,
+        clock: &impl InjectedRuntimeClock,
+    ) -> Result<Self, OwnerLeaseError> {
+        Self::acquire_bound(lock_path, epoch_path, kind, None, clock)
+    }
+
+    pub fn acquire_thread(
+        lock_path: impl Into<PathBuf>,
+        epoch_path: impl Into<PathBuf>,
+        thread_id: super::SurfaceThreadId,
+        clock: &impl InjectedRuntimeClock,
+    ) -> Result<Self, OwnerLeaseError> {
+        Self::acquire_bound(
+            lock_path,
+            epoch_path,
+            OwnerLeaseKind::Thread,
+            Some(thread_id),
+            clock,
+        )
+    }
+
+    pub fn acquire_process_local_thread(
+        thread_id: super::SurfaceThreadId,
+        clock: &impl InjectedRuntimeClock,
+    ) -> Result<Self, OwnerLeaseError> {
+        let mut owners = PROCESS_LOCAL_THREAD_OWNERS
+            .get_or_init(|| Mutex::new(BTreeSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !owners.insert(thread_id.clone()) {
+            return Err(OwnerLeaseError::AlreadyOwned);
+        }
+        drop(owners);
+        Ok(Self {
+            backend: OwnerLeaseBackend::ProcessLocalThread,
+            owner_epoch: 1,
+            kind: OwnerLeaseKind::Thread,
+            thread_id: Some(thread_id),
+            diagnostic_clock_id: clock.clock_id(),
+            diagnostic_tick: clock.monotonic_tick(),
+            diagnostic_wall_ms: clock.wall_clock_ms(),
+        })
+    }
+
+    fn acquire_bound(
+        lock_path: impl Into<PathBuf>,
+        epoch_path: impl Into<PathBuf>,
+        kind: OwnerLeaseKind,
+        thread_id: Option<super::SurfaceThreadId>,
+        clock: &impl InjectedRuntimeClock,
+    ) -> Result<Self, OwnerLeaseError> {
+        let lock_path = lock_path.into();
+        let epoch_path = epoch_path.into();
+        if !lease_paths_match(&lock_path, &epoch_path) {
+            return Err(OwnerLeaseError::IdentityMismatch);
+        }
+        let lock = ExclusiveFileLock::try_acquire(&lock_path).map_err(|error| match error {
+            PlatformError::LockContended { .. } => OwnerLeaseError::AlreadyOwned,
+            _ => OwnerLeaseError::DurableEpochUnavailable,
+        })?;
+        let owner_epoch = advance_owner_epoch(&epoch_path, 0)?;
+        Ok(Self {
+            backend: OwnerLeaseBackend::Durable {
+                _lock: lock,
+                epoch_path,
+            },
+            owner_epoch,
+            kind,
+            thread_id,
+            diagnostic_clock_id: clock.clock_id(),
+            diagnostic_tick: clock.monotonic_tick(),
+            diagnostic_wall_ms: clock.wall_clock_ms(),
+        })
+    }
+
+    pub fn owner_epoch(&self) -> u64 {
+        self.owner_epoch
+    }
+
+    pub(crate) fn advance_past_recorded_epoch(
+        &mut self,
+        recorded_epoch: u64,
+    ) -> Result<(), OwnerLeaseError> {
+        if self.owner_epoch <= recorded_epoch {
+            let OwnerLeaseBackend::Durable { epoch_path, .. } = &self.backend else {
+                return Err(OwnerLeaseError::IdentityMismatch);
+            };
+            if !self.has_current_authority() {
+                return Err(OwnerLeaseError::IdentityMismatch);
+            }
+            self.owner_epoch = advance_owner_epoch(epoch_path, recorded_epoch)?;
+        }
+        Ok(())
+    }
+
+    pub fn kind(&self) -> OwnerLeaseKind {
+        self.kind
+    }
+
+    pub fn has_authority(&self, _clock: &impl InjectedRuntimeClock) -> bool {
+        self.has_current_authority()
+    }
+
+    pub(crate) fn has_current_authority(&self) -> bool {
+        match &self.backend {
+            OwnerLeaseBackend::Durable { epoch_path, .. } => {
+                read_owner_epoch(epoch_path).is_ok_and(|epoch| epoch == self.owner_epoch)
+            }
+            OwnerLeaseBackend::ProcessLocalThread => {
+                self.thread_id.as_ref().is_some_and(|thread_id| {
+                    PROCESS_LOCAL_THREAD_OWNERS
+                        .get_or_init(|| Mutex::new(BTreeSet::new()))
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains(thread_id)
+                })
+            }
+        }
+    }
+
+    pub(crate) fn authorizes_thread(&self, thread_id: &super::SurfaceThreadId) -> bool {
+        self.kind == OwnerLeaseKind::Thread
+            && self.thread_id.as_ref() == Some(thread_id)
+            && self.has_current_authority()
+    }
+
+    pub fn diagnostic_observation(&self) -> (&super::HostMonotonicClockId, u64, i64) {
+        (
+            &self.diagnostic_clock_id,
+            self.diagnostic_tick,
+            self.diagnostic_wall_ms,
+        )
+    }
+}
+
+impl Drop for ExclusiveOwnerLease {
+    fn drop(&mut self) {
+        match &self.backend {
+            OwnerLeaseBackend::Durable { .. } => {}
+            OwnerLeaseBackend::ProcessLocalThread => {
+                if let Some(thread_id) = self.thread_id.as_ref() {
+                    PROCESS_LOCAL_THREAD_OWNERS
+                        .get_or_init(|| Mutex::new(BTreeSet::new()))
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(thread_id);
+                }
+            }
+        }
+    }
+}
+
+fn read_owner_epoch(path: &Path) -> Result<u64, OwnerLeaseError> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut value = String::new();
+    File::open(path)
+        .and_then(|mut file| file.read_to_string(&mut value))
+        .map_err(|_| OwnerLeaseError::DurableEpochUnavailable)?;
+    value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| OwnerLeaseError::DurableEpochUnavailable)
+}
+
+fn advance_owner_epoch(path: &Path, recorded_epoch: u64) -> Result<u64, OwnerLeaseError> {
+    let parent = path
+        .parent()
+        .ok_or(OwnerLeaseError::DurableEpochUnavailable)?;
+    std::fs::create_dir_all(parent).map_err(|_| OwnerLeaseError::DurableEpochUnavailable)?;
+    let next = read_owner_epoch(path)?
+        .max(recorded_epoch)
+        .checked_add(1)
+        .ok_or(OwnerLeaseError::EpochExhausted)?;
+    atomic_write(
+        path,
+        format!("{next}\n").as_bytes(),
+        AtomicWritePolicy::ReplaceDestination,
+    )
+    .map_err(|_| OwnerLeaseError::DurableEpochUnavailable)?;
+    Ok(next)
+}
+
+fn lease_paths_match(lock_path: &Path, epoch_path: &Path) -> bool {
+    lock_path.parent() == epoch_path.parent()
+        && lock_path.file_stem().is_some()
+        && lock_path.file_stem() == epoch_path.file_stem()
+        && lock_path
+            .extension()
+            .is_some_and(|extension| extension == "lock")
+        && epoch_path
+            .extension()
+            .is_some_and(|extension| extension == "epoch")
+}
+
+#[cfg(test)]
+mod interaction_request_tests {
+    use super::*;
+
+    /// The ledger leaves the changed-tool flag out when false, so a request
+    /// recorded before the flag existed reads back the same, and keeps it
+    /// when true.
+    #[test]
+    fn a_recorded_request_keeps_the_changed_mcp_definition_flag_only_when_set() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        for (request, changed) in [(plain, false), (flagged, true)] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            assert_eq!(
+                stored["ToolApproval"]
+                    .get("mcp_definition_changed")
+                    .is_some(),
+                changed
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
+
+    /// A parked card names the changed definition it showed and what
+    /// changed, so that its approval confirms that one after a restart too;
+    /// a card without them is recorded as before.
+    #[test]
+    fn a_recorded_background_approval_keeps_the_definition_it_showed() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |digest: Option<&str>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: digest.is_some(),
+            mcp_definition_digest: digest.map(|digest| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: digest
+                .map(|_| DisplayText::new("Changed since 2026-12-21: description.")),
+        };
+        for request in [parked(None), parked(Some("digest-of-the-change"))] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            let SurfaceInteractionRequest::BackgroundApproval {
+                mcp_definition_digest,
+                mcp_definition_change,
+                ..
+            } = &request
+            else {
+                unreachable!("a parked card");
+            };
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_digest"),
+                mcp_definition_digest
+                    .as_ref()
+                    .map(|digest| serde_json::json!(digest.as_str()))
+                    .as_ref()
+            );
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_change"),
+                mcp_definition_change
+                    .as_ref()
+                    .map(|note| serde_json::json!(note.as_str()))
+                    .as_ref(),
+                "what the card showed is recorded, and left out when absent"
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
+}
