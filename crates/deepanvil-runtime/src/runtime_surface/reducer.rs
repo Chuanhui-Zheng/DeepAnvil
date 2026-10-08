@@ -3214,3 +3214,806 @@ fn operation_replayability_is_not_current(
             live_capsule: LiveOperationCapsule::Available { incarnation },
             ..
         } if incarnation != &snapshot.cursor.incarnation
+    )
+}
+
+fn terminal_names_last_generation(
+    operation: &OperationRecord,
+    terminal_generation: SurfaceGenerationId,
+) -> bool {
+    operation
+        .generations
+        .last()
+        .is_some_and(|generation| generation.fence.generation_id == terminal_generation)
+}
+
+fn reservation_finalizer_matches_terminal(
+    reason: &ReservationFinalizerReason,
+    terminal: &OperationTerminal,
+) -> bool {
+    matches!(
+        (reason, terminal),
+        (
+            ReservationFinalizerReason::ReservationExpired,
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::ReservationExpired,
+            }
+        ) | (
+            ReservationFinalizerReason::AdmissionRejected {
+                reason: AdmissionRejectionReason::ConfigurationConflict,
+            },
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::ConfigurationConflict,
+            }
+        ) | (
+            ReservationFinalizerReason::AdmissionRejected {
+                reason: AdmissionRejectionReason::PolicyConflict,
+            },
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::PolicyConflict,
+            }
+        ) | (
+            ReservationFinalizerReason::CancelledBeforeAdmission,
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::CancelledBeforeAdmission,
+            }
+        ) | (
+            ReservationFinalizerReason::RuntimeRestart,
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::RuntimeRestart,
+            }
+        ) | (
+            ReservationFinalizerReason::HostShutdown,
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::HostShutdown,
+            }
+        ) | (
+            ReservationFinalizerReason::ThreadClose,
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::ThreadClose,
+            }
+        )
+    )
+}
+
+fn generation_stop_matches_terminal(
+    snapshot: &SurfaceSnapshot,
+    operation: &OperationRecord,
+    reason: &GenerationStopReason,
+    terminal: &OperationTerminal,
+) -> bool {
+    match (reason, terminal) {
+        (
+            GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::Success,
+            },
+            OperationTerminal::Succeeded { .. },
+        ) => true,
+        (
+            GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::VerificationFailed { message },
+            },
+            OperationTerminal::Failed {
+                class: FailureClass::Verification,
+                message: terminal_message,
+            },
+        ) => message == terminal_message,
+        (
+            GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::BudgetExhausted { budget },
+            },
+            OperationTerminal::BudgetExhausted {
+                budget: terminal_budget,
+            },
+        ) => budget == terminal_budget,
+        (
+            GenerationStopReason::Completed {
+                status: GenerationCompletionStatus::Blocked { blocker },
+            },
+            OperationTerminal::Blocked {
+                blocker: terminal_blocker,
+                ..
+            },
+        ) => blocker == terminal_blocker,
+        (GenerationStopReason::Cancelled { cause }, terminal) => {
+            terminalization_cause_matches_terminal(*cause, terminal)
+        }
+        (
+            GenerationStopReason::InterruptedResumable | GenerationStopReason::ProviderSuspended,
+            OperationTerminal::AbortedByRuntimeRestart { last_generation },
+        ) => {
+            operation_replayability_is_not_current(snapshot, operation)
+                && terminal_names_last_generation(operation, *last_generation)
+        }
+        (
+            GenerationStopReason::RuntimeRestart,
+            OperationTerminal::AbortedByRuntimeRestart { last_generation },
+        ) => terminal_names_last_generation(operation, *last_generation),
+        (
+            GenerationStopReason::ProjectionFailure { message },
+            OperationTerminal::Failed {
+                class: FailureClass::Persistence,
+                message: terminal_message,
+            },
+        ) => message == terminal_message,
+        (
+            GenerationStopReason::ExecutionFailed { class, message },
+            OperationTerminal::Failed {
+                class: terminal_class,
+                message: terminal_message,
+            },
+        ) => {
+            generation_failure_maps_to_terminal(*class, terminal_class)
+                && message == terminal_message
+        }
+        (
+            GenerationStopReason::Panicked { message },
+            OperationTerminal::Panicked {
+                message: terminal_message,
+            },
+        ) => message == terminal_message,
+        (
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Cancelled { cause },
+            },
+            terminal,
+        ) => terminalization_cause_matches_terminal(*cause, terminal),
+        (
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::Interrupted | NotStartedReason::RuntimeRestart,
+            },
+            OperationTerminal::AbortedByRuntimeRestart { last_generation },
+        ) => {
+            operation_replayability_is_not_current(snapshot, operation)
+                && terminal_names_last_generation(operation, *last_generation)
+        }
+        (
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::ReservationExpired,
+            },
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::ReservationExpired,
+            },
+        ) => operation
+            .generations
+            .iter()
+            .all(|generation| generation.started_witness.is_none()),
+        (
+            GenerationStopReason::NotStarted {
+                reason:
+                    NotStartedReason::AdmissionRejected {
+                        reason: AdmissionRejectionReason::ConfigurationConflict,
+                    },
+            },
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::ConfigurationConflict,
+            },
+        )
+        | (
+            GenerationStopReason::NotStarted {
+                reason:
+                    NotStartedReason::AdmissionRejected {
+                        reason: AdmissionRejectionReason::PolicyConflict,
+                    },
+            },
+            OperationTerminal::NotAdmitted {
+                reason: NotAdmittedReason::PolicyConflict,
+            },
+        ) => operation
+            .generations
+            .iter()
+            .all(|generation| generation.started_witness.is_none()),
+        (
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::StartCommitFailure { message },
+            },
+            OperationTerminal::Failed {
+                class: FailureClass::Persistence,
+                message: terminal_message,
+            },
+        ) => message == terminal_message,
+        (
+            GenerationStopReason::NotStarted {
+                reason: NotStartedReason::MissingLiveInputCapsule,
+            },
+            OperationTerminal::Failed {
+                class: FailureClass::RuntimeInvariant,
+                message,
+            },
+        ) => {
+            message.as_str()
+                == "non-replayable operation input capsule is unavailable before generation start"
+        }
+        (
+            GenerationStopReason::NotStarted {
+                reason:
+                    NotStartedReason::Shutdown {
+                        reason: SurfaceShutdownReason::HostShutdown,
+                    },
+            },
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::HostShutdown,
+            },
+        )
+        | (
+            GenerationStopReason::NotStarted {
+                reason:
+                    NotStartedReason::Shutdown {
+                        reason: SurfaceShutdownReason::ThreadClose,
+                    },
+            },
+            OperationTerminal::Shutdown {
+                reason: SurfaceShutdownReason::ThreadClose,
+            },
+        ) => true,
+        _ => false,
+    }
+}
+
+fn suspended_finalization_matches_terminal(
+    cause: &SuspendedFinalizationCause,
+    terminal: &OperationTerminal,
+) -> bool {
+    match (cause, terminal) {
+        (SuspendedFinalizationCause::Terminalization(cause), terminal) => {
+            terminalization_cause_matches_terminal(*cause, terminal)
+        }
+        (
+            SuspendedFinalizationCause::ResumeStartCommitFailure { message },
+            OperationTerminal::Failed {
+                class: FailureClass::Persistence,
+                message: terminal_message,
+            },
+        ) => message == terminal_message,
+        (
+            SuspendedFinalizationCause::RecoveryAbortNonReplayable { last_generation },
+            OperationTerminal::AbortedByRuntimeRestart {
+                last_generation: terminal_generation,
+            },
+        ) => last_generation == terminal_generation,
+        _ => false,
+    }
+}
+
+fn operation_finalization_matches_terminal(
+    snapshot: &SurfaceSnapshot,
+    operation: &OperationRecord,
+    finalization: &OperationFinalizationRecord,
+    record: &OperationTerminalRecord,
+) -> bool {
+    match (&finalization.selected_cause, &record.terminal) {
+        (OperationFinalizationCause::Terminalization(cause), terminal) => {
+            terminalization_cause_matches_terminal(*cause, terminal)
+        }
+        (OperationFinalizationCause::GenerationStop(reason), terminal) => {
+            generation_stop_matches_terminal(snapshot, operation, reason, terminal)
+        }
+        (OperationFinalizationCause::Reservation(reason), terminal) => {
+            reservation_finalizer_matches_terminal(reason, terminal)
+        }
+        (
+            OperationFinalizationCause::OperationJoinSettlement(source),
+            OperationTerminal::JoinFailed { message },
+        ) => {
+            source.operation_id == record.operation_id
+                && source.finalize_intent_id == record.finalize_intent_id
+                && source.message == *message
+                && record.settlement_receipts.iter().any(|receipt| {
+                    receipt.settlement_id == source.settlement_id
+                        && receipt.receipt_digest == source.settlement_receipt_digest
+                })
+        }
+        (OperationFinalizationCause::OperationJoinSettlement(_), _) => false,
+        (OperationFinalizationCause::Suspended(cause), terminal) => {
+            finalization.suspended_cause.as_ref() == Some(cause)
+                && suspended_finalization_matches_terminal(cause, terminal)
+        }
+    }
+}
+
+fn health_issue_matches_id(id: &SurfaceHealthIssueId, issue: &SurfaceHealthIssue) -> bool {
+    matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::Mutation(expected),
+            SurfaceHealthIssue::MutationDegraded { settlement_id }
+        ) if expected == settlement_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::Projection(expected),
+            SurfaceHealthIssue::ProjectionDegraded { commit_id, .. }
+        ) if expected == commit_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::StartCommit(expected),
+            SurfaceHealthIssue::StartCommitDegraded { commit_id, .. }
+        ) if expected == commit_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::Finalization(expected),
+            SurfaceHealthIssue::FinalizingDegraded { finalize_intent_id, .. }
+        ) if expected == finalize_intent_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::BackgroundFinalization(expected),
+            SurfaceHealthIssue::BackgroundFinalizingDegraded { finalize_intent_id, .. }
+        ) if expected == finalize_intent_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::Capability(expected),
+            SurfaceHealthIssue::CapabilityObservationUnavailable { call_id }
+                | SurfaceHealthIssue::ExternalEffectAmbiguous { call_id }
+        ) if expected == call_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::RemoteTerminal(expected),
+            SurfaceHealthIssue::RemoteTerminalIdentityUnknown { lease_id }
+                | SurfaceHealthIssue::RemoteTerminalCleanupAmbiguous { lease_id }
+        ) if expected == lease_id
+    ) || matches!(
+        (id, issue),
+        (
+            SurfaceHealthIssueId::Ownership(expected),
+            SurfaceHealthIssue::OwnershipLost { stale_epoch }
+        ) if expected == stale_epoch
+    )
+}
+
+fn apply_session_patch(
+    state: &mut SurfaceReducerState,
+    envelope: &SurfaceEventEnvelope,
+    patch: &SessionPatch,
+) -> Result<(), SurfaceReducerError> {
+    let snapshot = &mut state.snapshot;
+    match patch {
+        SessionPatch::Materialized { thread } => {
+            if thread.thread_id != snapshot.thread.thread_id
+                || thread.owner_epoch < snapshot.thread.owner_epoch
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "materialized thread identity or owner epoch is stale",
+                ));
+            }
+            snapshot.thread = thread.clone();
+            Ok(())
+        }
+        SessionPatch::OwnerEpochChanged { previous, next } => {
+            let recorded_owner_matches = matches!(
+                &envelope.commit_class,
+                CommitClass::Recorded {
+                    thread_owner_epoch,
+                    ..
+                } if thread_owner_epoch == next
+            );
+            if snapshot.thread.owner_epoch != *previous
+                || previous >= next
+                || !recorded_owner_matches
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "thread owner epoch transition is not authorized",
+                ));
+            }
+            snapshot.thread.owner_epoch = *next;
+            Ok(())
+        }
+        SessionPatch::MetadataChanged {
+            previous_revision,
+            next_revision,
+            title,
+            updated_at,
+        } => {
+            if snapshot.thread.metadata_revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next_revision.get())
+                || *updated_at < snapshot.thread.updated_at
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "session metadata revision or timestamp is stale",
+                ));
+            }
+            snapshot.thread.metadata_revision = *next_revision;
+            snapshot.thread.title = title.clone();
+            snapshot.thread.updated_at = *updated_at;
+            Ok(())
+        }
+        SessionPatch::HealthIssueAdded {
+            previous_revision,
+            next_revision,
+            id,
+            issue,
+        } => {
+            if snapshot.session_health.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next_revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "session health revision is stale",
+                ));
+            }
+            if !health_issue_matches_id(id, issue)
+                || snapshot
+                    .session_health
+                    .issues
+                    .iter()
+                    .any(|(current, _)| current == id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "session health issue identity is invalid or duplicated",
+                ));
+            }
+            snapshot
+                .session_health
+                .issues
+                .push((id.clone(), issue.clone()));
+            snapshot.session_health.revision = *next_revision;
+            Ok(())
+        }
+        SessionPatch::HealthIssueCleared {
+            previous_revision,
+            next_revision,
+            id,
+            proof,
+        } => {
+            if snapshot.session_health.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next_revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "session health revision is stale",
+                ));
+            }
+            if proof.issue_id != *id {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "health clear proof names a different issue",
+                ));
+            }
+            let position = snapshot
+                .session_health
+                .issues
+                .iter()
+                .position(|(current, _)| current == id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "session health issue does not exist",
+                    )
+                })?;
+            snapshot.session_health.issues.remove(position);
+            snapshot.session_health.revision = *next_revision;
+            Ok(())
+        }
+        SessionPatch::RuntimeFault { .. } => Ok(()),
+        SessionPatch::Closing {
+            reason,
+            barrier_id,
+            closing_commit_id,
+            plan_digest,
+        } => {
+            if snapshot.session_health.closing || snapshot.session_health.closed {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "session close barrier is already active",
+                ));
+            }
+            snapshot.session_health.accepting_admission = false;
+            snapshot.session_health.closing = true;
+            state.session_close = Some(SessionCloseWitness {
+                reason: *reason,
+                barrier_id: barrier_id.clone(),
+                closing_commit_id: closing_commit_id.clone(),
+                plan_digest: plan_digest.clone(),
+            });
+            Ok(())
+        }
+        SessionPatch::Closed {
+            reason,
+            barrier_id,
+            closing_commit_id,
+            plan_digest,
+        } => {
+            let open_interaction = snapshot.interactions.iter().any(|interaction| {
+                matches!(
+                    interaction.lifecycle,
+                    SurfaceInteractionLifecycle::Requested
+                        | SurfaceInteractionLifecycle::Transferred { .. }
+                )
+            });
+            if !snapshot.session_health.closing
+                || snapshot.session_health.closed
+                || snapshot.foreground_operation.is_some()
+                || !snapshot.queued_operations.is_empty()
+                || !snapshot.background_operations.is_empty()
+                || open_interaction
+                || state.session_close.as_ref()
+                    != Some(&SessionCloseWitness {
+                        reason: *reason,
+                        barrier_id: barrier_id.clone(),
+                        closing_commit_id: closing_commit_id.clone(),
+                        plan_digest: plan_digest.clone(),
+                    })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "session cannot close before owned work settles",
+                ));
+            }
+            snapshot.thread.closed = true;
+            snapshot.session_health.closed = true;
+            Ok(())
+        }
+    }
+}
+
+fn apply_settings_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    patch: &SettingsPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        SettingsPatch::Committed {
+            previous_revision,
+            snapshot: next,
+        } => {
+            if snapshot.settings.thread_revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next.thread_revision.get())
+                || next.host_revision < snapshot.settings.host_revision
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "settings committed revision is stale",
+                ));
+            }
+            snapshot.settings = next.clone();
+            Ok(())
+        }
+        SettingsPatch::PendingChanged {
+            thread_revision,
+            pending,
+        } => {
+            if snapshot.settings.thread_revision.get().checked_add(1) != Some(thread_revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "settings pending revision is not contiguous",
+                ));
+            }
+            snapshot.settings.thread_revision = *thread_revision;
+            snapshot.settings.pending = pending.clone();
+            Ok(())
+        }
+    }
+}
+
+fn apply_mcp_catalog_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    patch: &McpCatalogPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        McpCatalogPatch::Reconciled {
+            previous_revision,
+            snapshot: next,
+        } => {
+            if snapshot.mcp_catalog.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next.revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "MCP catalog reconciliation revision is stale",
+                ));
+            }
+            let mut ids = HashSet::new();
+            if !next
+                .tools
+                .iter()
+                .map(|entry| &entry.id)
+                .chain(next.resources.iter().map(|entry| &entry.id))
+                .chain(next.resource_templates.iter().map(|entry| &entry.id))
+                .all(|id| ids.insert(id.clone()))
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "MCP catalog entry identity repeats",
+                ));
+            }
+            snapshot.mcp_catalog = next.clone();
+            Ok(())
+        }
+        McpCatalogPatch::ServerStatusChanged {
+            previous_revision,
+            next_revision,
+            server,
+            status,
+        } => {
+            if snapshot.mcp_catalog.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next_revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "MCP server status revision is stale",
+                ));
+            }
+            if let Some(current) = snapshot
+                .mcp_catalog
+                .servers
+                .iter_mut()
+                .find(|current| current.name == *server)
+            {
+                current.status = status.clone();
+            } else {
+                snapshot.mcp_catalog.servers.push(SurfaceMcpServer {
+                    name: server.clone(),
+                    status: status.clone(),
+                    prompts_error: None,
+                });
+            }
+            snapshot.mcp_catalog.revision = *next_revision;
+            Ok(())
+        }
+    }
+}
+
+fn pinned_context_source_matches(entry: &SurfacePinnedContextEntry) -> bool {
+    matches!(
+        (entry.kind, &entry.source_revision),
+        (
+            SurfacePinnedContextKind::Memory,
+            PinnedContextSourceRevision::Memory(_)
+        ) | (
+            SurfacePinnedContextKind::File,
+            PinnedContextSourceRevision::File(_)
+        ) | (
+            SurfacePinnedContextKind::User,
+            PinnedContextSourceRevision::User(_)
+        ) | (
+            SurfacePinnedContextKind::System,
+            PinnedContextSourceRevision::System(_)
+        )
+    )
+}
+
+fn apply_pinned_context_patch(
+    snapshot: &mut SurfaceSnapshot,
+    envelope: &SurfaceEventEnvelope,
+    patch: &PinnedContextPatch,
+) -> Result<(), SurfaceReducerError> {
+    match patch {
+        PinnedContextPatch::Added {
+            previous_revision,
+            next_revision,
+            entry,
+        } => {
+            if snapshot.pinned_context.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next_revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "pinned context add revision is stale",
+                ));
+            }
+            if !pinned_context_source_matches(entry) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "pinned context kind and source revision differ",
+                ));
+            }
+            if snapshot
+                .pinned_context
+                .entries
+                .iter()
+                .any(|current| current.id == entry.id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "pinned context identity already exists",
+                ));
+            }
+            snapshot.pinned_context.entries.push(entry.clone());
+            snapshot.pinned_context.revision = *next_revision;
+            Ok(())
+        }
+        PinnedContextPatch::Removed {
+            previous_revision,
+            next_revision,
+            entry_id,
+        } => {
+            if snapshot.pinned_context.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next_revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "pinned context remove revision is stale",
+                ));
+            }
+            let position = snapshot
+                .pinned_context
+                .entries
+                .iter()
+                .position(|entry| entry.id == *entry_id)
+                .ok_or_else(|| {
+                    event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::MissingIdentity,
+                        "pinned context entry does not exist",
+                    )
+                })?;
+            snapshot.pinned_context.entries.remove(position);
+            snapshot.pinned_context.revision = *next_revision;
+            Ok(())
+        }
+        PinnedContextPatch::Reconciled {
+            previous_revision,
+            snapshot: next,
+        } => {
+            if snapshot.pinned_context.revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(next.revision.get())
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "pinned context reconciliation revision is stale",
+                ));
+            }
+            let mut ids = HashSet::new();
+            if next
+                .entries
+                .iter()
+                .any(|entry| !pinned_context_source_matches(entry) || !ids.insert(entry.id.clone()))
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "pinned context reconciliation is not canonical",
+                ));
+            }
+            snapshot.pinned_context = next.clone();
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn surface_item_id(item: &SurfaceItem) -> &SurfaceItemId {
+    match item {
+        SurfaceItem::UserMessage { id, .. }
+        | SurfaceItem::SystemMessage { id, .. }
+        | SurfaceItem::AssistantMessage { id, .. }
+        | SurfaceItem::AssistantReasoning { id, .. }
+        | SurfaceItem::AssistantPlan { id, .. }
+        | SurfaceItem::ToolResultMessage { id, .. } => id,
+    }
+}
+
+fn snapshot_generation<'a>(
+    snapshot: &'a SurfaceSnapshot,
+    fence: &SurfaceOperationFence,
+) -> Option<&'a GenerationRecord> {
+    snapshot
