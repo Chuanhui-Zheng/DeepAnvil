@@ -7229,3 +7229,806 @@ fn apply_operation_patch(
             let operation = if let Some(position) = queued_position {
                 &snapshot.queued_operations[position]
             } else if in_foreground {
+                snapshot.foreground_operation.as_ref().unwrap()
+            } else if let Some(position) = background_history_position {
+                &snapshot.operation_history[position]
+            } else {
+                if snapshot
+                    .operation_history
+                    .iter()
+                    .any(|operation| operation.operation_id == record.operation_id)
+                {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "terminal operation cannot transition again",
+                    ));
+                }
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "operation does not exist",
+                ));
+            };
+            let Some(finalization) = operation.finalization.as_ref() else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "operation terminal lacks finalization",
+                ));
+            };
+            let expected_tool_receipts = snapshot
+                .tools
+                .iter()
+                .filter(|tool| {
+                    operation
+                        .generations
+                        .iter()
+                        .any(|generation| generation.logical_turn_id == tool.request.turn_id)
+                })
+                .filter_map(|tool| tool.result.as_ref())
+                .map(super::projection::SurfaceToolCompletionReceipt::from_result)
+                .collect::<Vec<_>>();
+            if record.completion_proof.tool_receipts != expected_tool_receipts {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "terminal completion proof tool receipts do not match recorded tool results",
+                ));
+            }
+            record.completion_proof.validate().map_err(|error| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    format!("terminal completion proof is invalid: {error}"),
+                )
+            })?;
+            if matches!(
+                record.completion_proof.verification,
+                SurfaceCompletionVerification::Failed { .. }
+            ) && matches!(record.terminal, OperationTerminal::Succeeded { .. })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "successful terminal conflicts with failed verifier evidence",
+                ));
+            }
+            let settled_matches = finalization.expected_settlements.len()
+                == finalization.settled.len()
+                && finalization
+                    .expected_settlements
+                    .iter()
+                    .zip(finalization.settled.iter())
+                    .all(|(expected, settled)| expected == &settled.settlement_id);
+            let terminal_mapping_matches =
+                operation_finalization_matches_terminal(snapshot, operation, finalization, record);
+            let terminal_usage_matches = match &record.terminal {
+                OperationTerminal::Succeeded { usage } => usage == &record.usage,
+                _ => true,
+            } && snapshot.usage.active_operation.as_ref().is_none_or(
+                |(operation_id, usage)| {
+                    operation_id != &record.operation_id || usage == &record.usage
+                },
+            );
+            let terminal_commit_id = commit_id(&batch.commit_class);
+            let phase_proof_matches = match &operation.phase {
+                OperationPhase::Finalizing { finalize_intent_id } => {
+                    finalize_intent_id == &finalization.finalize_intent_id
+                        && degraded_finalizations.get(&record.operation_id).is_none()
+                }
+                OperationPhase::FinalizingDegraded { finalize_intent_id } => degraded_finalizations
+                    .get(&record.operation_id)
+                    .is_some_and(|proof| {
+                        proof.finalize_intent_id == *finalize_intent_id
+                            && proof.selected_cause == finalization.selected_cause
+                            && match &proof.cause {
+                                FinalizationDegradedCause::MissingFinalization {
+                                    terminal_commit_id: proved_commit_id,
+                                    ..
+                                } => {
+                                    proved_commit_id == &finalization.terminal_commit_id
+                                        && terminal_commit_id == proved_commit_id
+                                }
+                                FinalizationDegradedCause::TerminalProjectionPending {
+                                    terminal_commit_id: proved_commit_id,
+                                    terminal_event_id,
+                                    ..
+                                } => {
+                                    proved_commit_id == &finalization.terminal_commit_id
+                                        && terminal_commit_id == proved_commit_id
+                                        && &envelope.event_id == terminal_event_id
+                                }
+                            }
+                    }),
+                OperationPhase::Requested
+                | OperationPhase::Admitted
+                | OperationPhase::Suspended { .. }
+                | OperationPhase::Terminal => false,
+            };
+            if !phase_proof_matches
+                || terminal_commit_id != &finalization.terminal_commit_id
+                || record.finalize_intent_id != finalization.finalize_intent_id
+                || record.settlement_receipts != finalization.settled
+                || !settled_matches
+                || !terminal_mapping_matches
+                || !terminal_usage_matches
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "terminal does not match finalization",
+                ));
+            }
+            if let Some(position) = background_history_position {
+                let operation = &mut snapshot.operation_history[position];
+                operation.phase = OperationPhase::Terminal;
+                operation.terminal = Some(record.clone());
+                snapshot
+                    .background_operations
+                    .remove(background_position.unwrap());
+            } else {
+                let mut operation = if let Some(position) = queued_position {
+                    snapshot.queued_operations.remove(position)
+                } else {
+                    snapshot.foreground_operation.take().unwrap()
+                };
+                operation.phase = OperationPhase::Terminal;
+                operation.terminal = Some(record.clone());
+                snapshot.operation_history.push(operation);
+            }
+            degraded_finalizations.remove(&record.operation_id);
+            Ok(())
+        }
+    }
+}
+
+fn apply_goal_patch(
+    state: &mut SurfaceReducerState,
+    envelope: &SurfaceEventEnvelope,
+    goal_envelope: &GoalPatchEnvelope,
+) -> Result<(), SurfaceReducerError> {
+    match &goal_envelope.patch {
+        GoalPatch::Created { goal } => {
+            if state.snapshot.goal.is_some() {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal already exists",
+                ));
+            }
+            let receipt = &goal_envelope.receipt;
+            if goal.thread_id != state.snapshot.thread.thread_id
+                || goal.goal_revision.get() != 1
+                || receipt.goal_id != goal.goal_id
+                || receipt.goal_revision != goal.goal_revision
+                || receipt.objective_revision != goal.objective_revision
+                || receipt.catalog_revision != goal.catalog_revision
+                || receipt.goal_owner_epoch != goal.goal_owner_epoch
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "created goal identity or receipt revision is stale",
+                ));
+            }
+            if goal.token_budget.is_some_and(|budget| budget <= 0)
+                || !goal_usage_is_nonnegative(&goal.usage)
+                || goal.current_run.as_ref().is_some_and(|run| {
+                    !matches!(goal.state, SurfaceGoalState::Active)
+                        || !matches!(run.phase, SurfaceGoalRunPhase::Preparing)
+                })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "created goal has an invalid initial state",
+                ));
+            }
+            if receipt.row_state
+                != (SurfaceGoalReceiptState::Present {
+                    state: goal.state.clone(),
+                    current_run: goal.current_run.clone(),
+                })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "created goal does not match the receipt post-state",
+                ));
+            }
+            let mut goal = goal.clone();
+            goal.receipt_digest = receipt.receipt_digest.clone();
+            state.snapshot.goal = Some(goal);
+            return Ok(());
+        }
+        GoalPatch::Edited {
+            goal_id,
+            previous_revision,
+            goal,
+        } => {
+            let current = state.snapshot.goal.as_ref().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            let receipt = &goal_envelope.receipt;
+            let expected_objective_revision = current
+                .objective_revision
+                .get()
+                .checked_add(u32::from(goal.objective != current.objective));
+            if current.goal_id != *goal_id
+                || current.goal_revision != *previous_revision
+                || goal.goal_id != *goal_id
+                || goal.thread_id != current.thread_id
+                || goal.thread_id != state.snapshot.thread.thread_id
+                || previous_revision.get().checked_add(1) != Some(goal.goal_revision.get())
+                || expected_objective_revision != Some(goal.objective_revision.get())
+                || goal.goal_owner_epoch != current.goal_owner_epoch
+                || goal.catalog_revision != current.catalog_revision
+                || receipt.goal_id != *goal_id
+                || receipt.goal_revision != goal.goal_revision
+                || receipt.objective_revision != goal.objective_revision
+                || receipt.catalog_revision != goal.catalog_revision
+                || receipt.goal_owner_epoch != goal.goal_owner_epoch
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "edited goal identity or receipt revision is stale",
+                ));
+            }
+            let current_is_quiescent = current
+                .current_run
+                .as_ref()
+                .is_none_or(|run| matches!(run.phase, SurfaceGoalRunPhase::Settled { .. }));
+            if !current_is_quiescent
+                || !matches!(goal.state, SurfaceGoalState::Active)
+                || goal.current_run != current.current_run
+                || goal.usage != current.usage
+                || goal.token_budget.is_some_and(|budget| budget <= 0)
+                || !goal_usage_is_nonnegative(&goal.usage)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "edited goal violates the no-live-run guard",
+                ));
+            }
+            if receipt.row_state
+                != (SurfaceGoalReceiptState::Present {
+                    state: goal.state.clone(),
+                    current_run: goal.current_run.clone(),
+                })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "edited goal does not match the receipt post-state",
+                ));
+            }
+            let mut goal = goal.clone();
+            goal.receipt_digest = receipt.receipt_digest.clone();
+            state.snapshot.goal = Some(goal);
+            return Ok(());
+        }
+        GoalPatch::Removed {
+            goal_id,
+            previous_revision,
+            tombstone_revision,
+        } => {
+            let current = state.snapshot.goal.as_ref().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            let receipt = &goal_envelope.receipt;
+            if current.goal_id != *goal_id
+                || current.goal_revision != *previous_revision
+                || previous_revision.get().checked_add(1) != Some(tombstone_revision.get())
+                || receipt.goal_id != *goal_id
+                || receipt.goal_revision != *tombstone_revision
+                || receipt.objective_revision != current.objective_revision
+                || receipt.catalog_revision <= current.catalog_revision
+                || receipt.goal_owner_epoch != current.goal_owner_epoch
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "removed goal identity or tombstone revision is stale",
+                ));
+            }
+            if receipt.row_state
+                != (SurfaceGoalReceiptState::Removed {
+                    tombstone_revision: *tombstone_revision,
+                })
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "removed goal does not match the tombstone receipt",
+                ));
+            }
+            state.snapshot.goal = None;
+            return Ok(());
+        }
+        GoalPatch::RunStarted { goal_id, goal_run } => {
+            let current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, goal_id, &goal_envelope.receipt) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "goal run receipt is stale",
+                ));
+            }
+            if matches!(current.state, SurfaceGoalState::Complete { .. })
+                || current
+                    .current_run
+                    .as_ref()
+                    .is_some_and(|run| !matches!(run.phase, SurfaceGoalRunPhase::Settled { .. }))
+                || !matches!(goal_run.phase, SurfaceGoalRunPhase::Preparing)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal run cannot start from the current state",
+                ));
+            }
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: SurfaceGoalState::Active,
+                current_run: Some(goal_run.clone()),
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal run receipt does not contain the preparing run",
+                ));
+            }
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::OuterTurnStarted { identity } => {
+            let current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, &identity.goal_id, &goal_envelope.receipt)
+                || !goal_identity_matches_owner(&state.snapshot, &current, identity)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "goal outer-turn identity or receipt is stale",
+                ));
+            }
+            let preparing = current.current_run.as_ref().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal run does not exist",
+                )
+            })?;
+            if !matches!(current.state, SurfaceGoalState::Active)
+                || preparing.goal_run_id != identity.goal_run_id
+                || preparing.operation_id != identity.operation_fence.operation_id
+                || !matches!(preparing.phase, SurfaceGoalRunPhase::Preparing)
+                || identity.operation_fence.generation_id.get() != 0
+                || identity.predecessor_fence.is_some()
+                || identity.outer_turn_count != 1
+                || identity.attempt != GenerationAttempt::Initial
+                || !goal_run_origin_starts_outer_turn(
+                    preparing.run_origin,
+                    identity.outer_turn_origin,
+                )
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal outer turn does not match the preparing run",
+                ));
+            }
+            let mut in_flight = preparing.clone();
+            in_flight.phase = SurfaceGoalRunPhase::InFlight {
+                outer_turn: goal_outer_turn_receipt(identity),
+            };
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: SurfaceGoalState::Active,
+                current_run: Some(in_flight),
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal outer-turn receipt does not contain the in-flight run",
+                ));
+            }
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::IntentRequested {
+            goal_id,
+            outer_turn_id,
+            ..
+        }
+        | GoalPatch::IntentAcknowledged {
+            goal_id,
+            outer_turn_id,
+            ..
+        } => {
+            let current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, goal_id, &goal_envelope.receipt) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "goal intent receipt is stale",
+                ));
+            }
+            let current_outer_turn = current.current_run.as_ref().and_then(|run| {
+                if let SurfaceGoalRunPhase::InFlight { outer_turn } = &run.phase {
+                    Some(outer_turn)
+                } else {
+                    None
+                }
+            });
+            if !matches!(current.state, SurfaceGoalState::Active)
+                || current_outer_turn
+                    .is_none_or(|outer_turn| outer_turn.outer_turn_id != *outer_turn_id)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal intent does not name the active outer turn",
+                ));
+            }
+            if let GoalPatch::IntentAcknowledged { intent, ack, .. } = &goal_envelope.patch {
+                let intent_id = goal_intent_id(intent);
+                let ack_matches = match ack {
+                    SurfaceGoalIntentAck::DeferredToTurnEnd {
+                        intent_id: ack_id,
+                        pending_depth,
+                    } => ack_id == intent_id && *pending_depth > 0,
+                    SurfaceGoalIntentAck::AlreadyPending { intent_id: ack_id } => {
+                        ack_id == intent_id
+                    }
+                    SurfaceGoalIntentAck::Rejected { .. } => true,
+                    SurfaceGoalIntentAck::BlockedAgainstInactive { .. } => false,
+                };
+                if !ack_matches {
+                    return Err(event_error(
+                        envelope,
+                        SurfaceReducerErrorCode::IllegalTransition,
+                        "goal intent acknowledgement does not match the intent",
+                    ));
+                }
+            }
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: SurfaceGoalState::Active,
+                current_run: current.current_run.clone(),
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal intent receipt does not preserve the in-flight run",
+                ));
+            }
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::OuterTurnFinished {
+            identity, usage, ..
+        } => {
+            let mut current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, &identity.goal_id, &goal_envelope.receipt)
+                || !goal_identity_matches_owner(&state.snapshot, &current, identity)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "finished goal outer-turn identity or receipt is stale",
+                ));
+            }
+            let Some(in_flight) = current.current_run.as_ref() else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal run does not exist",
+                ));
+            };
+            let state_can_settle = matches!(
+                current.state,
+                SurfaceGoalState::Active
+                    | SurfaceGoalState::Paused {
+                        reason: SurfaceGoalPauseReason::User
+                            | SurfaceGoalPauseReason::Infrastructure,
+                        ..
+                    }
+            );
+            if !state_can_settle
+                || !goal_run_is_in_flight_for_identity(in_flight, identity)
+                || !goal_usage_is_nonnegative(usage)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal outer turn cannot finish from the current state",
+                ));
+            }
+            let mut settled = in_flight.clone();
+            settled.phase = SurfaceGoalRunPhase::Settled {
+                last_outer_turn: Some(goal_outer_turn_receipt(identity)),
+            };
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: current.state.clone(),
+                current_run: Some(settled),
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "finished goal outer-turn receipt does not contain the settled run",
+                ));
+            }
+            current.usage = accumulate_goal_usage(&current.usage, usage);
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::VerificationCompleted { identity, .. } => {
+            let current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, &identity.goal_id, &goal_envelope.receipt)
+                || !goal_identity_matches_owner(&state.snapshot, &current, identity)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "goal verification identity or receipt is stale",
+                ));
+            }
+            let settled_matches = current
+                .current_run
+                .as_ref()
+                .is_some_and(|run| goal_run_is_settled_for_identity(run, identity));
+            if !settled_matches {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal verification does not name the settled outer turn",
+                ));
+            }
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: current.state.clone(),
+                current_run: current.current_run.clone(),
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal verification receipt does not preserve the settled run",
+                ));
+            }
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::Transitioned {
+            goal_id,
+            transition,
+        } => {
+            let mut current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, goal_id, &goal_envelope.receipt) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "goal transition receipt is stale",
+                ));
+            }
+            if transition.previous != current.state
+                || matches!(current.state, SurfaceGoalState::Complete { .. })
+                || transition.previous == transition.next
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal state transition is invalid",
+                ));
+            }
+            let SurfaceGoalReceiptState::Present {
+                state: receipt_state,
+                current_run: receipt_run,
+            } = &goal_envelope.receipt.row_state
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal transition receipt cannot remove the goal",
+                ));
+            };
+            let run_matches = match &transition.next {
+                SurfaceGoalState::Active => receipt_run == &current.current_run,
+                SurfaceGoalState::Paused { .. } => {
+                    receipt_run.is_none()
+                        || receipt_run.as_ref().is_some_and(|run| {
+                            current.current_run.as_ref() == Some(run)
+                                && matches!(
+                                    run.phase,
+                                    SurfaceGoalRunPhase::Preparing
+                                        | SurfaceGoalRunPhase::InFlight { .. }
+                                )
+                        })
+                }
+                SurfaceGoalState::Blocked { .. }
+                | SurfaceGoalState::BudgetLimited
+                | SurfaceGoalState::Complete { .. } => receipt_run.is_none(),
+            };
+            if receipt_state != &transition.next || !run_matches {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal transition receipt does not match the selected post-state",
+                ));
+            }
+            current.last_transition = Some(transition.clone());
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::Paused {
+            goal_id,
+            goal_run_id,
+            outer_turn_id,
+            state: paused_state,
+        } => {
+            let current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, goal_id, &goal_envelope.receipt) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "paused goal receipt is stale",
+                ));
+            }
+            if !matches!(paused_state, SurfaceGoalState::Paused { .. })
+                || matches!(current.state, SurfaceGoalState::Complete { .. })
+                || !goal_optional_run_identity_matches(
+                    current.current_run.as_ref(),
+                    goal_run_id.as_ref(),
+                    outer_turn_id.as_ref(),
+                )
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "paused goal state or run identity is invalid",
+                ));
+            }
+            let SurfaceGoalReceiptState::Present {
+                state: receipt_state,
+                current_run: receipt_run,
+            } = &goal_envelope.receipt.row_state
+            else {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "paused goal receipt cannot remove the goal",
+                ));
+            };
+            let retained_run_is_valid = receipt_run.is_none()
+                || receipt_run.as_ref().is_some_and(|run| {
+                    current.current_run.as_ref() == Some(run)
+                        && matches!(
+                            run.phase,
+                            SurfaceGoalRunPhase::Preparing | SurfaceGoalRunPhase::InFlight { .. }
+                        )
+                });
+            if receipt_state != paused_state || !retained_run_is_valid {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "paused goal receipt does not match the inactive post-state",
+                ));
+            }
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            return Ok(());
+        }
+        GoalPatch::Recovered {
+            goal_id,
+            stale_run,
+            recovery_message,
+            discarded_continuation,
+        } => {
+            let current = state.snapshot.goal.as_ref().cloned().ok_or_else(|| {
+                event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::MissingIdentity,
+                    "goal does not exist",
+                )
+            })?;
+            if !goal_receipt_is_contiguous(&current, goal_id, &goal_envelope.receipt) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::StaleRevision,
+                    "recovered goal receipt is stale",
+                ));
+            }
+            if !discarded_continuation.get()
+                || stale_run.close_reason != SurfaceGoalCloseReason::Recovery
+                || stale_run.store_commit_id != goal_envelope.receipt.store_commit_id
+                || current.current_run.as_ref() != Some(&stale_run.run)
+            {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::IllegalTransition,
+                    "goal recovery does not close the exact stale run",
+                ));
+            }
+            if state.goal_recoveries.iter().any(|record| {
+                record.goal_id == *goal_id
+                    && record.stale_run.run == stale_run.run
+                    && (record.stale_run.store_commit_id != stale_run.store_commit_id
+                        || record.stale_run.receipt_digest != stale_run.receipt_digest
+                        || record.goal_receipt_digest != goal_envelope.receipt.receipt_digest)
+            }) {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::DuplicateTransition,
+                    "stale goal run already has a different close receipt",
+                ));
+            }
+            let expected_row = SurfaceGoalReceiptState::Present {
+                state: SurfaceGoalState::Paused {
+                    reason: SurfaceGoalPauseReason::Recovery,
+                    message: recovery_message.clone(),
+                },
+                current_run: None,
+            };
+            if goal_envelope.receipt.row_state != expected_row {
+                return Err(event_error(
+                    envelope,
+                    SurfaceReducerErrorCode::GoalReceiptMismatch,
+                    "goal recovery receipt does not contain the recovery pause state",
+                ));
+            }
+            state.snapshot.goal = Some(goal_with_present_receipt(current, &goal_envelope.receipt));
+            state.goal_recoveries.push(AppliedGoalRecoveryRecord {
+                goal_id: goal_id.clone(),
