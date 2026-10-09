@@ -1,0 +1,183 @@
+use std::io::{self, Write};
+
+use serde_json::{Value, json};
+
+use super::super::*;
+
+pub(in crate::server::router) fn is_mcp_elicitation_operation(op: &ClientOp) -> bool {
+    matches!(op, ClientOp::McpElicitationRespond { .. })
+}
+
+pub(in crate::server::router) fn dispatch_mcp_elicitation_operation<W: Write>(
+    state: &mut ServerState,
+    op: &ClientOp,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    match op {
+        ClientOp::McpElicitationRespond {
+            request_id,
+            accepted,
+            content_json,
+        } => run_mcp_elicitation_respond(
+            state,
+            request_id,
+            *accepted,
+            content_json.clone(),
+            id,
+            writer,
+        ),
+        _ => {
+            unreachable!("only MCP elicitation operations can reach the MCP elicitation processor")
+        }
+    }
+}
+
+fn run_mcp_elicitation_respond<W: Write>(
+    state: &mut ServerState,
+    request_id: &str,
+    accepted: bool,
+    content_json: Option<Value>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let response_digest = jsonl_response_digest(&json!({
+        "accepted": accepted,
+        "content": &content_json,
+    }))?;
+    let decision = if accepted {
+        crate::surface::SurfaceMcpElicitationDecision::Accept {
+            content: json_to_surface_data(content_json.unwrap_or_else(|| json!({})))?,
+        }
+    } else {
+        crate::surface::SurfaceMcpElicitationDecision::Decline
+    };
+    let pending = state.direct_interactions.published_route(
+        request_id,
+        direct_interaction_adapter::JsonlDirectInteractionKind::McpElicitation,
+    )?;
+    let pending = match pending {
+        Some(direct_interaction_adapter::JsonlDirectInteractionRoute::McpElicitation {
+            client,
+            interaction_id,
+        }) => Some((client, interaction_id)),
+        Some(direct_interaction_adapter::JsonlDirectInteractionRoute::UserInput { .. }) | None => {
+            None
+        }
+    };
+    let Some(pending) = pending else {
+        return match state
+            .direct_interactions
+            .committed_replay(request_id, response_digest)?
+        {
+            JsonlCommittedReplay::SameResponse => protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::McpElicitationResolved {
+                    request_id: json!(request_id),
+                    accepted: json!(accepted),
+                },
+            ),
+            JsonlCommittedReplay::ConflictingResponse => protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!(
+                    "MCP elicitation request already resolved with a different response: {request_id}"
+                )),
+            ),
+            JsonlCommittedReplay::NotCommitted => protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!("unknown MCP elicitation request: {request_id}")),
+            ),
+        };
+    };
+    let response_request_id = crate::surface::SurfaceRequestId::new();
+    match pending.0.respond_interaction_by_id(
+        response_request_id,
+        pending.1,
+        crate::surface::SurfaceClientInteractionAnswer::McpElicitation { decision },
+    ) {
+        Ok(crate::surface::MutationReply::Committed { .. }) => {}
+        Ok(crate::surface::MutationReply::Deferred { mutation, .. }) => {
+            state.direct_interactions.mark_committed_pending(
+                request_id,
+                &mutation,
+                response_digest,
+            )?;
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!(
+                    "MCP elicitation response is awaiting durable reconciliation: {request_id}"
+                )),
+            );
+        }
+        Ok(crate::surface::MutationReply::Uncommitted { .. }) | Err(_) => {
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!(
+                    "MCP elicitation request is no longer active: {request_id}"
+                )),
+            );
+        }
+    }
+    state
+        .direct_interactions
+        .settle_committed(request_id, response_digest)?;
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::McpElicitationResolved {
+            request_id: json!(request_id),
+            accepted: json!(accepted),
+        },
+    )
+}
+
+fn json_to_surface_data(value: Value) -> io::Result<crate::surface::SurfaceDataValue> {
+    Ok(match value {
+        Value::Null => crate::surface::SurfaceDataValue::Null,
+        Value::Bool(value) => crate::surface::SurfaceDataValue::Boolean(value),
+        Value::Number(value) => {
+            if let Some(value) = value.as_u64() {
+                crate::surface::SurfaceDataValue::Unsigned(value)
+            } else if let Some(value) = value.as_i64().filter(|value| *value < 0) {
+                crate::surface::SurfaceDataValue::Integer(
+                    crate::surface::NegativeI64::try_new(value)
+                        .map_err(|error| io::Error::other(error.to_string()))?,
+                )
+            } else {
+                crate::surface::SurfaceDataValue::Number(
+                    crate::surface::FiniteF64::try_new(
+                        value
+                            .as_f64()
+                            .ok_or_else(|| io::Error::other("invalid MCP response number"))?,
+                    )
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                )
+            }
+        }
+        Value::String(value) => {
+            crate::surface::SurfaceDataValue::String(crate::surface::DisplayText::new(value))
+        }
+        Value::Array(values) => crate::surface::SurfaceDataValue::Array(
+            values
+                .into_iter()
+                .map(json_to_surface_data)
+                .collect::<io::Result<Vec<_>>>()?,
+        ),
+        Value::Object(values) => crate::surface::SurfaceDataValue::Object(
+            values
+                .into_iter()
+                .map(|(name, value)| {
+                    Ok(crate::surface::SurfaceDataProperty {
+                        name: crate::surface::DisplayText::new(name),
+                        value: Box::new(json_to_surface_data(value)?),
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?,
+        ),
+    })
+}
