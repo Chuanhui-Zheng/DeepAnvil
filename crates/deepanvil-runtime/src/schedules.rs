@@ -2165,3 +2165,725 @@ mod tests {
         assert_eq!(
             describe_rule(&Rule::Every {
                 n: 30,
+                unit: Unit::Minutes
+            }),
+            "every 30 minutes"
+        );
+        assert_eq!(
+            describe_rule(&Rule::At {
+                hour: 9,
+                minute: 0,
+                days: Days::Every
+            }),
+            "every day at 09:00"
+        );
+        assert_eq!(describe_rule(&weekdays), "weekdays at 09:00");
+        assert_eq!(describe_rule(&named), "Mon, Wed, Fri at 18:30");
+    }
+
+    // One test transition at 02:00 UTC on March 8, with a one-hour change.
+    #[derive(Clone)]
+    struct ChangingZone {
+        forward: bool,
+    }
+
+    impl TimeZone for ChangingZone {
+        type Offset = FixedOffset;
+
+        fn from_offset(offset: &FixedOffset) -> Self {
+            Self {
+                forward: offset.local_minus_utc() > 0,
+            }
+        }
+
+        fn offset_from_local_date(&self, date: &NaiveDate) -> LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_local_datetime(&self, date: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            let before = self.offset_from_utc_datetime(&local(7, 0, 0));
+            let after = self.offset_from_utc_datetime(&local(9, 0, 0));
+            let before_matches = self.offset_from_utc_datetime(
+                &(*date - chrono::Duration::seconds(i64::from(before.local_minus_utc()))),
+            ) == before;
+            let after_matches = self.offset_from_utc_datetime(
+                &(*date - chrono::Duration::seconds(i64::from(after.local_minus_utc()))),
+            ) == after;
+            match (before_matches, after_matches) {
+                (true, true) => LocalResult::Ambiguous(before, after),
+                (true, false) => LocalResult::Single(before),
+                (false, true) => LocalResult::Single(after),
+                (false, false) => LocalResult::None,
+            }
+        }
+
+        fn offset_from_utc_date(&self, date: &NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, date: &NaiveDateTime) -> FixedOffset {
+            let offset = match (self.forward, *date < local(8, 2, 0)) {
+                (true, false) => 3600,
+                (false, false) => -3600,
+                _ => 0,
+            };
+            FixedOffset::east_opt(offset).unwrap()
+        }
+    }
+
+    #[test]
+    fn at_time_in_a_spring_gap_moves_to_the_first_real_minute() {
+        let rule = Rule::At {
+            hour: 2,
+            minute: 30,
+            days: Days::Every,
+        };
+        let zone = ChangingZone { forward: true };
+        let utc_ms = |day, hour, minute| local(day, hour, minute).and_utc().timestamp_millis();
+        assert_eq!(
+            next_times(&rule, utc_ms(8, 0, 0), 2, &zone),
+            [utc_ms(8, 2, 0), utc_ms(9, 1, 30)]
+        );
+    }
+
+    #[test]
+    fn at_time_in_a_fall_fold_runs_once_at_the_earlier_instant() {
+        let rule = Rule::At {
+            hour: 1,
+            minute: 30,
+            days: Days::Every,
+        };
+        let zone = ChangingZone { forward: false };
+        let utc_ms = |day, hour, minute| local(day, hour, minute).and_utc().timestamp_millis();
+        assert_eq!(
+            next_times(&rule, utc_ms(8, 0, 0), 2, &zone),
+            [utc_ms(8, 1, 30), utc_ms(9, 2, 30)]
+        );
+        assert_eq!(
+            next_times(&rule, utc_ms(8, 2, 0), 1, &zone),
+            [utc_ms(9, 2, 30)]
+        );
+    }
+
+    #[test]
+    fn normalize_and_commit_allocate_ids_only_after_confirmation() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        let mut view = store.subscribe();
+        let first = store.normalize(None, draft(interval()), &Utc).unwrap();
+        let duplicate = store.normalize(None, draft(interval()), &Utc).unwrap();
+        assert_eq!(first, duplicate);
+        assert_eq!(
+            (
+                first.id.as_str(),
+                first.revision,
+                first.run_limit_secs,
+                first.failure_limit
+            ),
+            ("s1", 1, 1800, 3)
+        );
+        assert!(store.list().is_empty());
+        assert!(!view.has_changed().unwrap());
+        store.commit(first).unwrap();
+        assert_eq!(view.borrow_and_update().tasks[0].id, "s1");
+        assert!(matches!(
+            store.commit(duplicate),
+            Err(ScheduleError::Stale { .. })
+        ));
+        now.store(MINUTE, Ordering::SeqCst);
+        let mut edit = draft(interval());
+        edit.name = "Read CI".into();
+        let preview = store.normalize(Some("s1"), edit, &Utc).unwrap();
+        assert_eq!(
+            (preview.revision, preview.next_due_at_ms),
+            (2, Some(10 * MINUTE))
+        );
+        store.pause("s1", PausedBy::Person).unwrap();
+        assert!(matches!(
+            store.commit(preview),
+            Err(ScheduleError::Stale { .. })
+        ));
+        store.resume("s1", &Utc).unwrap();
+        let changed = store
+            .normalize(
+                Some("s1"),
+                draft(Rule::Every {
+                    n: 5,
+                    unit: Unit::Minutes,
+                }),
+                &Utc,
+            )
+            .unwrap();
+        assert_eq!(changed.next_due_at_ms, Some(6 * MINUTE));
+    }
+
+    #[test]
+    fn drafts_validate_text_limits_and_deleted_tasks_do_not_count() {
+        let store = ScheduleStore::restore(None, None);
+        for (name, prompt, error) in [
+            (" ".into(), "do it".into(), ScheduleError::EmptyName),
+            ("name".into(), "\t".into(), ScheduleError::EmptyPrompt),
+            ("猫".repeat(81), "do it".into(), ScheduleError::NameTooLong),
+            (
+                "name".into(),
+                "猫".repeat(4001),
+                ScheduleError::PromptTooLong,
+            ),
+        ] {
+            let request = TaskDraft {
+                name,
+                prompt,
+                ..draft(interval())
+            };
+            assert_eq!(store.normalize(None, request, &Utc), Err(error));
+        }
+        for id in 1..=10 {
+            assert_eq!(create(&store, interval()).id, format!("s{id}"));
+        }
+        assert_eq!(
+            store.normalize(None, draft(interval()), &Utc),
+            Err(ScheduleError::TooMany)
+        );
+        store.delete("s2").unwrap();
+        assert_eq!(
+            store.normalize(Some("s2"), draft(interval()), &Utc),
+            Err(ScheduleError::Deleted("s2".into()))
+        );
+        assert_eq!(create(&store, interval()).id, "s11");
+    }
+
+    #[test]
+    fn pause_resume_and_delete_preserve_history_and_sort_the_view() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        let now = clock(&store, 0);
+        create(&store, interval());
+        create(
+            &store,
+            Rule::Every {
+                n: 5,
+                unit: Unit::Minutes,
+            },
+        );
+        create(&store, interval());
+        store.pause("s1", PausedBy::Person).unwrap();
+        assert_eq!(
+            store
+                .list()
+                .into_iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>(),
+            ["s2", "s3", "s1"]
+        );
+        assert_eq!(store.view().tasks[2].next_due_at_ms, None);
+        now.store(12 * MINUTE, Ordering::SeqCst);
+        assert_eq!(
+            store.resume("s1", &Utc).unwrap().next_due_at_ms,
+            Some(22 * MINUTE)
+        );
+        store.write_notes("s1", "keep me", None).unwrap();
+        store.delete("s1").unwrap();
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(store.notes("s1").unwrap(), "keep me");
+        let saved = SessionWriter::read_schedules_snapshot(session.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.tasks[0].state, TaskState::Deleted);
+        assert_eq!(saved.tasks[0].next_due_at_ms, None);
+    }
+
+    #[test]
+    fn take_due_claims_one_make_up_and_saves_before_returning() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        let now = clock(&store, 0);
+        create(&store, interval());
+        now.store(27 * MINUTE, Ordering::SeqCst);
+        let [run] = store.take_due(&Utc).try_into().unwrap();
+        assert_eq!(
+            (run.run_id.as_str(), run.due_at_ms, run.makes_up),
+            ("s1-600000", 10 * MINUTE, true)
+        );
+        let restored = ScheduleStore::restore(Some(session.path()), None);
+        let task = &restored.view().tasks[0];
+        assert_eq!(task.in_flight.as_ref().unwrap().run_id, run.run_id);
+        assert_eq!(task.last_started_at_ms, Some(27 * MINUTE));
+        assert_eq!(task.next_due_at_ms, Some(37 * MINUTE));
+        assert!(store.take_due(&Utc).is_empty());
+    }
+
+    #[test]
+    fn one_unwritable_history_does_not_hold_other_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::restore(None, Some(dir.path().into()));
+        let now = clock(&store, 0);
+        create(&store, interval());
+        store.run_now("s1", &Utc).unwrap();
+        let blocked = dir.path().join("s1");
+        std::fs::write(&blocked, "blocks the history directory").unwrap();
+        create(&store, interval());
+
+        now.store(10 * MINUTE, Ordering::SeqCst);
+        let [run] = store.take_due(&Utc).try_into().unwrap();
+        assert_eq!(run.task.id, "s2");
+        for _ in 0..2 {
+            assert!(store.take_due(&Utc).is_empty());
+            let task = store
+                .list()
+                .into_iter()
+                .find(|task| task.id == "s1")
+                .unwrap();
+            assert_eq!(task.next_due_at_ms, Some(10 * MINUTE));
+        }
+        std::fs::remove_file(blocked).unwrap();
+        assert!(store.take_due(&Utc).is_empty());
+        assert_eq!(store.runs("s1", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manual_run_refuses_a_task_already_in_flight() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        create(&store, interval());
+        store.run_now("s1", &Utc).unwrap();
+        assert_eq!(
+            store.run_now("s1", &Utc),
+            Err(ScheduleError::AlreadyRunning("s1".into()))
+        );
+    }
+
+    #[test]
+    fn changing_zones_recomputes_only_future_at_rules() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        for hour in [1, 3] {
+            create(
+                &store,
+                Rule::At {
+                    hour,
+                    minute: 0,
+                    days: Days::Every,
+                },
+            );
+        }
+        create(&store, interval());
+        now.store(60 * MINUTE, Ordering::SeqCst);
+        store
+            .recompute_at_rules(&FixedOffset::east_opt(3600).unwrap())
+            .unwrap();
+        let due = |id| {
+            store
+                .list()
+                .into_iter()
+                .find(|task| task.id == id)
+                .unwrap()
+                .next_due_at_ms
+        };
+        assert_eq!(due("s1"), Some(60 * MINUTE));
+        assert_eq!(due("s2"), Some(120 * MINUTE));
+        assert_eq!(due("s3"), Some(10 * MINUTE));
+    }
+
+    #[test]
+    fn live_view_changes_without_saving_the_snapshot() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        clock(&store, 0);
+        create(&store, interval());
+        let before = std::fs::read(session.path()).unwrap();
+        let mut updates = store.subscribe();
+        let mut run = LiveRun {
+            task_id: "s1".into(),
+            task_name: "Check changes".into(),
+            run_id: "s1-0".into(),
+            agent_task_id: "task-scheduled-test".into(),
+            thread_id: None,
+            started_at_ms: 0,
+        };
+        store.set_live(run.clone());
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(updates.borrow_and_update().live, [run.clone()]);
+        run.thread_id = Some("child".into());
+        store.set_live(run.clone());
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(updates.borrow_and_update().live, [run.clone()]);
+        store.clear_live(&run.run_id);
+        assert!(updates.has_changed().unwrap());
+        assert!(updates.borrow_and_update().live.is_empty());
+        assert_eq!(std::fs::read(session.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn take_due_coalesces_five_overlaps_without_changing_the_start() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        create(&store, interval());
+        now.store(10 * MINUTE, Ordering::SeqCst);
+        assert!(!store.take_due(&Utc)[0].makes_up);
+        now.store(65 * MINUTE, Ordering::SeqCst);
+        assert!(store.take_due(&Utc).is_empty());
+        assert!(store.take_due(&Utc).is_empty());
+        let records = store.runs("s1", 5).unwrap();
+        assert_eq!(
+            records.iter().map(|row| row.due_at_ms).collect::<Vec<_>>(),
+            [20 * MINUTE]
+        );
+        assert!(records.iter().all(|row| row.outcome == Outcome::Skipped
+            && row.reason.as_deref()
+                == Some("the previous run was still under way (and 4 later occurrences)")));
+        let task = &store.view().tasks[0];
+        assert_eq!(task.last_started_at_ms, Some(10 * MINUTE));
+        assert_eq!(task.next_due_at_ms, Some(70 * MINUTE));
+    }
+
+    #[test]
+    fn run_now_works_while_paused_and_only_moves_an_active_interval() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        create(&store, interval());
+        let at = create(
+            &store,
+            Rule::At {
+                hour: 9,
+                minute: 0,
+                days: Days::Every,
+            },
+        );
+        now.store(3 * MINUTE, Ordering::SeqCst);
+        let run = store.run_now("s1", &Utc).unwrap();
+        assert_eq!((run.due_at_ms, run.makes_up), (3 * MINUTE, false));
+        assert_eq!(store.view().tasks[0].next_due_at_ms, Some(13 * MINUTE));
+        assert!(store.run_now("s1", &Utc).is_err());
+        store
+            .settle(&run.run_id, end(Outcome::Nothing, 3 * MINUTE), &Utc)
+            .unwrap();
+        store.pause("s1", PausedBy::Person).unwrap();
+        let second = store.run_now("s1", &Utc).unwrap();
+        assert_ne!(second.run_id, run.run_id);
+        assert_eq!(second.task.next_due_at_ms, None);
+        assert_eq!(
+            store.run_now("s2", &Utc).unwrap().task.next_due_at_ms,
+            at.next_due_at_ms
+        );
+    }
+
+    #[test]
+    fn capacity_skip_restores_the_previous_start_and_consumes_the_occurrence() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        create(&store, interval());
+        now.store(10 * MINUTE, Ordering::SeqCst);
+        let run = store.take_due(&Utc).pop().unwrap();
+        store.skip(&run, "capacity", &Utc).unwrap();
+        assert_eq!(store.view().tasks[0].last_started_at_ms, None);
+        now.store(20 * MINUTE, Ordering::SeqCst);
+        let run = store.take_due(&Utc).pop().unwrap();
+        store
+            .settle(&run.run_id, end(Outcome::Report, 20 * MINUTE), &Utc)
+            .unwrap();
+        now.store(33 * MINUTE, Ordering::SeqCst);
+        let failed_admission = store.take_due(&Utc).pop().unwrap();
+        store.skip(&failed_admission, "capacity", &Utc).unwrap();
+        assert!(store.take_due(&Utc).is_empty());
+        let task = &store.view().tasks[0];
+        assert_eq!(task.last_started_at_ms, Some(20 * MINUTE));
+        assert_eq!(task.next_due_at_ms, Some(40 * MINUTE));
+        assert_eq!(task.last_outcome, Some(Outcome::Skipped));
+        let history = store.runs("s1", 1).unwrap();
+        assert_eq!(history[0].reason.as_deref(), Some("capacity"));
+        assert_eq!(history[0].run_session, None);
+    }
+
+    #[test]
+    fn settle_counts_outcomes_once_and_resume_restarts_a_failure_pause() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        create(&store, interval());
+        for (outcome, streak) in [
+            (Outcome::Failed, 1),
+            (Outcome::Interrupted, 1),
+            (Outcome::Skipped, 1),
+            (Outcome::Nothing, 0),
+            (Outcome::Failed, 1),
+            (Outcome::Report, 0),
+            (Outcome::Failed, 1),
+            (Outcome::Failed, 2),
+            (Outcome::Failed, 3),
+        ] {
+            let run = store.run_now("s1", &Utc).unwrap();
+            let finished = store.settle(&run.run_id, end(outcome, 500), &Utc).unwrap();
+            assert_eq!(finished.failures_in_a_row, streak);
+            assert_eq!(finished.last_outcome, Some(outcome));
+            assert!(matches!(
+                store.settle(&run.run_id, end(Outcome::Failed, 1000), &Utc),
+                Err(ScheduleError::NotFound(_))
+            ));
+        }
+        let history = store.runs("s1", 20).unwrap();
+        assert_eq!(history.len(), 9);
+        assert_eq!(
+            (
+                history[0].duration_ms,
+                history[0].tokens,
+                history[0].cost,
+                history[0].run_session.as_deref()
+            ),
+            (500, 12, 0.25, Some("child"))
+        );
+        let task = &store.view().tasks[0];
+        assert_eq!(
+            task.state,
+            TaskState::Paused {
+                by: PausedBy::Failures
+            }
+        );
+        assert_eq!(task.next_due_at_ms, None);
+        assert_eq!(store.resume("s1", &Utc).unwrap().failures_in_a_row, 0);
+    }
+
+    #[test]
+    fn a_manually_paused_task_that_reaches_its_failure_limit_resets_on_resume() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        let draft = TaskDraft {
+            failure_limit: Some(1),
+            ..draft(interval())
+        };
+        store
+            .commit(store.normalize(None, draft, &Utc).unwrap())
+            .unwrap();
+        store.pause("s1", PausedBy::Person).unwrap();
+        let run = store.run_now("s1", &Utc).unwrap();
+        let task = store
+            .settle(&run.run_id, end(Outcome::Failed, 0), &Utc)
+            .unwrap();
+        assert_eq!(
+            task.state,
+            TaskState::Paused {
+                by: PausedBy::Failures
+            }
+        );
+        assert_eq!(store.resume("s1", &Utc).unwrap().failures_in_a_row, 0);
+    }
+
+    #[test]
+    fn a_recovered_overlap_skip_cannot_launch_the_same_occurrence() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let now = clock(&store, 0);
+        create(&store, interval());
+        now.store(10 * MINUTE, Ordering::SeqCst);
+        assert_eq!(store.take_due(&Utc).len(), 1);
+        let before_skip = std::fs::read(session.path()).unwrap();
+        now.store(65 * MINUTE, Ordering::SeqCst);
+        assert!(store.take_due(&Utc).is_empty());
+        // Simulate losing the snapshot after the overlap record reached disk.
+        std::fs::write(session.path(), before_skip).unwrap();
+        let restored = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        clock(&restored, 65 * MINUTE);
+        assert_eq!(
+            restored.settle_interrupted_on_restore(&Utc)[0].outcome,
+            Outcome::Interrupted
+        );
+        assert!(restored.take_due(&Utc).is_empty());
+        assert_eq!(restored.view().tasks[0].next_due_at_ms, Some(70 * MINUTE));
+        assert_eq!(restored.runs("s1", 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn restore_settles_interrupted_runs_once_and_preserves_a_durable_end() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let now = clock(&store, 0);
+        create(&store, interval());
+        create(&store, interval());
+        now.store(10 * MINUTE, Ordering::SeqCst);
+        let runs = store.take_due(&Utc);
+        let before_end = std::fs::read(session.path()).unwrap();
+        store
+            .settle(&runs[0].run_id, end(Outcome::Failed, 11 * MINUTE), &Utc)
+            .unwrap();
+        // The run file reached disk but the settlement snapshot did not.
+        std::fs::write(session.path(), before_end).unwrap();
+        let restored = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        clock(&restored, 12 * MINUTE);
+        let rows = restored.settle_interrupted_on_restore(&Utc);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].outcome, Outcome::Failed);
+        assert_eq!(rows[1].outcome, Outcome::Interrupted);
+        assert_eq!(rows[1].reason.as_deref(), Some("DeepAnvil quit during the run"));
+        assert_eq!(restored.runs("s1", 10).unwrap().len(), 1);
+        assert_eq!(restored.runs("s2", 10).unwrap().len(), 1);
+        assert_eq!(restored.list()[0].failures_in_a_row, 1);
+        assert!(restored.settle_interrupted_on_restore(&Utc).is_empty());
+        let reopened = ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        assert!(reopened.settle_interrupted_on_restore(&Utc).is_empty());
+    }
+
+    #[test]
+    fn pending_deliveries_freeze_fields_and_only_include_reports_and_failures() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        create(&store, interval());
+        let zone = FixedOffset::east_opt(8 * 3600).unwrap();
+        for outcome in [
+            Outcome::Nothing,
+            Outcome::Skipped,
+            Outcome::Interrupted,
+            Outcome::Report,
+            Outcome::Failed,
+            Outcome::Failed,
+            Outcome::Failed,
+        ] {
+            let run = store.run_now("s1", &Utc).unwrap();
+            store
+                .settle(
+                    &run.run_id,
+                    RunEnd {
+                        reason: (outcome == Outcome::Failed).then(|| "reason".into()),
+                        text: Some("details".into()),
+                        ..end(outcome, 0)
+                    },
+                    &zone,
+                )
+                .unwrap();
+        }
+        let renamed = TaskDraft {
+            name: "New name".into(),
+            ..draft(interval())
+        };
+        store
+            .commit(store.normalize(Some("s1"), renamed, &Utc).unwrap())
+            .unwrap();
+        let owed = store.deliverable();
+        assert_eq!(owed.len(), 4);
+        for (index, report) in owed.iter().enumerate() {
+            assert_eq!(report.pending.name, "Check CI");
+            assert_eq!(report.pending.task_id, "s1");
+            assert_eq!(report.pending.due, "1970-01-01 08:00");
+            assert_eq!(report.pending.run_session.as_deref(), Some("child"));
+            assert_eq!(report.pending.paused_after, (index == 3).then_some(3));
+            assert_eq!(report.text, if index == 0 { "details" } else { "reason" });
+        }
+        assert!(
+            store
+                .runs("s1", 10)
+                .unwrap()
+                .iter()
+                .filter(|row| row.outcome != Outcome::Report)
+                .all(|row| row.text.is_none())
+        );
+    }
+
+    #[test]
+    fn a_report_keeps_what_its_run_read_from_outside_the_workspace() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let restore = || ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let store = restore();
+        clock(&store, 0);
+        create(&store, interval());
+        for read in [Some("web_fetch https://example.com/a token=\"demo"), None] {
+            let run = store.run_now("s1", &Utc).unwrap();
+            store
+                .settle_run_with_details(&run.run_id, end(Outcome::Report, 0), &Utc, None, 0, read)
+                .unwrap();
+        }
+        // Saved as people may see it, the same in memory and on disk.
+        for store in [store, restore()] {
+            let reads = store
+                .deliverable()
+                .into_iter()
+                .map(|report| report.pending.external_read)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reads,
+                [
+                    Some("web_fetch https://example.com/a token=\"<redacted>".to_owned()),
+                    None
+                ]
+            );
+            let unread = serde_json::to_value(&store.deliverable()[1].pending).unwrap();
+            assert!(unread.get("external_read").is_none(), "{unread}");
+        }
+    }
+
+    #[test]
+    fn task_five_snapshot_restores_without_delivery_field() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(session.path(), concat!(r#"{"type":"runtime.schedules.snapshot","ignorable":true,"version":1,"next_id":2,"tasks":[]}"#, "\n")).unwrap();
+        let snapshot = SessionWriter::read_schedules_snapshot(session.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.next_id, 2);
+        assert!(snapshot.pending_deliveries.is_empty());
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        assert!(!store.view().read_only);
+        assert!(store.deliverable().is_empty());
+    }
+
+    #[test]
+    fn pending_delivery_recovers_from_history_and_acknowledgment_persists() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let restore = || ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let store = restore();
+        clock(&store, 0);
+        create(&store, interval());
+        create(&store, interval());
+        let expected = "é".repeat(8192);
+        for (task, text, cut) in [
+            ("s1", format!("a{expected}"), true),
+            ("s2", expected.clone(), false),
+        ] {
+            let run = store.run_now(task, &Utc).unwrap();
+            let mut state = store.state.lock().unwrap();
+            let task = state.snapshot.live_task(task).unwrap();
+            let record = RunRecord::from_end(
+                task,
+                task.in_flight.as_ref().unwrap(),
+                RunEnd {
+                    text: Some(text),
+                    ..end(Outcome::Report, 0)
+                },
+            );
+            let expected = if cut {
+                format!(
+                    "a{}\n\n[Cut here at 16 KiB. The whole report is in the run's conversation.]",
+                    "é".repeat(8191)
+                )
+            } else {
+                expected.clone()
+            };
+            assert_eq!(record.text.as_deref(), Some(expected.as_str()));
+            state.files.record_runs(&run.task.id, vec![record]).unwrap();
+        }
+        drop(store);
+        let store = restore();
+        assert_eq!(store.settle_interrupted_on_restore(&Utc).len(), 2);
+        let owed = store.deliverable();
+        assert_eq!(owed.len(), 2);
+        assert_eq!(owed[1].text, expected);
+        std::fs::remove_file(dir.path().join("s1/runs.jsonl")).unwrap();
+        assert_eq!(
+            store.deliverable()[0].text,
+            "The report could not be read from the task's history. It is in the run's conversation."
+        );
+        assert_eq!(store.deliverable()[1].text, expected);
+        store.delivered(&owed[0].pending.run_id).unwrap();
+        assert_eq!(restore().deliverable().len(), 1);
+        let mut snapshot = SessionWriter::read_schedules_snapshot(session.path())
+            .unwrap()
+            .unwrap();
+        snapshot.version += 1;
+        SessionWriter::write_schedules_snapshot(session.path(), &snapshot).unwrap();
+        let store = restore();
+        assert!(store.deliverable().is_empty());
+        assert_eq!(
+            store.delivered(&owed[1].pending.run_id),
+            Err(ScheduleError::ReadOnly)
+        );
+    }
+}
