@@ -721,3 +721,725 @@ impl ScheduleStore {
                         (last, later)
                     };
                     let reason = match later {
+                        0 => OVERLAP_REASON.to_owned(),
+                        1 => format!("{OVERLAP_REASON} (and 1 later occurrence)"),
+                        count => format!("{OVERLAP_REASON} (and {count} later occurrences)"),
+                    };
+                    let flight = InFlight {
+                        run_id: format!("{}-{due_at}", task.id),
+                        due_at_ms: due_at,
+                        started_at_ms: now,
+                        ..InFlight::default()
+                    };
+                    let mut record = RunRecord::from_end(
+                        task,
+                        &flight,
+                        RunEnd::without_usage(Outcome::Skipped, &reason, now),
+                    );
+                    record.last_overlap_at_ms = Some(last);
+                    let Ok((records, previous_overlap)) = files.record_runs(&task.id, vec![record])
+                    else {
+                        continue;
+                    };
+                    let recorded = &records[0];
+                    let last = recorded.last_overlap_at_ms.unwrap_or(recorded.due_at_ms);
+                    let last = last.max(previous_overlap.unwrap_or(last));
+                    task.last_scheduled_due_at_ms = Some(last);
+                    task.next_due_at_ms = next_time(&task.rule, last, tz);
+                    task.last_outcome = Some(Outcome::Skipped);
+                    continue;
+                }
+                let next_after_due = next_time(&task.rule, due_at, tz);
+                let makes_up = next_after_due.is_some_and(|at| at <= now)
+                    || wake_gap.is_some_and(|gap| gap.contains(&due_at));
+                let previous_due = task.next_due_at_ms;
+                task.next_due_at_ms = next_time(&task.rule, now, tz);
+                task.last_scheduled_due_at_ms = Some(due_at);
+                let run = task.start(
+                    format!("{}-{due_at}", task.id),
+                    due_at,
+                    now,
+                    makes_up,
+                    previous_due,
+                );
+                due.push(run);
+            }
+            due.sort_by_key(|run| (run.due_at_ms, task_number(&run.task.id)));
+            Ok(due)
+        });
+        match result {
+            Ok(runs) => runs,
+            Err(ScheduleError::ReadOnly) => Vec::new(),
+            Err(error) => {
+                eprintln!("deepanvil: failed to take due schedules: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn run_now<Tz: TimeZone>(&self, id: &str, tz: &Tz) -> Result<DueRun, ScheduleError> {
+        let now = self.now_ms();
+        self.change(|snapshot, _| {
+            let index = snapshot.live_index(id)?;
+            let task = &mut snapshot.tasks[index];
+            if task.in_flight.is_some() {
+                return Err(ScheduleError::AlreadyRunning(id.to_owned()));
+            }
+            let previous_due = task.next_due_at_ms;
+            if task.state == TaskState::Active && matches!(task.rule, Rule::Every { .. }) {
+                task.next_due_at_ms = Some(required_next(&task.rule, now, tz)?);
+            }
+            // A manual run can share the millisecond of other manual or scheduled runs.
+            let run_id = format!("{id}-{now}-{}", uuid::Uuid::new_v4());
+            Ok(task.start(run_id, now, now, false, previous_due))
+        })
+    }
+
+    pub fn skip<Tz: TimeZone>(
+        &self,
+        run: &DueRun,
+        reason: &str,
+        tz: &Tz,
+    ) -> Result<(), ScheduleError> {
+        self.settle(
+            &run.run_id,
+            RunEnd::without_usage(Outcome::Skipped, reason, self.now_ms()),
+            tz,
+        )
+        .map(|_| ())
+    }
+
+    pub fn settle<Tz: TimeZone>(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        tz: &Tz,
+    ) -> Result<Task, ScheduleError> {
+        self.settle_run(run_id, end, tz).map(|(task, _)| task)
+    }
+
+    pub(crate) fn settle_run<Tz: TimeZone>(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        tz: &Tz,
+    ) -> Result<(Task, RunRecord), ScheduleError> {
+        self.settle_run_with_details(run_id, end, tz, None, 0, None)
+    }
+
+    pub(crate) fn settle_run_with_details<Tz: TimeZone>(
+        &self,
+        run_id: &str,
+        mut end: RunEnd,
+        tz: &Tz,
+        duration: Option<Duration>,
+        background_stopped: u32,
+        external_read: Option<&str>,
+    ) -> Result<(Task, RunRecord), ScheduleError> {
+        if end.outcome == Outcome::Failed
+            && let Some(reason) = end.reason.as_deref()
+            && let Some(index_failure) = reason.strip_prefix("The run could not start: ")
+            && index_failure.starts_with(crate::tasks::TASK_INDEX_WRITE_FAILURE_PREFIX)
+        {
+            end.reason = Some(index_failure.to_owned());
+        }
+        self.change(|snapshot, files| {
+            let task = snapshot
+                .tasks
+                .iter_mut()
+                .find(|task| {
+                    task_number(&task.id).is_some()
+                        && task
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|flight| flight.run_id == run_id)
+                })
+                .ok_or_else(|| ScheduleError::NotFound(run_id.to_owned()))?;
+            let flight = task.in_flight.take().expect("found in-flight run");
+            let mut proposed = RunRecord::from_end(task, &flight, end);
+            proposed.background_stopped = background_stopped;
+            if let Some(duration) = duration {
+                proposed.duration_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+            }
+            let (mut records, last_overlap) = files.record_runs(&task.id, vec![proposed])?;
+            // The overlap journal may be ahead of the due cursor after a crash.
+            task.last_scheduled_due_at_ms = task.last_scheduled_due_at_ms.max(last_overlap);
+            let record = records.pop().expect("one terminal record");
+            let before = task.state;
+            task.apply_end(&flight, &record)?;
+            if matches!(record.outcome, Outcome::Report | Outcome::Failed) {
+                let due = DateTime::from_timestamp_millis(record.due_at_ms).map_or_else(
+                    || record.due_at_ms.to_string(),
+                    |time| {
+                        time.with_timezone(tz)
+                            .naive_local()
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    },
+                );
+                snapshot.pending_deliveries.push(PendingDelivery {
+                    run_id: record.run_id.clone(),
+                    task_id: task.id.clone(),
+                    name: task.name.clone(),
+                    due,
+                    outcome: record.outcome,
+                    run_session: record.run_session.clone(),
+                    paused_after: (before != task.state
+                        && task.state
+                            == TaskState::Paused {
+                                by: PausedBy::Failures,
+                            })
+                    .then_some(task.failures_in_a_row),
+                    external_read: external_read.map(crate::thread_store::redact_sensitive_text),
+                });
+            }
+            Ok((task.clone(), record))
+        })
+    }
+
+    pub fn settle_interrupted_on_restore<Tz: TimeZone>(&self, tz: &Tz) -> Vec<RunRecord> {
+        let now = self.now_ms();
+        let run_ids = {
+            let state = self.state.lock().expect("schedule state lock");
+            if state.read_only {
+                return Vec::new();
+            }
+            state
+                .snapshot
+                .tasks
+                .iter()
+                .filter_map(|task| Some(task.in_flight.as_ref()?.run_id.clone()))
+                .collect::<Vec<_>>()
+        };
+        run_ids
+            .into_iter()
+            .filter_map(|id| {
+                let interrupted =
+                    RunEnd::without_usage(Outcome::Interrupted, "DeepAnvil quit during the run", now);
+                match self.settle_run(&id, interrupted, tz) {
+                    Ok((_, record)) => Some(record),
+                    Err(error) => {
+                        eprintln!("deepanvil: failed to settle an interrupted schedule: {error}");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn deliverable(&self) -> Vec<Report> {
+        let state = self.state.lock().expect("schedule state lock");
+        if state.read_only {
+            return Vec::new();
+        }
+        state
+            .snapshot
+            .pending_deliveries
+            .iter()
+            .map(|pending| {
+                let text = task_number(&pending.task_id)
+                    .and_then(|_| {
+                        state
+                            .files
+                            .run(&pending.task_id, &pending.run_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|record| match record.outcome {
+                        Outcome::Report => record.text,
+                        Outcome::Failed => record.reason,
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| UNREADABLE_REPORT.to_owned());
+                Report {
+                    pending: pending.clone(),
+                    text,
+                }
+            })
+            .collect()
+    }
+
+    pub fn delivered(&self, run_id: &str) -> Result<(), ScheduleError> {
+        self.change(|snapshot, _| {
+            snapshot
+                .pending_deliveries
+                .retain(|pending| pending.run_id != run_id);
+            Ok(())
+        })
+    }
+
+    pub fn notes(&self, id: &str) -> Result<String, ScheduleError> {
+        let state = self.state.lock().expect("schedule state lock");
+        state.snapshot.index(id)?;
+        Ok(state.files.notes(id)?)
+    }
+
+    /// What the run that wrote the task's notes had read from outside the
+    /// workspace, when it had: the next run is shown them marked.
+    pub fn notes_read(&self, id: &str) -> Result<Option<String>, ScheduleError> {
+        let state = self.state.lock().expect("schedule state lock");
+        state.snapshot.index(id)?;
+        Ok(state.files.notes_read(id)?)
+    }
+
+    /// Replaces the task's notes. `read` is what the writing run had read
+    /// from outside the workspace; it is saved redacted.
+    pub fn write_notes(
+        &self,
+        id: &str,
+        text: &str,
+        read: Option<&str>,
+    ) -> Result<(), ScheduleError> {
+        let mut state = self.state.lock().expect("schedule state lock");
+        state.ensure_writable()?;
+        state.snapshot.live_index(id)?;
+        if text.len() > MAX_NOTES_BYTES {
+            return Err(ScheduleError::Io(format!(
+                "Task notes can be at most {MAX_NOTES_BYTES} bytes."
+            )));
+        }
+        let read = read.map(crate::thread_store::redact_sensitive_text);
+        Ok(state.files.write_notes(id, text, read.as_deref())?)
+    }
+
+    pub fn runs(&self, id: &str, limit: usize) -> Result<Vec<RunRecord>, ScheduleError> {
+        let state = self.state.lock().expect("schedule state lock");
+        state.snapshot.index(id)?;
+        Ok(state.files.runs(id, limit)?)
+    }
+
+    fn change<T>(
+        &self,
+        apply: impl FnOnce(&mut SchedulesRecord, &mut files::TaskFiles) -> Result<T, ScheduleError>,
+    ) -> Result<T, ScheduleError> {
+        let mut state = self.state.lock().expect("schedule state lock");
+        state.ensure_writable()?;
+        let mut next = state.snapshot.clone();
+        let result = apply(&mut next, &mut state.files)?;
+        if next != state.snapshot {
+            if let Some(path) = &self.session_file {
+                SessionWriter::write_schedules_snapshot(path, &next)?;
+            }
+            let view = next.view(false);
+            self.updates
+                .send_modify(|current| current.tasks = view.tasks);
+            state.snapshot = next;
+        }
+        Ok(result)
+    }
+}
+
+impl StoreState {
+    fn ensure_writable(&self) -> Result<(), ScheduleError> {
+        if self.read_only {
+            Err(ScheduleError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl SchedulesRecord {
+    fn view(&self, read_only: bool) -> SchedulesView {
+        let mut tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|task| task.state != TaskState::Deleted)
+            .cloned()
+            .collect();
+        tasks.sort_by_key(|task| {
+            (
+                task.state != TaskState::Active,
+                task.next_due_at_ms.unwrap_or(i64::MAX),
+                task_number(&task.id),
+            )
+        });
+        SchedulesView {
+            tasks,
+            read_only,
+            live: Vec::new(),
+        }
+    }
+
+    fn index(&self, id: &str) -> Result<usize, ScheduleError> {
+        task_number(id)
+            .and_then(|_| self.tasks.iter().position(|task| task.id == id))
+            .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))
+    }
+
+    fn live_index(&self, id: &str) -> Result<usize, ScheduleError> {
+        let index = self.index(id)?;
+        if self.tasks[index].state == TaskState::Deleted {
+            return Err(ScheduleError::Deleted(id.to_owned()));
+        }
+        Ok(index)
+    }
+
+    fn live_task(&self, id: &str) -> Result<&Task, ScheduleError> {
+        self.live_index(id).map(|index| &self.tasks[index])
+    }
+
+    fn ensure_room(&self) -> Result<(), ScheduleError> {
+        if self
+            .tasks
+            .iter()
+            .filter(|task| task.state != TaskState::Deleted)
+            .count()
+            >= MAX_TASKS
+        {
+            return Err(ScheduleError::TooMany);
+        }
+        Ok(())
+    }
+}
+
+impl Task {
+    fn revise(&mut self) -> Result<(), ScheduleError> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| ScheduleError::Io("Schedule revision counter exhausted.".into()))?;
+        Ok(())
+    }
+
+    fn stale(&self) -> ScheduleError {
+        ScheduleError::Stale {
+            id: self.id.clone(),
+            revision: self.revision,
+        }
+    }
+
+    fn mark_timetable_changed(&mut self) {
+        if let Some(flight) = &mut self.in_flight {
+            flight.timetable_changed = true;
+        }
+    }
+
+    fn start(
+        &mut self,
+        run_id: String,
+        due_at_ms: i64,
+        now: i64,
+        makes_up: bool,
+        previous_due_at_ms: Option<i64>,
+    ) -> DueRun {
+        self.in_flight = Some(InFlight {
+            run_id: run_id.clone(),
+            due_at_ms,
+            started_at_ms: now,
+            makes_up,
+            previous_started_at_ms: self.last_started_at_ms,
+            task_revision: Some(self.revision),
+            failure_limit: Some(self.failure_limit),
+            previous_due_at_ms,
+            timetable_changed: false,
+        });
+        self.last_started_at_ms = Some(now);
+        DueRun {
+            task: self.clone(),
+            run_id,
+            due_at_ms,
+            makes_up,
+        }
+    }
+
+    fn apply_end(&mut self, flight: &InFlight, record: &RunRecord) -> Result<(), ScheduleError> {
+        self.last_outcome = Some(record.outcome);
+        match record.outcome {
+            Outcome::Failed => {
+                self.failures_in_a_row = self.failures_in_a_row.saturating_add(1);
+                let paused_by_failures = TaskState::Paused {
+                    by: PausedBy::Failures,
+                };
+                if self.state != TaskState::Deleted
+                    && self.state != paused_by_failures
+                    && self.failures_in_a_row >= flight.failure_limit.unwrap_or(self.failure_limit)
+                {
+                    self.revise()?;
+                    self.state = paused_by_failures;
+                    self.next_due_at_ms = None;
+                }
+            }
+            Outcome::Report | Outcome::Nothing => self.failures_in_a_row = 0,
+            Outcome::Skipped => self.last_started_at_ms = flight.previous_started_at_ms,
+            Outcome::Interrupted => (),
+        }
+        if self.state == TaskState::Active
+            && !flight.timetable_changed
+            && let Some(interval) = self.rule.interval_ms()
+        {
+            let advance_after = record.ended_at_ms;
+            match record.outcome {
+                Outcome::Skipped => {
+                    let next = match flight.previous_started_at_ms {
+                        Some(previous) => {
+                            next_interval(previous, advance_after.max(flight.due_at_ms), interval)
+                        }
+                        None => flight.previous_due_at_ms.and_then(|due| {
+                            if due > advance_after {
+                                Some(due)
+                            } else {
+                                next_interval(due, advance_after, interval)
+                            }
+                        }),
+                    };
+                    self.next_due_at_ms = next;
+                }
+                Outcome::Report | Outcome::Nothing | Outcome::Failed => {
+                    self.next_due_at_ms = self.next_due_at_ms.and_then(|due| {
+                        if due > advance_after {
+                            Some(due)
+                        } else {
+                            next_interval(due, advance_after, interval)
+                        }
+                    });
+                }
+                Outcome::Interrupted => (),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn task_number(id: &str) -> Option<u64> {
+    let digits = id.strip_prefix('s')?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn validate_text(name: &str, prompt: &str) -> Result<(), ScheduleError> {
+    if name.trim().is_empty() {
+        return Err(ScheduleError::EmptyName);
+    }
+    if prompt.trim().is_empty() {
+        return Err(ScheduleError::EmptyPrompt);
+    }
+    if name.chars().take(MAX_TASK_NAME_CHARS + 1).count() > MAX_TASK_NAME_CHARS {
+        return Err(ScheduleError::NameTooLong);
+    }
+    if prompt.chars().take(MAX_TASK_PROMPT_CHARS + 1).count() > MAX_TASK_PROMPT_CHARS {
+        return Err(ScheduleError::PromptTooLong);
+    }
+    Ok(())
+}
+
+impl Rule {
+    fn interval_ms(&self) -> Option<i64> {
+        let Self::Every { n, unit } = *self else {
+            return None;
+        };
+        let unit_ms = match unit {
+            Unit::Minutes => MINUTE_MS,
+            Unit::Hours => 60 * MINUTE_MS,
+            Unit::Days => DAY_MS,
+        };
+        let duration = i64::from(n).checked_mul(unit_ms)?;
+        (i64::from(MIN_INTERVAL_MINUTES) * MINUTE_MS..=365 * DAY_MS)
+            .contains(&duration)
+            .then_some(duration)
+    }
+
+    fn validate(&self) -> Result<(), ScheduleError> {
+        match self {
+            Self::Every { .. } if self.interval_ms().is_none() => Err(ScheduleError::InvalidRule(
+                "An interval must be between 5 minutes and 365 days.".into(),
+            )),
+            Self::At { hour, minute, days } => {
+                if *hour >= 24 || *minute >= 60 {
+                    return Err(ScheduleError::InvalidRule(
+                        "Choose a time from 00:00 through 23:59.".into(),
+                    ));
+                }
+                if let Days::Named(days) = days
+                    && (days.is_empty()
+                        || days
+                            .iter()
+                            .enumerate()
+                            .any(|(index, day)| days[..index].contains(day)))
+                {
+                    return Err(ScheduleError::InvalidRule(
+                        "Choose at least one weekday without duplicates.".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn next_interval(anchor: i64, after: i64, interval: i64) -> Option<i64> {
+    let elapsed = (i128::from(after) - i128::from(anchor)).max(0);
+    let interval = i128::from(interval);
+    (i128::from(anchor) + (elapsed / interval + 1) * interval)
+        .try_into()
+        .ok()
+}
+
+fn next_occurrence<Tz: TimeZone>(rule: &Rule, anchor: i64, after: i64, tz: &Tz) -> Option<i64> {
+    match rule.interval_ms() {
+        Some(interval) => next_interval(anchor, after, interval),
+        None => next_time(rule, after, tz),
+    }
+}
+
+pub(crate) fn required_next<Tz: TimeZone>(
+    rule: &Rule,
+    now: i64,
+    tz: &Tz,
+) -> Result<i64, ScheduleError> {
+    next_time(rule, now, tz).ok_or_else(|| {
+        ScheduleError::InvalidRule("The timetable has no representable next occurrence.".into())
+    })
+}
+
+fn next_time<Tz: TimeZone>(rule: &Rule, after: i64, tz: &Tz) -> Option<i64> {
+    let Rule::At { hour, minute, days } = rule else {
+        return after.checked_add(rule.interval_ms()?);
+    };
+    if matches!(days, Days::Named(days) if days.is_empty()) {
+        return None;
+    }
+    let time = NaiveTime::from_hms_opt((*hour).into(), (*minute).into(), 0)?;
+    let after_utc = DateTime::from_timestamp_millis(after)?;
+    let offset = tz.offset_from_utc_datetime(&after_utc.naive_utc());
+    let mut date = after_utc
+        .naive_utc()
+        .checked_add_offset(chrono::Offset::fix(&offset))?
+        .date();
+    loop {
+        let weekday = date.weekday();
+        let allowed = match days {
+            Days::Every => true,
+            Days::Weekdays => !matches!(weekday, Weekday::Sat | Weekday::Sun),
+            Days::Named(days) => days.contains(&weekday),
+        };
+        if allowed {
+            let at = resolve_local(date.and_time(time), tz)?;
+            if at > after {
+                return Some(at);
+            }
+        }
+        date = date.succ_opt()?;
+    }
+}
+
+fn resolve_local<Tz: TimeZone>(mut local: NaiveDateTime, tz: &Tz) -> Option<i64> {
+    loop {
+        match tz.from_local_datetime(&local) {
+            LocalResult::Single(at) => return Some(at.timestamp_millis()),
+            LocalResult::Ambiguous(earlier, later) => {
+                return Some(earlier.timestamp_millis().min(later.timestamp_millis()));
+            }
+            LocalResult::None => local = local.checked_add_signed(TimeDelta::minutes(1))?,
+        }
+    }
+}
+
+pub fn next_times<Tz: TimeZone>(rule: &Rule, after_ms: i64, count: usize, tz: &Tz) -> Vec<i64> {
+    if rule.validate().is_err() {
+        return Vec::new();
+    }
+    std::iter::successors(next_time(rule, after_ms, tz), |&last| {
+        next_time(rule, last, tz)
+    })
+    .take(count)
+    .collect()
+}
+
+pub fn rule_words(rule: &Rule) -> String {
+    match rule {
+        Rule::Every {
+            n: 1,
+            unit: Unit::Hours,
+        } => "Every hour".into(),
+        Rule::Every {
+            n: 1,
+            unit: Unit::Days,
+        } => "Every day".into(),
+        Rule::Every { n, unit } => format!("Every {}", interval_words(*n, *unit)),
+        Rule::At { hour, minute, days } => {
+            let days = match days {
+                Days::Every => "Every day".into(),
+                Days::Weekdays => "Weekdays".into(),
+                Days::Named(days) => {
+                    let names = days.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    match names.split_last() {
+                        Some((last, rest)) if !rest.is_empty() => {
+                            format!("{} and {last}", rest.join(", "))
+                        }
+                        _ => names.join(", "),
+                    }
+                }
+            };
+            format!("{days} at {hour:02}:{minute:02}")
+        }
+    }
+}
+
+fn interval_words(n: u32, unit: Unit) -> String {
+    let unit = match unit {
+        Unit::Minutes => "minute",
+        Unit::Hours => "hour",
+        Unit::Days => "day",
+    };
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {unit}{plural}")
+}
+
+pub(crate) fn mode_name(mode: TaskMode) -> &'static str {
+    match mode {
+        TaskMode::AutoEdit => "auto-edit",
+        TaskMode::FullAuto => "full-auto",
+    }
+}
+
+pub fn card_text<Tz: TimeZone>(
+    before: Option<&Task>,
+    after: &Task,
+    now_ms: i64,
+    tz: &Tz,
+) -> String {
+    let mode = |task: &Task| match task.mode {
+        TaskMode::AutoEdit => {
+            "auto-edit. It edits files in this project. Its shell commands have no network."
+                .to_owned()
+        }
+        TaskMode::FullAuto => "full-auto".to_owned(),
+    };
+    let model = |task: &Task| match &task.model {
+        Some(name) => format!("{name} (pinned)"),
+        None => "the conversation's model at the time of each run".to_owned(),
+    };
+    let limits = |task: &Task| {
+        format!(
+            "{} min a run; paused after {} failed runs in a row",
+            task.run_limit_secs / 60,
+            task.failure_limit,
+        )
+    };
+    let field = |label: &str, value: String, old: Option<String>| match old {
+        Some(old) if old != value => format!("{label}{value} (was: {old})"),
+        _ => format!("{label}{value}"),
+    };
+    let mut when = rule_words(&after.rule);
+    if before.is_none()
+        && let Rule::Every { n, unit } = &after.rule
+    {
+        when.push_str(&format!(", first in {}", interval_words(*n, *unit)));
+    }
+    let next = if matches!(after.state, TaskState::Paused { .. }) {
+        "none while the task is paused".to_owned()
+    } else {
+        let times = if before.is_some_and(|task| task.rule == after.rule) {
+            after.next_due_at_ms.map_or_else(Vec::new, |due| {
+                let mut times = vec![due];
+                times.extend(next_times(&after.rule, due, 2, tz));
+                times
+            })
+        } else {
+            next_times(&after.rule, now_ms, 3, tz)
+        };
+        times
