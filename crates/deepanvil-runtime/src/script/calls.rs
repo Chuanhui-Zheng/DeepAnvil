@@ -682,3 +682,687 @@ mod tests {
                     deepanvil_core::approval_types::Decision::Deny,
                 )],
             });
+        std::fs::write(fixture.cwd.path().join("secret.txt"), "the secret").unwrap();
+        std::fs::write(fixture.cwd.path().join("notes.txt"), "plain notes").unwrap();
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let hidden = one(
+            &mut calls,
+            call("read_file", json!({ "path": "secret.txt" })),
+        );
+        let notes = one(
+            &mut calls,
+            call("read_file", json!({ "path": "notes.txt" })),
+        );
+
+        let error = hidden.expect_err("the rule holds for the path the call reads");
+        assert!(
+            error.contains("permission deny rule matches read_file secret.txt"),
+            "{error}"
+        );
+        assert!(notes.is_ok(), "{notes:?}");
+        assert_eq!(executor.ids(), ["outer:2"]);
+    }
+
+    #[test]
+    fn calls_past_the_limit_are_refused() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 2);
+
+        let answers: Vec<_> = (0..4)
+            .map(|_| one(&mut calls, call("git_status", json!({}))))
+            .collect();
+
+        assert!(answers[0].is_ok() && answers[1].is_ok());
+        for refused in &answers[2..] {
+            assert_eq!(
+                refused.clone().expect_err("over the limit"),
+                "the script reached its limit of 2 tool calls"
+            );
+        }
+        assert_eq!(executor.requests().len(), 2);
+        assert_eq!(calls.made(), 2);
+    }
+
+    #[test]
+    fn a_failed_tool_rejects_with_its_error() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::failing("a.txt does not exist");
+        let mut calls = fixture.calls(&executor, 10);
+
+        let answer = one(&mut calls, call("read_file", json!({ "path": "a.txt" })));
+
+        assert_eq!(answer.expect_err("the tool failed"), "a.txt does not exist");
+    }
+
+    #[test]
+    fn a_result_cut_short_is_an_error_not_a_partial_answer() {
+        struct CutShort;
+        impl ScriptToolExecutor for CutShort {
+            fn execute(&self, request: ToolRequest) -> ToolResult {
+                ToolResult::completed(&request, "the first part".to_string(), true)
+            }
+        }
+        let fixture = Fixture::new(Vec::new());
+        let mut calls = fixture.calls(&CutShort, 10);
+
+        let answer = one(&mut calls, call("read_file", json!({ "path": "big.rs" })));
+
+        // A script that counts or searches what it read must not be handed
+        // part of a file as if it were the file.
+        let error = answer.expect_err("a cut result is not an answer");
+        assert!(error.contains("256 KiB"), "{error}");
+        assert!(
+            error.contains("offset") && error.contains("limit"),
+            "{error}"
+        );
+        assert!(!error.contains("the first part"), "{error}");
+    }
+
+    /// The report's summary lines, each cut after `ok` or `failed`.
+    fn summaries(report: &[String]) -> Vec<String> {
+        report
+            .iter()
+            .filter(|line| !line.starts_with("      "))
+            .map(|line| {
+                let end = line
+                    .find(" · ok")
+                    .map(|at| at + " · ok".len())
+                    .or_else(|| line.find(" · failed").map(|at| at + " · failed".len()))
+                    .expect("a summary line says how the call ended");
+                line[..end].to_string()
+            })
+            .collect()
+    }
+
+    /// Answers every request with the text it was built with.
+    struct Says(&'static str);
+
+    impl ScriptToolExecutor for Says {
+        fn execute(&self, request: ToolRequest) -> ToolResult {
+            ToolResult::completed(&request, self.0.to_string(), false)
+        }
+    }
+
+    #[test]
+    fn each_call_is_reported_once_with_how_it_ended() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(&mut calls, call("read_file", json!({ "path": "src/a.rs" })));
+        let _ = one(
+            &mut calls,
+            call("grep", json!({ "pattern": "TODO", "path": "src" })),
+        );
+        let _ = one(&mut calls, call("git_status", json!({})));
+        let _ = one(&mut calls, call("bash", json!({ "command": "true" })));
+        let report = calls.drain_report();
+
+        assert_eq!(
+            summaries(&report),
+            [
+                r#"  1   read_file {"path":"src/a.rs"} · ok"#,
+                r#"  2   grep {"pattern":"TODO","path":"src"} · ok"#,
+                r#"  3   git_status {} · ok"#,
+                r#"  4   bash {"command":"true"} · failed"#,
+            ]
+        );
+        assert!(calls.drain_report().is_empty());
+    }
+
+    #[test]
+    fn a_call_that_ran_says_how_long_it_took_and_how_much_came_back() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Says("one\ntwo");
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(&mut calls, call("read_file", json!({ "path": "a" })));
+        let report = calls.drain_report();
+
+        let summary = &report[0];
+        let after = summary
+            .rsplit_once(" · ok · ")
+            .expect("ok, then time and size")
+            .1;
+        let (time, size) = after.split_once(" · ").expect("time, then size");
+        assert!(
+            time.ends_with("ms") && time[..time.len() - 2].parse::<u64>().is_ok(),
+            "{time}"
+        );
+        assert_eq!(size, "7 B");
+        assert_eq!(&report[1..], ["          one", "          two"]);
+    }
+
+    #[test]
+    fn calls_of_one_batch_are_joined_and_a_lone_call_is_not() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = calls.answer(reads(&["a", "b", "c"]));
+        let _ = calls.answer(reads(&["d"]));
+        let _ = calls.answer(reads(&["e", "f"]));
+
+        assert_eq!(
+            summaries(&calls.drain_report()),
+            [
+                r#"  1 ┬ read_file {"path":"a"} · ok"#,
+                r#"  2 ├ read_file {"path":"b"} · ok"#,
+                r#"  3 └ read_file {"path":"c"} · ok"#,
+                r#"  4   read_file {"path":"d"} · ok"#,
+                r#"  5 ┬ read_file {"path":"e"} · ok"#,
+                r#"  6 └ read_file {"path":"f"} · ok"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_batch_cut_by_the_call_limit_joins_only_the_calls_it_counted() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 1);
+
+        let _ = calls.answer(reads(&["a", "b", "c"]));
+
+        assert_eq!(
+            summaries(&calls.drain_report()),
+            [r#"  1   read_file {"path":"a"} · ok"#]
+        );
+    }
+
+    #[test]
+    fn long_arguments_are_cut() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(
+            &mut calls,
+            call("grep", json!({ "pattern": "x".repeat(400) })),
+        );
+        let summary = calls.drain_report().remove(0);
+
+        let arguments = summary
+            .strip_prefix("  1   grep ")
+            .and_then(|rest| rest.split(" · ok").next())
+            .expect("the arguments");
+        assert_eq!(arguments.chars().count(), 201);
+        assert!(arguments.ends_with('…'));
+    }
+
+    #[test]
+    fn a_result_is_previewed_within_its_three_limits() {
+        let fixture = Fixture::new(Vec::new());
+        let many_lines = (1..=9)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_line = "y".repeat(300);
+        let heavy = (1..=5)
+            .map(|_| "z".repeat(110))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let preview_of = |text: &'static str| {
+            let executor = Says(text);
+            let mut calls = fixture.calls(&executor, 10);
+            let _ = one(&mut calls, call("read_file", json!({ "path": "a" })));
+            calls.drain_report()[1..].to_vec()
+        };
+        let many = preview_of(Box::leak(many_lines.into_boxed_str()));
+        let long = preview_of(Box::leak(long_line.into_boxed_str()));
+        let heavy = preview_of(Box::leak(heavy.into_boxed_str()));
+        let empty = preview_of("");
+
+        assert_eq!(
+            many,
+            [
+                "          line 1",
+                "          line 2",
+                "          line 3",
+                "          line 4",
+                "          line 5",
+                "          … 4 more lines",
+            ]
+        );
+        assert_eq!(long.len(), 1);
+        assert_eq!(
+            long[0].trim_start().chars().count(),
+            121,
+            "120 characters and the mark"
+        );
+        // Five lines of 110 bytes are 550: only three fit in 400.
+        assert_eq!(heavy.len(), 4);
+        assert_eq!(heavy[3], "          … 2 more lines");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_failed_or_refused_call_is_previewed_by_its_error_and_has_no_size() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::failing("a.txt does not exist");
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(&mut calls, call("read_file", json!({ "path": "a.txt" })));
+        let _ = one(&mut calls, call("bash", json!({ "command": "true" })));
+        let report = calls.drain_report();
+
+        assert!(
+            report[0].ends_with("ms"),
+            "no size after the time: {}",
+            report[0]
+        );
+        assert_eq!(report[1], "          a.txt does not exist");
+        assert!(report[2].contains(" · failed · "));
+        assert!(report[3].contains("is not available to scripts"));
+    }
+
+    #[test]
+    fn no_preview_line_can_be_taken_for_a_summary_line() {
+        let fixture = Fixture::new(Vec::new());
+        let executor =
+            Says("  9   grep {} · ok · 1ms · 2 B\n7 · ok · 3ms\nx\r  9   grep {} · ok · 1ms · 2 B");
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(&mut calls, call("read_file", json!({ "path": "a" })));
+        let report = calls.drain_report();
+
+        assert_eq!(summaries(&report).len(), 1);
+        assert_eq!(report.len(), 4, "{report:?}");
+        assert!(
+            report[1..]
+                .iter()
+                .all(|line| line.starts_with("          "))
+        );
+        // A carriage return would take a terminal back over the indent.
+        assert!(
+            report
+                .iter()
+                .all(|line| !line.chars().any(char::is_control)),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn control_characters_in_a_preview_are_replaced() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Says("a\x1b[31mb\nc\rd\ne\tf\ng\u{2028}h");
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(&mut calls, call("read_file", json!({ "path": "a" })));
+        let report = calls.drain_report();
+
+        assert_eq!(
+            report[1..],
+            [
+                "          a\u{fffd}[31mb",
+                "          c\u{fffd}d",
+                "          e   f",
+                "          g\u{fffd}h",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preview_line_is_cut_on_what_is_written() {
+        let fixture = Fixture::new(Vec::new());
+        // Three lines of 100 escapes are 300 bytes as read, and 900 once each
+        // escape is written as the three bytes of `\u{fffd}`: only one line
+        // fits in the preview's 400.
+        let line = "\x1b".repeat(100);
+        let text = [line.as_str(); 3].join("\n");
+        let executor = Says(Box::leak(text.into_boxed_str()));
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(&mut calls, call("read_file", json!({ "path": "a" })));
+        let report = calls.drain_report();
+
+        assert_eq!(
+            report[1..],
+            [
+                format!("          {}", "\u{fffd}".repeat(100)),
+                "          … 2 more lines".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn control_characters_in_arguments_are_replaced() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let _ = one(
+            &mut calls,
+            call("grep", json!({ "pattern": "a\u{2028}b\u{7f}c\u{85}d" })),
+        );
+        let summary = calls.drain_report().remove(0);
+
+        assert!(
+            summary
+                .starts_with("  1   grep {\"pattern\":\"a\u{fffd}b\u{fffd}c\u{fffd}d\"} · ok · "),
+            "{summary:?}"
+        );
+    }
+
+    /// Holds every request until `together` of them are running at once.
+    struct Gate {
+        together: usize,
+        running: Mutex<usize>,
+        all_here: Condvar,
+    }
+
+    impl ScriptToolExecutor for Gate {
+        fn execute(&self, request: ToolRequest) -> ToolResult {
+            let mut running = self.running.lock().unwrap();
+            *running += 1;
+            self.all_here.notify_all();
+            let (running, waited) = self
+                .all_here
+                .wait_timeout_while(running, std::time::Duration::from_secs(10), |running| {
+                    *running < self.together
+                })
+                .unwrap();
+            drop(running);
+            if waited.timed_out() {
+                ToolResult::failed(&request, "the other calls never started", None)
+            } else {
+                ToolResult::completed(&request, request.id.clone(), false)
+            }
+        }
+    }
+
+    /// Answers with the request's id, the earlier the request the later, and
+    /// counts how many requests ran at once.
+    struct LaterForEarlier {
+        running: AtomicUsize,
+        most_at_once: AtomicUsize,
+    }
+
+    impl LaterForEarlier {
+        fn new() -> Self {
+            Self {
+                running: AtomicUsize::new(0),
+                most_at_once: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ScriptToolExecutor for LaterForEarlier {
+        fn execute(&self, request: ToolRequest) -> ToolResult {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_at_once.fetch_max(now, Ordering::SeqCst);
+            let number: u64 = request.id.rsplit(':').next().unwrap().parse().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(
+                60u64.saturating_sub(number * 10),
+            ));
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            ToolResult::completed(&request, request.id.clone(), false)
+        }
+    }
+
+    fn reads(paths: &[&str]) -> Vec<ScriptToolCall> {
+        paths
+            .iter()
+            .map(|path| call("read_file", json!({ "path": path })))
+            .collect()
+    }
+
+    #[test]
+    fn calls_started_together_run_at_the_same_time() {
+        let fixture = Fixture::new(Vec::new());
+        let gate = Gate {
+            together: 3,
+            running: Mutex::new(0),
+            all_here: Condvar::new(),
+        };
+        let mut calls = fixture.calls(&gate, 10);
+
+        // Each call ends only once all three are running: one after another,
+        // the first would wait for the others until it gave up.
+        let answers = calls.answer(reads(&["a", "b", "c"]));
+
+        assert_eq!(
+            answers,
+            [
+                Ok("outer:1".to_string()),
+                Ok("outer:2".to_string()),
+                Ok("outer:3".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn answers_and_report_follow_the_order_the_calls_were_started_in() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = LaterForEarlier::new();
+        let mut calls = fixture.calls(&executor, 10);
+
+        // The first call finishes last.
+        let answers = calls.answer(reads(&["a", "b", "c"]));
+
+        assert_eq!(
+            answers,
+            [
+                Ok("outer:1".to_string()),
+                Ok("outer:2".to_string()),
+                Ok("outer:3".to_string())
+            ]
+        );
+        assert_eq!(
+            summaries(&calls.drain_report()),
+            [
+                r#"  1 ┬ read_file {"path":"a"} · ok"#,
+                r#"  2 ├ read_file {"path":"b"} · ok"#,
+                r#"  3 └ read_file {"path":"c"} · ok"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn no_more_calls_run_at_once_than_the_limit() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = LaterForEarlier::new();
+        let mut calls = fixture.calls_at_once(&executor, 10, 2);
+
+        let answers = calls.answer(reads(&["a", "b", "c", "d", "e", "f"]));
+
+        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+        assert!(executor.most_at_once.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[test]
+    fn a_refused_call_does_not_stop_the_others_of_its_batch() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let answers = calls.answer(vec![
+            call("read_file", json!({ "path": "a" })),
+            call("bash", json!({ "command": "true" })),
+            call("read_file", json!({ "path": "b" })),
+        ]);
+
+        assert_eq!(answers[0].as_deref(), Ok("ran read_file"));
+        assert!(
+            answers[1]
+                .as_ref()
+                .unwrap_err()
+                .contains("is not available to scripts")
+        );
+        assert_eq!(answers[2].as_deref(), Ok("ran read_file"));
+        // The refused call was the second the script made, and keeps its number.
+        assert_eq!(executor.ids(), ["outer:1", "outer:3"]);
+    }
+
+    /// Counts the requests that ran to their end, and says the script is
+    /// stopped once two have.
+    struct StopsAfterTwo {
+        ended: AtomicUsize,
+    }
+
+    impl ScriptToolExecutor for StopsAfterTwo {
+        fn execute(&self, request: ToolRequest) -> ToolResult {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.ended.fetch_add(1, Ordering::SeqCst);
+            ToolResult::completed(&request, request.id.clone(), false)
+        }
+
+        fn stopped(&self) -> bool {
+            self.ended.load(Ordering::SeqCst) >= 2
+        }
+    }
+
+    #[test]
+    fn calls_of_a_batch_that_have_not_started_when_the_script_stops_do_not_start() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = StopsAfterTwo {
+            ended: AtomicUsize::new(0),
+        };
+        let mut calls = fixture.calls_at_once(&executor, 10, 2);
+
+        let answers = calls.answer(reads(&["a", "b", "c", "d", "e", "f"]));
+
+        let ran = executor.ended.load(Ordering::SeqCst);
+        assert!((2..6).contains(&ran), "{ran} of the six calls ran");
+        assert_eq!(answers.len(), 6, "every call is answered");
+        for (number, answer) in answers.iter().enumerate() {
+            match answer {
+                Ok(id) => assert_eq!(id, &format!("outer:{}", number + 1)),
+                Err(error) => assert_eq!(error, NOT_STARTED),
+            }
+        }
+        let not_started = answers.iter().filter(|answer| answer.is_err()).count();
+        assert_eq!(not_started, 6 - ran);
+        let report = calls.drain_report();
+        let expected: Vec<String> = answers
+            .iter()
+            .zip(["a", "b", "c", "d", "e", "f"])
+            .enumerate()
+            .map(|(at, (answer, path))| {
+                let ended = if answer.is_ok() { "ok" } else { "failed" };
+                let mark = match at {
+                    0 => '┬',
+                    5 => '└',
+                    _ => '├',
+                };
+                format!(
+                    "{:>3} {mark} read_file {{\"path\":\"{path}\"}} · {ended}",
+                    at + 1
+                )
+            })
+            .collect();
+        assert_eq!(
+            summaries(&report),
+            expected,
+            "one line per call, in start order"
+        );
+        let previews: Vec<&String> = report.iter().filter(|l| l.starts_with("      ")).collect();
+        assert_eq!(previews.len(), 6, "each call, started or not, is previewed");
+        assert_eq!(
+            previews
+                .iter()
+                .filter(|line| line.trim() == NOT_STARTED)
+                .count(),
+            not_started,
+            "a call not started says why"
+        );
+        assert_eq!(calls.made(), 6, "a call not started still counts");
+    }
+
+    /// Panics on the second request it is given.
+    struct PanicsOnTheSecond;
+
+    impl ScriptToolExecutor for PanicsOnTheSecond {
+        fn execute(&self, request: ToolRequest) -> ToolResult {
+            if request.id.ends_with(":2") {
+                panic!("the tool panicked");
+            }
+            ToolResult::completed(&request, request.id.clone(), false)
+        }
+    }
+
+    #[test]
+    fn a_tool_that_panics_in_a_batch_panics_the_batch() {
+        let fixture = Fixture::new(Vec::new());
+        let mut calls = fixture.calls(&PanicsOnTheSecond, 10);
+
+        let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            calls.answer(reads(&["a", "b", "c"]))
+        }));
+
+        assert!(answered.is_err(), "{answered:?}");
+    }
+
+    #[test]
+    fn a_tool_that_panics_in_a_batch_fails_the_script_and_the_next_one_runs() {
+        use std::sync::Arc;
+
+        use super::super::engine::{ScriptEngine, ScriptEngineLimits, ScriptOutcome};
+
+        let fixture = Fixture::new(Vec::new());
+        let limits = ScriptEngineLimits {
+            wall_clock: std::time::Duration::from_secs(20),
+            memory_bytes: 64 * 1024 * 1024,
+        };
+        let never: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
+
+        let mut calls = fixture.calls(&PanicsOnTheSecond, 10);
+        let panicked = ScriptEngine::run(
+            r#"return await Promise.all(["a", "b", "c"].map((path) => tools.read_file({ path })));"#,
+            limits,
+            &mut |batch| calls.answer(batch),
+            Arc::clone(&never),
+        )
+        .expect("the script engine ran");
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+        let next = ScriptEngine::run(
+            r#"return await tools.read_file({ path: "a" });"#,
+            limits,
+            &mut |batch| calls.answer(batch),
+            never,
+        )
+        .expect("the script engine ran");
+
+        assert_eq!(
+            panicked,
+            ScriptOutcome::Failed {
+                error: "run_script failed inside the script engine".to_string()
+            }
+        );
+        assert_eq!(
+            next,
+            ScriptOutcome::Completed {
+                output: "ran read_file".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn the_call_limit_is_counted_across_a_batch_that_crosses_it() {
+        let fixture = Fixture::new(Vec::new());
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 2);
+
+        let answers = calls.answer(reads(&["a", "b", "c", "d"]));
+
+        assert!(answers[0].is_ok() && answers[1].is_ok());
+        for refused in &answers[2..] {
+            assert_eq!(
+                refused.clone().unwrap_err(),
+                "the script reached its limit of 2 tool calls"
+            );
+        }
+        assert_eq!(executor.requests().len(), 2);
+        assert_eq!(calls.made(), 2);
+        assert_eq!(
+            summaries(&calls.drain_report()).len(),
+            2,
+            "a call over the limit is not reported"
+        );
+    }
+}
