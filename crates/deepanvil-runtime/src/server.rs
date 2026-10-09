@@ -1872,3 +1872,939 @@ fn run_command_exec_write<W: Write>(
 }
 
 fn run_command_exec_read<W: Write>(
+    state: &mut ServerState,
+    process_id: &str,
+    timeout_ms: u64,
+    output_bytes_cap: Option<usize>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let outcome = state.command_exec.read_process(
+        state.shells.sessions_mut(),
+        process_id,
+        Duration::from_millis(timeout_ms.max(1)),
+        output_bytes_cap,
+        &id,
+        writer,
+    )?;
+    write_command_exec_drain_outcome(state, outcome, writer)
+}
+
+fn write_command_exec_drain_outcome<W: Write>(
+    state: &mut ServerState,
+    outcome: CommandExecDrainOutcome,
+    writer: &mut W,
+) -> io::Result<()> {
+    match outcome {
+        CommandExecDrainOutcome::NetworkPermissionRequired { request, block } => {
+            request_command_exec_network_permission(state, request, block, writer)
+        }
+        CommandExecDrainOutcome::NetworkPermissionDenied {
+            command_event_id,
+            reason,
+        } => protocol::write_server_event(writer, &command_event_id, ServerEvent::error(reason)),
+        CommandExecDrainOutcome::Drained => Ok(()),
+    }
+}
+
+fn run_command_exec_resize<W: Write>(
+    state: &mut ServerState,
+    process_id: &str,
+    cols: u16,
+    rows: u16,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    if cols == 0 || rows == 0 {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec size rows and cols must be greater than 0"),
+        );
+    }
+    state.command_exec.resize_process(
+        state.shells.sessions_mut(),
+        process_id,
+        cols,
+        rows,
+        &id,
+        writer,
+    )
+}
+
+fn drain_command_exec_processes<W: Write>(
+    state: &mut ServerState,
+    writer: &mut W,
+) -> io::Result<CommandExecDrainOutcome> {
+    state
+        .command_exec
+        .drain(state.shells.sessions_mut(), writer)
+}
+
+fn drain_command_exec_processes_with_timeout<W: Write>(
+    state: &mut ServerState,
+    writer: &mut W,
+    timeout: Duration,
+) -> io::Result<CommandExecDrainOutcome> {
+    state
+        .command_exec
+        .drain_with_timeout(state.shells.sessions_mut(), writer, timeout)
+}
+
+fn drain_command_exec_processes_until_output_or_timeout<W: Write>(
+    state: &mut ServerState,
+    writer: &mut W,
+    timeout: Duration,
+) -> io::Result<CommandExecDrainOutcome> {
+    state
+        .command_exec
+        .drain_until_output_or_timeout(state.shells.sessions_mut(), writer, timeout)
+}
+
+fn cap_text(text: &str, cap: Option<usize>) -> String {
+    let Some(cap) = cap else {
+        return text.to_string();
+    };
+    let visible_len = capped_utf8_len(text, cap);
+    text[..visible_len].to_string()
+}
+
+fn capped_utf8_len(text: &str, cap: usize) -> usize {
+    if cap >= text.len() {
+        return text.len();
+    }
+    let mut len = cap;
+    while len > 0 && !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    len
+}
+
+fn write_command_exec_output_deltas<W: Write>(
+    writer: &mut W,
+    process_id: &str,
+    stdout_delta: &str,
+    stderr_delta: &str,
+    stdout_cap_reached: bool,
+    stderr_cap_reached: bool,
+    final_chunk: bool,
+) -> io::Result<()> {
+    if !stdout_delta.is_empty() {
+        protocol::write_server_event(
+            writer,
+            &Value::Null,
+            ServerEvent::CommandExecOutputDelta {
+                process_id: Value::from(process_id.to_string()),
+                stream: Value::from("stdout"),
+                delta: Value::from(stdout_delta.to_string()),
+                delta_base64: Value::from(BASE64_STANDARD.encode(stdout_delta.as_bytes())),
+                cap_reached: Value::from(stdout_cap_reached),
+                final_chunk: Value::from(final_chunk),
+            },
+        )?;
+    }
+    if !stderr_delta.is_empty() {
+        protocol::write_server_event(
+            writer,
+            &Value::Null,
+            ServerEvent::CommandExecOutputDelta {
+                process_id: Value::from(process_id.to_string()),
+                stream: Value::from("stderr"),
+                delta: Value::from(stderr_delta.to_string()),
+                delta_base64: Value::from(BASE64_STANDARD.encode(stderr_delta.as_bytes())),
+                cap_reached: Value::from(stderr_cap_reached),
+                final_chunk: Value::from(final_chunk),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn run_command_exec_terminate<W: Write>(
+    state: &mut ServerState,
+    process_id: &str,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    state
+        .command_exec
+        .terminate_process(state.shells.sessions_mut(), process_id, &id, writer)
+}
+
+fn write_shell_completed<W: Write>(
+    writer: &mut W,
+    id: &Value,
+    output: crate::shell_session::ShellSessionOutput,
+) -> io::Result<()> {
+    write_shell_completed_with_cap(writer, id, output, None)
+}
+
+fn write_shell_completed_with_cap<W: Write>(
+    writer: &mut W,
+    id: &Value,
+    output: crate::shell_session::ShellSessionOutput,
+    output_bytes_cap: Option<usize>,
+) -> io::Result<()> {
+    let stdout = cap_text(&output.stdout, output_bytes_cap);
+    let stderr = cap_text(&output.stderr, output_bytes_cap);
+    let cap_reached = shell_output_cap_reached(&output, output_bytes_cap);
+    write_shell_output_deltas_with_cap(writer, id, &output, true, output_bytes_cap)?;
+    protocol::write_server_event(
+        writer,
+        id,
+        ServerEvent::ShellExited {
+            shell_id: Value::from(output.id.clone()),
+            task_id: Value::from(output.task_id.clone()),
+            status: Value::from(shell_status_label(output.status)),
+            exit_code: output.exit_code.map(Value::from).unwrap_or(Value::Null),
+        },
+    )?;
+    protocol::write_server_event(
+        writer,
+        id,
+        ServerEvent::ShellCompleted {
+            shell_id: Value::from(output.id),
+            task_id: Value::from(output.task_id),
+            status: Value::from(shell_status_label(output.status)),
+            stdout: Value::from(stdout),
+            stderr: Value::from(stderr),
+            exit_code: output.exit_code.map(Value::from).unwrap_or(Value::Null),
+            cap_reached: shell_cap_reached_value(output_bytes_cap, cap_reached),
+        },
+    )
+}
+
+fn write_shell_output_deltas_with_cap<W: Write>(
+    writer: &mut W,
+    id: &Value,
+    output: &crate::shell_session::ShellSessionOutput,
+    final_chunk: bool,
+    output_bytes_cap: Option<usize>,
+) -> io::Result<()> {
+    let stdout = cap_text(&output.stdout, output_bytes_cap);
+    let stderr = cap_text(&output.stderr, output_bytes_cap);
+    let stdout_cap_reached =
+        output_bytes_cap.is_some_and(|cap| output.stdout.len() >= cap && !output.stdout.is_empty());
+    let stderr_cap_reached =
+        output_bytes_cap.is_some_and(|cap| output.stderr.len() >= cap && !output.stderr.is_empty());
+    if !stdout.is_empty() {
+        protocol::write_server_event(
+            writer,
+            id,
+            ServerEvent::ShellOutputDelta {
+                shell_id: Value::from(output.id.clone()),
+                stream: Value::from("stdout"),
+                delta: Value::from(stdout),
+                cap_reached: Value::from(stdout_cap_reached),
+                final_chunk: Value::from(final_chunk),
+            },
+        )?;
+    }
+    if !stderr.is_empty() {
+        protocol::write_server_event(
+            writer,
+            id,
+            ServerEvent::ShellOutputDelta {
+                shell_id: Value::from(output.id.clone()),
+                stream: Value::from("stderr"),
+                delta: Value::from(stderr),
+                cap_reached: Value::from(stderr_cap_reached),
+                final_chunk: Value::from(final_chunk),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn shell_output_cap_reached(
+    output: &crate::shell_session::ShellSessionOutput,
+    output_bytes_cap: Option<usize>,
+) -> bool {
+    output_bytes_cap.is_some_and(|cap| output.stdout.len() >= cap || output.stderr.len() >= cap)
+}
+
+fn shell_cap_reached_value(output_bytes_cap: Option<usize>, cap_reached: bool) -> Value {
+    if output_bytes_cap.is_some() {
+        Value::from(cap_reached)
+    } else {
+        Value::Null
+    }
+}
+
+fn shell_snapshot_to_json(snapshot: crate::shell_session::ShellSessionSnapshot) -> Value {
+    json!({
+        "shellId": snapshot.id,
+        "taskId": snapshot.task_id,
+        "command": snapshot.command,
+        "description": snapshot.description,
+        "status": shell_status_label(snapshot.status),
+        "requestedTerminalMode": snapshot.requested_terminal.as_str(),
+        "effectiveTerminalMode": snapshot.effective_terminal.as_str(),
+    })
+}
+
+fn command_exec_snapshot_to_json(
+    snapshot: CommandExecProcessSnapshot,
+    shell_snapshot: Option<&crate::shell_session::ShellSessionSnapshot>,
+) -> Value {
+    json!({
+        "processId": snapshot.process_id,
+        "shellId": snapshot.shell_id,
+        "taskId": shell_snapshot.map(|shell| shell.task_id.clone()),
+        "command": snapshot.command,
+        "cwd": snapshot.cwd.display().to_string(),
+        "status": shell_snapshot
+            .map(|shell| shell_status_label(shell.status))
+            .unwrap_or(snapshot.status),
+        "requestedTerminalMode": shell_snapshot.map(|shell| shell.requested_terminal.as_str()),
+        "effectiveTerminalMode": shell_snapshot.map(|shell| shell.effective_terminal.as_str()),
+        "streamOutput": snapshot.stream_output,
+        "outputBytesCap": snapshot.output_bytes_cap,
+        "stdoutBytes": snapshot.stdout_bytes,
+        "stderrBytes": snapshot.stderr_bytes,
+    })
+}
+
+fn unknown_shell<W: Write>(writer: &mut W, id: &Value, shell_id: &str) -> io::Result<()> {
+    protocol::write_server_event(
+        writer,
+        id,
+        ServerEvent::error(format!("unknown shell session: {shell_id}")),
+    )
+}
+
+fn shell_status_label(status: deepanvil_core::task_types::TaskStatus) -> &'static str {
+    match status {
+        deepanvil_core::task_types::TaskStatus::Completed => "completed",
+        deepanvil_core::task_types::TaskStatus::Stopped => "stopped",
+        deepanvil_core::task_types::TaskStatus::Blocked => "blocked",
+        deepanvil_core::task_types::TaskStatus::Failed => "failed",
+        deepanvil_core::task_types::TaskStatus::ApprovalRequired => "approval_required",
+        deepanvil_core::task_types::TaskStatus::Cancelled => "cancelled",
+        deepanvil_core::task_types::TaskStatus::Running => "running",
+        deepanvil_core::task_types::TaskStatus::Queued => "queued",
+        deepanvil_core::task_types::TaskStatus::Paused => "paused",
+        deepanvil_core::task_types::TaskStatus::Stopping => "stopping",
+    }
+}
+
+fn server_cwd(config: &RunConfig) -> io::Result<PathBuf> {
+    config
+        .cwd
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)
+}
+
+fn run_thread_list<W: Write>(
+    state: &ServerState,
+    cursor: Option<&str>,
+    limit: usize,
+    filters: ThreadListFilters,
+    sort_key: ThreadSortKey,
+    sort_direction: SortDirection,
+    search_term: Option<&str>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let page = state.threads.list_threads(
+        cursor,
+        limit,
+        filters,
+        sort_key,
+        sort_direction,
+        search_term,
+    )?;
+    let data = page
+        .data
+        .into_iter()
+        .map(thread_summary_to_json)
+        .collect::<Vec<_>>();
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ThreadList {
+            data: Value::from(data),
+            next_cursor: optional_string_to_json(page.next_cursor),
+            backwards_cursor: optional_string_to_json(page.backwards_cursor),
+        },
+    )
+}
+
+fn run_thread_search<W: Write>(
+    state: &ServerState,
+    query: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    include_archived: bool,
+    sort_key: ThreadSortKey,
+    sort_direction: SortDirection,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    if query.is_empty() {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("thread search term must not be empty"),
+        );
+    }
+    let page = state.threads.search_threads(
+        query,
+        cursor,
+        limit,
+        include_archived,
+        sort_key,
+        sort_direction,
+    )?;
+    let data = page
+        .data
+        .into_iter()
+        .map(|hit| {
+            serde_json::json!({
+                "thread": thread_summary_to_json(hit.thread),
+                "snippet": hit.snippet,
+            })
+        })
+        .collect::<Vec<_>>();
+    let diagnostics = page
+        .diagnostics
+        .into_iter()
+        .map(|diagnostic| {
+            serde_json::json!({
+                "storageIdentity": diagnostic.storage_identity,
+                "storageHealth": diagnostic.health,
+                "storageHealthIssue": diagnostic.issue,
+            })
+        })
+        .collect::<Vec<_>>();
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ThreadSearch {
+            data: Value::from(data),
+            diagnostics: Value::from(diagnostics),
+            next_cursor: optional_string_to_json(page.next_cursor),
+            backwards_cursor: optional_string_to_json(page.backwards_cursor),
+        },
+    )
+}
+
+fn thread_summary_to_json(summary: StoredThreadSummary) -> Value {
+    serde_json::json!({
+        "threadId": summary.thread_id,
+        "title": summary.title,
+        "cwd": summary.cwd,
+        "provider": summary.provider,
+        "model": summary.model,
+        "createdAt": summary.created_at.to_rfc3339(),
+        "updatedAt": summary.updated_at.to_rfc3339(),
+        "archived": summary.archived,
+        "parentId": summary.parent_id,
+        "forked": summary.forked,
+        "approvalMode": summary.approval_mode.map(|mode| mode.as_str()),
+        "runtimeWorkspaceRoots": runtime_workspace_roots_to_json(summary.runtime_workspace_roots),
+        "activePermissionProfile": active_permission_profile_to_json(summary.active_permission_profile),
+        "permissionRuleCount": summary.permission_rule_count,
+        "additionalWorkingDirectoryCount": summary.additional_working_directories.len(),
+        "additionalWorkingDirectories": additional_working_directories_to_json(summary.additional_working_directories),
+        "networkDomainPermissionCount": summary.network_domain_permissions.len(),
+        "networkDomainPermissions": network_domain_permissions_to_json(summary.network_domain_permissions),
+        "storageHealth": summary.health,
+        "storageHealthIssue": summary.health_issue,
+        "sourceFingerprint": summary.source_fingerprint,
+        "storageIdentity": summary.storage_identity,
+    })
+}
+
+fn network_domain_permissions_to_json(
+    permissions: HashMap<String, deepanvil_core::config::PermissionProfileNetworkAccess>,
+) -> Value {
+    serde_json::to_value(permissions).unwrap_or_else(|_| Value::Object(Default::default()))
+}
+
+fn additional_working_directories_to_json(
+    directories: Vec<deepanvil_core::config::AdditionalWorkingDirectory>,
+) -> Value {
+    Value::from(
+        directories
+            .into_iter()
+            .map(|directory| {
+                serde_json::json!({
+                    "path": directory.path,
+                    "source": directory.source,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn runtime_workspace_roots_to_json(roots: Vec<PathBuf>) -> Value {
+    Value::from(
+        roots
+            .into_iter()
+            .map(|root| Value::from(root.display().to_string()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn active_permission_profile_to_json(
+    profile: Option<deepanvil_core::config::ActivePermissionProfile>,
+) -> Value {
+    profile
+        .map(|profile| {
+            serde_json::json!({
+                "id": profile.id,
+                "extends": profile.extends,
+            })
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn run_thread_turns_list<W: Write>(
+    state: &ServerState,
+    thread_id: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    sort_direction: SortDirection,
+    items_view: TurnItemsView,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let page =
+        match state
+            .threads
+            .list_thread_turns(thread_id, cursor, limit, sort_direction, items_view)
+        {
+            Some(page) => page,
+            None => {
+                return protocol::write_server_event(
+                    writer,
+                    &id,
+                    ServerEvent::error(format!("unknown thread: {thread_id}")),
+                );
+            }
+        };
+
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ThreadTurnsList {
+            data: Value::from(
+                page.data
+                    .into_iter()
+                    .map(thread_turn_to_json)
+                    .collect::<Vec<_>>(),
+            ),
+            next_cursor: optional_string_to_json(page.next_cursor),
+            backwards_cursor: optional_string_to_json(page.backwards_cursor),
+        },
+    )
+}
+
+fn run_thread_items_list<W: Write>(
+    state: &ServerState,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    cursor: Option<&str>,
+    limit: usize,
+    sort_direction: SortDirection,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let page =
+        match state
+            .threads
+            .list_thread_items(thread_id, turn_id, cursor, limit, sort_direction)
+        {
+            Some(page) => page,
+            None => {
+                return protocol::write_server_event(
+                    writer,
+                    &id,
+                    ServerEvent::error(format!("unknown thread: {thread_id}")),
+                );
+            }
+        };
+
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ThreadItemsList {
+            data: Value::from(
+                page.data
+                    .into_iter()
+                    .map(thread_item_to_json)
+                    .collect::<Vec<_>>(),
+            ),
+            next_cursor: optional_string_to_json(page.next_cursor),
+            backwards_cursor: optional_string_to_json(page.backwards_cursor),
+        },
+    )
+}
+
+fn optional_string_to_json(value: Option<String>) -> Value {
+    value.map(Value::from).unwrap_or(Value::Null)
+}
+
+fn run_thread_start<W: Write>(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    runtime_workspace_roots: Option<Vec<PathBuf>>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut run_config = thread_run_config(&config.run_config);
+    if let Some(runtime_workspace_roots) = runtime_workspace_roots {
+        run_config.runtime_workspace_roots = Some(runtime_workspace_roots);
+    }
+    let thread_id = state.threads.start_thread(&run_config)?;
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ThreadStarted {
+            thread_id: Value::from(thread_id),
+        },
+    )
+}
+
+fn run_thread_resume<W: Write>(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    thread_id: &str,
+    permissions: PermissionProfileOverride,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    match state
+        .threads
+        .resume_thread_with_permissions(&config.run_config, thread_id, permissions)
+    {
+        Ok(thread_id) => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::ThreadStarted {
+                thread_id: Value::from(thread_id),
+            },
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error(format!("unknown thread: {thread_id}")),
+        ),
+        // Resuming a session that cannot be started (missing, archived, malformed) is a
+        // per-request condition: answer this client and keep serving the other threads.
+        Err(error) => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error(format!("failed to resume thread {thread_id}: {error}")),
+        ),
+    }
+}
+
+fn run_thread_fork<W: Write>(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    thread_id: &str,
+    permissions: PermissionProfileOverride,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    match state
+        .threads
+        .fork_thread_with_permissions(&config.run_config, thread_id, permissions)
+    {
+        Ok(thread_id) => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::ThreadStarted {
+                thread_id: Value::from(thread_id),
+            },
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error(format!("unknown thread: {thread_id}")),
+        ),
+        Err(error) => Err(error),
+    }
+}
+
+fn run_thread_submit_async<W: Write + Send + 'static>(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    id: Value,
+    op: ClientOp,
+    writer: Arc<Mutex<W>>,
+) -> io::Result<()> {
+    let run_config = thread_run_config(&config.run_config);
+    let (thread_id, mut prompt, bindings, permissions) = match op {
+        ClientOp::Submit {
+            thread_id: Some(thread_id),
+            prompt,
+            permissions,
+        } => (thread_id, prompt, None, permissions),
+        ClientOp::SubmitWithMentions {
+            thread_id: Some(thread_id),
+            prompt,
+            bindings,
+            permissions,
+        } => (thread_id, prompt, Some(bindings), permissions),
+        _ => return Ok(()),
+    };
+
+    let Some(submission) = state.threads.submission_context(&thread_id, &permissions) else {
+        return write_locked_event(
+            &writer,
+            &id,
+            ServerEvent::error(format!("unknown thread: {thread_id}")),
+        );
+    };
+    let mut typed = None;
+    if let Some(bindings) = bindings {
+        match crate::mentions::expand_mentions(
+            &prompt,
+            &bindings,
+            std::path::Path::new(&submission.cwd),
+            &submission.runtime_workspace_roots,
+            &submission.mcp_registry,
+        ) {
+            Ok(expanded) => {
+                typed = crate::mentions::expansion_typed_parts(&prompt, &bindings, &expanded);
+                prompt = expanded;
+            }
+            Err(error) => {
+                return write_locked_event(&writer, &id, ServerEvent::error(error));
+            }
+        }
+    }
+    let prepared = match state.threads.prepare_turn_with_interactions(
+        &run_config,
+        &thread_id,
+        &prompt,
+        typed.as_ref(),
+        permissions,
+        &id,
+        surface_adapter::JsonlInteractionTransport::new(
+            state.permission_routes.clone(),
+            state.direct_interactions.clone(),
+        ),
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return write_locked_event(&writer, &id, ServerEvent::error(error.to_string()));
+        }
+    };
+    let active_turn_id = prepared.turn_id().clone();
+    let active_thread_id = prepared.thread_id().to_string();
+    let operation =
+        match prepared.start_with_output(ServerTurnOutput::new(id.clone(), Arc::clone(&writer))) {
+            Ok(operation) => operation,
+            Err(error) => {
+                return write_locked_event(&writer, &id, ServerEvent::error(error.to_string()));
+            }
+        };
+    debug_assert_eq!(operation.turn_id(), &active_turn_id);
+    debug_assert_eq!(operation.thread_id(), active_thread_id);
+    state.threads.register_transport_turn(operation);
+    state.prune_finished_turns();
+    Ok(())
+}
+
+fn run_thread_read<W: Write>(
+    state: &ServerState,
+    thread_id: &str,
+    include_messages: bool,
+    include_turns: bool,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let thread = match state
+        .threads
+        .read_thread_result(thread_id, include_messages, include_turns)
+    {
+        Ok(thread) => thread,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!("unknown thread: {thread_id}")),
+            );
+        }
+        Err(error) if let Some((health, issue)) = stored_session_health_error_details(&error) => {
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::stored_session_health_error(error.to_string(), health, issue),
+            );
+        }
+        Err(error) => return Err(error),
+    };
+
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ThreadRead {
+            thread_id: Value::from(thread.thread_id),
+            title: Value::from(thread.title),
+            cwd: Value::from(thread.cwd),
+            storage_health: serde_json::to_value(thread.health).unwrap_or(Value::Null),
+            storage_health_issue: serde_json::to_value(thread.health_issue).unwrap_or(Value::Null),
+            source_fingerprint: optional_string_to_json(thread.source_fingerprint),
+            storage_identity: Value::from(thread.storage_identity),
+            runtime_workspace_roots: runtime_workspace_roots_to_json(
+                thread.runtime_workspace_roots,
+            ),
+            active_permission_profile: active_permission_profile_to_json(
+                thread.active_permission_profile,
+            ),
+            additional_working_directory_count: Value::from(
+                thread.additional_working_directories.len() as u64,
+            ),
+            additional_working_directories: additional_working_directories_to_json(
+                thread.additional_working_directories,
+            ),
+            network_domain_permission_count: Value::from(
+                thread.network_domain_permissions.len() as u64
+            ),
+            network_domain_permissions: network_domain_permissions_to_json(
+                thread.network_domain_permissions,
+            ),
+            message_count: Value::from(thread.message_count as u64),
+            messages: Value::from(thread.messages),
+            turns: Value::from(
+                thread
+                    .turns
+                    .into_iter()
+                    .map(thread_turn_to_json)
+                    .collect::<Vec<_>>(),
+            ),
+        },
+    )
+}
+
+fn run_thread_metadata_update<W: Write>(
+    state: &mut ServerState,
+    thread_id: &str,
+    title: Option<String>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let Some(title) = title else {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("thread metadata patch did not include any supported fields"),
+        );
+    };
+
+    match state.threads.update_thread_metadata_result(
+        thread_id,
+        ThreadMetadataPatch {
+            title: Some(title.clone()),
+            ..ThreadMetadataPatch::default()
+        },
+    ) {
+        Ok(_) => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::ThreadMetadataUpdated {
+                thread_id: Value::from(thread_id.to_string()),
+                title: Value::from(title),
+            },
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error(format!("unknown thread: {thread_id}")),
+        ),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            protocol::write_server_event(writer, &id, ServerEvent::error(error.to_string()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn run_stateless_submit_async<W: Write + Send + 'static>(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    id: Value,
+    op: ClientOp,
+    writer: Arc<Mutex<W>>,
+) -> io::Result<()> {
+    let mut run_config = config.run_config.clone();
+    let (mut prompt, bindings, permissions) = match op {
+        ClientOp::Submit {
+            thread_id: None,
+            prompt,
+            permissions,
+        } => (prompt, None, permissions),
+        ClientOp::SubmitWithMentions {
+            thread_id: None,
+            prompt,
+            bindings,
+            permissions,
+        } => (prompt, Some(bindings), permissions),
+        _ => return Ok(()),
+    };
+    let mut typed = None;
+    if let Some(bindings) = bindings {
+        let cwd = server_cwd(&run_config)?;
+        let roots = run_config
+            .runtime_workspace_roots
+            .clone()
+            .filter(|roots| !roots.is_empty())
+            .unwrap_or_else(|| vec![cwd.clone()]);
+        let mcp_registry = deepanvil_mcp::initialize_registry(
+            &run_config.mcp_servers,
+            run_config.mcp_credentials_path.clone(),
+        );
+        mcp_registry.wait_for_startup(&|| false);
+        let expanded =
+            match crate::mentions::expand_mentions(&prompt, &bindings, &cwd, &roots, &mcp_registry)
+            {
+                Ok(expanded) => expanded,
+                Err(error) => {
+                    return write_locked_event(&writer, &id, ServerEvent::error(error));
+                }
+            };
+        typed = crate::mentions::expansion_typed_parts(&prompt, &bindings, &expanded);
+        prompt = expanded;
+    }
+    run_config.output_format = OutputFormat::Jsonl;
+    run_config.history_mode = HistoryMode::Disabled;
+    run_config.show_session_picker = false;
+    run_config.desktop_notifications = false;
+    let prepared = match state.threads.prepare_stateless_turn_with_interactions(
+        &run_config,
+        &prompt,
+        typed.as_ref(),
+        permissions,
+        &id,
+        surface_adapter::JsonlInteractionTransport::new(
+            state.permission_routes.clone(),
+            state.direct_interactions.clone(),
+        ),
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return write_locked_event(&writer, &id, ServerEvent::error(error.to_string()));
+        }
+    };
+    let active_thread_id = prepared.thread_id().to_string();
+    let operation =
+        match prepared.start_with_output(ServerTurnOutput::new(id.clone(), Arc::clone(&writer))) {
+            Ok(operation) => operation,
+            Err(error) => {
+                return write_locked_event(&writer, &id, ServerEvent::error(error.to_string()));
+            }
+        };
+    debug_assert_eq!(operation.thread_id(), active_thread_id);
+    state.threads.register_transport_turn(operation);
+    state.prune_finished_turns();
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;
