@@ -935,3 +935,940 @@ fn run_shell_write<W: Write>(
     shell_id: &str,
     input: &str,
     id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let Some(result) = state.shells.write_stdin(shell_id, input) else {
+        return unknown_shell(writer, &id, shell_id);
+    };
+    if let Err(error) = result {
+        return protocol::write_server_event(writer, &id, ServerEvent::error(error.to_string()));
+    }
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ShellUpdated {
+            shell_id: Value::from(shell_id.to_string()),
+            status: Value::from("running"),
+            cols: Value::Null,
+            rows: Value::Null,
+            stdout: Value::Null,
+            stderr: Value::Null,
+            exit_code: Value::Null,
+            cap_reached: Value::Null,
+            description: Value::Null,
+        },
+    )
+}
+
+fn run_shell_update<W: Write>(
+    state: &mut ServerState,
+    shell_id: &str,
+    description: Option<&str>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let Some(description) = description else {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("shell update did not include any supported fields"),
+        );
+    };
+    let Some(result) = state.shells.update_description(shell_id, description) else {
+        return unknown_shell(writer, &id, shell_id);
+    };
+    if let Err(error) = result {
+        return protocol::write_server_event(writer, &id, ServerEvent::error(error.to_string()));
+    }
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ShellUpdated {
+            shell_id: Value::from(shell_id.to_string()),
+            status: Value::from("updated"),
+            cols: Value::Null,
+            rows: Value::Null,
+            stdout: Value::Null,
+            stderr: Value::Null,
+            exit_code: Value::Null,
+            cap_reached: Value::Null,
+            description: Value::from(description.trim().to_string()),
+        },
+    )
+}
+
+fn run_shell_close<W: Write>(
+    state: &mut ServerState,
+    shell_id: &str,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let Some(result) = state.shells.close_stdin(shell_id) else {
+        return unknown_shell(writer, &id, shell_id);
+    };
+    if let Err(error) = result {
+        return protocol::write_server_event(writer, &id, ServerEvent::error(error.to_string()));
+    }
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ShellUpdated {
+            shell_id: Value::from(shell_id.to_string()),
+            status: Value::from("stdin_closed"),
+            cols: Value::Null,
+            rows: Value::Null,
+            stdout: Value::Null,
+            stderr: Value::Null,
+            exit_code: Value::Null,
+            cap_reached: Value::Null,
+            description: Value::Null,
+        },
+    )
+}
+
+fn run_shell_resize<W: Write>(
+    state: &mut ServerState,
+    shell_id: &str,
+    cols: u16,
+    rows: u16,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    if cols == 0 || rows == 0 {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("shell resize cols and rows must be greater than zero"),
+        );
+    }
+    let Some(result) = state.shells.resize(shell_id, cols, rows) else {
+        return unknown_shell(writer, &id, shell_id);
+    };
+    if let Err(error) = result {
+        return protocol::write_server_event(writer, &id, ServerEvent::error(error.to_string()));
+    }
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ShellUpdated {
+            shell_id: Value::from(shell_id.to_string()),
+            status: Value::from("resized"),
+            cols: Value::from(cols),
+            rows: Value::from(rows),
+            stdout: Value::Null,
+            stderr: Value::Null,
+            exit_code: Value::Null,
+            cap_reached: Value::Null,
+            description: Value::Null,
+        },
+    )
+}
+
+fn run_shell_list<W: Write>(state: &mut ServerState, id: Value, writer: &mut W) -> io::Result<()> {
+    let command_exec_shell_ids = state.command_exec.active_shell_ids();
+    for result in state.shells.reap_requested_stops() {
+        write_reaped_shell(state, &id, result, writer)?;
+    }
+    for result in state
+        .shells
+        .reap_completed_except(&command_exec_shell_ids)?
+    {
+        write_reaped_shell(state, &id, result, writer)?;
+    }
+    let shells = state
+        .shells
+        .list()
+        .into_iter()
+        .filter(|snapshot| !command_exec_shell_ids.contains(&snapshot.id))
+        .map(shell_snapshot_to_json)
+        .collect::<Vec<_>>();
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::ShellListed {
+            shells: Value::from(shells),
+        },
+    )
+}
+
+fn write_reaped_shell<W: Write>(
+    state: &mut ServerState,
+    id: &Value,
+    result: io::Result<crate::shell_session::ShellSessionOutput>,
+    writer: &mut W,
+) -> io::Result<()> {
+    match result {
+        Ok(output) => write_shell_completed(writer, id, output),
+        Err(error) => {
+            if let Some(failure) = crate::shell_session::ShellSessionFinishError::from_io(&error)
+                && state
+                    .command_exec
+                    .report_finish_failure(&failure.session_id, &error, writer)?
+            {
+                return Ok(());
+            }
+            protocol::write_server_event(writer, id, ServerEvent::error(error.to_string()))
+        }
+    }
+}
+
+fn run_shell_read<W: Write>(
+    state: &mut ServerState,
+    shell_id: &str,
+    timeout_ms: u64,
+    output_bytes_cap: Option<usize>,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut target = None;
+    for result in state.shells.reap_requested_stops() {
+        let matches_target = match &result {
+            Ok(output) => output.id == shell_id,
+            Err(error) => crate::shell_session::ShellSessionFinishError::from_io(error)
+                .is_some_and(|failure| failure.session_id == shell_id),
+        };
+        if matches_target {
+            target = Some(result);
+        } else {
+            write_reaped_shell(state, &id, result, writer)?;
+        }
+    }
+    if let Some(result) = target {
+        return match result {
+            Ok(output) => write_shell_completed_with_cap(writer, &id, output, output_bytes_cap),
+            Err(error) => write_reaped_shell(state, &id, Err(error), writer),
+        };
+    }
+    let Some(result) = state
+        .shells
+        .read(shell_id, Duration::from_millis(timeout_ms.max(1)))
+    else {
+        return unknown_shell(writer, &id, shell_id);
+    };
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            return write_reaped_shell(state, &id, Err(error), writer);
+        }
+    };
+    if output.status == deepanvil_core::task_types::TaskStatus::Running {
+        let stdout = cap_text(&output.stdout, output_bytes_cap);
+        let stderr = cap_text(&output.stderr, output_bytes_cap);
+        let cap_reached = shell_output_cap_reached(&output, output_bytes_cap);
+        write_shell_output_deltas_with_cap(writer, &id, &output, false, output_bytes_cap)?;
+        protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::ShellUpdated {
+                shell_id: Value::from(output.id),
+                status: Value::from("running"),
+                cols: Value::Null,
+                rows: Value::Null,
+                stdout: Value::from(stdout),
+                stderr: Value::from(stderr),
+                exit_code: Value::Null,
+                cap_reached: shell_cap_reached_value(output_bytes_cap, cap_reached),
+                description: Value::Null,
+            },
+        )
+    } else {
+        write_shell_completed_with_cap(writer, &id, output, output_bytes_cap)
+    }
+}
+
+fn run_shell_kill<W: Write>(
+    state: &mut ServerState,
+    shell_id: &str,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let Some(result) = state.shells.kill(shell_id) else {
+        return unknown_shell(writer, &id, shell_id);
+    };
+    write_reaped_shell(state, &id, result, writer)
+}
+
+fn run_command_exec<W: Write>(
+    config: &ServerConfig,
+    state: &mut ServerState,
+    thread_id: Option<&str>,
+    command: &[String],
+    command_is_argv: bool,
+    process_id: Option<&str>,
+    cwd: Option<&PathBuf>,
+    env: &protocol::CommandEnvOverrides,
+    options: &protocol::CommandExecOptions,
+    approved_permissions: Option<&protocol::RequestPermissionProfile>,
+    terminal: crate::shell_session::ShellTerminalMode,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    if command.is_empty() {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec command must not be empty"),
+        );
+    }
+    if options.sandbox_policy != protocol::CommandSandboxPolicy::Default
+        && options.permission_profile.is_some()
+    {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("`permissionProfile` cannot be combined with `sandboxPolicy`"),
+        );
+    }
+    if options.disable_timeout && options.timeout_ms.is_some() {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec cannot set both timeoutMs and disableTimeout"),
+        );
+    }
+    if options.disable_output_cap && options.output_bytes_cap.is_some() {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec cannot set both outputBytesCap and disableOutputCap"),
+        );
+    }
+    if options.has_size && !terminal.is_pty() {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec size requires tty: true"),
+        );
+    }
+    let (terminal_cols, terminal_rows) = terminal.size();
+    if terminal_cols == Some(0) || terminal_rows == Some(0) {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec size rows and cols must be greater than 0"),
+        );
+    }
+    let timeout_ms = match options.timeout_ms {
+        Some(timeout_ms) => match u64::try_from(timeout_ms) {
+            Ok(timeout_ms) => timeout_ms,
+            Err(_) => {
+                return protocol::write_server_event(
+                    writer,
+                    &id,
+                    ServerEvent::error(format!(
+                        "command/exec timeoutMs must be non-negative, got {timeout_ms}"
+                    )),
+                );
+            }
+        },
+        None => 120_000,
+    };
+    if process_id.is_none()
+        && (terminal.is_pty() || options.stream_stdin || options.stream_stdout_stderr)
+    {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error(
+                "command/exec tty or streaming requires a client-supplied processId",
+            ),
+        );
+    }
+    let command_text = if command_is_argv {
+        protocol::shell_join(command)
+    } else {
+        command[0].clone()
+    };
+    let workspace_root = server_cwd(&config.run_config)?;
+    let requested_cwd = cwd.cloned().unwrap_or_else(|| workspace_root.clone());
+    let identity = match deepanvil_core::workspace_identity::WorkspaceIdentity::new(&workspace_root) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!("workspace identity unavailable: {error:?}")),
+            );
+        }
+    };
+    let cwd = match identity.resolve_cwd(&requested_cwd) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!("command/exec cwd rejected: {error:?}")),
+            );
+        }
+    };
+    let (
+        mut additional_working_directories,
+        mut metadata_writable_directories,
+        thread_permission_profile,
+        runtime_workspace_roots,
+        thread_network_domain_permissions,
+    ) = match thread_id {
+        Some(thread_id) => {
+            state.prune_finished_turns();
+            match state.threads.thread(thread_id) {
+                Some(thread) => (
+                    thread
+                        .additional_working_directories()
+                        .iter()
+                        .map(|directory| directory.path.clone())
+                        .collect(),
+                    thread.metadata_writable_directories().to_vec(),
+                    thread.active_permission_profile().cloned(),
+                    thread.runtime_workspace_roots().to_vec(),
+                    thread.network_domain_permissions().clone(),
+                ),
+                None => {
+                    return protocol::write_server_event(
+                        writer,
+                        &id,
+                        ServerEvent::error(format!("unknown thread: {thread_id}")),
+                    );
+                }
+            }
+        }
+        None => (
+            Vec::new(),
+            Vec::new(),
+            None,
+            config
+                .run_config
+                .runtime_workspace_roots
+                .clone()
+                .unwrap_or_default(),
+            HashMap::new(),
+        ),
+    };
+    let mut effective_sandbox = match command_exec_sandbox_mode(
+        &config.run_config,
+        options,
+        thread_permission_profile.as_ref(),
+        &cwd,
+        &runtime_workspace_roots,
+        std::env::var_os("TMPDIR").map(PathBuf::from).as_deref(),
+    ) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            return protocol::write_server_event(writer, &id, ServerEvent::error(error));
+        }
+    };
+    for (domain, access) in thread_network_domain_permissions {
+        match access {
+            deepanvil_core::config::PermissionProfileNetworkAccess::Deny => {
+                effective_sandbox
+                    .network_policy_domains
+                    .insert(domain, access);
+            }
+            deepanvil_core::config::PermissionProfileNetworkAccess::Allow => {
+                effective_sandbox
+                    .network_policy_domains
+                    .entry(domain)
+                    .or_insert(access);
+            }
+        }
+    }
+    additional_working_directories.extend(effective_sandbox.additional_writable_roots.clone());
+    metadata_writable_directories.extend(effective_sandbox.metadata_writable_roots.clone());
+    if let Some(file_system) =
+        approved_permissions.and_then(|permissions| permissions.file_system.as_ref())
+    {
+        for requested in file_system.write.iter().flatten() {
+            for root in materialize_workspace_roots_paths(
+                &cwd.display().to_string(),
+                &runtime_workspace_roots,
+                requested,
+            ) {
+                if deepanvil_tools::sandbox::is_protected_metadata_root(&root) {
+                    if deepanvil_tools::sandbox::is_safe_metadata_writable_root(&root) {
+                        push_unique_path(&mut metadata_writable_directories, root);
+                    }
+                } else {
+                    push_unique_path(&mut additional_working_directories, root);
+                }
+            }
+        }
+    }
+    let denied_writable_directories = effective_sandbox.denied_writable_roots.clone();
+    if let protocol::CommandSandboxPolicy::WorkspaceWrite { writable_roots, .. } =
+        &options.sandbox_policy
+    {
+        additional_working_directories.extend(writable_roots.iter().cloned());
+    }
+    #[cfg(windows)]
+    if !effective_sandbox.network_policy_domains.is_empty() {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error(
+                "Windows domain-restricted network sandbox is unavailable; refusing to run without an OS-enforced network boundary",
+            ),
+        );
+    }
+    let mut retry_block_reporter = None;
+    let mut retry_block_receiver = None;
+    let command_permission_request = thread_id.map(|thread_id| JsonlCommandExecPermissionRequest {
+        thread_id: thread_id.to_string(),
+        runtime_workspace_roots: runtime_workspace_roots.clone(),
+        command: command.to_vec(),
+        command_is_argv,
+        process_id: process_id.map(ToString::to_string),
+        cwd: Some(cwd.clone()),
+        env: env.clone(),
+        options: options.clone(),
+        terminal,
+        event_id: id.clone(),
+    });
+    if !effective_sandbox.network_policy_domains.is_empty() {
+        let (block_sender, block_receiver) = runtime_network_block_channel();
+        retry_block_reporter = Some(block_sender);
+        retry_block_receiver = Some(block_receiver);
+    }
+    if let Some(process_id) = process_id {
+        if let Err(error) = state.command_exec.insert(
+            process_id.to_string(),
+            CommandExecProcess {
+                shell_id: None,
+                command_event_id: id.clone(),
+                command: command.to_vec(),
+                cwd: cwd.clone(),
+                display_cwd: requested_cwd.clone(),
+                stream_output: terminal.is_pty() || options.stream_stdout_stderr,
+                output_bytes_cap: options
+                    .output_bytes_cap
+                    .and_then(|cap| usize::try_from(cap).ok()),
+                output_offset: 0,
+                stdout_len: 0,
+                stderr_len: 0,
+                stdout_cap_reached: false,
+                stderr_cap_reached: false,
+                network_permission_blocks: retry_block_receiver.take(),
+                permission_request: command_permission_request.clone(),
+                _network_proxy: None,
+            },
+        ) {
+            return protocol::write_server_event(writer, &id, ServerEvent::error(error));
+        }
+    }
+    let mut network_proxy = if effective_sandbox.network_policy_domains.is_empty() {
+        None
+    } else {
+        match RuntimeNetworkProxy::start_with_block_reporter(
+            RuntimeNetworkPolicy::new(effective_sandbox.network_policy_domains.clone()),
+            retry_block_reporter,
+        ) {
+            Ok(proxy) => Some(proxy),
+            Err(error) => {
+                if let Some(process_id) = process_id {
+                    state.command_exec.remove(process_id);
+                }
+                return protocol::write_server_event(
+                    writer,
+                    &id,
+                    ServerEvent::error(format!("failed to start network proxy: {error}")),
+                );
+            }
+        }
+    };
+    let mut command_env = env.clone();
+    if let Some(proxy) = network_proxy.as_ref() {
+        let proxy_url = proxy.proxy_url().to_string();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command_env.insert(key.to_string(), Some(proxy_url.clone()));
+        }
+        for key in ["NO_PROXY", "no_proxy"] {
+            command_env.insert(key.to_string(), None);
+        }
+    }
+    let handle = match state.shells.spawn_with_metadata_roots(
+        &cwd,
+        ShellSessionCommand {
+            command: command_text.clone(),
+            argv: command_is_argv.then(|| command.to_vec()),
+            cwd: cwd.clone(),
+            additional_readable_directories: effective_sandbox.additional_readable_roots,
+            additional_working_directories,
+            denied_working_directories: denied_writable_directories.clone(),
+            allowed_unix_socket_roots: effective_sandbox.allowed_unix_socket_roots,
+            metadata_read_only_paths: Vec::new(),
+            env: command_env,
+            description: command_text,
+            terminal,
+            sandbox: effective_sandbox.mode,
+        },
+        metadata_writable_directories,
+        None,
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            if let Some(process_id) = process_id {
+                state.command_exec.remove(process_id);
+            }
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(format!("failed to start command: {error}")),
+            );
+        }
+    };
+    if let Some(process_id) = process_id {
+        if let Some(proxy) = network_proxy.take() {
+            state.command_exec.retain_network_proxy(process_id, proxy);
+        }
+        state.command_exec.activate(process_id, handle.id);
+        protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::CommandExecStarted {
+                process_id: Value::from(process_id.to_string()),
+            },
+        )?;
+        let drain_outcome = if terminal.is_pty() || options.stream_stdout_stderr {
+            drain_command_exec_processes_until_output_or_timeout(
+                state,
+                writer,
+                Duration::from_secs(1),
+            )?
+        } else {
+            drain_command_exec_processes_with_timeout(state, writer, Duration::from_millis(250))?
+        };
+        match drain_outcome {
+            CommandExecDrainOutcome::NetworkPermissionRequired { request, block } => {
+                return request_command_exec_network_permission(state, request, block, writer);
+            }
+            CommandExecDrainOutcome::NetworkPermissionDenied {
+                command_event_id,
+                reason,
+            } => {
+                return protocol::write_server_event(
+                    writer,
+                    &command_event_id,
+                    ServerEvent::error(reason),
+                );
+            }
+            CommandExecDrainOutcome::Drained => {}
+        }
+        return Ok(());
+    }
+
+    let mut output = match state
+        .shells
+        .wait(&handle.id, Duration::from_millis(timeout_ms.max(1)))
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return protocol::write_server_event(
+                writer,
+                &id,
+                ServerEvent::error(error.to_string()),
+            );
+        }
+    };
+    if let Some(blocked_hosts) = retry_block_receiver
+        && let Some(block) = CommandExecPermissionPolicy::network_permission_block(blocked_hosts)
+    {
+        if let Some(denial) = CommandExecPermissionPolicy::network_block_denial(&block) {
+            return protocol::write_server_event(writer, &id, ServerEvent::error(denial.reason));
+        }
+        if let Some(request) = command_permission_request.clone() {
+            return request_command_exec_network_permission(state, request, block, writer);
+        }
+    }
+    if let Some(diagnostic) = diagnose_sandbox_denial(&cwd, &output.stdout, &output.stderr) {
+        // Parsed process output is explanatory only; only a structured
+        // backend receipt may authorize a capability escalation.
+        append_sandbox_diagnostic_to_stderr(&mut output.stderr, &diagnostic);
+    }
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::CommandExecCompleted {
+            process_id: Value::Null,
+            exit_code: output.exit_code.map(Value::from).unwrap_or(Value::Null),
+            stdout: Value::from(cap_text(
+                &output.stdout,
+                options
+                    .output_bytes_cap
+                    .and_then(|cap| usize::try_from(cap).ok()),
+            )),
+            stderr: Value::from(cap_text(
+                &output.stderr,
+                options
+                    .output_bytes_cap
+                    .and_then(|cap| usize::try_from(cap).ok()),
+            )),
+        },
+    )
+}
+
+fn request_command_exec_network_permission<W: Write>(
+    state: &mut ServerState,
+    request: JsonlCommandExecPermissionRequest,
+    block: RuntimeNetworkBlockReport,
+    writer: &mut W,
+) -> io::Result<()> {
+    let prompt = CommandExecPermissionPolicy::network_block_prompt(&block)
+        .expect("command/exec network permission prompts require requestable blocks");
+    let (_origin, _kind, reason, permissions) = prompt.into_request_parts();
+    request_command_exec_permission(state, request, reason, permissions, writer)
+}
+
+fn request_command_exec_permission<W: Write>(
+    state: &mut ServerState,
+    request: JsonlCommandExecPermissionRequest,
+    reason: String,
+    permissions: protocol::RequestPermissionProfile,
+    writer: &mut W,
+) -> io::Result<()> {
+    let thread_id = request.thread_id.clone();
+    let command_value = Value::Array(request.command.iter().cloned().map(Value::String).collect());
+    let cwd_value = request
+        .cwd
+        .as_ref()
+        .map(|path| Value::String(path.display().to_string()))
+        .unwrap_or(Value::Null);
+    let capability = command_capability_receipt(&request);
+    let request_id = format!(
+        "permission-command-{}",
+        request
+            .event_id
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| request.event_id.to_string())
+    );
+    let request_id = state.permission_routes.register(
+        request_id,
+        JsonlRetiredRequestOwner::CommandExecPermission,
+        JsonlPermissionRoute::CommandExec {
+            request: Box::new(request),
+        },
+    )?;
+    let frame_digest = jsonl_response_digest(&json!({
+        "id": &request_id,
+        "event": "permission_request",
+        "requestId": &request_id,
+        "threadId": &thread_id,
+        "turnId": Value::Null,
+        "reason": &reason,
+        "permissions": &permissions,
+        "command": &command_value,
+        "cwd": &cwd_value,
+        "capability": &capability,
+    }))?;
+    state
+        .permission_routes
+        .mark_writing(&request_id, frame_digest)?;
+    protocol::write_server_event(
+        writer,
+        &Value::from(request_id.clone()),
+        ServerEvent::PermissionRequest {
+            request_id: json!(request_id.clone()),
+            thread_id: json!(thread_id),
+            turn_id: Value::Null,
+            reason: json!(reason),
+            permissions: serde_json::to_value(&permissions).unwrap_or(Value::Null),
+            command: command_value,
+            cwd: cwd_value,
+            capability,
+        },
+    )?;
+    writer.flush()?;
+    state
+        .permission_routes
+        .mark_published(&request_id, frame_digest)
+}
+
+fn command_capability_receipt(request: &JsonlCommandExecPermissionRequest) -> Value {
+    let (write_roots, network, capabilities) = match &request.options.sandbox_policy {
+        protocol::CommandSandboxPolicy::WorkspaceWrite {
+            writable_roots,
+            network_access,
+            ..
+        } => (
+            writable_roots.clone(),
+            *network_access,
+            deepanvil_core::capability::CapabilitySet {
+                read: true,
+                write: true,
+                metadata_write: false,
+                network: *network_access,
+                shell: true,
+                agent: false,
+            },
+        ),
+        protocol::CommandSandboxPolicy::ReadOnly { network_access } => (
+            Vec::new(),
+            *network_access,
+            deepanvil_core::capability::CapabilitySet {
+                read: true,
+                write: false,
+                metadata_write: false,
+                network: *network_access,
+                shell: true,
+                agent: false,
+            },
+        ),
+        protocol::CommandSandboxPolicy::ExternalSandbox { network_access } => (
+            Vec::new(),
+            matches!(network_access, protocol::NetworkAccess::Enabled),
+            deepanvil_core::capability::CapabilitySet::read_only(),
+        ),
+        protocol::CommandSandboxPolicy::DangerFullAccess => (
+            Vec::new(),
+            true,
+            deepanvil_core::capability::CapabilitySet::all(),
+        ),
+        protocol::CommandSandboxPolicy::Default | protocol::CommandSandboxPolicy::Other => (
+            Vec::new(),
+            false,
+            deepanvil_core::capability::CapabilitySet::workspace_write(),
+        ),
+    };
+    let (enforcement, backend) = command_sandbox_enforcement(&request.options.sandbox_policy);
+    let enforcement = match enforcement {
+        deepanvil_core::capability::EnforcementState::Enforced => "enforced",
+        deepanvil_core::capability::EnforcementState::Advisory => "advisory",
+        deepanvil_core::capability::EnforcementState::Unavailable => "unavailable",
+    };
+    json!({
+        "requestId": &request.event_id,
+        "processClass": "sandboxed-tool",
+        "enforcement": enforcement,
+        "backend": backend,
+        "capabilities": serde_json::to_value(capabilities).unwrap_or(Value::Null),
+        "readRoots": &request.runtime_workspace_roots,
+        "writeRoots": write_roots,
+        "metadataRoots": [],
+        "deniedRoots": [],
+        "network": network,
+        "networkTargets": [],
+    })
+}
+
+fn command_sandbox_enforcement(
+    policy: &protocol::CommandSandboxPolicy,
+) -> (deepanvil_core::capability::EnforcementState, String) {
+    match policy {
+        protocol::CommandSandboxPolicy::ExternalSandbox { .. } => (
+            deepanvil_core::capability::EnforcementState::Unavailable,
+            "external-sandbox".to_string(),
+        ),
+        protocol::CommandSandboxPolicy::DangerFullAccess => (
+            deepanvil_core::capability::EnforcementState::Advisory,
+            "trusted-host".to_string(),
+        ),
+        _ => {
+            #[cfg(windows)]
+            {
+                (
+                    deepanvil_core::capability::EnforcementState::Enforced,
+                    "windows-sandbox".to_string(),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let decision = deepanvil_tools::sandbox::enforcement_decision();
+                (decision.state, decision.backend)
+            }
+        }
+    }
+}
+
+fn append_sandbox_diagnostic_to_stderr(stderr: &mut String, diagnostic: &SandboxDenialDiagnostic) {
+    let message = format!(
+        "Sandbox diagnostic (process output, non-authoritative): {}",
+        diagnostic.message
+    );
+    if stderr.trim_end().is_empty() {
+        *stderr = message;
+    } else {
+        stderr.push_str(&format!("\n\n{message}"));
+    }
+}
+
+fn run_command_exec_list<W: Write>(
+    state: &mut ServerState,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    let shell_snapshots = state
+        .shells
+        .list()
+        .into_iter()
+        .map(|snapshot| (snapshot.id.clone(), snapshot))
+        .collect::<HashMap<_, _>>();
+    let observed_exits = shell_snapshots
+        .values()
+        .filter(|snapshot| !snapshot.status.is_active())
+        .map(|snapshot| snapshot.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    if !observed_exits.is_empty() {
+        loop {
+            let outcome = state.command_exec.drain_observed_exits(
+                state.shells.sessions_mut(),
+                &observed_exits,
+                writer,
+            )?;
+            if matches!(outcome, CommandExecDrainOutcome::Drained) {
+                break;
+            }
+            write_command_exec_drain_outcome(state, outcome, writer)?;
+        }
+    }
+    let processes = state
+        .command_exec
+        .list()
+        .into_iter()
+        .map(|snapshot| {
+            let shell_snapshot = snapshot
+                .shell_id
+                .as_ref()
+                .and_then(|shell_id| shell_snapshots.get(shell_id));
+            command_exec_snapshot_to_json(snapshot, shell_snapshot)
+        })
+        .collect::<Vec<_>>();
+    protocol::write_server_event(
+        writer,
+        &id,
+        ServerEvent::CommandExecListed {
+            processes: Value::from(processes),
+        },
+    )
+}
+
+fn run_command_exec_write<W: Write>(
+    state: &mut ServerState,
+    process_id: &str,
+    delta_base64: Option<&str>,
+    close_stdin: bool,
+    id: Value,
+    writer: &mut W,
+) -> io::Result<()> {
+    if delta_base64.is_none() && !close_stdin {
+        return protocol::write_server_event(
+            writer,
+            &id,
+            ServerEvent::error("command/exec/write requires deltaBase64 or closeStdin"),
+        );
+    }
+    state.command_exec.write_to_process(
+        state.shells.sessions_mut(),
+        process_id,
+        delta_base64,
+        close_stdin,
+        &id,
+        writer,
+    )
+}
+
+fn run_command_exec_read<W: Write>(
