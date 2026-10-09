@@ -721,3 +721,725 @@ fn capped_stream_delta(
     delta: &str,
     notice: Option<&str>,
     sent_len: usize,
+    cap: Option<usize>,
+    cap_already_reached: bool,
+) -> CappedStreamDelta {
+    let notice = notice.unwrap_or("");
+    let Some(cap) = cap else {
+        return CappedStreamDelta {
+            text: format!("{notice}{delta}"),
+            output_bytes: delta.len(),
+            cap_reached: false,
+        };
+    };
+    if cap_already_reached {
+        return CappedStreamDelta {
+            text: String::new(),
+            output_bytes: 0,
+            cap_reached: false,
+        };
+    }
+    let remaining = cap.saturating_sub(sent_len);
+    let capped = cap_text(delta, Some(remaining));
+    CappedStreamDelta {
+        text: format!("{notice}{capped}"),
+        output_bytes: capped.len(),
+        cap_reached: delta.len() >= remaining,
+    }
+}
+
+fn stream_omitted_prefix_notice(omitted_prefix_bytes: usize) -> Option<String> {
+    (omitted_prefix_bytes > 0)
+        .then(|| format!("[{omitted_prefix_bytes} bytes of earlier output omitted]\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::{CommandExecManager, CommandExecPermissionPolicy, CommandExecProcess};
+    use crate::network_proxy::RuntimeNetworkBlockReport;
+    use crate::runtime_permission::{RuntimePermissionOrigin, RuntimePermissionRequestKind};
+    use crate::shell_session::{
+        RuntimeShellSessionManager, ShellSandboxMode, ShellSessionCommand, ShellTerminalMode,
+    };
+    use crate::task_output::TaskOutputStore;
+    use crate::tasks::TaskRegistry;
+    use serde_json::Value;
+
+    fn platform_shell_script(unix: &str, windows: &str) -> String {
+        if cfg!(windows) {
+            windows.to_string()
+        } else {
+            unix.to_string()
+        }
+    }
+
+    fn platform_command_argv() -> Vec<String> {
+        if cfg!(windows) {
+            vec!["pwsh.exe".to_string(), "-Command".to_string()]
+        } else {
+            vec!["sh".to_string(), "-lc".to_string()]
+        }
+    }
+
+    #[test]
+    fn command_exec_permission_policy_builds_network_prompt_for_allowlist_block() {
+        let block = RuntimeNetworkBlockReport {
+            host: "api.deepanvil.invalid".to_string(),
+            error: "blocked-by-allowlist",
+        };
+
+        let prompt =
+            CommandExecPermissionPolicy::network_block_prompt(&block).expect("prompt request");
+
+        assert_eq!(prompt.origin, RuntimePermissionOrigin::CommandExec);
+        assert_eq!(prompt.kind, RuntimePermissionRequestKind::NetworkBlock);
+        assert_eq!(
+            prompt.reason,
+            "command/exec attempted network access to api.deepanvil.invalid (blocked-by-allowlist)"
+        );
+        assert_eq!(
+            prompt
+                .permissions
+                .network
+                .expect("network permissions")
+                .domains
+                .get("api.deepanvil.invalid"),
+            Some(&deepanvil_core::config::PermissionProfileNetworkAccess::Allow)
+        );
+    }
+
+    #[test]
+    fn command_exec_permission_policy_does_not_prompt_for_denylist_block() {
+        let block = RuntimeNetworkBlockReport {
+            host: "blocked.deepanvil.invalid".to_string(),
+            error: "blocked-by-denylist",
+        };
+
+        assert!(CommandExecPermissionPolicy::network_block_prompt(&block).is_none());
+    }
+
+    #[test]
+    fn command_exec_permission_policy_explains_network_denylist_blocks() {
+        let block = RuntimeNetworkBlockReport {
+            host: "blocked.deepanvil.invalid".to_string(),
+            error: "blocked-by-denylist",
+        };
+
+        let denial =
+            CommandExecPermissionPolicy::network_block_denial(&block).expect("policy denial");
+
+        assert_eq!(
+            denial.reason,
+            "command/exec network access to blocked.deepanvil.invalid was denied by configured network policy"
+        );
+    }
+
+    #[test]
+    fn command_exec_permission_policy_keeps_denylist_blocks_for_final_denial() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(RuntimeNetworkBlockReport {
+                host: "blocked.deepanvil.invalid".to_string(),
+                error: "blocked-by-denylist",
+            })
+            .expect("send block");
+        drop(sender);
+
+        let block = CommandExecPermissionPolicy::network_permission_block(receiver)
+            .expect("network block should reach command/exec policy");
+
+        assert_eq!(block.host, "blocked.deepanvil.invalid");
+        assert!(CommandExecPermissionPolicy::network_block_prompt(&block).is_none());
+        assert!(CommandExecPermissionPolicy::network_block_denial(&block).is_some());
+    }
+
+    #[test]
+    fn streaming_delta_survives_retained_output_rebase() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-output-rebase".to_string());
+        let output_store = TaskOutputStore::with_max_retained_bytes(5);
+        let mut shell_sessions =
+            RuntimeShellSessionManager::with_output_store(task_registry, output_store);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script(
+                    "printf first; sleep 0.2; printf later; sleep 0.2",
+                    "[Console]::Out.Write('first'); Start-Sleep -Milliseconds 200; [Console]::Out.Write('later'); Start-Sleep -Milliseconds 200",
+                ),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "stream output across retained tail rebase".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-rebase".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id),
+                    command_event_id: Value::from("cmd-rebase"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: true,
+                    output_bytes_cap: None,
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: None,
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+        let mut output = Vec::new();
+
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain first output");
+        let first_events = parse_test_jsonl(&output);
+        assert!(
+            first_events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stdout"
+                    && event["delta"] == "first"
+            }),
+            "first delta should be emitted: {first_events:?}"
+        );
+
+        output.clear();
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain second output");
+        let second_events = parse_test_jsonl(&output);
+        assert!(
+            second_events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stdout"
+                    && event["delta"] == "later"
+            }),
+            "later delta should not be lost after retained output rebases: {second_events:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_delta_respects_total_stdout_cap_across_reads() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-output-cap".to_string());
+        let mut shell_sessions = RuntimeShellSessionManager::new(task_registry);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script(
+                    "printf ab; sleep 0.2; printf cd; sleep 0.2",
+                    "[Console]::Out.Write('ab'); Start-Sleep -Milliseconds 200; [Console]::Out.Write('cd'); Start-Sleep -Milliseconds 200",
+                ),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "stream output under cap".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-cap".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id),
+                    command_event_id: Value::from("cmd-cap"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: true,
+                    output_bytes_cap: Some(3),
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: None,
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+        let mut output = Vec::new();
+
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain first output");
+        let first_events = parse_test_jsonl(&output);
+        assert!(
+            first_events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stdout"
+                    && event["delta"] == "ab"
+                    && event["capReached"] == false
+            }),
+            "first delta should be under cap: {first_events:?}"
+        );
+
+        output.clear();
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain second output");
+        let second_events = parse_test_jsonl(&output);
+        assert!(
+            second_events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stdout"
+                    && event["delta"] == "c"
+                    && event["capReached"] == true
+            }),
+            "second delta should stop at the total stdout cap: {second_events:?}"
+        );
+        assert!(
+            second_events.iter().all(|event| event["delta"] != "cd"),
+            "second delta must not treat the cap as per-read: {second_events:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_delta_reports_omitted_prefix_after_retained_output_rebase() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-output-omitted".to_string());
+        let output_store = TaskOutputStore::with_max_retained_bytes(4);
+        let mut shell_sessions =
+            RuntimeShellSessionManager::with_output_store(task_registry, output_store);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script(
+                    "printf abcdef; sleep 0.2",
+                    "[Console]::Out.Write('abcdef'); Start-Sleep -Milliseconds 200",
+                ),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "stream omitted prefix".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-omitted".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id),
+                    command_event_id: Value::from("cmd-omitted"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: true,
+                    output_bytes_cap: None,
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: None,
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+        let mut output = Vec::new();
+
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain output");
+        let events = parse_test_jsonl(&output);
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stdout"
+                    && event["delta"] == "[2 bytes of earlier output omitted]\ncdef"
+            }),
+            "streaming delta should report omitted retained prefix: {events:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_delta_reports_omitted_prefix_on_stderr_when_stdout_empty() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-stderr-omitted".to_string());
+        let output_store = TaskOutputStore::with_max_retained_bytes(4);
+        let mut shell_sessions =
+            RuntimeShellSessionManager::with_output_store(task_registry, output_store);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script(
+                    "printf abcdef >&2; sleep 0.2",
+                    "[Console]::Error.Write('abcdef'); Start-Sleep -Milliseconds 200",
+                ),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "stream stderr omitted prefix".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-stderr-omitted".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id),
+                    command_event_id: Value::from("cmd-stderr-omitted"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: true,
+                    output_bytes_cap: None,
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: None,
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+        let mut output = Vec::new();
+
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain output");
+        let events = parse_test_jsonl(&output);
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stderr"
+                    && event["delta"] == "[2 bytes of earlier output omitted]\ncdef"
+            }),
+            "stderr streaming delta should report omitted retained prefix: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event["stream"] != "stdout"),
+            "pure stderr omission should not emit a stdout notice: {events:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_delta_counts_omitted_output_toward_stdout_cap() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-omitted-cap".to_string());
+        let output_store = TaskOutputStore::with_max_retained_bytes(4);
+        let mut shell_sessions =
+            RuntimeShellSessionManager::with_output_store(task_registry, output_store);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script(
+                    "printf abcdef; sleep 0.2",
+                    "[Console]::Out.Write('abcdef'); Start-Sleep -Milliseconds 200",
+                ),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "stream omitted output under cap".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-omitted-cap".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id),
+                    command_event_id: Value::from("cmd-omitted-cap"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: true,
+                    output_bytes_cap: Some(3),
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: None,
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+        let mut output = Vec::new();
+
+        manager
+            .drain_until_output_or_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain output");
+        let events = parse_test_jsonl(&output);
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_output_delta"
+                    && event["stream"] == "stdout"
+                    && event["delta"] == "[2 bytes of earlier output omitted]\nc"
+                    && event["capReached"] == true
+            }),
+            "omitted original stdout bytes should count toward stream cap: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event["delta"] != "cde"),
+            "streaming cap must not restart from the retained tail: {events:?}"
+        );
+    }
+
+    #[test]
+    fn command_exec_denial_drain_evicts_finished_process_output() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-denial-evict".to_string());
+        let mut shell_sessions = RuntimeShellSessionManager::new(task_registry);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script("printf denied", "[Console]::Out.Write('denied')"),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "deny after output".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(RuntimeNetworkBlockReport {
+                host: "blocked.deepanvil.invalid".to_string(),
+                error: "blocked-by-denylist",
+            })
+            .expect("send network block");
+        drop(sender);
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-denied".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id.clone()),
+                    command_event_id: Value::from("cmd-denied"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: false,
+                    output_bytes_cap: None,
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: Some(receiver),
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+        let mut output = Vec::new();
+
+        let outcome = manager
+            .drain_with_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain denied process");
+
+        assert!(matches!(
+            outcome,
+            super::CommandExecDrainOutcome::NetworkPermissionDenied { .. }
+        ));
+        assert_eq!(shell_sessions.output_store().size(&handle.task_id), 0);
+    }
+
+    #[test]
+    fn command_exec_completion_survives_shell_snapshot_listing() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let task_registry = TaskRegistry::new("command-exec-list-ownership".to_string());
+        let mut shell_sessions = RuntimeShellSessionManager::new(task_registry);
+        let handle = shell_sessions
+            .spawn(ShellSessionCommand {
+                command: platform_shell_script(
+                    "printf listed-complete",
+                    "[Console]::Out.Write('listed-complete')",
+                ),
+                argv: None,
+                cwd: cwd.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                description: "command exec survives shell list".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn shell");
+
+        let mut manager = CommandExecManager::default();
+        manager
+            .insert(
+                "proc-list-owned".to_string(),
+                CommandExecProcess {
+                    shell_id: Some(handle.id.clone()),
+                    command_event_id: Value::from("cmd-list-owned"),
+                    command: platform_command_argv(),
+                    cwd: cwd.path().to_path_buf(),
+                    display_cwd: cwd.path().to_path_buf(),
+                    stream_output: false,
+                    output_bytes_cap: None,
+                    output_offset: 0,
+                    stdout_len: 0,
+                    stderr_len: 0,
+                    stdout_cap_reached: false,
+                    stderr_cap_reached: false,
+                    network_permission_blocks: None,
+                    permission_request: None,
+                    _network_proxy: None,
+                },
+            )
+            .expect("insert command exec process");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let terminal_status = loop {
+            let status = shell_sessions
+                .list()
+                .into_iter()
+                .find(|snapshot| snapshot.id == handle.id)
+                .map(|snapshot| snapshot.status);
+            if status.is_some_and(|status| {
+                matches!(
+                    status,
+                    deepanvil_core::task_types::TaskStatus::Stopped
+                        | deepanvil_core::task_types::TaskStatus::Completed
+                        | deepanvil_core::task_types::TaskStatus::Failed
+                        | deepanvil_core::task_types::TaskStatus::Blocked
+                        | deepanvil_core::task_types::TaskStatus::Cancelled
+                )
+            }) || std::time::Instant::now() >= deadline
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            terminal_status.is_some_and(|status| {
+                matches!(
+                    status,
+                    deepanvil_core::task_types::TaskStatus::Stopped
+                        | deepanvil_core::task_types::TaskStatus::Completed
+                        | deepanvil_core::task_types::TaskStatus::Failed
+                        | deepanvil_core::task_types::TaskStatus::Blocked
+                        | deepanvil_core::task_types::TaskStatus::Cancelled
+                )
+            }),
+            "command exec shell did not reach terminal state"
+        );
+        let _shell_snapshots = shell_sessions.list();
+
+        let mut output = Vec::new();
+        manager
+            .drain_with_timeout(
+                Some(&mut shell_sessions),
+                &mut output,
+                Duration::from_secs(1),
+            )
+            .expect("drain listed command exec process");
+        let events = parse_test_jsonl(&output);
+
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "command_exec_completed"
+                    && event["processId"] == "proc-list-owned"
+                    && event["stdout"] == "listed-complete"
+            }),
+            "command/exec completion should survive generic shell listing: {events:?}"
+        );
+        assert!(
+            manager.list().is_empty(),
+            "completed command/exec process should be removed after drain"
+        );
+    }
+
+    fn parse_test_jsonl(stdout: &[u8]) -> Vec<Value> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+            .collect()
+    }
+}
