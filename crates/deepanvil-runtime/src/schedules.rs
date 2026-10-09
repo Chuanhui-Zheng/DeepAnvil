@@ -1443,3 +1443,725 @@ pub fn card_text<Tz: TimeZone>(
             next_times(&after.rule, now_ms, 3, tz)
         };
         times
+            .into_iter()
+            .filter_map(|ms| tz.timestamp_millis_opt(ms).single())
+            .map(|time| time.naive_local().format("%a %Y-%m-%d %H:%M").to_string())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let mut lines = vec![
+        match before {
+            Some(_) => format!("Change recurring task {}", after.id),
+            None => "New recurring task".to_owned(),
+        },
+        field(
+            "Name:      ",
+            after.name.clone(),
+            before.map(|task| task.name.clone()),
+        ),
+        field(
+            "When:      ",
+            when,
+            before.map(|task| rule_words(&task.rule)),
+        ),
+        format!("Next runs: {next}"),
+        field(
+            "Mode:      ",
+            mode(after),
+            before
+                .filter(|task| task.mode != after.mode)
+                .map(|task| mode_name(task.mode).to_owned()),
+        ),
+    ];
+    if after.mode == TaskMode::FullAuto {
+        lines.push("Unattended, with full access: this task can push code, use the network and run commands outside the sandbox.".into());
+    }
+    lines.extend([
+        field("Model:     ", model(after), before.map(model)),
+        field("Limits:    ", limits(after), before.map(limits)),
+        if before.is_some_and(|task| task.prompt != after.prompt) {
+            "Each run is given (changed):".into()
+        } else {
+            "Each run is given:".into()
+        },
+    ]);
+    lines.extend(after.prompt.split('\n').map(|line| format!("  {line}")));
+    lines.join("\n")
+}
+
+pub fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Report => "report",
+        Outcome::Nothing => "nothing",
+        Outcome::Failed => "failed",
+        Outcome::Skipped => "skipped",
+        Outcome::Interrupted => "interrupted",
+    }
+}
+
+pub fn display_schedule_time(at: i64, tz: &impl TimeZone) -> String {
+    tz.timestamp_millis_opt(at).single().map_or_else(
+        || at.to_string(),
+        |time| time.naive_local().format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+pub fn task_details<Tz: TimeZone>(task: &Task, live: bool, now_ms: i64, tz: &Tz) -> String {
+    use fmt::Write;
+
+    let flight = task.in_flight.as_ref();
+    let status = match task.state {
+        TaskState::Active if live => "running".into(),
+        TaskState::Active => "active".into(),
+        TaskState::Paused {
+            by: PausedBy::Person,
+        } => "paused by you".into(),
+        TaskState::Paused {
+            by: PausedBy::Failures,
+        } => {
+            format!("paused after {} failed runs", task.failures_in_a_row)
+        }
+        TaskState::Deleted => "deleted".into(),
+    };
+    let card = card_text(Some(task), task, now_ms, tz);
+    let (_, fields) = card.split_once('\n').expect("card has fields");
+    let mut detail = format!("Recurring task {} · {status}\n{fields}", task.id);
+    if live && let Some(flight) = flight {
+        write!(
+            detail,
+            "\nStarted:   {}",
+            display_schedule_time(flight.started_at_ms, tz)
+        )
+        .expect("write to string");
+    }
+    if let Some(outcome) = task.last_outcome {
+        let last_start = match flight {
+            Some(flight) => flight.previous_started_at_ms,
+            None => task.last_started_at_ms,
+        };
+        let word = outcome_word(outcome);
+        let last_run = match (outcome, last_start) {
+            (Outcome::Skipped, Some(at)) => {
+                format!("{word} · last started {}", display_schedule_time(at, tz))
+            }
+            (_, Some(at)) => format!("{} · {word}", display_schedule_time(at, tz)),
+            (_, None) => word.to_owned(),
+        };
+        write!(detail, "\nLast run:  {last_run}").expect("write to string");
+    }
+    detail
+}
+
+pub fn describe_rule(rule: &Rule) -> String {
+    match rule {
+        Rule::Every { n, unit } => {
+            let unit = match unit {
+                Unit::Minutes => "minute",
+                Unit::Hours => "hour",
+                Unit::Days => "day",
+            };
+            let plural = if *n == 1 { "" } else { "s" };
+            format!("every {n} {unit}{plural}")
+        }
+        Rule::At { hour, minute, days } => {
+            let days = match days {
+                Days::Every => "every day".to_owned(),
+                Days::Weekdays => "weekdays".to_owned(),
+                Days::Named(days) => {
+                    let mut names = String::new();
+                    for (index, day) in days.iter().enumerate() {
+                        if index > 0 {
+                            names.push_str(", ");
+                        }
+                        use fmt::Write;
+                        write!(names, "{day}").expect("write to string");
+                    }
+                    names
+                }
+            };
+            format!("{days} at {hour:02}:{minute:02}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    const MINUTE: i64 = 60_000;
+
+    fn interval() -> Rule {
+        Rule::Every {
+            n: 10,
+            unit: Unit::Minutes,
+        }
+    }
+
+    fn draft(rule: Rule) -> TaskDraft {
+        TaskDraft {
+            name: "Check CI".into(),
+            rule,
+            prompt: "Read the CI results".into(),
+            mode: TaskMode::AutoEdit,
+            model: None,
+            run_limit_secs: None,
+            failure_limit: None,
+        }
+    }
+
+    fn clock(store: &ScheduleStore, start: i64) -> Arc<AtomicI64> {
+        let now = Arc::new(AtomicI64::new(start));
+        let read = Arc::clone(&now);
+        store.set_clock(Arc::new(move || read.load(Ordering::SeqCst)));
+        now
+    }
+
+    fn create(store: &ScheduleStore, rule: Rule) -> Task {
+        store
+            .commit(store.normalize(None, draft(rule), &Utc).unwrap())
+            .unwrap()
+    }
+
+    fn end(outcome: Outcome, ended_at_ms: i64) -> RunEnd {
+        RunEnd {
+            outcome,
+            reason: None,
+            text: None,
+            ended_at_ms,
+            tokens: 12,
+            cost: 0.25,
+            run_session: Some("child".into()),
+        }
+    }
+
+    #[test]
+    fn recurring_detail_separates_current_start_from_the_last_outcome() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        let now = clock(&store, 10 * MINUTE);
+        let created = create(&store, interval());
+        let detail = |task: &Task, live| task_details(task, live, store.now_ms(), &Utc);
+        let fresh = detail(&created, false);
+        assert!(fresh.starts_with("Recurring task s1 · active\nName:      "));
+        assert!(fresh.contains("Next runs: Thu 1970-01-01 00:20 · Thu 1970-01-01 00:30"));
+        assert!(!fresh.contains("Last run:"));
+
+        let first = store.run_now("s1", &Utc).unwrap();
+        store
+            .settle(&first.run_id, end(Outcome::Report, 10 * MINUTE), &Utc)
+            .unwrap();
+        now.store(17 * MINUTE, Ordering::SeqCst);
+        let second = store.run_now("s1", &Utc).unwrap();
+        let running = detail(&second.task, true);
+        assert!(running.starts_with("Recurring task s1 · running\n"));
+        assert!(
+            running.ends_with("Started:   1970-01-01 00:17\nLast run:  1970-01-01 00:10 · report")
+        );
+
+        store.skip(&second, "capacity", &Utc).unwrap();
+        let paused = store.pause("s1", PausedBy::Person).unwrap();
+        let text = detail(&paused, false);
+        assert!(text.starts_with("Recurring task s1 · paused by you\n"));
+        assert!(text.contains("Next runs: none while the task is paused"));
+        assert!(text.ends_with("Last run:  skipped · last started 1970-01-01 00:10"));
+        let reopened = ScheduleStore::restore(Some(session.path()), None);
+        assert_eq!(detail(&reopened.view().tasks[0], false), text);
+
+        let created = create(&store, interval());
+        let first = store.run_now(&created.id, &Utc).unwrap();
+        store.skip(&first, "capacity", &Utc).unwrap();
+        let skipped = store
+            .view()
+            .tasks
+            .into_iter()
+            .find(|task| task.id == created.id)
+            .unwrap();
+        assert!(detail(&skipped, false).ends_with("Last run:  skipped"));
+    }
+
+    #[test]
+    fn recurring_detail_watch_can_retain_live_after_the_task_settles() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 10 * MINUTE);
+        let task = create(&store, interval());
+        let run = store.run_now(&task.id, &Utc).unwrap();
+        store.set_live(LiveRun {
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            run_id: run.run_id.clone(),
+            agent_task_id: "task-scheduled-test".into(),
+            thread_id: None,
+            started_at_ms: 10 * MINUTE,
+        });
+        let mut updates = store.subscribe();
+        assert!(updates.borrow_and_update().tasks[0].in_flight.is_some());
+
+        store
+            .settle_run(&run.run_id, end(Outcome::Report, 11 * MINUTE), &Utc)
+            .unwrap();
+        assert!(updates.has_changed().unwrap());
+        let settled = updates.borrow_and_update().clone();
+        assert_eq!(settled.live[0].run_id, run.run_id);
+        assert_eq!(settled.live[0].started_at_ms, 10 * MINUTE);
+        assert!(settled.tasks[0].in_flight.is_none());
+        assert_eq!(settled.tasks[0].last_outcome, Some(Outcome::Report));
+
+        store.clear_live(&run.run_id);
+        assert!(updates.borrow_and_update().live.is_empty());
+    }
+
+    #[test]
+    fn recurring_detail_active_task_can_lose_its_next_due_time() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let store = ScheduleStore::restore(Some(session.path()), None);
+        let final_due = chrono::NaiveDate::MAX
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let now = clock(&store, final_due - MINUTE);
+        let task = create(
+            &store,
+            Rule::At {
+                hour: 0,
+                minute: 0,
+                days: Days::Every,
+            },
+        );
+        assert_eq!(task.next_due_at_ms, Some(final_due));
+
+        now.store(final_due, Ordering::SeqCst);
+        let run = store.take_due(&Utc).pop().unwrap();
+        store
+            .settle_run(&run.run_id, end(Outcome::Nothing, final_due), &Utc)
+            .unwrap();
+        let reopened = ScheduleStore::restore(Some(session.path()), None);
+        for view in [store.view(), reopened.view()] {
+            assert_eq!(view.tasks[0].state, TaskState::Active);
+            assert_eq!(view.tasks[0].next_due_at_ms, None);
+        }
+    }
+
+    #[test]
+    fn recurring_card_uses_the_plan_rule_words() {
+        for (n, unit, expected) in [
+            (30, Unit::Minutes, "Every 30 minutes"),
+            (1, Unit::Hours, "Every hour"),
+            (2, Unit::Hours, "Every 2 hours"),
+            (1, Unit::Days, "Every day"),
+            (3, Unit::Days, "Every 3 days"),
+        ] {
+            assert_eq!(rule_words(&Rule::Every { n, unit }), expected);
+        }
+        for (days, expected) in [
+            (Days::Every, "Every day at 09:00"),
+            (Days::Weekdays, "Weekdays at 09:00"),
+            (
+                Days::Named(vec![Weekday::Mon, Weekday::Wed, Weekday::Fri]),
+                "Mon, Wed and Fri at 09:00",
+            ),
+        ] {
+            assert_eq!(
+                rule_words(&Rule::At {
+                    hour: 9,
+                    minute: 0,
+                    days
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn recurring_card_create_shows_all_fields_in_both_modes() {
+        let store = ScheduleStore::restore(None, None);
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 4, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        clock(&store, now);
+        let mut input = draft(Rule::At {
+            hour: 9,
+            minute: 0,
+            days: Days::Every,
+        });
+        input.name = "Daily commit summary".into();
+        input.prompt = "Read the commits.\n\nSummarise them.".into();
+        let mut task = store.normalize(None, input, &Utc).unwrap();
+        let expected = concat!(
+            "New recurring task\n",
+            "Name:      Daily commit summary\n",
+            "When:      Every day at 09:00\n",
+            "Next runs: Sat 2026-12-05 09:00 · Sun 2026-12-06 09:00 · Mon 2026-12-07 09:00\n",
+            "Mode:      auto-edit. It edits files in this project. Its shell commands have no network.\n",
+            "Model:     the conversation's model at the time of each run\n",
+            "Limits:    30 min a run; paused after 3 failed runs in a row\n",
+            "Each run is given:\n",
+            "  Read the commits.\n  \n  Summarise them.",
+        );
+        assert_eq!(card_text(None, &task, now, &Utc), expected);
+        task.mode = TaskMode::FullAuto;
+        assert_eq!(card_text(None, &task, now, &Utc), expected.replace(
+            "auto-edit. It edits files in this project. Its shell commands have no network.",
+            "full-auto\nUnattended, with full access: this task can push code, use the network and run commands outside the sandbox.",
+        ));
+        task.rule = Rule::Every {
+            n: 2,
+            unit: Unit::Hours,
+        };
+        assert!(
+            card_text(None, &task, now, &Utc)
+                .contains("When:      Every 2 hours, first in 2 hours\n")
+        );
+    }
+
+    #[test]
+    fn recurring_card_update_marks_each_changed_field() {
+        let store = ScheduleStore::restore(None, None);
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 4, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        clock(&store, now);
+        let before = create(&store, interval());
+        let changes: [(fn(&mut Task), &str); 7] = [
+            (
+                |task| task.name = "New name".into(),
+                "Name:      New name (was: Check CI)",
+            ),
+            (
+                |task| {
+                    task.rule = Rule::Every {
+                        n: 1,
+                        unit: Unit::Hours,
+                    }
+                },
+                "When:      Every hour (was: Every 10 minutes)",
+            ),
+            (
+                |task| task.mode = TaskMode::FullAuto,
+                "Mode:      full-auto (was: auto-edit)",
+            ),
+            (
+                |task| task.model = Some("custom-model".into()),
+                "Model:     custom-model (pinned) (was: the conversation's model at the time of each run)",
+            ),
+            (
+                |task| task.run_limit_secs = 60 * 60,
+                "Limits:    60 min a run; paused after 3 failed runs in a row (was: 30 min a run; paused after 3 failed runs in a row)",
+            ),
+            (
+                |task| task.failure_limit = 5,
+                "Limits:    30 min a run; paused after 5 failed runs in a row (was: 30 min a run; paused after 3 failed runs in a row)",
+            ),
+            (
+                |task| task.prompt = "Do something else".into(),
+                "Each run is given (changed):\n  Do something else",
+            ),
+        ];
+        let mut full_auto = before.clone();
+        full_auto.mode = TaskMode::FullAuto;
+        assert!(card_text(Some(&full_auto), &before, now, &Utc).contains(
+            "Mode:      auto-edit. It edits files in this project. Its shell commands have no network. (was: full-auto)\n"
+        ));
+        let mut together = before.clone();
+        for (change, expected) in changes {
+            let mut after = before.clone();
+            change(&mut after);
+            let card = card_text(Some(&before), &after, now, &Utc);
+            assert!(card.starts_with("Change recurring task s1\n"));
+            assert!(card.contains(expected), "{card}");
+            change(&mut together);
+        }
+        together.state = TaskState::Paused {
+            by: PausedBy::Person,
+        };
+        let card = card_text(Some(&before), &together, now, &Utc);
+        for (_, expected) in &changes[..4] {
+            assert!(card.contains(expected), "{card}");
+        }
+        assert!(card.contains("Next runs: none while the task is paused"));
+        assert!(card.contains("Limits:    60 min a run; paused after 5 failed runs in a row (was: 30 min a run; paused after 3 failed runs in a row)"));
+        assert!(card.contains(changes[6].1));
+    }
+
+    #[test]
+    fn recurring_card_update_keeps_the_saved_timetable() {
+        let store = ScheduleStore::restore(None, None);
+        let start = Utc
+            .with_ymd_and_hms(2026, 12, 4, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let now = clock(&store, start);
+        let rule = Rule::Every {
+            n: 2,
+            unit: Unit::Hours,
+        };
+        let before = create(&store, rule.clone());
+        let updated_at = start + 100 * MINUTE;
+        now.store(updated_at, Ordering::SeqCst);
+        let mut input = draft(rule);
+        input.name = "Check builds".into();
+        let after = store
+            .normalize(Some(&before.id), input.clone(), &Utc)
+            .unwrap();
+        assert!(card_text(Some(&before), &after, updated_at, &Utc).contains(
+            "Next runs: Fri 2026-12-04 12:00 · Fri 2026-12-04 14:00 · Fri 2026-12-04 16:00"
+        ));
+        input.rule = Rule::Every {
+            n: 1,
+            unit: Unit::Hours,
+        };
+        let after = store.normalize(Some(&before.id), input, &Utc).unwrap();
+        assert!(card_text(Some(&before), &after, updated_at, &Utc).contains(
+            "Next runs: Fri 2026-12-04 12:40 · Fri 2026-12-04 13:40 · Fri 2026-12-04 14:40"
+        ));
+    }
+
+    #[test]
+    fn recurring_card_update_cannot_commit_a_timetable_after_failure_pause() {
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, 0);
+        let mut input = draft(interval());
+        input.failure_limit = Some(1);
+        let task = store
+            .commit(store.normalize(None, input.clone(), &Utc).unwrap())
+            .unwrap();
+        let run = store.run_now(&task.id, &Utc).unwrap();
+        input.rule = Rule::Every {
+            n: 1,
+            unit: Unit::Hours,
+        };
+        let proposal = store.normalize(Some(&task.id), input, &Utc).unwrap();
+        assert!(proposal.next_due_at_ms.is_some());
+        store
+            .settle(&run.run_id, end(Outcome::Failed, 0), &Utc)
+            .unwrap();
+        assert!(matches!(
+            store.commit(proposal),
+            Err(ScheduleError::Stale { .. })
+        ));
+        let paused = store.task_for_update(&task.id).unwrap();
+        assert_eq!(
+            paused.state,
+            TaskState::Paused {
+                by: PausedBy::Failures
+            }
+        );
+        assert_eq!(paused.next_due_at_ms, None);
+        assert_eq!(paused.rule, task.rule);
+    }
+
+    #[test]
+    fn recurring_card_uses_local_times_across_the_spring_gap() {
+        let zone = ChangingZone { forward: true };
+        let now = local(7, 0, 0).and_utc().timestamp_millis();
+        let store = ScheduleStore::restore(None, None);
+        clock(&store, now);
+        let input = draft(Rule::At {
+            hour: 2,
+            minute: 30,
+            days: Days::Every,
+        });
+        let task = store.normalize(None, input, &zone).unwrap();
+        let expected = [
+            local(7, 2, 30).and_utc().timestamp_millis(),
+            local(8, 2, 0).and_utc().timestamp_millis(),
+            local(9, 1, 30).and_utc().timestamp_millis(),
+        ]
+        .map(|ms| {
+            zone.timestamp_millis_opt(ms)
+                .unwrap()
+                .format("%a %Y-%m-%d %H:%M")
+                .to_string()
+        });
+        assert!(
+            card_text(None, &task, now, &zone)
+                .contains(&format!("Next runs: {}", expected.join(" · ")))
+        );
+    }
+
+    #[test]
+    fn newer_schedules_snapshot_is_displayed_but_never_written() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let task_dir = home.path().join("schedules");
+        let task = create(&ScheduleStore::restore(None, None), interval());
+        let mut snapshot = SchedulesRecord {
+            pending_deliveries: Vec::new(),
+            ignorable: true,
+            version: 2,
+            next_id: 2,
+            tasks: vec![task.clone()],
+        };
+        snapshot.tasks[0].in_flight = Some(InFlight {
+            run_id: "s1-0".into(),
+            due_at_ms: 0,
+            started_at_ms: 0,
+            makes_up: false,
+            previous_started_at_ms: None,
+            ..Default::default()
+        });
+        SessionWriter::write_schedules_snapshot(session.path(), &snapshot).unwrap();
+        let before = std::fs::read(session.path()).unwrap();
+        let restored = ScheduleStore::restore(Some(session.path()), Some(task_dir.clone()));
+        assert!(restored.view().read_only);
+        assert_eq!(restored.list()[0].name, "Check CI");
+        assert!(matches!(
+            restored.normalize(None, draft(interval()), &Utc),
+            Err(ScheduleError::ReadOnly)
+        ));
+        assert!(matches!(
+            restored.commit(task.clone()),
+            Err(ScheduleError::ReadOnly)
+        ));
+        assert!(matches!(
+            restored.pause("s1", PausedBy::Person),
+            Err(ScheduleError::ReadOnly)
+        ));
+        assert!(matches!(
+            restored.resume("s1", &Utc),
+            Err(ScheduleError::ReadOnly)
+        ));
+        assert!(matches!(
+            restored.delete("s1"),
+            Err(ScheduleError::ReadOnly)
+        ));
+        assert!(matches!(
+            restored.run_now("s1", &Utc),
+            Err(ScheduleError::ReadOnly)
+        ));
+        let run = DueRun {
+            task,
+            run_id: "s1-0".into(),
+            due_at_ms: 0,
+            makes_up: false,
+        };
+        assert_eq!(
+            restored.skip(&run, "capacity", &Utc),
+            Err(ScheduleError::ReadOnly)
+        );
+        assert!(matches!(
+            restored.settle("s1-0", end(Outcome::Report, 0), &Utc),
+            Err(ScheduleError::ReadOnly)
+        ));
+        assert_eq!(
+            restored.write_notes("s1", "test", None),
+            Err(ScheduleError::ReadOnly)
+        );
+        assert!(restored.take_due(&Utc).is_empty());
+        assert!(restored.settle_interrupted_on_restore(&Utc).is_empty());
+        assert_eq!(std::fs::read(session.path()).unwrap(), before);
+        assert!(!task_dir.exists());
+    }
+
+    #[test]
+    fn interval_must_be_positive_at_least_five_minutes_and_at_most_365_days() {
+        let store = ScheduleStore::restore(None, None);
+        for (n, unit) in [
+            (0, Unit::Hours),
+            (4, Unit::Minutes),
+            (366, Unit::Days),
+            (u32::MAX, Unit::Days),
+        ] {
+            let rule = Rule::Every { n, unit };
+            assert!(matches!(
+                store.normalize(None, draft(rule.clone()), &Utc),
+                Err(ScheduleError::InvalidRule(_))
+            ));
+            assert!(next_times(&rule, 0, 1, &Utc).is_empty());
+        }
+        assert_eq!(
+            next_times(
+                &Rule::Every {
+                    n: 365,
+                    unit: Unit::Days
+                },
+                0,
+                1,
+                &Utc
+            ),
+            [31_536_000_000]
+        );
+        assert_eq!(
+            next_times(
+                &Rule::Every {
+                    n: 5,
+                    unit: Unit::Minutes
+                },
+                0,
+                2,
+                &Utc
+            ),
+            [300_000, 600_000]
+        );
+        assert!(next_times(&interval(), i64::MAX, 1, &Utc).is_empty());
+    }
+
+    #[test]
+    fn interval_due_times_are_anchored_to_real_starts() {
+        let store = ScheduleStore::restore(None, None);
+        let now = clock(&store, 0);
+        assert_eq!(create(&store, interval()).next_due_at_ms, Some(10 * MINUTE));
+        now.store(12 * MINUTE, Ordering::SeqCst);
+        let run = store.take_due(&Utc).pop().unwrap();
+        assert_eq!(store.view().tasks[0].next_due_at_ms, Some(22 * MINUTE));
+        now.store(47 * MINUTE, Ordering::SeqCst);
+        let settled = store
+            .settle(&run.run_id, end(Outcome::Nothing, 47 * MINUTE), &Utc)
+            .unwrap();
+        assert_eq!(settled.next_due_at_ms, Some(52 * MINUTE));
+    }
+
+    fn local(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 3, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn at_timetables_validate_days_and_skip_disallowed_days() {
+        use chrono::Weekday::*;
+        let zone = FixedOffset::east_opt(8 * 3600).unwrap();
+        let time = |day, hour, minute| {
+            zone.from_local_datetime(&local(day, hour, minute))
+                .unwrap()
+                .timestamp_millis()
+        };
+        let weekdays = Rule::At {
+            hour: 9,
+            minute: 0,
+            days: Days::Weekdays,
+        };
+        assert_eq!(
+            next_times(&weekdays, time(6, 9, 0), 2, &zone),
+            [time(9, 9, 0), time(10, 9, 0)]
+        );
+        let named = Rule::At {
+            hour: 18,
+            minute: 30,
+            days: Days::Named(vec![Mon, Wed, Fri]),
+        };
+        assert_eq!(
+            next_times(&named, time(5, 0, 0), 3, &zone),
+            [time(6, 18, 30), time(9, 18, 30), time(11, 18, 30)]
+        );
+        for (hour, minute, days) in [
+            (24, 0, Days::Every),
+            (0, 60, Days::Every),
+            (0, 0, Days::Named(vec![])),
+            (0, 0, Days::Named(vec![Fri, Fri])),
+        ] {
+            let rule = Rule::At { hour, minute, days };
+            assert!(matches!(
+                ScheduleStore::restore(None, None).normalize(None, draft(rule.clone()), &zone),
+                Err(ScheduleError::InvalidRule(_))
+            ));
+            assert!(next_times(&rule, 0, 1, &zone).is_empty());
+        }
+        assert_eq!(
+            describe_rule(&Rule::Every {
+                n: 30,
