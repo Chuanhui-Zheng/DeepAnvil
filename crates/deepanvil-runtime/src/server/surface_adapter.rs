@@ -868,3 +868,873 @@ fn apply_surface_settings_to_run_config(
         }
         crate::surface::SurfaceApprovalMode::FullAuto => {
             deepanvil_core::approval_types::ApprovalMode::FullAuto
+        }
+        crate::surface::SurfaceApprovalMode::Plan => deepanvil_core::approval_types::ApprovalMode::Plan,
+    };
+    config.active_permission_profile = settings.active_permission_profile.as_ref().map(|profile| {
+        deepanvil_core::config::ActivePermissionProfile {
+            id: profile.id.as_str().to_string(),
+            extends: profile
+                .extends
+                .as_ref()
+                .map(|value| value.as_str().to_string()),
+        }
+    });
+    config.permission_rules = deepanvil_core::approval_rules::PermissionRules {
+        rules: settings
+            .permission_rules
+            .ordered_rules
+            .iter()
+            .map(|rule| deepanvil_core::approval_rules::PermissionRule {
+                tool: rule.tool.as_str().to_string(),
+                pattern: rule
+                    .pattern
+                    .as_ref()
+                    .map(|pattern| pattern.as_str().to_string()),
+                decision: match rule.decision {
+                    crate::surface::SurfacePermissionDecision::Allow => {
+                        deepanvil_core::approval_types::Decision::Allow
+                    }
+                    crate::surface::SurfacePermissionDecision::Prompt => {
+                        deepanvil_core::approval_types::Decision::Prompt
+                    }
+                    crate::surface::SurfacePermissionDecision::Deny => {
+                        deepanvil_core::approval_types::Decision::Deny
+                    }
+                },
+            })
+            .collect(),
+    };
+    config.additional_working_directories = settings
+        .additional_working_directories
+        .iter()
+        .map(|directory| deepanvil_core::config::AdditionalWorkingDirectory {
+            path: directory.path.as_path().to_path_buf(),
+            source: directory.source.as_str().to_string(),
+        })
+        .collect();
+    config.reasoning_effort = match settings.reasoning_effort {
+        crate::surface::SurfaceReasoningEffort::Low => deepanvil_core::config::ReasoningEffort::Low,
+        crate::surface::SurfaceReasoningEffort::High => deepanvil_core::config::ReasoningEffort::High,
+        crate::surface::SurfaceReasoningEffort::Max => deepanvil_core::config::ReasoningEffort::Max,
+        crate::surface::SurfaceReasoningEffort::Medium => {
+            return Err(io::Error::other(
+                "JSONL fork source uses an unsupported reasoning effort",
+            ));
+        }
+    };
+    config.model = config
+        .model
+        .with_value_unchecked(Some(settings.model.as_str().to_string()));
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct SharedTurnOutput {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SharedTurnOutput {
+    fn bytes(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Write for SharedTurnOutput {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl HostedOperationWriter for SharedTurnOutput {
+    fn finish_generation(&mut self, _commit_terminal: bool) -> io::Result<()> {
+        self.flush()
+    }
+}
+
+impl JsonlSurfaceOutput for SharedTurnOutput {}
+
+impl JsonlSurfaceAdapter {
+    pub fn additional_working_directories(
+        &self,
+        thread_id: &str,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        self.read_session(thread_id, false, false)
+            .ok()
+            .map(|thread| {
+                thread
+                    .additional_working_directories
+                    .into_iter()
+                    .map(|directory| directory.path)
+                    .collect()
+            })
+    }
+
+    pub fn active_permission_profile(
+        &self,
+        thread_id: &str,
+    ) -> Option<deepanvil_core::config::ActivePermissionProfile> {
+        self.read_session(thread_id, false, false)
+            .ok()
+            .and_then(|thread| thread.active_permission_profile)
+    }
+
+    pub fn thread(&self, thread_id: &str) -> Option<ServerThreadView> {
+        if let Some(thread) = self.ephemeral_thread(thread_id) {
+            let projection = thread.jsonl_read_live_projection(false, false).ok()?;
+            return Some(ServerThreadView {
+                cwd: projection.cwd,
+                runtime_workspace_roots: projection.runtime_workspace_roots,
+                active_permission_profile: projection.active_permission_profile,
+                additional_working_directories: projection.additional_working_directories,
+                metadata_writable_directories: Vec::new(),
+                network_domain_permissions: projection.network_domain_permissions,
+                mcp_registry: thread.mcp_registry(),
+            });
+        }
+        let thread = self.read_session(thread_id, false, false).ok()?;
+        Some(ServerThreadView {
+            cwd: thread.cwd,
+            runtime_workspace_roots: thread.runtime_workspace_roots,
+            active_permission_profile: thread.active_permission_profile,
+            additional_working_directories: thread.additional_working_directories,
+            metadata_writable_directories: thread.metadata_writable_directories,
+            network_domain_permissions: thread.network_domain_permissions,
+            mcp_registry: self.mcp_registry(thread_id)?,
+        })
+    }
+
+    pub fn run_turn<W: Write>(
+        &mut self,
+        config: &RunConfig,
+        thread_id: &str,
+        prompt: &str,
+        writer: W,
+    ) -> io::Result<()> {
+        self.run_turn_with_permissions(
+            config,
+            thread_id,
+            prompt,
+            PermissionProfileOverride::default(),
+            writer,
+        )
+    }
+
+    pub fn run_turn_with_permissions<W: Write>(
+        &mut self,
+        config: &RunConfig,
+        thread_id: &str,
+        prompt: &str,
+        permissions: PermissionProfileOverride,
+        mut writer: W,
+    ) -> io::Result<()> {
+        let prepared = self.prepare_turn(
+            config,
+            thread_id,
+            prompt,
+            permissions,
+            &serde_json::Value::from("synchronous-jsonl-turn"),
+        )?;
+        let output = SharedTurnOutput::default();
+        let mut operation = prepared.start_with_output(output.clone())?;
+        operation.wait_terminal()?;
+        writer.write_all(&output.bytes())
+    }
+
+    pub fn read_thread(
+        &self,
+        thread_id: &str,
+        include_messages: bool,
+        include_turns: bool,
+    ) -> Option<StoredThreadProjection> {
+        self.read_session(thread_id, include_messages, include_turns)
+            .ok()
+    }
+
+    pub fn list_thread_turns(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+    ) -> Option<StoredThreadTurnPage> {
+        self.list_turns(thread_id, cursor, limit, sort_direction, items_view)
+            .ok()
+    }
+
+    pub fn list_thread_items(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+    ) -> Option<StoredThreadItemPage> {
+        self.list_items(thread_id, turn_id, cursor, limit, sort_direction)
+            .ok()
+    }
+
+    pub fn update_thread_metadata(&mut self, thread_id: &str, patch: ThreadMetadataPatch) -> bool {
+        self.update_metadata(thread_id, patch).is_ok()
+    }
+
+    pub fn has_completed_turn(&self, turn_id: &str) -> bool {
+        self.completed_turn_thread_id(turn_id).is_some()
+    }
+
+    pub fn completed_turn_thread_id(&self, turn_id: &str) -> Option<String> {
+        self.list_sessions(
+            None,
+            usize::MAX,
+            ThreadListFilters::active(),
+            ThreadSortKey::UpdatedAt,
+            SortDirection::Desc,
+            None,
+        )
+        .ok()?
+        .data
+        .into_iter()
+        .find_map(|thread| {
+            self.list_turns(
+                &thread.thread_id,
+                None,
+                usize::MAX,
+                SortDirection::Asc,
+                TurnItemsView::Full,
+            )
+            .ok()?
+            .data
+            .into_iter()
+            .any(|turn| turn.turn_id == turn_id)
+            .then_some(thread.thread_id)
+        })
+    }
+
+    pub(crate) fn submission_context(
+        &self,
+        thread_id: &str,
+        permissions: &PermissionProfileOverride,
+    ) -> Option<ServerThreadSubmissionContext> {
+        let thread = self.read_session(thread_id, false, false).ok()?;
+        Some(ServerThreadSubmissionContext {
+            cwd: thread.cwd,
+            runtime_workspace_roots: permissions
+                .runtime_workspace_roots
+                .clone()
+                .unwrap_or(thread.runtime_workspace_roots),
+            mcp_registry: self.mcp_registry(thread_id)?,
+        })
+    }
+
+    pub(crate) fn prepare_turn(
+        &self,
+        config: &RunConfig,
+        thread_id: &str,
+        prompt: &str,
+        permissions: PermissionProfileOverride,
+        rpc_id: &serde_json::Value,
+    ) -> io::Result<PreparedJsonlTurn> {
+        self.prepare_turn_inner(config, thread_id, prompt, None, permissions, rpc_id, None)
+    }
+
+    /// `typed` is what of `prompt` a person typed, when not all of it.
+    pub(crate) fn prepare_turn_with_interactions(
+        &self,
+        config: &RunConfig,
+        thread_id: &str,
+        prompt: &str,
+        typed: Option<&deepanvil_core::conversation::TypedParts>,
+        permissions: PermissionProfileOverride,
+        rpc_id: &serde_json::Value,
+        interactions: JsonlInteractionTransport,
+    ) -> io::Result<PreparedJsonlTurn> {
+        self.prepare_turn_inner(
+            config,
+            thread_id,
+            prompt,
+            typed,
+            permissions,
+            rpc_id,
+            Some(interactions),
+        )
+    }
+
+    pub(crate) fn register_transport_turn(&mut self, turn: JsonlTransportTurn) {
+        self.transport_turns.push(turn);
+    }
+
+    pub(crate) fn prune_finished_turns(&mut self) {
+        let mut pending = Vec::with_capacity(self.transport_turns.len());
+        for mut turn in self.transport_turns.drain(..) {
+            if turn.is_finished() {
+                let _ = turn.wait_terminal();
+            } else {
+                pending.push(turn);
+            }
+        }
+        self.transport_turns = pending;
+    }
+
+    pub(crate) fn wait_clean_eof_one_shots(&mut self) -> io::Result<()> {
+        let mut pending = Vec::with_capacity(self.transport_turns.len());
+        let mut completion_error = None;
+        for mut turn in self.transport_turns.drain(..) {
+            if turn.clean_eof_policy == JsonlCleanEofPolicy::CompleteEphemeralOneShot {
+                if let Err(error) = turn.wait_terminal() {
+                    completion_error.get_or_insert(error);
+                }
+            } else {
+                pending.push(turn);
+            }
+        }
+        self.transport_turns = pending;
+        completion_error.map_or(Ok(()), Err)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_active_turns(&mut self) {
+        for turn in &mut self.transport_turns {
+            let _ = turn.wait_terminal();
+        }
+        self.transport_turns.clear();
+    }
+
+    pub(crate) fn control_turn(
+        &self,
+        thread_id: Option<&str>,
+        turn_id: &str,
+        action: crate::surface::JsonlTurnControlAction,
+    ) -> io::Result<crate::surface::JsonlTurnControlResult> {
+        self.control_turn_inner(thread_id, turn_id, action, None)
+    }
+
+    pub fn list_threads(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        filters: ThreadListFilters,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        search_term: Option<&str>,
+    ) -> io::Result<StoredThreadSummaryPage> {
+        self.list_sessions(
+            cursor,
+            limit,
+            filters,
+            sort_key,
+            sort_direction,
+            search_term,
+        )
+    }
+
+    pub fn search_threads(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        include_archived: bool,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadSearchPage> {
+        self.search_sessions(
+            query,
+            cursor,
+            limit,
+            include_archived,
+            sort_key,
+            sort_direction,
+        )
+    }
+
+    pub fn read_thread_result(
+        &self,
+        thread_id: &str,
+        include_messages: bool,
+        include_turns: bool,
+    ) -> io::Result<StoredThreadProjection> {
+        self.read_session(thread_id, include_messages, include_turns)
+    }
+
+    pub fn list_thread_turns_result(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+    ) -> io::Result<StoredThreadTurnPage> {
+        self.list_turns(thread_id, cursor, limit, sort_direction, items_view)
+    }
+
+    pub fn list_thread_items_result(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadItemPage> {
+        self.list_items(thread_id, turn_id, cursor, limit, sort_direction)
+    }
+
+    pub fn update_thread_metadata_result(
+        &self,
+        thread_id: &str,
+        patch: ThreadMetadataPatch,
+    ) -> io::Result<()> {
+        self.update_metadata(thread_id, patch)
+    }
+}
+
+impl PreparedJsonlTurn {
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(crate) fn turn_id(&self) -> &TurnId {
+        self.expected_turn_id
+            .as_ref()
+            .expect("recorded JSONL turns provide their legacy turn id before admission")
+    }
+
+    pub(crate) fn start<W>(self, writer: W) -> io::Result<JsonlTransportTurn>
+    where
+        W: JsonlSurfaceOutput + Send + 'static,
+    {
+        committed(
+            self.client.admit_reserved_with_output(
+                SurfaceRequestId::new(),
+                self.operation_id.clone(),
+                self.admission_lease_id,
+                DiscardHostedOperationWriter,
+            ),
+            "JSONL surface admission",
+        )?;
+        let mut subscription = self.subscription;
+        let (turn_id, prefetched) =
+            receive_admitted_turn(&mut subscription, &self.operation_id, self.expected_turn_id)?;
+        let thread_id = self.thread_id.clone();
+        let transport_turn_id = turn_id.clone();
+        let clean_eof_policy = self.clean_eof_policy;
+        let ephemeral_thread = self.ephemeral_thread;
+        let worker = std::thread::spawn(move || {
+            let _ephemeral_thread = ephemeral_thread;
+            drain_jsonl_surface(
+                self.surface,
+                self.client,
+                subscription,
+                prefetched,
+                self.operation_id,
+                self.thread_id,
+                turn_id,
+                self.interactions,
+                self.runtime_workspace_roots,
+                writer,
+            )
+        });
+        Ok(JsonlTransportTurn {
+            thread_id,
+            turn_id: transport_turn_id,
+            clean_eof_policy,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn start_with_output<W>(self, writer: W) -> io::Result<JsonlTransportTurn>
+    where
+        W: JsonlSurfaceOutput + Send + 'static,
+    {
+        self.start(writer)
+    }
+}
+
+fn receive_admitted_turn(
+    subscription: &mut SurfaceSubscriptionReceiver,
+    operation_id: &SurfaceOperationId,
+    expected_turn_id: Option<TurnId>,
+) -> io::Result<(TurnId, VecDeque<SurfaceSubscriptionItem>)> {
+    let mut prefetched = VecDeque::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let Some(item) = subscription.recv_timeout(std::time::Duration::from_millis(100)) else {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::other(
+                    "JSONL surface admission event unavailable",
+                ));
+            }
+            continue;
+        };
+        let admitted_turn_id =
+            match &item {
+                SurfaceSubscriptionItem::Batch { batch } => batch
+                    .events
+                    .as_slice()
+                    .iter()
+                    .find_map(|envelope| match &envelope.event {
+                        SurfaceEvent::Operation(OperationPatch::Admitted {
+                            operation_id: admitted_operation_id,
+                            logical_turn_id,
+                            ..
+                        }) if admitted_operation_id == operation_id => {
+                            Some(logical_turn_id.clone())
+                        }
+                        _ => None,
+                    }),
+                SurfaceSubscriptionItem::ProviderRetry { .. } => continue,
+                SurfaceSubscriptionItem::Gap { .. } => {
+                    return Err(io::Error::other(
+                        "JSONL surface snapshot required before admission was observed",
+                    ));
+                }
+                SurfaceSubscriptionItem::Sealed { .. } => {
+                    return Err(io::Error::other(
+                        "JSONL surface sealed before admission was observed",
+                    ));
+                }
+            };
+        prefetched.push_back(item);
+        if let Some(turn_id) = admitted_turn_id {
+            if expected_turn_id
+                .as_ref()
+                .is_some_and(|expected| expected != &turn_id)
+            {
+                return Err(io::Error::other(
+                    "JSONL surface admitted a different logical turn id",
+                ));
+            }
+            return Ok((turn_id, prefetched));
+        }
+    }
+}
+
+impl JsonlTransportTurn {
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(crate) fn turn_id(&self) -> &TurnId {
+        &self.turn_id
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    pub(crate) fn wait_terminal(&mut self) -> io::Result<()> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
+        worker
+            .join()
+            .map_err(|_| io::Error::other("JSONL surface projection worker panicked"))?
+    }
+}
+
+#[derive(Default)]
+struct DiscardHostedOperationWriter;
+
+impl Write for DiscardHostedOperationWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl HostedOperationWriter for DiscardHostedOperationWriter {
+    fn finish_generation(&mut self, _commit_terminal: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn drain_jsonl_surface<W>(
+    surface: RuntimeSurfaceHandle,
+    client: RuntimeSurfaceClientHandle,
+    mut subscription: SurfaceSubscriptionReceiver,
+    mut prefetched: VecDeque<SurfaceSubscriptionItem>,
+    operation_id: SurfaceOperationId,
+    thread_id: String,
+    turn_id: TurnId,
+    interactions: Option<JsonlInteractionTransport>,
+    runtime_workspace_roots: Vec<std::path::PathBuf>,
+    mut writer: W,
+) -> io::Result<()>
+where
+    W: JsonlSurfaceOutput,
+{
+    let _detach = SurfaceDetachGuard::new(surface.clone(), client.clone());
+    let mut projector = JsonlSurfaceProjector::new(
+        surface.clone(),
+        thread_id,
+        turn_id,
+        operation_id,
+        client.clone(),
+        interactions,
+        runtime_workspace_roots,
+    );
+    let result = loop {
+        let item = if let Some(item) = prefetched.pop_front() {
+            item
+        } else {
+            let Some(item) = subscription.recv_timeout(std::time::Duration::from_millis(100))
+            else {
+                continue;
+            };
+            item
+        };
+        match item {
+            SurfaceSubscriptionItem::Batch { batch } => {
+                if project_surface_batch(&mut projector, &batch, &mut writer)? {
+                    writer.finish_generation(true)?;
+                    break Ok(());
+                }
+            }
+            SurfaceSubscriptionItem::ProviderRetry { .. } => continue,
+            SurfaceSubscriptionItem::Gap { .. } => {
+                write_runtime_event(
+                    &mut writer,
+                    "error",
+                    &projector.thread_id,
+                    serde_json::json!({
+                        "message": "thread surface snapshot required; reconnect and resume the thread"
+                    }),
+                )?;
+                writer.finish_generation(false)?;
+                break Err(io::Error::other(
+                    "thread surface snapshot required; reconnect and resume the thread",
+                ));
+            }
+            SurfaceSubscriptionItem::Sealed { .. } => {
+                writer.finish_generation(false)?;
+                break Err(io::Error::other("JSONL surface subscription sealed"));
+            }
+        }
+    };
+    result
+}
+
+struct SurfaceDetachGuard {
+    surface: RuntimeSurfaceHandle,
+    client: RuntimeSurfaceClientHandle,
+}
+
+impl SurfaceDetachGuard {
+    fn new(surface: RuntimeSurfaceHandle, client: RuntimeSurfaceClientHandle) -> Self {
+        Self { surface, client }
+    }
+}
+
+impl Drop for SurfaceDetachGuard {
+    fn drop(&mut self) {
+        let _ = self.surface.detach(
+            &self.client,
+            DetachRequest {
+                request_id: SurfaceRequestId::new(),
+            },
+        );
+    }
+}
+
+struct JsonlSurfaceProjector {
+    surface: RuntimeSurfaceHandle,
+    thread_id: String,
+    turn_id: TurnId,
+    operation_id: SurfaceOperationId,
+    streams: HashMap<String, SurfaceAssistantStream>,
+    started_assistant_items: HashSet<String>,
+    tools: HashMap<String, SurfaceToolRequest>,
+    workflows: HashMap<String, JsonlProjectedWorkflow>,
+    client: RuntimeSurfaceClientHandle,
+    interactions: Option<JsonlInteractionTransport>,
+    runtime_workspace_roots: Vec<std::path::PathBuf>,
+}
+
+impl JsonlSurfaceProjector {
+    fn new(
+        surface: RuntimeSurfaceHandle,
+        thread_id: String,
+        turn_id: TurnId,
+        operation_id: SurfaceOperationId,
+        client: RuntimeSurfaceClientHandle,
+        interactions: Option<JsonlInteractionTransport>,
+        runtime_workspace_roots: Vec<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            surface,
+            thread_id,
+            turn_id,
+            operation_id,
+            streams: HashMap::new(),
+            started_assistant_items: HashSet::new(),
+            tools: HashMap::new(),
+            workflows: HashMap::new(),
+            client,
+            interactions,
+            runtime_workspace_roots,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct JsonlProjectedWorkflow {
+    task_id: String,
+    run_id: String,
+    workflow_name: String,
+    tool_call_id: Option<String>,
+    terminal_status: Option<SurfaceWorkflowResultStatus>,
+}
+
+fn project_surface_batch<W: JsonlSurfaceOutput>(
+    projector: &mut JsonlSurfaceProjector,
+    batch: &SurfaceCommitBatch,
+    writer: &mut W,
+) -> io::Result<bool> {
+    for envelope in batch.events.as_slice() {
+        if !surface_event_belongs_to_operation(
+            &envelope.scope,
+            &envelope.event,
+            &projector.operation_id,
+        ) {
+            continue;
+        }
+        if project_surface_event(projector, &envelope.event, writer)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn surface_event_belongs_to_operation(
+    scope: &SurfaceScope,
+    event: &SurfaceEvent,
+    operation_id: &SurfaceOperationId,
+) -> bool {
+    match scope {
+        SurfaceScope::Thread => match event {
+            SurfaceEvent::Plan(plan) => plan
+                .causative_generation
+                .as_ref()
+                .is_some_and(|fence| &fence.operation_id == operation_id),
+            SurfaceEvent::Workflow(WorkflowPatch::Started { workflow }) => workflow
+                .parent
+                .as_ref()
+                .is_some_and(|fence| &fence.operation_id == operation_id),
+            SurfaceEvent::Workflow(
+                WorkflowPatch::Resumed { fence, .. }
+                | WorkflowPatch::PhaseStarted { fence, .. }
+                | WorkflowPatch::PhaseCompleted { fence, .. }
+                | WorkflowPatch::AgentStarted { fence, .. }
+                | WorkflowPatch::AgentCached { fence, .. }
+                | WorkflowPatch::AgentCompleted { fence, .. }
+                | WorkflowPatch::AgentFailed { fence, .. }
+                | WorkflowPatch::AgentCancelled { fence, .. }
+                | WorkflowPatch::ProgressUpdated { fence, .. }
+                | WorkflowPatch::Paused { fence, .. }
+                | WorkflowPatch::Stopping { fence, .. }
+                | WorkflowPatch::Stopped { fence, .. }
+                | WorkflowPatch::AsyncLaunched { fence, .. }
+                | WorkflowPatch::Completed { fence, .. }
+                | WorkflowPatch::Failed { fence, .. }
+                | WorkflowPatch::Cancelled { fence, .. }
+                | WorkflowPatch::ResultReady { fence, .. },
+            ) => fence
+                .parent
+                .as_ref()
+                .is_some_and(|parent| &parent.operation_id == operation_id),
+            _ => false,
+        },
+        _ => scope_belongs_to_operation(scope, operation_id),
+    }
+}
+
+fn scope_belongs_to_operation(scope: &SurfaceScope, operation_id: &SurfaceOperationId) -> bool {
+    match scope {
+        SurfaceScope::Thread => false,
+        SurfaceScope::Operation {
+            operation_id: scoped,
+        } => scoped == operation_id,
+        SurfaceScope::Generation { fence } => &fence.operation_id == operation_id,
+        SurfaceScope::Background { fence } => &fence.operation_fence.operation_id == operation_id,
+        SurfaceScope::Goal {
+            causative_generation,
+            ..
+        } => causative_generation
+            .as_ref()
+            .is_some_and(|fence| &fence.operation_id == operation_id),
+    }
+}
+
+fn ensure_assistant_item_started<W: JsonlSurfaceOutput>(
+    projector: &mut JsonlSurfaceProjector,
+    writer: &mut W,
+    item_id: String,
+    item: serde_json::Value,
+) -> io::Result<()> {
+    if projector.started_assistant_items.insert(item_id) {
+        writer.write_server_event(ServerEvent::ItemStarted {
+            thread_id: serde_json::Value::from(projector.thread_id.clone()),
+            turn_id: serde_json::Value::from(projector.turn_id.to_string()),
+            item,
+        })?;
+    }
+    Ok(())
+}
+
+fn project_surface_event<W: JsonlSurfaceOutput>(
+    projector: &mut JsonlSurfaceProjector,
+    event: &SurfaceEvent,
+    writer: &mut W,
+) -> io::Result<bool> {
+    match event {
+        SurfaceEvent::Operation(OperationPatch::AgentLoopTurnStarted { turn }) => {
+            let legacy_turn_number = turn.ordinal.saturating_add(1);
+            let legacy_task_id = format!("{}:task-{legacy_turn_number}", projector.thread_id);
+            write_runtime_event(
+                writer,
+                "turn.started",
+                &projector.thread_id,
+                serde_json::json!({
+                    "turn_id": projector.turn_id.to_string(),
+                    "turn": legacy_turn_number,
+                    "task": {
+                        "task_id": legacy_task_id,
+                        "kind": "agent",
+                        "status": "running",
+                        "turn": legacy_turn_number,
+                    },
+                }),
+            )?;
+        }
+        SurfaceEvent::Operation(OperationPatch::Terminal { record })
+            if record.operation_id == projector.operation_id =>
+        {
+            let _ = projector.surface.detach(
+                &projector.client,
+                DetachRequest {
+                    request_id: SurfaceRequestId::new(),
+                },
+            );
+            if let OperationTerminal::Failed { message, .. } = &record.terminal {
+                write_runtime_event(
+                    writer,
+                    "error",
+                    &projector.thread_id,
+                    serde_json::json!({ "message": message.as_str() }),
+                )?;
+            }
