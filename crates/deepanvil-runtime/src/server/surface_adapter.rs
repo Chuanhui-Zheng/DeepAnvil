@@ -1738,3 +1738,873 @@ fn project_surface_event<W: JsonlSurfaceOutput>(
                     serde_json::json!({ "message": message.as_str() }),
                 )?;
             }
+            write_runtime_event(
+                writer,
+                "session.completed",
+                &projector.thread_id,
+                serde_json::json!({ "status": terminal_status(&record.terminal) }),
+            )?;
+            return Ok(true);
+        }
+        SurfaceEvent::Assistant(AssistantPatch::StreamOpened { stream }) => {
+            projector
+                .streams
+                .insert(serialized_id(&stream.stream_id), stream.clone());
+        }
+        SurfaceEvent::Assistant(AssistantPatch::Delta {
+            stream_id, text, ..
+        }) => {
+            let Some(stream) = projector.streams.get(&serialized_id(stream_id)).cloned() else {
+                return Ok(false);
+            };
+            if !writer.supports_direct_server_events() {
+                let event_type = match stream.channel {
+                    AssistantChannel::Message => "assistant.message.delta",
+                    AssistantChannel::Reasoning => "assistant.reasoning.delta",
+                    AssistantChannel::Plan => "assistant.message.delta",
+                };
+                let text = match stream.channel {
+                    AssistantChannel::Plan => {
+                        format!("<proposed_plan>{}</proposed_plan>", text.as_str())
+                    }
+                    _ => text.as_str().to_string(),
+                };
+                let payload = match stream.channel {
+                    AssistantChannel::Reasoning => serde_json::json!({
+                        "turn_id": projector.turn_id.to_string(),
+                        "item_id": stream.item_id.to_string(),
+                        "text": text,
+                    }),
+                    _ => serde_json::json!({
+                        "turn_id": projector.turn_id.to_string(),
+                        "agent_message_item_id": stream.item_id.to_string(),
+                        "plan_item_id": stream.item_id.to_string(),
+                        "text": text,
+                    }),
+                };
+                write_runtime_event(writer, event_type, &projector.thread_id, payload)?;
+                return Ok(false);
+            }
+            match stream.channel {
+                AssistantChannel::Message => {
+                    // Message streams can contain provider-local proposed-plan markup. Wait for
+                    // the typed completed response so plan and message items retain their IDs.
+                }
+                AssistantChannel::Reasoning => {
+                    let item_id = stream.item_id.to_string();
+                    ensure_assistant_item_started(
+                        projector,
+                        writer,
+                        item_id.clone(),
+                        serde_json::json!({
+                            "type": "reasoning",
+                            "id": item_id,
+                            "summary": "",
+                            "content": "",
+                        }),
+                    )?;
+                    writer.write_server_event(ServerEvent::ItemReasoningDelta {
+                        item_id: serde_json::Value::from(stream.item_id.to_string()),
+                        delta: serde_json::Value::from(text.as_str().to_string()),
+                    })?;
+                    writer.write_server_event(ServerEvent::ReasoningDelta {
+                        text: serde_json::Value::from(text.as_str().to_string()),
+                    })?;
+                }
+                AssistantChannel::Plan => {
+                    let item_id = stream.item_id.to_string();
+                    ensure_assistant_item_started(
+                        projector,
+                        writer,
+                        item_id.clone(),
+                        serde_json::json!({ "type": "plan", "id": item_id, "text": "" }),
+                    )?;
+                    writer.write_server_event(ServerEvent::ItemPlanDelta {
+                        item_id: serde_json::Value::from(stream.item_id.to_string()),
+                        delta: serde_json::Value::from(text.as_str().to_string()),
+                    })?;
+                    // Remembered so the completed plan sends only the rest.
+                    if let Some(streamed) = projector.streams.get_mut(&serialized_id(stream_id)) {
+                        streamed.text = DisplayText::new(format!(
+                            "{}{}",
+                            streamed.text.as_str(),
+                            text.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        SurfaceEvent::Assistant(
+            AssistantPatch::ResponseCompleted { response }
+            | AssistantPatch::ResponseKept { response, .. },
+        ) => {
+            if !writer.supports_direct_server_events() {
+                let message_id = response
+                    .message_item
+                    .as_ref()
+                    .map(|item| item.id.clone())
+                    .unwrap_or_else(deepanvil_core::thread_identity::ConversationItemId::new);
+                let plan_id = response
+                    .plan_item
+                    .as_ref()
+                    .map(|item| item.id.clone())
+                    .unwrap_or_else(deepanvil_core::thread_identity::ConversationItemId::new);
+                let reasoning_id = response
+                    .reasoning_item
+                    .as_ref()
+                    .map(|item| item.id.clone())
+                    .unwrap_or_else(deepanvil_core::thread_identity::ConversationItemId::new);
+                let mut assistant_content = response
+                    .message_item
+                    .as_ref()
+                    .map(|item| item.text.as_str().to_string())
+                    .unwrap_or_default();
+                if let Some(plan) = response.plan_item.as_ref() {
+                    assistant_content.push_str("<proposed_plan>");
+                    assistant_content.push_str(plan.text.as_str());
+                    assistant_content.push_str("</proposed_plan>");
+                }
+                let assistant_reasoning = response.reasoning_item.as_ref().map(|item| {
+                    if item.content.as_str().is_empty() {
+                        item.summary.as_str().to_string()
+                    } else {
+                        item.content.as_str().to_string()
+                    }
+                });
+                let mut payload = serde_json::json!({
+                    "identity": {
+                        "turn_id": projector.turn_id.to_string(),
+                        "item_ids": {
+                            "conversation_item_id": message_id.to_string(),
+                            "plan_item_id": plan_id.to_string(),
+                            "reasoning_item_id": reasoning_id.to_string(),
+                        },
+                    },
+                    "assistant_content": (!assistant_content.is_empty()).then_some(assistant_content),
+                    "assistant_reasoning": assistant_reasoning,
+                    "tool_calls": [],
+                });
+                if let SurfaceEvent::Assistant(AssistantPatch::ResponseKept { reason, .. }) = event
+                {
+                    payload["cut_short"] = serde_json::json!(reason);
+                }
+                write_runtime_event(
+                    writer,
+                    "model.response.completed",
+                    &projector.thread_id,
+                    payload,
+                )?;
+                return Ok(false);
+            }
+            if let Some(message) = response.message_item.as_ref() {
+                let item_id = message.id.to_string();
+                ensure_assistant_item_started(
+                    projector,
+                    writer,
+                    item_id.clone(),
+                    serde_json::json!({ "type": "agent_message", "id": item_id, "text": "" }),
+                )?;
+                if !message.text.as_str().is_empty() {
+                    writer.write_server_event(ServerEvent::ItemMessageDelta {
+                        item_id: serde_json::Value::from(message.id.to_string()),
+                        delta: serde_json::Value::from(message.text.as_str().to_string()),
+                    })?;
+                    writer.write_server_event(ServerEvent::MessageDelta {
+                        text: serde_json::Value::from(message.text.as_str().to_string()),
+                    })?;
+                }
+                writer.write_server_event(ServerEvent::ItemCompleted {
+                    thread_id: serde_json::Value::from(projector.thread_id.clone()),
+                    turn_id: serde_json::Value::from(projector.turn_id.to_string()),
+                    item: serde_json::json!({
+                        "type": "agent_message",
+                        "id": message.id.to_string(),
+                        "text": message.text.as_str(),
+                    }),
+                })?;
+            }
+            if let Some(plan) = response.plan_item.as_ref() {
+                let item_id = plan.id.to_string();
+                ensure_assistant_item_started(
+                    projector,
+                    writer,
+                    item_id.clone(),
+                    serde_json::json!({ "type": "plan", "id": item_id, "text": "" }),
+                )?;
+                let streamed = projector
+                    .streams
+                    .values()
+                    .find(|stream| {
+                        stream.item_id == plan.id && stream.channel == AssistantChannel::Plan
+                    })
+                    .map_or("", |stream| stream.text.as_str());
+                let remaining = plan
+                    .text
+                    .as_str()
+                    .strip_prefix(streamed)
+                    .unwrap_or(plan.text.as_str());
+                if !remaining.is_empty() {
+                    writer.write_server_event(ServerEvent::ItemPlanDelta {
+                        item_id: serde_json::Value::from(plan.id.to_string()),
+                        delta: serde_json::Value::from(remaining.to_string()),
+                    })?;
+                }
+                writer.write_server_event(ServerEvent::ItemCompleted {
+                    thread_id: serde_json::Value::from(projector.thread_id.clone()),
+                    turn_id: serde_json::Value::from(projector.turn_id.to_string()),
+                    item: serde_json::json!({
+                        "type": "plan",
+                        "id": plan.id.to_string(),
+                        "text": plan.text.as_str(),
+                    }),
+                })?;
+            }
+            if let Some(reasoning) = response.reasoning_item.as_ref() {
+                let item_id = reasoning.id.to_string();
+                let (summary, content) = if reasoning.summary.as_str().is_empty()
+                    && !reasoning.content.as_str().is_empty()
+                {
+                    (reasoning.content.as_str(), "")
+                } else {
+                    (reasoning.summary.as_str(), reasoning.content.as_str())
+                };
+                ensure_assistant_item_started(
+                    projector,
+                    writer,
+                    item_id.clone(),
+                    serde_json::json!({
+                        "type": "reasoning",
+                        "id": item_id,
+                        "summary": "",
+                        "content": "",
+                    }),
+                )?;
+                writer.write_server_event(ServerEvent::ItemCompleted {
+                    thread_id: serde_json::Value::from(projector.thread_id.clone()),
+                    turn_id: serde_json::Value::from(projector.turn_id.to_string()),
+                    item: serde_json::json!({
+                        "type": "reasoning",
+                        "id": reasoning.id.to_string(),
+                        "summary": summary,
+                        "content": content,
+                    }),
+                })?;
+            }
+        }
+        SurfaceEvent::Assistant(AssistantPatch::StreamDiscarded { stream_id, .. }) => {
+            projector.streams.remove(&serialized_id(stream_id));
+        }
+        SurfaceEvent::Tool(ToolPatch::Requested { request }) => {
+            let action = match request.action {
+                SurfaceToolAction::Read => ActionKind::Read,
+                SurfaceToolAction::Write => ActionKind::Write,
+                SurfaceToolAction::Network => ActionKind::Network,
+                SurfaceToolAction::Agent => ActionKind::Agent,
+                SurfaceToolAction::Shell => ActionKind::Shell,
+                SurfaceToolAction::Computer => ActionKind::Computer,
+            };
+            projector
+                .tools
+                .insert(request.tool_call_id.as_str().to_string(), request.clone());
+            write_runtime_event(
+                writer,
+                "tool.call.requested",
+                &projector.thread_id,
+                serde_json::json!({
+                    "id": request.tool_call_id.as_str(),
+                    "name": request.name.as_str(),
+                    "action": action,
+                    "target": request.target.as_ref().map(DisplayText::as_str),
+                    "raw_arguments": request.raw_arguments.as_str(),
+                }),
+            )?;
+        }
+        SurfaceEvent::Tool(ToolPatch::Completed { result }) => {
+            let request = projector.tools.remove(result.tool_call_id.as_str());
+            write_runtime_event(
+                writer,
+                "tool.call.completed",
+                &projector.thread_id,
+                serde_json::json!({
+                    "id": result.tool_call_id.as_str(),
+                    "name": result.name.as_str(),
+                    "target": request.as_ref().and_then(|value| value.target.as_ref()).map(DisplayText::as_str),
+                    "raw_arguments": request.as_ref().map(|value| value.raw_arguments.as_str()),
+                    "status": tool_status(result.terminal.kind),
+                    "output": result.output.as_ref().map(DisplayText::as_str),
+                    "error": result.error.as_ref().map(DisplayText::as_str),
+                    "exit_code": result.exit_code,
+                    "kind": tool_result_kind(result.terminal.kind),
+                    "terminal_source": match result.terminal.source {
+                        ToolTerminalSource::Observed => "observed",
+                        ToolTerminalSource::CompatibilityRepair => "compatibility_repair",
+                    },
+                    "truncated": result.truncated,
+                }),
+            )?;
+        }
+        SurfaceEvent::Workflow(WorkflowPatch::Started { workflow }) => {
+            let run_id = workflow.workflow_run_id.as_str().to_string();
+            let projected = JsonlProjectedWorkflow {
+                task_id: workflow.task_id.as_str().to_string(),
+                run_id: run_id.clone(),
+                workflow_name: workflow.name.as_str().to_string(),
+                tool_call_id: None,
+                terminal_status: None,
+            };
+            write_runtime_event(
+                writer,
+                "workflow.started",
+                &projector.thread_id,
+                serde_json::json!({
+                    "taskId": projected.task_id,
+                    "runId": projected.run_id,
+                    "workflowName": projected.workflow_name,
+                    "phases": workflow.phases.iter().map(|phase| phase.name.as_str()).collect::<Vec<_>>(),
+                    "task": jsonl_workflow_task(&projected.run_id, "running"),
+                }),
+            )?;
+            projector.workflows.insert(run_id, projected);
+        }
+        SurfaceEvent::Workflow(WorkflowPatch::Completed { fence, .. }) => {
+            let run_id = fence.workflow_run_id.as_str();
+            let Some(workflow) = projector.workflows.get_mut(run_id) else {
+                return Ok(false);
+            };
+            workflow.terminal_status = Some(SurfaceWorkflowResultStatus::Success);
+            let workflow = workflow.clone();
+            write_runtime_event(
+                writer,
+                "workflow.completed",
+                &projector.thread_id,
+                serde_json::json!({
+                    "taskId": workflow.task_id,
+                    "runId": workflow.run_id,
+                    "workflowName": workflow.workflow_name,
+                    "task": jsonl_workflow_task(&workflow.run_id, "succeeded"),
+                }),
+            )?;
+        }
+        SurfaceEvent::Workflow(WorkflowPatch::Failed { fence, error, .. }) => {
+            let run_id = fence.workflow_run_id.as_str();
+            let Some(workflow) = projector.workflows.get_mut(run_id) else {
+                return Ok(false);
+            };
+            workflow.terminal_status = Some(SurfaceWorkflowResultStatus::Failed);
+            let workflow = workflow.clone();
+            write_runtime_event(
+                writer,
+                "workflow.failed",
+                &projector.thread_id,
+                serde_json::json!({
+                    "taskId": workflow.task_id,
+                    "runId": workflow.run_id,
+                    "workflowName": workflow.workflow_name,
+                    "toolUseId": workflow.tool_call_id,
+                    "status": "failed",
+                    "error": error.as_str(),
+                    "task": jsonl_workflow_task(&workflow.run_id, "failed"),
+                }),
+            )?;
+        }
+        SurfaceEvent::Workflow(WorkflowPatch::Cancelled { fence, reason, .. }) => {
+            let run_id = fence.workflow_run_id.as_str();
+            let Some(workflow) = projector.workflows.get_mut(run_id) else {
+                return Ok(false);
+            };
+            workflow.terminal_status = Some(SurfaceWorkflowResultStatus::Failed);
+            let workflow = workflow.clone();
+            write_runtime_event(
+                writer,
+                "workflow.failed",
+                &projector.thread_id,
+                serde_json::json!({
+                    "taskId": workflow.task_id,
+                    "runId": workflow.run_id,
+                    "workflowName": workflow.workflow_name,
+                    "toolUseId": workflow.tool_call_id,
+                    "status": "failed",
+                    "error": reason.as_str(),
+                    "task": jsonl_workflow_task(&workflow.run_id, "cancelled"),
+                }),
+            )?;
+        }
+        SurfaceEvent::Workflow(WorkflowPatch::ResultReady { fence, result, .. }) => {
+            let run_id = fence.workflow_run_id.as_str();
+            let Some(mut workflow) = projector.workflows.remove(run_id) else {
+                return Ok(false);
+            };
+            workflow.tool_call_id = result
+                .tool_use_id
+                .as_ref()
+                .map(|tool_call_id| tool_call_id.as_str().to_string());
+            if result.status == SurfaceWorkflowResultStatus::Success
+                && workflow.terminal_status == Some(SurfaceWorkflowResultStatus::Success)
+            {
+                write_runtime_event(
+                    writer,
+                    "workflow.result.available",
+                    &projector.thread_id,
+                    serde_json::json!({
+                        "taskId": workflow.task_id,
+                        "runId": workflow.run_id,
+                        "workflowName": workflow.workflow_name,
+                        "toolUseId": workflow.tool_call_id,
+                        "status": "completed",
+                        "result": result.content.as_str(),
+                        "task": jsonl_workflow_task(&workflow.run_id, "succeeded"),
+                    }),
+                )?;
+            }
+        }
+        SurfaceEvent::Plan(plan) => {
+            let items = plan
+                .items
+                .iter()
+                .map(|item| {
+                    serde_json::json!({
+                        "step": item.step.as_str(),
+                        "status": match item.status {
+                            crate::surface::SurfacePlanStatus::Pending => "pending",
+                            crate::surface::SurfacePlanStatus::InProgress => "in_progress",
+                            crate::surface::SurfacePlanStatus::Completed => "completed",
+                        },
+                    })
+                })
+                .collect::<Vec<_>>();
+            if writer.supports_direct_server_events() {
+                writer.write_server_event(ServerEvent::TurnPlanUpdated {
+                    thread_id: serde_json::Value::Null,
+                    turn_id: serde_json::Value::Null,
+                    explanation: serde_json::to_value(
+                        plan.explanation.as_ref().map(DisplayText::as_str),
+                    )?,
+                    plan: serde_json::Value::Array(items),
+                })?;
+            } else {
+                write_runtime_event(
+                    writer,
+                    "plan.updated",
+                    &projector.thread_id,
+                    serde_json::json!({
+                        "explanation": plan.explanation.as_ref().map(DisplayText::as_str),
+                        "plan": items,
+                    }),
+                )?;
+            }
+        }
+        SurfaceEvent::Interaction(InteractionPatch::Requested { interaction })
+            if routes_interaction(&projector.client, &interaction.route) =>
+        {
+            let Some(transport) = projector.interactions.as_ref() else {
+                return Ok(false);
+            };
+            let request_id = format!(
+                "{}-{}",
+                projector.turn_id,
+                serialized_id(&interaction.interaction_id)
+            );
+            match &interaction.request {
+                SurfaceInteractionRequest::ToolApproval {
+                    tool,
+                    description,
+                    preview,
+                    ..
+                } => {
+                    let Some(request_id) = register_or_settle_unavailable(
+                        transport.permissions.register(
+                            request_id.clone(),
+                            JsonlRetiredRequestOwner::ThreadPermission,
+                            JsonlPermissionRoute::Surface {
+                                client: projector.client.clone(),
+                                interaction_id: interaction.interaction_id.clone(),
+                                target: interaction.kind,
+                                thread_id: projector.thread_id.clone(),
+                                runtime_workspace_roots: projector.runtime_workspace_roots.clone(),
+                            },
+                        ),
+                        projector,
+                        interaction,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let payload = serde_json::json!({
+                        "request_id": request_id,
+                        "thread_id": projector.thread_id,
+                        "turn_id": projector.turn_id.to_string(),
+                        "reason": description.as_str(),
+                        "permissions": {},
+                        "tool": tool.name.as_str(),
+                        "action": match tool.action {
+                            SurfaceToolAction::Read => ActionKind::Read,
+                            SurfaceToolAction::Write => ActionKind::Write,
+                            SurfaceToolAction::Network => ActionKind::Network,
+                            SurfaceToolAction::Agent => ActionKind::Agent,
+                            SurfaceToolAction::Shell => ActionKind::Shell,
+                            SurfaceToolAction::Computer => ActionKind::Computer,
+                        },
+                        "target": tool.target.as_ref().map(DisplayText::as_str),
+                        "preview": preview.as_ref().map(DisplayText::as_str),
+                    });
+                    let frame_digest =
+                        super::opaque_permission_router::jsonl_response_digest(&payload)?;
+                    transport
+                        .permissions
+                        .mark_writing(&request_id, frame_digest)?;
+                    write_runtime_event(
+                        writer,
+                        "surface.permission.requested",
+                        &projector.thread_id,
+                        payload,
+                    )?;
+                    writer.flush()?;
+                    transport
+                        .permissions
+                        .mark_published(&request_id, frame_digest)?;
+                }
+                SurfaceInteractionRequest::PermissionRequest {
+                    context,
+                    reason,
+                    permissions,
+                    ..
+                } => {
+                    let Some(request_id) = register_or_settle_unavailable(
+                        transport.permissions.register(
+                            request_id.clone(),
+                            JsonlRetiredRequestOwner::ThreadPermission,
+                            JsonlPermissionRoute::Surface {
+                                client: projector.client.clone(),
+                                interaction_id: interaction.interaction_id.clone(),
+                                target: interaction.kind,
+                                thread_id: projector.thread_id.clone(),
+                                runtime_workspace_roots: projector.runtime_workspace_roots.clone(),
+                            },
+                        ),
+                        projector,
+                        interaction,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let payload = serde_json::json!({
+                        "request_id": request_id,
+                        "thread_id": projector.thread_id,
+                        "turn_id": projector.turn_id.to_string(),
+                        "reason": reason.as_ref().map(DisplayText::as_str),
+                        "permissions": surface_permissions_wire(permissions),
+                        "context": context,
+                    });
+                    let frame_digest =
+                        super::opaque_permission_router::jsonl_response_digest(&payload)?;
+                    transport
+                        .permissions
+                        .mark_writing(&request_id, frame_digest)?;
+                    write_runtime_event(
+                        writer,
+                        "surface.permission.requested",
+                        &projector.thread_id,
+                        payload,
+                    )?;
+                    writer.flush()?;
+                    transport
+                        .permissions
+                        .mark_published(&request_id, frame_digest)?;
+                }
+                SurfaceInteractionRequest::UserInput {
+                    question,
+                    suggestions,
+                } => {
+                    let Some(request_id) = register_or_settle_unavailable(
+                        transport.direct.register(
+                            request_id.clone(),
+                            JsonlDirectInteractionKind::UserInput,
+                            JsonlDirectInteractionRoute::UserInput {
+                                client: projector.client.clone(),
+                                interaction_id: interaction.interaction_id.clone(),
+                            },
+                        ),
+                        projector,
+                        interaction,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let payload = serde_json::json!({
+                        "request_id": request_id,
+                        "thread_id": projector.thread_id,
+                        "turn_id": projector.turn_id.to_string(),
+                        "question": question.as_str(),
+                        "choices": suggestions.iter().map(DisplayText::as_str).collect::<Vec<_>>(),
+                    });
+                    transport.direct.publish(&request_id, || {
+                        write_runtime_event(
+                            writer,
+                            "surface.user_input.requested",
+                            &projector.thread_id,
+                            payload,
+                        )?;
+                        writer.flush()
+                    })?;
+                }
+                SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+                    let Some(request_id) = register_or_settle_unavailable(
+                        transport.direct.register(
+                            request_id.clone(),
+                            JsonlDirectInteractionKind::UserInput,
+                            JsonlDirectInteractionRoute::UserInput {
+                                client: projector.client.clone(),
+                                interaction_id: interaction.interaction_id.clone(),
+                            },
+                        ),
+                        projector,
+                        interaction,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let first = &questionnaire.questions.as_slice()[0];
+                    let mut legacy_question =
+                        format!("{}: {}", first.header.as_str(), first.question.as_str());
+                    if first.multi_select {
+                        legacy_question.push_str(
+                            "\nSelect one or more choices separated by commas, or type a custom answer.",
+                        );
+                    }
+                    let payload = serde_json::json!({
+                        "request_id": request_id,
+                        "thread_id": projector.thread_id,
+                        "turn_id": projector.turn_id.to_string(),
+                        "question": legacy_question,
+                        "choices": first
+                            .options
+                            .iter()
+                            .map(|option| {
+                                let mut choice = format!(
+                                    "{} - {}",
+                                    option.label.as_str(),
+                                    option.description.as_str()
+                                );
+                                if let Some(preview) = option.preview.as_ref() {
+                                    choice.push_str("\nPreview:\n");
+                                    choice.push_str(preview.as_str());
+                                }
+                                choice
+                            })
+                            .collect::<Vec<_>>(),
+                        "questions": questionnaire.questions.as_slice(),
+                    });
+                    transport.direct.publish(&request_id, || {
+                        write_runtime_event(
+                            writer,
+                            "surface.user_input.requested",
+                            &projector.thread_id,
+                            payload,
+                        )?;
+                        writer.flush()
+                    })?;
+                }
+                SurfaceInteractionRequest::McpElicitation {
+                    server_name,
+                    message,
+                    request,
+                    ..
+                } => {
+                    let Some(request_id) = register_or_settle_unavailable(
+                        transport.direct.register(
+                            request_id.clone(),
+                            JsonlDirectInteractionKind::McpElicitation,
+                            JsonlDirectInteractionRoute::McpElicitation {
+                                client: projector.client.clone(),
+                                interaction_id: interaction.interaction_id.clone(),
+                            },
+                        ),
+                        projector,
+                        interaction,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let (mode, url, requested_schema) = match request {
+                        crate::surface::SurfaceMcpElicitationRequest::Form {
+                            requested_schema,
+                            ..
+                        } => (
+                            "form",
+                            serde_json::Value::Null,
+                            requested_schema
+                                .as_ref()
+                                .map(surface_data_wire)
+                                .unwrap_or(serde_json::Value::Null),
+                        ),
+                        crate::surface::SurfaceMcpElicitationRequest::Url {
+                            raw_url,
+                            requested_schema,
+                        } => (
+                            "url",
+                            raw_url
+                                .as_ref()
+                                .map(|url| serde_json::Value::from(url.as_str()))
+                                .unwrap_or(serde_json::Value::Null),
+                            requested_schema
+                                .as_ref()
+                                .map(surface_data_wire)
+                                .unwrap_or(serde_json::Value::Null),
+                        ),
+                    };
+                    let payload = serde_json::json!({
+                        "request_id": request_id,
+                        "thread_id": projector.thread_id,
+                        "turn_id": projector.turn_id.to_string(),
+                        "server_name": server_name.as_str(),
+                        "mode": mode,
+                        "message": message.as_str(),
+                        "url": url,
+                        "requested_schema": requested_schema,
+                    });
+                    transport.direct.publish(&request_id, || {
+                        write_runtime_event(
+                            writer,
+                            "surface.mcp_elicitation.requested",
+                            &projector.thread_id,
+                            payload,
+                        )?;
+                        writer.flush()
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+fn register_or_settle_unavailable(
+    registration: io::Result<String>,
+    projector: &JsonlSurfaceProjector,
+    interaction: &crate::surface::SurfaceInteractionView,
+) -> io::Result<Option<String>> {
+    let Err(registration_error) = registration else {
+        return Ok(registration.ok());
+    };
+    let answer = match &interaction.request {
+        SurfaceInteractionRequest::ToolApproval { .. } => {
+            crate::surface::SurfaceClientInteractionAnswer::ToolApproval {
+                decision: crate::surface::SurfaceAllowDeny::Deny,
+            }
+        }
+        SurfaceInteractionRequest::PermissionRequest { permissions, .. } => {
+            crate::surface::SurfaceClientInteractionAnswer::PermissionRequest {
+                decision: crate::surface::SurfacePermissionClientDecision::Deny {
+                    scope: crate::surface::PermissionGrantScope::Turn,
+                    permissions: permissions.clone(),
+                    strict_auto_review: false,
+                },
+            }
+        }
+        SurfaceInteractionRequest::UserInput { .. }
+        | SurfaceInteractionRequest::UserQuestionnaire { .. } => {
+            crate::surface::SurfaceClientInteractionAnswer::UserInput {
+                decision: crate::surface::SurfaceUserInputDecision::Cancel,
+            }
+        }
+        SurfaceInteractionRequest::McpElicitation { .. } => {
+            crate::surface::SurfaceClientInteractionAnswer::McpElicitation {
+                decision: crate::surface::SurfaceMcpElicitationDecision::Decline,
+            }
+        }
+        SurfaceInteractionRequest::BackgroundApproval { .. } => {
+            return Err(io::Error::other(format!(
+                "{registration_error}; JSONL background approval routing is not active"
+            )));
+        }
+    };
+    match projector.client.respond_interaction_by_id(
+        SurfaceRequestId::new(),
+        interaction.interaction_id.clone(),
+        answer,
+    ) {
+        Ok(MutationReply::Committed { .. }) | Ok(MutationReply::Deferred { .. }) => Ok(None),
+        Ok(MutationReply::Uncommitted { .. }) | Err(_) => Err(io::Error::other(format!(
+            "{registration_error}; runtime retained recovery ownership for rejected JSONL interaction"
+        ))),
+    }
+}
+
+fn surface_data_wire(value: &crate::surface::SurfaceDataValue) -> serde_json::Value {
+    match value {
+        crate::surface::SurfaceDataValue::Null => serde_json::Value::Null,
+        crate::surface::SurfaceDataValue::Boolean(value) => serde_json::Value::Bool(*value),
+        crate::surface::SurfaceDataValue::Integer(value) => serde_json::Value::from(value.get()),
+        crate::surface::SurfaceDataValue::Unsigned(value) => serde_json::Value::from(*value),
+        crate::surface::SurfaceDataValue::Number(value) => {
+            serde_json::json!(value.get())
+        }
+        crate::surface::SurfaceDataValue::String(value) => serde_json::Value::from(value.as_str()),
+        crate::surface::SurfaceDataValue::Array(values) => {
+            serde_json::Value::Array(values.iter().map(surface_data_wire).collect())
+        }
+        crate::surface::SurfaceDataValue::Object(properties) => serde_json::Value::Object(
+            properties
+                .iter()
+                .map(|property| {
+                    (
+                        property.name.as_str().to_string(),
+                        surface_data_wire(&property.value),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn routes_interaction(
+    client: &RuntimeSurfaceClientHandle,
+    route: &SurfaceInteractionRoute,
+) -> bool {
+    match route {
+        SurfaceInteractionRoute::Unassigned { .. } => false,
+        SurfaceInteractionRoute::Exclusive { attachment_id, .. } => {
+            attachment_id == client.attachment_id()
+        }
+        SurfaceInteractionRoute::SharedFirstCommitWins { attachments, .. } => {
+            attachments.as_set().contains(client.attachment_id())
+        }
+    }
+}
+
+fn surface_permissions_wire(
+    permissions: &crate::surface::SurfacePermissionProfile,
+) -> serde_json::Value {
+    let file_system = permissions.file_system.as_ref().map(|profile| {
+        serde_json::json!({
+            "read": profile.read.as_ref().map(|paths| paths.iter().map(|path| path.0.as_str()).collect::<Vec<_>>()),
+            "write": profile.write.as_ref().map(|paths| paths.iter().map(|path| path.0.as_str()).collect::<Vec<_>>()),
+        })
+    });
+    let network = permissions.network.as_ref().map(|profile| {
+        let domains = profile
+            .domains
+            .iter()
+            .map(|(domain, access)| {
+                (
+                    domain.0.as_str().to_string(),
+                    serde_json::Value::from(match access {
+                        crate::surface::SurfaceAllowDeny::Allow => "allow",
+                        crate::surface::SurfaceAllowDeny::Deny => "deny",
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({
+            "enabled": profile.enabled,
+            "domains": domains,
+        })
+    });
+    serde_json::json!({
+        "fileSystem": file_system,
+        "network": network,
+    })
+}
+
