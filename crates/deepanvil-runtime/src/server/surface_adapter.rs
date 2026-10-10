@@ -2608,3 +2608,872 @@ fn surface_permissions_wire(
     })
 }
 
+fn write_runtime_event<W: Write>(
+    writer: &mut W,
+    event_type: &str,
+    run_id: &str,
+    payload: serde_json::Value,
+) -> io::Result<()> {
+    serde_json::to_writer(
+        &mut *writer,
+        &serde_json::json!({
+            "type": event_type,
+            "run_id": run_id,
+            "payload": payload,
+        }),
+    )?;
+    writeln!(writer)
+}
+
+fn serialized_id<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(ToString::to_string))
+        .unwrap_or_default()
+}
+
+fn jsonl_workflow_task(run_id: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "task_id": format!("{run_id}:task-1"),
+        "kind": "workflow",
+        "status": status,
+        "turn": 0,
+    })
+}
+
+fn terminal_status(terminal: &OperationTerminal) -> &'static str {
+    match terminal {
+        OperationTerminal::Succeeded { .. } => "success",
+        OperationTerminal::Cancelled { .. } | OperationTerminal::Shutdown { .. } => "cancelled",
+        OperationTerminal::BudgetExhausted { .. } => "budget_exhausted",
+        OperationTerminal::NotAdmitted { .. } => "not_admitted",
+        OperationTerminal::Failed {
+            class: crate::surface::FailureClass::LegacyApprovalRequired,
+            ..
+        } => "approval_required",
+        OperationTerminal::Failed { .. }
+        | OperationTerminal::Panicked { .. }
+        | OperationTerminal::JoinFailed { .. }
+        | OperationTerminal::AbortedByRuntimeRestart { .. } => "failed",
+        OperationTerminal::Blocked { .. } => "blocked",
+    }
+}
+
+fn tool_status(kind: SurfaceToolResultKind) -> &'static str {
+    match kind {
+        SurfaceToolResultKind::Success => "completed",
+        SurfaceToolResultKind::Cancelled => "cancelled",
+        _ => "failed",
+    }
+}
+
+fn tool_result_kind(kind: SurfaceToolResultKind) -> &'static str {
+    match kind {
+        SurfaceToolResultKind::Success => "success",
+        SurfaceToolResultKind::Failed => "failed",
+        SurfaceToolResultKind::Denied => "denied",
+        SurfaceToolResultKind::Cancelled => "cancelled",
+        SurfaceToolResultKind::TimedOut => "timed_out",
+        SurfaceToolResultKind::InvalidArguments => "invalid_arguments",
+        SurfaceToolResultKind::ExternalEffectAmbiguous => "external_effect_ambiguous",
+        SurfaceToolResultKind::ObservationUnavailable => "observation_unavailable",
+        SurfaceToolResultKind::CleanupAmbiguous => "cleanup_ambiguous",
+    }
+}
+
+fn settings_preparation(
+    config: &RunConfig,
+    permissions: PermissionProfileOverride,
+    snapshot: &crate::surface::SurfaceSnapshot,
+) -> io::Result<OperationSettingsPreparation> {
+    let mut updated = config.clone();
+    apply_surface_settings_to_run_config(&mut updated, &snapshot.settings.effective)?;
+    apply_permission_override(&mut updated, permissions);
+    let patches = settings_patches(&updated, snapshot)?;
+    if patches.is_empty() {
+        Ok(OperationSettingsPreparation::UseCurrent {
+            expected_settings_revision: snapshot.settings.thread_revision,
+            expected_policy_epoch: snapshot.settings.effective.policy_epoch,
+        })
+    } else {
+        Ok(
+            OperationSettingsPreparation::ApplyThreadOverridesBeforeRequested {
+                expected_settings_revision: snapshot.settings.thread_revision,
+                expected_policy_epoch: snapshot.settings.effective.policy_epoch,
+                patches: NonEmptyVec::try_new(patches)
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+            },
+        )
+    }
+}
+
+fn settings_patches(
+    config: &RunConfig,
+    snapshot: &crate::surface::SurfaceSnapshot,
+) -> io::Result<Vec<RuntimeSettingsPatch>> {
+    let mut patches = Vec::new();
+    let approval_mode = match config.approval_mode {
+        deepanvil_core::approval_types::ApprovalMode::Suggest => {
+            crate::surface::SurfaceApprovalMode::Suggest
+        }
+        deepanvil_core::approval_types::ApprovalMode::AutoEdit => {
+            crate::surface::SurfaceApprovalMode::AutoEdit
+        }
+        deepanvil_core::approval_types::ApprovalMode::FullAuto => {
+            crate::surface::SurfaceApprovalMode::FullAuto
+        }
+        deepanvil_core::approval_types::ApprovalMode::Plan => crate::surface::SurfaceApprovalMode::Plan,
+    };
+    if snapshot.settings.effective.approval_mode != approval_mode {
+        if approval_mode == crate::surface::SurfaceApprovalMode::FullAuto
+            && config.active_permission_profile.is_none()
+        {
+            patches.push(RuntimeSettingsPatch::EnableFullAccess);
+        } else {
+            patches.push(RuntimeSettingsPatch::SetApprovalMode {
+                mode: approval_mode,
+            });
+        }
+    }
+    if let Some(roots) = config.runtime_workspace_roots.as_ref() {
+        let roots = roots
+            .iter()
+            .cloned()
+            .map(crate::surface::CanonicalPath::try_new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if snapshot.settings.effective.workspace_roots != roots {
+            patches.push(RuntimeSettingsPatch::SetWorkspaceRoots { roots });
+        }
+    }
+    let profile = config
+        .active_permission_profile
+        .as_ref()
+        .map(|profile| {
+            Ok(crate::surface::SurfaceActivePermissionProfile {
+                id: crate::surface::NonEmptyText::try_new(profile.id.clone())?,
+                extends: profile
+                    .extends
+                    .as_ref()
+                    .map(|value| crate::surface::NonEmptyText::try_new(value.clone()))
+                    .transpose()?,
+            })
+        })
+        .transpose()
+        .map_err(|error: crate::surface::SurfaceValueError| io::Error::other(error.to_string()))?;
+    if snapshot.settings.effective.active_permission_profile != profile {
+        patches.push(RuntimeSettingsPatch::SetActivePermissionProfile { profile });
+    }
+    let rules = config
+        .permission_rules
+        .rules
+        .iter()
+        .map(|rule| {
+            Ok(crate::surface::SurfacePermissionRule {
+                tool: crate::surface::NonEmptyText::try_new(rule.tool.clone())?,
+                pattern: rule
+                    .pattern
+                    .clone()
+                    .map(crate::surface::NonEmptyText::try_new)
+                    .transpose()?,
+                decision: match rule.decision {
+                    deepanvil_core::approval_types::Decision::Allow => {
+                        crate::surface::SurfacePermissionDecision::Allow
+                    }
+                    deepanvil_core::approval_types::Decision::Prompt => {
+                        crate::surface::SurfacePermissionDecision::Prompt
+                    }
+                    deepanvil_core::approval_types::Decision::Deny => {
+                        crate::surface::SurfacePermissionDecision::Deny
+                    }
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, crate::surface::SurfaceValueError>>()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    if snapshot.settings.effective.permission_rules.ordered_rules != rules {
+        patches.push(RuntimeSettingsPatch::ReplacePermissionRules { rules });
+    }
+    let directories = config
+        .additional_working_directories
+        .iter()
+        .map(|directory| {
+            Ok(crate::surface::SurfaceAdditionalWorkingDirectory {
+                path: crate::surface::CanonicalPath::try_new(directory.path.clone())?,
+                source: crate::surface::NonEmptyText::try_new(directory.source.clone())?,
+            })
+        })
+        .collect::<Result<Vec<_>, crate::surface::SurfaceValueError>>()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    if snapshot.settings.effective.additional_working_directories != directories {
+        patches.push(RuntimeSettingsPatch::ReplaceAdditionalWorkingDirectories { directories });
+    }
+    Ok(patches)
+}
+
+fn committed<T>(
+    result: Result<MutationReply<T>, crate::surface::SurfaceClientCommandError>,
+    action: &str,
+) -> io::Result<T> {
+    match result.map_err(|error| io::Error::other(format!("{action} failed: {error:?}")))? {
+        MutationReply::Committed { value, .. } => Ok(value),
+        MutationReply::Deferred { mutation, .. } => Err(io::Error::other(format!(
+            "{action} deferred: request={:?} commit={:?}",
+            mutation.request_id, mutation.commit_id
+        ))),
+        MutationReply::Uncommitted { mutation } => Err(io::Error::other(format!(
+            "{action} did not commit: {}",
+            uncommitted_message(&mutation)
+        ))),
+    }
+}
+
+fn uncommitted_message(mutation: &UncommittedMutation) -> &str {
+    match mutation {
+        UncommittedMutation::Invalid { error, .. } => error.error().message.as_str(),
+        UncommittedMutation::Stale { error, .. } => error.error().message.as_str(),
+        UncommittedMutation::Unavailable { error, .. } => error.error().message.as_str(),
+        UncommittedMutation::CommitFailed { error, .. } => error.error().message.as_str(),
+    }
+}
+
+fn jsonl_thread_config(config: &RunConfig) -> RunConfig {
+    let mut config = config.clone();
+    if let Some(roots) = config.runtime_workspace_roots.as_mut() {
+        for root in roots {
+            if let Ok(canonical) = std::fs::canonicalize(&*root) {
+                *root = canonical;
+            }
+        }
+    }
+    config.output_format = OutputFormat::Jsonl;
+    config.history_mode = HistoryMode::Record;
+    config.show_session_picker = false;
+    config.desktop_notifications = false;
+    config
+}
+
+fn runtime_host_error(error: RuntimeHostError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+fn jsonl_turn_interaction_capabilities() -> BTreeSet<SurfaceInteractionKind> {
+    BTreeSet::from([
+        SurfaceInteractionKind::ToolApproval,
+        SurfaceInteractionKind::PermissionRequest,
+        SurfaceInteractionKind::UserInput,
+        SurfaceInteractionKind::McpElicitation,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::time::Duration;
+
+    use deepanvil_core::approval_types::ApprovalMode;
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::config::{
+        HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, ThemeName, ToolConfig,
+        WorkflowConfig,
+    };
+    use deepanvil_core::event_schema::{EventFactory, RunStatus};
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::runtime_host::{
+        GenerationContext, HostedTurnRequest, ThreadOperationExecutor, ThreadOperationOutcome,
+    };
+    use crate::server::opaque_permission_router::JsonlConnectionAdmission;
+    use crate::thread::RuntimeThread;
+
+    const PROJECTION_FAILURE: &str = "injected JSONL projection disconnect";
+
+    #[test]
+    fn computer_approval_jsonl_projection_carries_resolved_target_and_action() {
+        crate::history::with_redirected_deepanvil_home("computer-jsonl-approval", |_| {
+            let host = RuntimeHost::start().unwrap();
+            let cwd = tempdir().unwrap();
+            let mut config = test_run_config(cwd.path().to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let thread = host.start_thread(config, "computer projection").unwrap();
+            let surface = thread.surface();
+            let AttachResult::FreshAttached { attachment } =
+                surface.attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Tui,
+                    requested_capabilities: BTreeSet::from([
+                        SurfaceCapability::ReadSnapshot,
+                        SurfaceCapability::RespondGrantedInteraction,
+                    ]),
+                    interaction_capabilities: BTreeSet::from([
+                        SurfaceInteractionKind::ToolApproval,
+                    ]),
+                })
+            else {
+                panic!("attach projection")
+            };
+            let mut interaction =
+                crate::runtime_host::test_support::computer_approval_view("com.apple.TextEdit");
+            interaction.route = SurfaceInteractionRoute::Exclusive {
+                epoch: crate::surface::ResponseRouteEpoch::try_new(1).unwrap(),
+                attachment_id: attachment.client.attachment_id().clone(),
+            };
+            let mut projector = JsonlSurfaceProjector::new(
+                surface,
+                thread.thread_id().to_string(),
+                TurnId::new(),
+                interaction.fence.operation_id.clone(),
+                attachment.client,
+                Some(test_interactions()),
+                vec![cwd.path().to_path_buf()],
+            );
+            let mut output = SharedTurnOutput::default();
+            project_surface_event(
+                &mut projector,
+                &SurfaceEvent::Interaction(InteractionPatch::Requested { interaction }),
+                &mut output,
+            )
+            .unwrap();
+            let approval: serde_json::Value = serde_json::from_slice(&output.bytes()).unwrap();
+            host.shutdown().unwrap();
+            assert_eq!(
+                approval["payload"]["target"], "com.apple.TextEdit",
+                "{approval}"
+            );
+            assert_eq!(approval["payload"]["action"], "computer", "{approval}");
+        });
+    }
+
+    #[test]
+    fn jsonl_response_completion_reports_the_cutoff_reason() {
+        crate::history::with_redirected_deepanvil_home("jsonl-reply-cutoff", |_| {
+            use deepanvil_core::conversation::CutShort;
+
+            let host = RuntimeHost::start().unwrap();
+            let cwd = tempdir().unwrap();
+            let mut config = test_run_config(cwd.path().to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let thread = host.start_thread(config, "reply cutoff").unwrap();
+            let surface = thread.surface();
+            let AttachResult::FreshAttached { attachment } =
+                surface.attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Tui,
+                    requested_capabilities: BTreeSet::from([SurfaceCapability::ReadSnapshot]),
+                    interaction_capabilities: BTreeSet::new(),
+                })
+            else {
+                panic!("attach projection");
+            };
+            let turn_id = TurnId::new();
+            let response = crate::surface::SurfaceCompletedModelResponse {
+                response_id: crate::surface::UuidV7::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .unwrap(),
+                turn_id: turn_id.clone(),
+                message_item: None,
+                reasoning_item: None,
+                plan_item: None,
+                tool_calls: Vec::new(),
+            };
+            let mut projector = JsonlSurfaceProjector::new(
+                surface,
+                thread.thread_id().to_string(),
+                turn_id,
+                crate::runtime_host::test_support::computer_approval_view("fixture")
+                    .fence
+                    .operation_id,
+                attachment.client,
+                None,
+                Vec::new(),
+            );
+            for (reason, expected) in [
+                (Some(CutShort::Interrupted), Some("interrupted")),
+                (Some(CutShort::OutputLimit), Some("output_limit")),
+                (None, None),
+            ] {
+                let patch = match reason {
+                    Some(reason) => AssistantPatch::ResponseKept {
+                        response: response.clone(),
+                        reason,
+                    },
+                    None => AssistantPatch::ResponseCompleted {
+                        response: response.clone(),
+                    },
+                };
+                let mut output = SharedTurnOutput::default();
+                project_surface_event(&mut projector, &SurfaceEvent::Assistant(patch), &mut output)
+                    .unwrap();
+                let event: serde_json::Value = serde_json::from_slice(&output.bytes()).unwrap();
+                assert_eq!(event["type"], "model.response.completed");
+                assert_eq!(
+                    event["payload"].get("cut_short"),
+                    expected.map(serde_json::Value::from).as_ref()
+                );
+            }
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn jsonl_emits_a_background_reply_once_and_thread_read_replays_it() {
+        use crate::surface::{BackgroundTarget, TransferBackgroundOutput};
+
+        const REPLY: &str =
+            "Mock release-marker stream started.Mock release-marker stream completed.";
+        crate::history::with_redirected_deepanvil_home("jsonl-background-reply", |_| {
+            let cwd = tempdir().unwrap();
+            let mut config = test_run_config(cwd.path().to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let mut adapter = JsonlSurfaceAdapter::start().unwrap();
+            let thread_id = adapter.start_thread(&config).unwrap();
+            let marker = cwd.path().join("release");
+            let prompt = format!("mock_stream_release_marker {}", marker.display());
+            let prepared = adapter
+                .prepare_turn(
+                    &config,
+                    &thread_id,
+                    &prompt,
+                    PermissionProfileOverride::default(),
+                    &serde_json::json!("background-turn"),
+                )
+                .unwrap();
+            let surface = prepared.surface.clone();
+            let client = prepared.client.clone();
+            let operation = prepared.operation_id.clone();
+            let AttachResult::FreshAttached { attachment } =
+                surface.attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Jsonl,
+                    requested_capabilities: [SurfaceCapability::ReadSnapshot].into(),
+                    interaction_capabilities: Default::default(),
+                })
+            else {
+                panic!("attach to wait for the provider prefix");
+            };
+            let mut subscription = surface
+                .claim_subscription(&attachment.subscription)
+                .unwrap();
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let writer = super::super::ServerTurnOutput::new(
+                serde_json::json!("background-turn"),
+                Arc::clone(&output),
+            );
+            let mut turn = prepared.start(writer).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let fence = loop {
+                let Some(SurfaceSubscriptionItem::Batch { batch }) = subscription
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                else {
+                    panic!("foreground prefix");
+                };
+                let fence = batch.events.as_slice().iter().find_map(|entry| {
+                    match (&entry.scope, &entry.event) {
+                        (
+                            SurfaceScope::Generation { fence },
+                            SurfaceEvent::Assistant(AssistantPatch::Delta { .. }),
+                        ) if fence.operation_id == operation => Some(fence.clone()),
+                        _ => None,
+                    }
+                });
+                if let Some(fence) = fence {
+                    break fence;
+                }
+            };
+            assert!(matches!(
+                committed(
+                    client.transfer_background(
+                        SurfaceRequestId::new(),
+                        BackgroundTarget::ActiveGeneration { fence },
+                    ),
+                    "test surface transfer"
+                )
+                .unwrap(),
+                TransferBackgroundOutput::HandedOff { .. }
+            ));
+            std::fs::write(marker, "").unwrap();
+            turn.wait_terminal().unwrap();
+
+            let events: Vec<serde_json::Value> = std::str::from_utf8(&output.lock().unwrap())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let deltas: Vec<_> = events
+                .iter()
+                .filter(|event| event["event"] == "message_delta")
+                .map(|event| event["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(deltas.concat(), REPLY);
+            let completed: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event["event"] == "item_completed" && event["item"]["type"] == "agent_message"
+                })
+                .map(|event| event["item"]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(completed, [REPLY]);
+            adapter.shutdown().unwrap();
+
+            let mut reader = super::super::ServerState::default();
+            let mut replay = Vec::new();
+            let request = serde_json::json!({
+                "id": "replay", "method": "thread/read",
+                "params": {"threadId": thread_id, "includeMessages": true, "includeTurns": true},
+            });
+            super::super::handle_line_for_test(
+                &super::super::ServerConfig { run_config: config },
+                &mut reader,
+                &request.to_string(),
+                &mut replay,
+            )
+            .unwrap();
+            let replay: serde_json::Value = serde_json::from_slice(&replay).unwrap();
+            let messages: Vec<_> = replay["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .map(|message| message["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(messages, [REPLY]);
+            let items: Vec<_> = replay["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|turn| turn["items"].as_array().unwrap())
+                .filter(|item| item["type"] == "agent_message")
+                .map(|item| item["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(items, [REPLY]);
+        });
+    }
+
+    #[test]
+    fn server_turn_attachments_declare_four_interaction_capabilities() {
+        assert_eq!(
+            jsonl_turn_interaction_capabilities(),
+            BTreeSet::from([
+                SurfaceInteractionKind::ToolApproval,
+                SurfaceInteractionKind::PermissionRequest,
+                SurfaceInteractionKind::UserInput,
+                SurfaceInteractionKind::McpElicitation,
+            ])
+        );
+    }
+
+    struct CancelAwareExecutor {
+        entered: SyncSender<()>,
+        cancel_observed: SyncSender<()>,
+        completed: SyncSender<()>,
+    }
+
+    impl ThreadOperationExecutor for CancelAwareExecutor {
+        fn run_turn(
+            &self,
+            thread: &mut RuntimeThread,
+            _request: &HostedTurnRequest,
+            _generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            self.entered
+                .send(())
+                .map_err(|_| io::Error::other("projection test entry receiver closed"))?;
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.cancel_observed
+                .send(())
+                .map_err(|_| io::Error::other("projection test cancel receiver closed"))?;
+            thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+            self.completed
+                .send(())
+                .map_err(|_| io::Error::other("projection test completion receiver closed"))?;
+            Ok(RunStatus::Cancelled.into())
+        }
+    }
+
+    struct BrokenProjectionWriter;
+
+    impl Write for BrokenProjectionWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                PROJECTION_FAILURE,
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl HostedOperationWriter for BrokenProjectionWriter {
+        fn finish_generation(&mut self, _commit_terminal: bool) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl JsonlSurfaceOutput for BrokenProjectionWriter {}
+
+    #[test]
+    fn projection_write_failure_is_returned_after_worker_and_ephemeral_actor_cleanup() {
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (cancel_tx, cancel_rx) = sync_channel(1);
+        let (completed_tx, completed_rx) = sync_channel(1);
+        let host = RuntimeHost::start_with_executor(Arc::new(CancelAwareExecutor {
+            entered: entered_tx,
+            cancel_observed: cancel_tx,
+            completed: completed_tx,
+        }))
+        .expect("start projection failure runtime host");
+        let surface_host = host.surface_handle().bind_new_connection();
+        let mut adapter = JsonlSurfaceAdapter {
+            host: Some(host),
+            surface_host,
+            threads: HashMap::new(),
+            ephemeral_threads: Arc::new(Mutex::new(HashMap::new())),
+            transport_turns: Vec::new(),
+        };
+        let cwd = tempdir().expect("projection test cwd");
+        let config = test_run_config(cwd.path().to_path_buf());
+        let prepared = adapter
+            .prepare_stateless_turn_with_interactions(
+                &config,
+                "wait for projection disconnect",
+                None,
+                PermissionProfileOverride::default(),
+                &serde_json::json!("projection-failure"),
+                test_interactions(),
+            )
+            .expect("prepare stateless projection failure turn");
+        let thread_id = prepared.thread_id().to_string();
+        let ephemeral_handle = adapter
+            .ephemeral_thread(&thread_id)
+            .expect("ephemeral runtime is registered while its projection is active");
+        let mut turn = prepared
+            .start_with_output(BrokenProjectionWriter)
+            .expect("admit projection failure turn");
+
+        expect_signal(entered_rx, "generation did not start");
+        let error = turn
+            .wait_terminal()
+            .expect_err("projection disconnect must be returned to the transport owner");
+
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), PROJECTION_FAILURE);
+        assert!(turn.worker.is_none(), "projection worker was not joined");
+        expect_signal(
+            cancel_rx,
+            "generation did not observe projection cancellation",
+        );
+        expect_signal(completed_rx, "generation was not joined after cancellation");
+        assert!(
+            adapter
+                .ephemeral_threads
+                .lock()
+                .expect("registry")
+                .is_empty(),
+            "projection failure retained an ephemeral registry entry"
+        );
+        assert!(
+            ephemeral_handle
+                .jsonl_read_live_projection(false, false)
+                .is_err(),
+            "projection failure left its ephemeral actor available"
+        );
+
+        let (shutdown_tx, shutdown_rx) = sync_channel(1);
+        let shutdown_worker = std::thread::spawn(move || {
+            let _ = shutdown_tx.send(adapter.shutdown());
+        });
+        let shutdown = shutdown_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("runtime host shutdown hung after projection failure");
+        assert!(
+            shutdown.is_ok(),
+            "runtime host shutdown failed: {shutdown:?}"
+        );
+        shutdown_worker.join().expect("join runtime host shutdown");
+    }
+
+    fn expect_signal(receiver: Receiver<()>, failure: &str) {
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("{failure}"));
+    }
+
+    #[test]
+    fn compressed_archive_resumes_through_app_server_adapter() {
+        use crate::thread_store::{archive_session, compress_session};
+
+        crate::history::with_redirected_deepanvil_home("compressed-jsonl-resume", |home| {
+            let config = test_run_config(home.to_path_buf());
+            let mut seed = JsonlSurfaceAdapter::start().unwrap();
+            let id = seed.start_thread(&config).unwrap();
+            seed.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = compress_session(&id).unwrap();
+            let mut server = JsonlSurfaceAdapter::start().unwrap();
+            assert_eq!(server.resume_thread(&config, &id).unwrap(), id);
+            assert!(plain.is_file());
+            assert!(!compressed.exists());
+            server.shutdown().unwrap();
+        });
+    }
+
+    enum ArchiveSiblings {
+        Equal,
+        ShortPlain,
+        ShortCompressed,
+        Divergent,
+        TrailingWhitespace,
+    }
+
+    fn resume_archive_siblings(case: ArchiveSiblings) {
+        use crate::thread_store::{archive_session, load_session};
+        use std::fs;
+
+        crate::history::with_redirected_deepanvil_home("archive-siblings", |home| {
+            let config = test_run_config(home.to_path_buf());
+            let mut seed = JsonlSurfaceAdapter::start().unwrap();
+            let id = seed.start_thread(&config).unwrap();
+            seed.shutdown().unwrap();
+            let plain = archive_session(&id).unwrap();
+            let compressed = plain.with_extension("jsonl.zst");
+            let whole = fs::read(&plain).unwrap();
+            let prefix_len = whole.iter().position(|byte| *byte == b'\n').unwrap() / 2;
+            let (prefix, suffix) = whole.split_at(prefix_len);
+            let encode = |bytes: &[u8]| zstd::stream::encode_all(bytes, 0).unwrap();
+            let mut plain_bytes = whole.clone();
+            let mut compressed_bytes = encode(&whole);
+            match case {
+                ArchiveSiblings::Equal => {}
+                ArchiveSiblings::ShortPlain => plain_bytes.truncate(prefix_len),
+                ArchiveSiblings::ShortCompressed => {
+                    compressed_bytes = encode(prefix);
+                    compressed_bytes.extend_from_slice(&encode(suffix)[..6]);
+                }
+                ArchiveSiblings::Divergent => {
+                    plain_bytes.extend_from_slice(b" \n");
+                    let mut different = whole.clone();
+                    different.extend_from_slice(b"\t\n");
+                    compressed_bytes = encode(&different);
+                }
+                ArchiveSiblings::TrailingWhitespace => plain_bytes.extend_from_slice(b" \t"),
+            }
+            fs::write(&plain, &plain_bytes).unwrap();
+            fs::write(&compressed, &compressed_bytes).unwrap();
+
+            let mut server = JsonlSurfaceAdapter::start().unwrap();
+            let result = server.resume_thread(&config, &id);
+            if matches!(case, ArchiveSiblings::Divergent) {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&*plain.to_string_lossy()), "{error}");
+                assert!(error.contains(&*compressed.to_string_lossy()), "{error}");
+                assert_eq!(fs::read(&plain).unwrap(), plain_bytes);
+                assert_eq!(fs::read(&compressed).unwrap(), compressed_bytes);
+            } else {
+                assert_eq!(result.unwrap(), id);
+                assert!(!compressed.exists());
+                let expected = if matches!(case, ArchiveSiblings::TrailingWhitespace) {
+                    &plain_bytes
+                } else {
+                    &whole
+                };
+                assert!(fs::read(&plain).unwrap().starts_with(expected));
+                assert_eq!(load_session(&id).unwrap().path, plain);
+            }
+            server.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_equal_contents() {
+        resume_archive_siblings(ArchiveSiblings::Equal);
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_short_plaintext() {
+        resume_archive_siblings(ArchiveSiblings::ShortPlain);
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_truncated_compression() {
+        resume_archive_siblings(ArchiveSiblings::ShortCompressed);
+    }
+
+    #[test]
+    fn resume_archive_siblings_with_divergent_contents_is_refused() {
+        resume_archive_siblings(ArchiveSiblings::Divergent);
+    }
+
+    #[test]
+    fn resume_archive_siblings_preserves_unique_trailing_whitespace() {
+        resume_archive_siblings(ArchiveSiblings::TrailingWhitespace);
+    }
+
+    fn test_interactions() -> JsonlInteractionTransport {
+        let admission = JsonlConnectionAdmission::new_ephemeral();
+        JsonlInteractionTransport::new(
+            JsonlOpaquePermissionRouter::new(admission.clone()),
+            JsonlDirectInteractionAdapter::new(admission),
+        )
+    }
+
+    fn test_run_config(cwd: std::path::PathBuf) -> RunConfig {
+        // Every test resolves DEEPANVIL_HOME to the process-wide isolated home so
+        // parallel tests never contend with live `deepanvil` processes or each
+        // other's deleted temp dirs; an explicitly provided home (recovery
+        // child fixture) is preserved.
+        let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+        RunConfig {
+            app_version: "test".to_string(),
+            prompt: String::new(),
+            cwd: Some(cwd),
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).expect("test model"),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: HashMap::new(),
+            runtime_workspace_roots: None,
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+}
