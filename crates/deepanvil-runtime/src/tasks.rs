@@ -7448,3 +7448,830 @@ impl TryFrom<PersistedTypedProviderOutcome> for DurableTypedProviderOutcome {
             usage: outcome.usage,
             operation_terminal: outcome.operation_terminal,
             completed_at_ms: outcome.completed_at_ms,
+        })
+    }
+}
+
+impl From<&DurableTypedProviderOutcome> for PersistedTypedProviderOutcome {
+    fn from(outcome: &DurableTypedProviderOutcome) -> Self {
+        Self {
+            status: outcome.status,
+            response: outcome.response.as_ref().and_then(|response| {
+                serde_json::to_value(PersistedProviderResponse::from(response)).ok()
+            }),
+            error: outcome.error.as_deref().map(redact_sensitive_text),
+            usage: outcome.usage,
+            operation_terminal: outcome.operation_terminal.clone(),
+            completed_at_ms: outcome.completed_at_ms,
+        }
+    }
+}
+
+impl PersistedProviderResponse {
+    fn into_runtime_response_with_migration_identity(self) -> RuntimeModelResponse {
+        let response = ProviderResponse {
+            steps: self
+                .steps
+                .into_iter()
+                .map(PersistedProviderStep::into_provider_step)
+                .collect(),
+            assistant_content: self.assistant_content,
+            assistant_reasoning: self.assistant_reasoning,
+            tool_calls: self.tool_calls,
+            usage: self.usage,
+        };
+        let mut runtime_response = RuntimeModelResponse::from_parts(
+            response,
+            self.identity
+                .unwrap_or_else(|| ModelResponseIdentity::new(TurnId::new())),
+        );
+        if let Some(attempt) = self.attempt_usage {
+            runtime_response.attempt_usage = attempt.usage;
+        }
+        runtime_response.cut_short = self.cut_short;
+        runtime_response.background_patch = self.background_patch;
+        runtime_response
+    }
+}
+
+impl From<&RuntimeModelResponse> for PersistedProviderResponse {
+    fn from(response: &RuntimeModelResponse) -> Self {
+        Self {
+            steps: response
+                .response
+                .steps
+                .iter()
+                .filter_map(PersistedProviderStep::from_provider_step)
+                .collect(),
+            assistant_content: response.response.assistant_content.clone(),
+            assistant_reasoning: response.response.assistant_reasoning.clone(),
+            tool_calls: response.response.tool_calls.clone(),
+            usage: response.response.usage,
+            attempt_usage: (response.attempt_usage != response.response.usage).then_some(
+                PersistedAttemptUsage {
+                    usage: response.attempt_usage,
+                },
+            ),
+            identity: Some(response.identity.clone()),
+            cut_short: response.cut_short,
+            background_patch: response.background_patch,
+        }
+    }
+}
+
+impl PersistedProviderStep {
+    fn from_provider_step(step: &ProviderStep) -> Option<Self> {
+        match step {
+            ProviderStep::ReasoningDelta(delta) => Some(Self::ReasoningDelta(delta.clone())),
+            ProviderStep::MessageDelta(delta) => Some(Self::MessageDelta(delta.clone())),
+            ProviderStep::ToolCallProgress(progress) => {
+                Some(Self::ToolCallProgress(progress.clone()))
+            }
+            ProviderStep::ToolCall(request) => Some(Self::ToolCall(request.clone())),
+            ProviderStep::ReplayState(_)
+            | ProviderStep::Retry(_)
+            | ProviderStep::AttemptUsage(_) => None,
+            ProviderStep::Error(error) => Some(Self::Error(PersistedProviderError::Classified(
+                error.clone(),
+            ))),
+        }
+    }
+
+    fn into_provider_step(self) -> ProviderStep {
+        match self {
+            Self::ReasoningDelta(delta) => ProviderStep::ReasoningDelta(delta),
+            Self::MessageDelta(delta) => ProviderStep::MessageDelta(delta),
+            Self::ToolCallProgress(progress) => ProviderStep::ToolCallProgress(progress),
+            Self::ToolCall(request) => ProviderStep::ToolCall(request),
+            Self::Error(PersistedProviderError::Legacy(message)) => {
+                ProviderStep::Error(ProviderError::other(message))
+            }
+            Self::Error(PersistedProviderError::Classified(error)) => ProviderStep::Error(error),
+        }
+    }
+}
+
+fn fail_invalid_pending_provider_response(record: &mut TaskRecord, error: &serde_json::Error) {
+    record.blocker = None;
+    record.status = TaskStatus::Failed;
+    if record.started_at_ms.is_none() {
+        record.started_at_ms = Some(now_ms());
+    }
+    record.completed_at_ms = Some(now_ms());
+    record.result = None;
+    record.error = Some(format!(
+        "invalid pending provider response; background continuation failed closed: {error}"
+    ));
+    record.tool = None;
+    record.pending_tool_call = None;
+    record.pending_tool_approval_response = None;
+    record.pending_provider_response = None;
+    record.worker_pid = None;
+    record.control.cancel.cancel();
+    record.control.pause.store(false, Ordering::Release);
+}
+
+fn new_task_control() -> TaskControl {
+    TaskControl {
+        cancel: CancelToken::new(),
+        pause: Arc::new(AtomicBool::new(false)),
+        stopped_by_person: Arc::new(Mutex::new(None)),
+        runs_on_its_own_thread: Arc::new(AtomicBool::new(false)),
+        gets_a_thread_of_its_own: false,
+        end_reported: Arc::new(AtomicBool::new(false)),
+        worker: Arc::new(Mutex::new(None)),
+    }
+}
+
+fn spawn_worker_reaper(
+    registry: TaskRegistry,
+    task_id: String,
+    worker_pid: u32,
+    adoption_revision: u64,
+    worker: Arc<Mutex<Option<OwnedWorker>>>,
+) {
+    thread::spawn(move || {
+        loop {
+            let finished = {
+                let mut slot = worker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(owned_worker) = slot.as_mut() else {
+                    return;
+                };
+                match owned_worker.child.try_wait() {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => {
+                        terminate_worker(owned_worker);
+                        let _ = owned_worker.child.wait();
+                        true
+                    }
+                }
+            };
+            if finished {
+                let mut slot = worker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.take();
+                drop(slot);
+                let refreshed = registry
+                    .refresh_task_from_persistence(&task_id)
+                    .ok()
+                    .flatten();
+                if refreshed
+                    .as_ref()
+                    .is_some_and(|record| is_terminal(record.status))
+                {
+                    return;
+                }
+                if let Ok(Some(fence)) =
+                    registry.worker_exit_fence(&task_id, worker_pid, adoption_revision)
+                {
+                    let _ = registry.fail_worker_exit_if_current(&task_id, &fence);
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+}
+
+fn task_summary(record: &TaskRecord) -> BackgroundTaskSummary {
+    BackgroundTaskSummary {
+        id: record.id.clone(),
+        parent_task_id: record.parent_task_id.clone(),
+        task_type: record.task_type,
+        status: record.status,
+        is_backgrounded: record.is_backgrounded,
+        lifetime: record.lifetime,
+        description: record.description.clone(),
+        created_at_ms: record.created_at_ms,
+        sequence: record.sequence,
+        started_at_ms: record.started_at_ms,
+        completed_at_ms: record.completed_at_ms,
+        command: record.command.clone(),
+        agent_type: record.agent_type.clone(),
+        server: None,
+        tool: record.tool.clone(),
+        pending_tool_call: record.pending_tool_call.clone(),
+        name: record.name.clone(),
+        workflow_run_id: record.workflow_run_id.clone(),
+        phase_count: record.phase_count,
+        workflow_progress: record.workflow_progress,
+        workflow_phases: record.workflow_phases.clone(),
+        workflow_agents: record.workflow_agents.clone(),
+        workflow_script_path: record.workflow_script_path.clone(),
+        workflow_launch_input: record.workflow_launch_input.clone(),
+        workflow_final_summary: record.workflow_final_summary.clone(),
+        workflow_failure_count: record.workflow_failure_count,
+        usage: record.usage,
+        subagent_current_activity: record.subagent_current_activity.clone(),
+        subagent_activity_history: record.subagent_activity_history.clone(),
+        subagent_child_thread_id: record.subagent_child_thread_id.clone(),
+        subagent_batch_id: record.subagent_batch_id.clone(),
+        subagent_batch_size: record.subagent_batch_size,
+        subagent_turn: record.subagent_turn,
+        last_activity_at_ms: record.last_activity_at_ms,
+        continuation: record
+            .continuation_projection()
+            .map(|projection| TaskContinuationSummary {
+                continuation_id: projection.continuation_id.to_string(),
+                attempt_id: projection.attempt_id.to_string(),
+                checkpoint_id: projection.checkpoint_id.map(|id| id.to_string()),
+                revision: projection.revision.get(),
+                resumable: projection.resumable,
+                indeterminate: projection.indeterminate,
+            }),
+        result: record.result.clone(),
+        error: record.error.clone(),
+        retry_count: record.retry_count,
+        output_truncated: record.output_truncated,
+        publication_revision: Some(record.publication_revision),
+    }
+}
+
+fn terminate_worker(worker: &mut OwnedWorker) {
+    let _ = worker.process_job.terminate(137);
+    #[cfg(not(windows))]
+    deepanvil_tools::process::kill_child_tree(&mut worker.child);
+    #[cfg(windows)]
+    let _ = worker.child.kill();
+}
+
+/// How long a stop waits for a launching worker to be handed over.
+const WORKER_HANDOFF_WAIT: Duration = Duration::from_secs(5);
+
+pub(crate) const SUBAGENT_WORKER_PROCESS_PREFIX: &str = "deepanvil-subagent-worker-";
+
+#[cfg(unix)]
+pub(crate) fn subagent_worker_process_name(agent_id: &str) -> String {
+    format!("{SUBAGENT_WORKER_PROCESS_PREFIX}{agent_id}")
+}
+
+#[cfg(unix)]
+fn verify_recovered_worker(pid: u32, agent_id: &str) -> Result<RecoveredWorkerState, String> {
+    unsafe extern "C" {
+        fn getpgid(pid: i32) -> i32;
+    }
+
+    let pid = i32::try_from(pid).map_err(|_| "worker PID exceeds Unix pid_t".to_string())?;
+    let pgid = unsafe { getpgid(pid) };
+    if pgid < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(3) {
+            return Ok(RecoveredWorkerState::Missing);
+        }
+        return Err(format!("failed to inspect async subagent worker: {error}"));
+    }
+    if pgid != pid {
+        return Ok(RecoveredWorkerState::Replaced);
+    }
+
+    let ps = [Path::new("/bin/ps"), Path::new("/usr/bin/ps")]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| "cannot verify async subagent worker without ps".to_string())?;
+    let pid_text = pid.to_string();
+    let output = Command::new(ps)
+        .args(["-ww", "-p", pid_text.as_str(), "-o", "command="])
+        .output()
+        .map_err(|error| format!("failed to inspect async subagent worker: {error}"))?;
+    if !output.status.success() {
+        let pgid = unsafe { getpgid(pid) };
+        if pgid < 0 && io::Error::last_os_error().raw_os_error() == Some(3) {
+            return Ok(RecoveredWorkerState::Missing);
+        }
+        return Err("failed to inspect async subagent worker command".to_string());
+    }
+    if !subagent_worker_command_matches(&String::from_utf8_lossy(&output.stdout), agent_id) {
+        return Ok(RecoveredWorkerState::Replaced);
+    }
+    Ok(RecoveredWorkerState::Matches)
+}
+
+#[cfg(unix)]
+fn subagent_worker_command_matches(command_line: &str, agent_id: &str) -> bool {
+    let arguments = command_line.split_whitespace().collect::<Vec<_>>();
+    let expected = subagent_worker_process_name(agent_id);
+    if arguments.first().copied() == Some(expected.as_str()) {
+        return true;
+    }
+    arguments.get(1).copied() == Some("subagent-worker")
+        && arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--agent-id" && pair[1] == agent_id)
+}
+
+#[cfg(windows)]
+fn verify_recovered_worker(pid: u32, agent_id: &str) -> Result<RecoveredWorkerState, String> {
+    match ProcessJob::open_named(&async_worker_job_name(agent_id)) {
+        Ok(job) => job
+            .contains_process(pid)
+            .map(|matches| {
+                if matches {
+                    RecoveredWorkerState::Matches
+                } else {
+                    RecoveredWorkerState::Replaced
+                }
+            })
+            .map_err(|error| format!("failed to inspect async subagent worker job: {error}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RecoveredWorkerState::Missing),
+        Err(error) => Err(format!("failed to open async subagent worker job: {error}")),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_recovered_worker(_pid: u32, _agent_id: &str) -> Result<RecoveredWorkerState, String> {
+    Err("cannot safely verify a recovered async subagent worker on this platform".to_string())
+}
+
+#[cfg(unix)]
+fn terminate_recovered_worker(pid: u32, agent_id: &str) -> Result<(), String> {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+
+    if !matches!(
+        verify_recovered_worker(pid, agent_id)?,
+        RecoveredWorkerState::Matches
+    ) {
+        return Ok(());
+    }
+    let pid = i32::try_from(pid).map_err(|_| "worker PID exceeds Unix pid_t".to_string())?;
+    let process_group = -pid;
+    if unsafe { kill(process_group, 15) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(3) {
+            return Ok(());
+        }
+        return Err(format!(
+            "failed to signal async subagent worker process group with SIGTERM: {error}"
+        ));
+    }
+    // A shell can defer TERM handling while it waits for a child in the same
+    // process group. Give both handlers time to settle before escalating.
+    thread::sleep(Duration::from_millis(250));
+    if !process_group_has_live_members(pid)? {
+        return Ok(());
+    }
+    if unsafe { kill(process_group, 9) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(3) || !process_group_has_live_members(pid)? {
+            return Ok(());
+        }
+        return Err(format!(
+            "failed to signal async subagent worker process group with SIGKILL: {error}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn process_group_has_live_members(pgid: i32) -> Result<bool, String> {
+    let ps = [Path::new("/bin/ps"), Path::new("/usr/bin/ps")]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            "cannot inspect async subagent worker process group without ps".to_string()
+        })?;
+    let output = Command::new(ps)
+        .args(["-ax", "-o", "pgid=", "-o", "stat="])
+        .output()
+        .map_err(|error| format!("failed to inspect async subagent worker group: {error}"))?;
+    if !output.status.success() {
+        return Err("failed to inspect async subagent worker process group".to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields
+            .next()
+            .and_then(|value| value.parse::<i32>().ok())
+            .is_some_and(|candidate| candidate == pgid)
+            && fields.next().is_some_and(|state| !state.starts_with('Z'))
+    }))
+}
+
+#[cfg(windows)]
+fn terminate_recovered_worker(pid: u32, agent_id: &str) -> Result<(), String> {
+    let job = match ProcessJob::open_named(&async_worker_job_name(agent_id)) {
+        Ok(job) => job,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("failed to open async subagent worker job: {error}"));
+        }
+    };
+    if !job
+        .contains_process(pid)
+        .map_err(|error| format!("failed to inspect async subagent worker job: {error}"))?
+    {
+        return Ok(());
+    }
+    job.terminate(137)
+        .map_err(|error| format!("failed to terminate async subagent worker job: {error}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_recovered_worker(_pid: u32, _agent_id: &str) -> Result<(), String> {
+    Err("cannot safely stop a recovered async subagent worker on this platform".to_string())
+}
+
+fn new_task_id() -> String {
+    format!("task-{}", uuid::Uuid::new_v4())
+}
+
+fn new_task_lease_owner_id(process_id: u32) -> String {
+    format!("pid:{process_id}:{}", uuid::Uuid::new_v4())
+}
+
+fn task_lease_owner_pid(owner_id: &str) -> Option<u32> {
+    let (prefix, suffix) = owner_id.split_once(':')?;
+    if prefix != "pid" {
+        return None;
+    }
+    suffix.split_once(':')?.0.parse().ok()
+}
+
+fn task_depth_below(
+    tasks: &HashMap<String, TaskRecord>,
+    task_id: &str,
+    root_id: &str,
+) -> Option<usize> {
+    let mut current = task_id;
+    let mut depth = 0usize;
+    let mut visited = HashSet::new();
+    loop {
+        if current == root_id {
+            return Some(depth);
+        }
+        if !visited.insert(current) {
+            return None;
+        }
+        current = tasks.get(current)?.parent_task_id.as_deref()?;
+        depth = depth.checked_add(1)?;
+    }
+}
+
+fn status_label_for_error(status: TaskStatus) -> &'static str {
+    crate::task_view::status_label(status)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn validate_task_lease(
+    record: &TaskRecord,
+    lease: &TaskLease,
+    owner_id: &str,
+) -> Result<(), TaskLeaseError> {
+    if lease.task_id != record.id
+        || lease.owner_id != owner_id
+        || record.lease_owner.as_deref() != Some(owner_id)
+        || record.lease_epoch != lease.epoch
+        || record
+            .lease_expires_at_ms
+            .is_none_or(|expires_at_ms| expires_at_ms <= now_ms())
+    {
+        return Err(TaskLeaseError::Fenced);
+    }
+    Ok(())
+}
+
+fn is_terminal(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Stopped
+            | TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Blocked
+            | TaskStatus::ApprovalRequired
+            | TaskStatus::Cancelled
+    )
+}
+
+/// The parts of a record that decide whether it holds an execution lease.
+///
+/// Only these are compared to decide whether a mutation has to wake the
+/// scope's waiters, so an activity or usage update never looks like a capacity
+/// change.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CapacityFacts {
+    task_type: TaskType,
+    status: TaskStatus,
+    wait_reason: Option<crate::task_view::WaitReason>,
+}
+
+impl CapacityFacts {
+    fn of(record: &TaskRecord) -> Self {
+        Self {
+            task_type: record.task_type,
+            status: record.status,
+            wait_reason: record.wait_reason,
+        }
+    }
+
+    /// Whether this change can move the scope's counts or free a queued task.
+    fn affects_scope(&self, other: &Self) -> bool {
+        // A child changes the counts; the root session does not hold a lease.
+        (self.task_type == TaskType::Subagent || other.task_type == TaskType::Subagent)
+            && (self.status != other.status || self.wait_reason != other.wait_reason)
+    }
+}
+
+fn terminal_main_session_reconciliation_eligible(record: &TaskRecord) -> bool {
+    record.task_type == TaskType::MainSession
+        && matches!(
+            record.status,
+            TaskStatus::Completed | TaskStatus::Stopped | TaskStatus::Cancelled
+        )
+        && SurfaceTaskId::try_new(record.id.clone()).is_ok()
+        && record.completed_at_ms.is_some()
+        && record.worker_pid.is_none()
+        && record.lease_owner.is_none()
+        && record.pending_tool_call.is_none()
+        && record.pending_provider_response.is_none()
+        && record.pending_tool_approval_response.is_none()
+}
+
+fn active_main_session_adoption_eligible(record: &TaskRecord) -> bool {
+    record.task_type == TaskType::MainSession
+        && record.status == TaskStatus::Running
+        && SurfaceTaskId::try_new(record.id.clone()).is_ok()
+        && record.started_at_ms.is_some()
+        && record.completed_at_ms.is_none()
+        && record.worker_pid.is_none()
+        && record.lease_owner.is_none()
+        && record.lease_expires_at_ms.is_none()
+        && !record.stop_requested
+        && record.tool.is_none()
+        && record.pending_tool_call.is_none()
+        && record.pending_provider_response.is_none()
+        && record.pending_tool_approval_response.is_none()
+        && record.result.is_none()
+        && record.error.is_none()
+}
+
+pub(crate) fn pending_tool_call_from_provider_response(
+    response: &ProviderResponse,
+) -> Option<PendingToolCallSummary> {
+    response
+        .steps
+        .iter()
+        .find_map(|step| match step {
+            ProviderStep::ToolCall(request) => Some(PendingToolCallSummary {
+                id: request.id.clone(),
+                name: request.name.as_str().to_string(),
+                action: request.action,
+                target: request.target.clone(),
+                arguments: request
+                    .raw_arguments
+                    .clone()
+                    .unwrap_or_else(|| "{}".to_string()),
+                // The background approval the actor raises for the call
+                // says whether its MCP definition changed.
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
+            }),
+            _ => None,
+        })
+        .or_else(|| {
+            response
+                .tool_calls
+                .first()
+                .map(|tool_call| PendingToolCallSummary {
+                    id: tool_call.id.clone(),
+                    name: tool_call.function_name.clone(),
+                    action: deepanvil_core::approval_types::ActionKind::Read,
+                    target: None,
+                    arguments: tool_call.arguments.clone(),
+                    mcp_definition_changed: false,
+                    mcp_definition_change: None,
+                    mcp_definition_digest: None,
+                })
+        })
+}
+
+fn mark_interrupted_if_active(record: &mut TaskRecord) -> bool {
+    if is_terminal(record.status) {
+        return false;
+    }
+    if record.task_type == TaskType::Subagent && record.worker_pid.is_some() {
+        return false;
+    }
+    if record.task_type == TaskType::Subagent && record.subagent_launch_intent.is_some() {
+        if !record.subagent_execution_started {
+            record.blocker = None;
+            record.status = TaskStatus::Queued;
+            record.started_at_ms = None;
+            record.completed_at_ms = None;
+            record.wait_reason = Some(crate::task_view::WaitReason::ExecutionCapacity);
+            record.lease_owner = None;
+            record.lease_expires_at_ms = None;
+            return true;
+        }
+        record.blocker = None;
+        record.status = TaskStatus::Failed;
+        record.continuation_indeterminate = true;
+        record.completed_at_ms = Some(now_ms());
+        record.error = Some(
+            "subagent owner exited after execution began without a terminal receipt; execution remains indeterminate"
+                .into(),
+        );
+        record.control.cancel.cancel();
+        return true;
+    }
+    record.blocker = None;
+    record.status = TaskStatus::Failed;
+    if record.started_at_ms.is_none() {
+        record.started_at_ms = Some(now_ms());
+    }
+    record.completed_at_ms = Some(now_ms());
+    record.result = None;
+    record.error = Some(format!(
+        "{} interrupted before completion; async task execution is process-local",
+        task_type_label(record.task_type)
+    ));
+    record.control.cancel.cancel();
+    record.control.pause.store(false, Ordering::Release);
+    true
+}
+
+fn task_type_label(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::MainSession => "main session",
+        TaskType::Workflow => "workflow",
+        TaskType::Subagent => "subagent",
+        TaskType::Shell => "shell",
+        TaskType::Monitor => "monitor",
+    }
+}
+
+pub(crate) fn safe_path_component(value: &str) -> String {
+    let mut sanitized = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    // A session id is used as one path component. Keep dot-containing ids
+    // readable, but never allow an empty, `.` or `..` component to escape the
+    // task-session root when joined to a filesystem path.
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        sanitized.insert(0, '_');
+    }
+    sanitized
+}
+
+fn task_state_error(action: &str, status: TaskStatus) -> String {
+    format!("cannot {action} task in {status:?} state")
+}
+
+fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    atomic_write(path, content.as_bytes(), AtomicWritePolicy::NoFollow).map_err(io::Error::other)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
+    let content = fs::read_to_string(path)?;
+    serde_json::from_str(&content)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn read_json_bounded<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    maximum_bytes: usize,
+) -> io::Result<T> {
+    let metadata = fs::metadata(path)?;
+    if metadata.len() > maximum_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "JSON file '{}' exceeds the {} byte limit",
+                path.display(),
+                maximum_bytes
+            ),
+        ));
+    }
+    let file = open_nofollow(path).map_err(io::Error::other)?;
+    let mut content = Vec::with_capacity(metadata.len() as usize);
+    file.take(maximum_bytes as u64 + 1)
+        .read_to_end(&mut content)?;
+    if content.len() > maximum_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "JSON file '{}' exceeds the {} byte limit",
+                path.display(),
+                maximum_bytes
+            ),
+        ));
+    }
+    serde_json::from_slice(&content)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The configured home can be an alias, such as an account home under a
+/// symlinked `/home`. Owner and archive paths still reject links beneath it.
+#[cfg(unix)]
+fn resolved_home(home: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(home)?;
+    home.canonicalize()
+}
+
+/// Windows keeps the configured spelling. A canonical Windows path uses the
+/// verbatim `\\?\` form, which task records and shells should not carry.
+#[cfg(not(unix))]
+fn resolved_home(home: &Path) -> io::Result<PathBuf> {
+    Ok(home.to_path_buf())
+}
+
+fn task_sessions_root() -> Option<PathBuf> {
+    deepanvil_core::home::deepanvil_home().map(|home| home.join("task-sessions"))
+}
+
+/// The recurring task's directory beneath its owning conversation's task records.
+pub fn scheduled_task_dir(session_id: &str, task_id: &str) -> Option<PathBuf> {
+    crate::schedules::task_number(task_id)?;
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(
+        task_sessions_root()?
+            .join(session_id)
+            .join("schedules")
+            .join(task_id),
+    )
+}
+
+fn legacy_project_task_sessions_root(cwd: &Path) -> PathBuf {
+    cwd.join(".deepanvil").join("task-sessions")
+}
+
+fn migrate_legacy_task_sessions(legacy_root: &Path, target_root: &Path) -> io::Result<()> {
+    if legacy_root == target_root || !legacy_root.exists() {
+        return Ok(());
+    }
+
+    let legacy = TaskPersistence::new(legacy_root.to_path_buf(), String::new());
+    let target = TaskPersistence::new(target_root.to_path_buf(), String::new());
+    let legacy_index = legacy.load_index()?;
+    if legacy_index.is_empty() {
+        return Ok(());
+    }
+
+    let _index_lock =
+        ExclusiveFileLock::acquire(&target.index_lock_path()).map_err(io::Error::other)?;
+    let mut target_index = target.load_index()?;
+    let mut changed_index = false;
+    let session_ids = legacy_index.values().cloned().collect::<HashSet<_>>();
+    for session_id in session_ids {
+        let legacy_records = legacy.load_session_records(&session_id)?;
+        if legacy_records.is_empty() {
+            continue;
+        }
+
+        let _session_lock = ExclusiveFileLock::acquire(&target.session_lock_path(&session_id))
+            .map_err(io::Error::other)?;
+        let mut target_records = target.load_session_records_unlocked(&session_id)?;
+        let mut changed_session = false;
+        for (id, record) in legacy_records {
+            if legacy_index.get(&id) != Some(&session_id) || target_index.contains_key(&id) {
+                continue;
+            }
+            target_records.insert(id.clone(), record);
+            target_index.insert(id, session_id.clone());
+            changed_session = true;
+            changed_index = true;
+        }
+
+        if changed_session {
+            target.write_session_records_unlocked(&session_id, &target_records)?;
+        }
+    }
+
+    if changed_index {
+        target.write_index(&target_index)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tasks_tests.rs"]
+mod tests;
