@@ -2482,3 +2482,831 @@ impl TaskRegistry {
         let mut detached_bindings = self
             .detached_bindings
             .lock()
+            .map_err(|_| "detached binding lock poisoned".to_string())?;
+        if let Some(existing) = detached_bindings.get(&key) {
+            if existing.subagent_id == subagent_id
+                && existing.parent_task_id == task.parent_task_id
+                && existing.task_revision == task_revision
+                && existing.attempt_id == attempt_id
+                && existing.parent_fence == parent_fence
+            {
+                return Ok(existing.clone());
+            }
+            return Err(format!(
+                "detached subagent task '{task_id}' already has a conflicting binding"
+            ));
+        }
+        detached_bindings.insert(key, binding.clone());
+        drop(detached_bindings);
+        self.detached_permission_signers
+            .lock()
+            .map_err(|_| "detached permission signer lock poisoned".to_string())?
+            .insert(
+                detached_signer_key(&binding.task_id, &binding.attempt_id),
+                permission_response_signer,
+            );
+        Ok(binding)
+    }
+
+    /// Returns the current detached binding only when the task and its
+    /// continuation still agree.  A task id imported from another session or
+    /// an attempt superseded by recovery is therefore not an authority.
+    pub(crate) fn detached_subagent_binding(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<DetachedSubagentBinding>, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let binding = if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            persistence
+                .load_detached_bindings_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?
+                .get(task_id)
+                .cloned()
+        } else {
+            self.detached_bindings
+                .lock()
+                .map_err(|_| "detached binding lock poisoned".to_string())?
+                .get(task_id)
+                .cloned()
+        };
+        let Some(binding) = binding else {
+            return Ok(None);
+        };
+        validate_detached_subagent_binding(Some(task_id), &binding)?;
+        let Some(task) = self.get(task_id) else {
+            return Ok(None);
+        };
+        if task.task_type != TaskType::Subagent || task.parent_task_id != binding.parent_task_id {
+            return Ok(None);
+        }
+        let continuation_matches = self
+            .continuation_store
+            .list_parent_records()
+            .map_err(|error| format!("failed to inspect child continuation: {error}"))?
+            .into_iter()
+            .any(|record| {
+                record.latest_task_id == task_id
+                    && record.current_attempt.attempt_id == binding.attempt_id
+            });
+        if !continuation_matches {
+            return Ok(None);
+        }
+        self.detached_bindings
+            .lock()
+            .map_err(|_| "detached binding lock poisoned".to_string())?
+            .insert(task_id.to_string(), binding.clone());
+        Ok(Some(binding))
+    }
+
+    pub(crate) fn detached_subagent_bindings(
+        &self,
+    ) -> Result<Vec<DetachedSubagentBinding>, String> {
+        let keys = if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            persistence
+                .load_detached_bindings_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?
+                .into_values()
+                .collect::<Vec<_>>()
+        } else {
+            self.detached_bindings
+                .lock()
+                .map_err(|_| "detached binding lock poisoned".to_string())?
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut valid = Vec::new();
+        for binding in keys {
+            if let Some(binding) = self.detached_subagent_binding(&binding.task_id)? {
+                valid.push(binding);
+            }
+        }
+        valid.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+        Ok(valid)
+    }
+
+    /// Enqueue a child permission request at a durable process boundary. The
+    /// request is idempotent for the exact `(attempt, request_id, digest)`
+    /// tuple and rejects any conflicting reuse of that identity.
+    pub(crate) fn enqueue_detached_permission_request(
+        &self,
+        binding: &DetachedSubagentBinding,
+        request: RuntimePermissionRequest,
+    ) -> Result<String, String> {
+        let RuntimePermissionContext::Child {
+            task_id,
+            task_revision,
+            agent_id,
+            origin,
+            ..
+        } = &request.context
+        else {
+            return Err("detached permission request must carry a child owner".to_string());
+        };
+        if *origin != crate::runtime_surface::SurfacePermissionOrigin::ChildAgent
+            || task_id.as_str() != binding.task_id
+            || *task_revision != binding.task_revision
+            || agent_id.as_str() != binding.subagent_id
+            || request.id.is_empty()
+        {
+            return Err("detached permission request owner does not match its binding".to_string());
+        }
+        if request.id.len() > MAX_DETACHED_PERMISSION_REQUEST_ID_BYTES
+            || request
+                .reason
+                .as_ref()
+                .is_some_and(|reason| reason.len() > MAX_DETACHED_PERMISSION_REASON_BYTES)
+        {
+            return Err("detached permission request exceeds mailbox field limits".to_string());
+        }
+        let key = format!(
+            "{}:{}:{}",
+            binding.task_id,
+            binding.attempt_id.as_str(),
+            request.id
+        );
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        match self.detached_subagent_binding(&binding.task_id)? {
+            Some(registered_binding) if registered_binding == *binding => {}
+            Some(_) => {
+                return Err("detached permission binding is not actor-issued".to_string());
+            }
+            None => {
+                // A worker may be replaying an already persisted handoff after
+                // continuation recovery removed the live binding. Permit only
+                // that exact existing request; never let an expired binding
+                // create a new mailbox entry.
+                if let Some(existing) = self.detached_permission_request(&key)?
+                    && detached_permission_identity_matches(&existing, &request, binding)
+                {
+                    return Ok(key);
+                }
+                return Err("detached permission binding is no longer active".to_string());
+            }
+        }
+
+        // Allocate the interaction id only for a new mailbox record.  A
+        // retry must observe and return the first id/digest; generating a new
+        // UUID before the lookup would make an otherwise identical retry look
+        // like a conflicting request.
+        let make_candidate = || {
+            let interaction_id = detached_permission_interaction_id(binding, &request.id)?;
+            let request_digest = detached_permission_request_digest(
+                &request,
+                &binding.attempt_id,
+                &binding.authority_digest,
+                &interaction_id,
+                &binding.permission_response_public_key,
+            )?;
+            Ok::<DetachedPermissionRequest, String>(DetachedPermissionRequest {
+                schema_version: DETACHED_PERMISSION_SCHEMA_VERSION,
+                key: key.clone(),
+                interaction_id,
+                request: request.clone(),
+                attempt_id: binding.attempt_id.clone(),
+                authority_digest: binding.authority_digest.clone(),
+                permission_response_public_key: binding.permission_response_public_key,
+                request_digest,
+                response: None,
+                response_digest: None,
+                response_signature: None,
+            })
+        };
+
+        match self.persistence.as_ref() {
+            Some(persistence) => {
+                let _lock =
+                    ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                        .map_err(|error| error.to_string())?;
+                let mut requests = persistence
+                    .load_detached_permission_requests_unlocked(&self.session_id)
+                    .map_err(|error| error.to_string())?;
+                validate_detached_permission_map(&requests)?;
+                if let Some(existing) = requests.get(&key) {
+                    if !detached_permission_identity_matches(existing, &request, binding) {
+                        return Err(
+                            "detached permission request id was reused with a conflicting request"
+                                .to_string(),
+                        );
+                    }
+                    self.detached_permission_requests
+                        .lock()
+                        .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                        .insert(key.clone(), existing.clone());
+                    return Ok(key);
+                }
+                let candidate = make_candidate()?;
+                requests.insert(key.clone(), candidate.clone());
+                persistence
+                    .write_detached_permission_requests_unlocked(&self.session_id, &requests)
+                    .map_err(|error| error.to_string())?;
+                self.detached_permission_requests
+                    .lock()
+                    .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                    .insert(key.clone(), candidate);
+                Ok(key)
+            }
+            None => {
+                let mut requests = self
+                    .detached_permission_requests
+                    .lock()
+                    .map_err(|_| "detached permission mailbox lock poisoned".to_string())?;
+                validate_detached_permission_map(&requests)?;
+                if let Some(existing) = requests.get(&key) {
+                    if !detached_permission_identity_matches(existing, &request, binding) {
+                        return Err(
+                            "detached permission request id was reused with a conflicting request"
+                                .to_string(),
+                        );
+                    }
+                    return Ok(key);
+                }
+                let candidate = make_candidate()?;
+                requests.insert(key.clone(), candidate);
+                Ok(key)
+            }
+        }
+    }
+
+    /// Returns a validated mailbox entry. Invalid or cross-session records
+    /// are errors rather than being silently skipped.
+    pub(crate) fn detached_permission_request(
+        &self,
+        key: &str,
+    ) -> Result<Option<DetachedPermissionRequest>, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let value = if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            let requests = persistence
+                .load_detached_permission_requests_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?;
+            validate_detached_permission_map(&requests)?;
+            requests.get(key).cloned()
+        } else {
+            let requests = self
+                .detached_permission_requests
+                .lock()
+                .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                .clone();
+            validate_detached_permission_map(&requests)?;
+            requests.get(key).cloned()
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        validate_detached_permission_entry(Some(key), &value)?;
+        self.detached_permission_requests
+            .lock()
+            .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+            .insert(key.to_string(), value.clone());
+        Ok(Some(value))
+    }
+
+    pub(crate) fn detached_permission_requests(
+        &self,
+    ) -> Result<Vec<DetachedPermissionRequest>, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let entries = if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            persistence
+                .load_detached_permission_requests_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            self.detached_permission_requests
+                .lock()
+                .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut result = Vec::with_capacity(entries.len());
+        for (map_key, value) in entries {
+            validate_detached_permission_entry(Some(&map_key), &value)?;
+            result.push(value);
+        }
+        result.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(result)
+    }
+
+    /// Returns whether any unresolved detached permission handoff remains.
+    /// A pending mailbox entry is a live child boundary even when the parent
+    /// operation has already reached a terminal state.
+    pub(crate) fn has_pending_detached_permission_requests(&self) -> Result<bool, String> {
+        Ok(self
+            .detached_permission_requests()?
+            .into_iter()
+            .any(|request| request.response.is_none()))
+    }
+
+    /// Reclaim settled mailbox tombstones once the owning child task has
+    /// reached a durable terminal state and no worker/lease can still
+    /// consume the response. Pending records and ApprovalRequired tasks are
+    /// intentionally retained so a live child can still observe its answer.
+    pub(crate) fn prune_detached_permission_requests(&self) -> Result<usize, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let is_reclaimable = |entry: &DetachedPermissionRequest,
+                              records: &HashMap<String, TaskRecord>| {
+            let Some(response) = entry.response.as_ref() else {
+                return false;
+            };
+            // An Allow is a delivery obligation, not merely a tombstone.  A
+            // worker can be between the actor's durable response write and
+            // its acknowledgement even after the task mirror reaches a
+            // terminal state.  Keep it until the child explicitly acks it;
+            // only terminal Deny outcomes may be compacted automatically.
+            if response.decision == crate::protocol::PermissionResponseDecision::Allow {
+                return false;
+            }
+            let RuntimePermissionContext::Child { task_id, .. } = &entry.request.context else {
+                return false;
+            };
+            let Some(task) = records.get(task_id.as_str()) else {
+                return false;
+            };
+            matches!(
+                task.status,
+                TaskStatus::Completed
+                    | TaskStatus::Stopped
+                    | TaskStatus::Failed
+                    | TaskStatus::Blocked
+                    | TaskStatus::Cancelled
+            ) && task.completed_at_ms.is_some()
+                && task.worker_pid.is_none()
+                && task.lease_owner.is_none()
+        };
+
+        match self.persistence.as_ref() {
+            Some(persistence) => {
+                let _lock =
+                    ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                        .map_err(|error| error.to_string())?;
+                let records = persistence
+                    .load_session_records_unlocked(&self.session_id)
+                    .map_err(|error| error.to_string())?;
+                let mut requests = persistence
+                    .load_detached_permission_requests_unlocked(&self.session_id)
+                    .map_err(|error| error.to_string())?;
+                validate_detached_permission_map(&requests)?;
+                let before = requests.len();
+                requests.retain(|_, entry| !is_reclaimable(entry, &records));
+                let removed = before.saturating_sub(requests.len());
+                if removed > 0 {
+                    persistence
+                        .write_detached_permission_requests_unlocked(&self.session_id, &requests)
+                        .map_err(|error| error.to_string())?;
+                    *self
+                        .detached_permission_requests
+                        .lock()
+                        .map_err(|_| "detached permission mailbox lock poisoned".to_string())? =
+                        requests;
+                }
+                Ok(removed)
+            }
+            None => {
+                let records = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "task registry lock poisoned".to_string())?
+                    .clone();
+                let mut requests = self
+                    .detached_permission_requests
+                    .lock()
+                    .map_err(|_| "detached permission mailbox lock poisoned".to_string())?;
+                validate_detached_permission_map(&requests)?;
+                let before = requests.len();
+                requests.retain(|_, entry| !is_reclaimable(entry, &records));
+                Ok(before.saturating_sub(requests.len()))
+            }
+        }
+    }
+
+    /// Resolve exactly one pending request. A stale or already resolved key
+    /// is rejected so an old actor cannot overwrite a newer decision.
+    fn sign_detached_permission_response(
+        &self,
+        entry: &DetachedPermissionRequest,
+        response: &RuntimePermissionResponse,
+        binding: &DetachedSubagentBinding,
+    ) -> Result<Vec<u8>, String> {
+        validate_detached_permission_binding(entry, binding)?;
+        let signer_key = detached_signer_key(&binding.task_id, &binding.attempt_id);
+        let signer = self
+            .detached_permission_signers
+            .lock()
+            .map_err(|_| "detached permission signer lock poisoned".to_string())?
+            .get(&signer_key)
+            .cloned()
+            .ok_or_else(|| {
+                "detached permission response signer is unavailable; refusing Allow".to_string()
+            })?;
+        let public_key: [u8; 32] = signer.public_key().as_ref().try_into().map_err(|_| {
+            "detached permission signer public key has an invalid length".to_string()
+        })?;
+        if public_key != binding.permission_response_public_key {
+            return Err(
+                "detached permission response signer does not match the admitted child".to_string(),
+            );
+        }
+        let message = detached_permission_response_signing_bytes(&entry.request_digest, response)
+            .map_err(|error| {
+            format!("failed to encode detached permission response: {error}")
+        })?;
+        Ok(signer.sign(&message).as_ref().to_vec())
+    }
+
+    pub(crate) fn resolve_detached_permission_request(
+        &self,
+        key: &str,
+        request_digest: &Sha256Digest,
+        response: RuntimePermissionResponse,
+    ) -> Result<(), String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            let mut requests = persistence
+                .load_detached_permission_requests_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?;
+            let bindings = persistence
+                .load_detached_bindings_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?;
+            for (map_key, binding) in &bindings {
+                validate_detached_subagent_binding(Some(map_key), binding)?;
+            }
+            validate_detached_permission_map(&requests)?;
+            let existing = requests
+                .get(key)
+                .cloned()
+                .ok_or_else(|| "detached permission request disappeared".to_string())?;
+            if &existing.request_digest != request_digest {
+                return Err("detached permission resolution owner or digest is stale".to_string());
+            }
+            if let Some(current) = existing.response.as_ref() {
+                if current != &response {
+                    return Err(
+                        "detached permission request already has a different resolution"
+                            .to_string(),
+                    );
+                }
+                if current.decision == crate::protocol::PermissionResponseDecision::Allow {
+                    let binding = detached_permission_binding_from_map(&bindings, &existing)?;
+                    if !existing
+                        .verify_response_signature_with_key(&binding.permission_response_public_key)
+                    {
+                        return Err(
+                            "detached permission request has an invalid actor response signature"
+                                .to_string(),
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let response_signature =
+                if response.decision == crate::protocol::PermissionResponseDecision::Allow {
+                    let binding = detached_permission_binding_from_map(&bindings, &existing)?;
+                    Some(self.sign_detached_permission_response(&existing, &response, &binding)?)
+                } else {
+                    None
+                };
+            let response_digest = detached_permission_response_digest(request_digest, &response)?;
+            let updated_entry = {
+                let entry = requests
+                    .get_mut(key)
+                    .ok_or_else(|| "detached permission request disappeared".to_string())?;
+                if &entry.request_digest != request_digest {
+                    return Err(
+                        "detached permission resolution owner or digest is stale".to_string()
+                    );
+                }
+                entry.response = Some(response.clone());
+                entry.response_digest = Some(response_digest.clone());
+                entry.response_signature = response_signature;
+                entry.clone()
+            };
+            persistence
+                .write_detached_permission_requests_unlocked(&self.session_id, &requests)
+                .map_err(|error| error.to_string())?;
+            self.detached_permission_requests
+                .lock()
+                .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                .insert(key.to_string(), updated_entry);
+            return Ok(());
+        }
+        let bindings = self
+            .detached_bindings
+            .lock()
+            .map_err(|_| "detached binding lock poisoned".to_string())?
+            .clone();
+        let mut requests = self
+            .detached_permission_requests
+            .lock()
+            .map_err(|_| "detached permission mailbox lock poisoned".to_string())?;
+        validate_detached_permission_map(&requests)?;
+        let existing = requests
+            .get(key)
+            .cloned()
+            .ok_or_else(|| "detached permission request disappeared".to_string())?;
+        if &existing.request_digest != request_digest {
+            return Err("detached permission resolution owner or digest is stale".to_string());
+        }
+        if let Some(current) = existing.response.as_ref() {
+            if current != &response {
+                return Err(
+                    "detached permission request already has a different resolution".to_string(),
+                );
+            }
+            if current.decision == crate::protocol::PermissionResponseDecision::Allow {
+                let binding = detached_permission_binding_from_map(&bindings, &existing)?;
+                if !existing
+                    .verify_response_signature_with_key(&binding.permission_response_public_key)
+                {
+                    return Err(
+                        "detached permission request has an invalid actor response signature"
+                            .to_string(),
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let response_signature =
+            if response.decision == crate::protocol::PermissionResponseDecision::Allow {
+                let binding = detached_permission_binding_from_map(&bindings, &existing)?;
+                Some(self.sign_detached_permission_response(&existing, &response, &binding)?)
+            } else {
+                None
+            };
+        let response_digest = detached_permission_response_digest(request_digest, &response)?;
+        let entry = requests
+            .get_mut(key)
+            .ok_or_else(|| "detached permission request disappeared".to_string())?;
+        entry.response = Some(response);
+        entry.response_digest = Some(response_digest);
+        entry.response_signature = response_signature;
+        Ok(())
+    }
+
+    pub(crate) fn acknowledge_detached_permission_request(
+        &self,
+        key: &str,
+        request_digest: &Sha256Digest,
+        response_digest: &Sha256Digest,
+    ) -> Result<(), String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            let mut requests = persistence
+                .load_detached_permission_requests_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?;
+            let bindings = persistence
+                .load_detached_bindings_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?;
+            for (map_key, binding) in &bindings {
+                validate_detached_subagent_binding(Some(map_key), binding)?;
+            }
+            validate_detached_permission_map(&requests)?;
+            let Some(entry) = requests.get(key) else {
+                // The durable record may have been acknowledged by another
+                // registry clone. Drop a stale local mirror as well; keeping
+                // it would let a later in-process scan resurrect a terminal
+                // request that no longer exists on disk.
+                self.detached_permission_requests
+                    .lock()
+                    .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                    .remove(key);
+                return Ok(());
+            };
+            if &entry.request_digest != request_digest
+                || entry.response_digest.as_ref() != Some(response_digest)
+            {
+                return Err("detached permission acknowledgement is stale".to_string());
+            }
+            if entry.response.as_ref().is_some_and(|response| {
+                response.decision == crate::protocol::PermissionResponseDecision::Allow
+            }) {
+                let binding = detached_permission_binding_from_map(&bindings, entry)?;
+                if !entry
+                    .verify_response_signature_with_key(&binding.permission_response_public_key)
+                {
+                    return Err(
+                        "detached permission acknowledgement has an invalid actor response signature"
+                            .to_string(),
+                    );
+                }
+            }
+            requests.remove(key);
+            persistence
+                .write_detached_permission_requests_unlocked(&self.session_id, &requests)
+                .map_err(|error| error.to_string())?;
+            // Keep the process-local cache coherent with the durable removal;
+            // otherwise a later actor tick could resurrect an acknowledged
+            // response from stale memory and reattach a dead child.
+            self.detached_permission_requests
+                .lock()
+                .map_err(|_| "detached permission mailbox lock poisoned".to_string())?
+                .remove(key);
+        } else {
+            let bindings = self
+                .detached_bindings
+                .lock()
+                .map_err(|_| "detached binding lock poisoned".to_string())?
+                .clone();
+            let mut requests = self
+                .detached_permission_requests
+                .lock()
+                .map_err(|_| "detached permission mailbox lock poisoned".to_string())?;
+            validate_detached_permission_map(&requests)?;
+            if let Some(entry) = requests.get(key) {
+                if &entry.request_digest != request_digest
+                    || entry.response_digest.as_ref() != Some(response_digest)
+                {
+                    return Err("detached permission acknowledgement is stale".to_string());
+                }
+                if entry.response.as_ref().is_some_and(|response| {
+                    response.decision == crate::protocol::PermissionResponseDecision::Allow
+                }) {
+                    let binding = detached_permission_binding_from_map(&bindings, entry)?;
+                    if !entry
+                        .verify_response_signature_with_key(&binding.permission_response_public_key)
+                    {
+                        return Err(
+                            "detached permission acknowledgement has an invalid actor response signature"
+                                .to_string(),
+                        );
+                    }
+                }
+                requests.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_continuation_projection(
+        &self,
+        id: &str,
+        projection: &ContinuationProjection,
+    ) -> Result<(), String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        if projection.latest_task_id != id {
+            return Err(format!(
+                "continuation projection targets task '{}', not '{id}'",
+                projection.latest_task_id
+            ));
+        }
+        let projection = TaskContinuationProjection::from(projection);
+        self.mutate_task(id, move |record| {
+            let changed = record.continuation_projection().as_ref() != Some(&projection);
+            if changed {
+                record.set_continuation_projection(projection);
+            }
+            Ok(((), changed))
+        })
+    }
+
+    pub(crate) fn continuation_projection(
+        &self,
+        id: &str,
+    ) -> Result<Option<TaskContinuationProjection>, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let record = if self.persistence.is_some() {
+            self.refresh_task_from_persistence(id)?
+        } else {
+            self.get(id)
+        };
+        Ok(record.and_then(|record| record.continuation_projection()))
+    }
+
+    /// Reads the latest digest-verified child checkpoint for one task.
+    ///
+    /// This is intentionally a narrow runtime-internal API.  Callers receive
+    /// only bounded user-visible items and immutable identity evidence; the
+    /// continuation store's paths, compatibility bindings, and raw model
+    /// payload never leave this module.
+    pub(crate) fn read_task_transcript(
+        &self,
+        id: &str,
+    ) -> Result<TaskTranscriptRecord, TaskTranscriptReadError> {
+        let record = if self.persistence.is_some() {
+            self.refresh_task_from_persistence(id)
+                .map_err(|_| TaskTranscriptReadError::Unavailable)?
+        } else {
+            self.get(id)
+        };
+        let Some(record) = record else {
+            return Err(TaskTranscriptReadError::NotFound);
+        };
+        if record.task_type != TaskType::Subagent {
+            return Err(TaskTranscriptReadError::BindingMismatch);
+        }
+        let Some(task_projection) = record.continuation_projection() else {
+            return finished_child_session_transcript(record);
+        };
+        if task_projection.indeterminate || record.continuation_indeterminate {
+            return Err(TaskTranscriptReadError::Unavailable);
+        }
+
+        let store = self
+            .continuation_store()
+            .map_err(|_| TaskTranscriptReadError::Unavailable)?;
+        let continuation = store
+            .load_record(&task_projection.continuation_id)
+            .map_err(map_task_transcript_continuation_error)?
+            .ok_or(TaskTranscriptReadError::NotFound)?;
+
+        // Every identity component is checked before exposing any checkpoint
+        // bytes.  This prevents a stale task mirror or a cross-session
+        // continuation from being rendered as if it belonged to this task.
+        if continuation.parent_session_id != self.session_id
+            || continuation.latest_task_id != record.id
+            || continuation.parent_task_id != record.parent_task_id
+            || continuation.current_attempt.attempt_id != task_projection.attempt_id
+            || continuation.revision != task_projection.revision
+            || continuation
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.checkpoint_id.clone())
+                != task_projection.checkpoint_id
+        {
+            return Err(TaskTranscriptReadError::BindingMismatch);
+        }
+        if matches!(continuation.status, ContinuationStatus::Indeterminate)
+            || matches!(
+                continuation.terminal,
+                Some(AgentTerminal::Indeterminate { .. })
+            )
+        {
+            return Err(TaskTranscriptReadError::Unavailable);
+        }
+        let checkpoint = continuation
+            .checkpoint
+            .as_ref()
+            .ok_or(TaskTranscriptReadError::Unavailable)?;
+        // A resumed attempt may legitimately expose the checkpoint that
+        // seeded it until its first new checkpoint is committed.  Accept only
+        // that explicit predecessor or the current attempt; never project a
+        // checkpoint from an unrelated attempt even if its digest is valid.
+        if checkpoint.attempt_id != continuation.current_attempt.attempt_id
+            && continuation
+                .current_attempt
+                .resumed_from_attempt_id
+                .as_ref()
+                != Some(&checkpoint.attempt_id)
+        {
+            return Err(TaskTranscriptReadError::BindingMismatch);
+        }
+        let items = project_checkpoint_transcript(checkpoint)
+            .map_err(map_task_transcript_continuation_error)?;
+
+        Ok(TaskTranscriptRecord {
+            task_id: record.id,
+            parent_task_id: record.parent_task_id,
+            publication_revision: record.publication_revision,
+            checkpoint_revision: continuation.revision.get(),
+            turn: checkpoint.turn,
+            usage: checkpoint.usage,
+            complete: continuation.terminal.is_some(),
+            items,
+        })
+    }
+
+    pub(crate) fn with_terminal_main_session_reconciliation<R>(
+        &self,
+        reconcile: impl FnOnce(&LegacyTerminalTaskReconciliationReceipt) -> R,
+    ) -> Result<Option<R>, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let Some(persistence) = self.persistence.as_ref() else {
+            return Ok(None);
