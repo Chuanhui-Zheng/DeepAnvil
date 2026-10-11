@@ -6621,3 +6621,830 @@ impl TaskRegistry {
                 Some(lease_owner) => {
                     record.lease_owner.as_deref() == Some(lease_owner)
                         && record.lease_epoch == fence.lease_epoch
+                        && record
+                            .lease_expires_at_ms
+                            .is_some_and(|expires_at_ms| expires_at_ms > now_ms())
+                }
+                None => {
+                    record.lease_owner.is_none()
+                        && record.lease_epoch == fence.lease_epoch
+                        && record.publication_revision == fence.adoption_revision
+                }
+            };
+            if !lease_is_current {
+                return Ok((false, false));
+            }
+            record.blocker = None;
+            record.status = TaskStatus::Failed;
+            if record.started_at_ms.is_none() {
+                record.started_at_ms = Some(now_ms());
+            }
+            record.completed_at_ms = Some(now_ms());
+            record.error =
+                Some("async subagent worker exited without a terminal task update".to_string());
+            record.result = None;
+            record.tool = None;
+            record.pending_tool_call = None;
+            record.pending_tool_approval_response = None;
+            record.pending_provider_response = None;
+            record.worker_pid = None;
+            record.control.pause.store(false, Ordering::Release);
+            Ok((true, true))
+        })
+    }
+
+    fn refresh_session_from_persistence(&self) -> Result<(), String> {
+        let Some(persistence) = self.persistence.as_ref() else {
+            return Ok(());
+        };
+        let records = persistence
+            .load_session_records(&self.session_id)
+            .map_err(|error| error.to_string())?;
+        self.with_tasks(|tasks| {
+            for (id, mut record) in records {
+                if let Some(current) = tasks.get(&id) {
+                    record.control = current.control.clone();
+                }
+                tasks.insert(id, record);
+            }
+        })
+        .map_err(|_| "task registry lock poisoned".to_string())
+    }
+
+    fn persist_current_task(
+        &self,
+        tasks: &HashMap<String, TaskRecord>,
+        id: &str,
+    ) -> Result<(), String> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        let record = tasks
+            .get(id)
+            .ok_or_else(|| format!("task '{id}' not found"))?;
+        persistence
+            .write_current_task(record)
+            .map_err(|error| error.to_string())
+    }
+
+    fn persist_typed_provider_outcomes(
+        &self,
+        outcomes: &HashMap<String, DurableTypedProviderOutcome>,
+    ) -> Result<(), String> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        persistence
+            .write_typed_provider_outcomes(&self.session_id, outcomes)
+            .map_err(|error| error.to_string())
+    }
+
+    fn with_tasks<R, F>(&self, f: F) -> Result<R, ()>
+    where
+        F: FnOnce(&mut HashMap<String, TaskRecord>) -> R,
+    {
+        let mut tasks = self.inner.lock().map_err(|_| ())?;
+        Ok(f(&mut tasks))
+    }
+}
+
+fn map_task_transcript_continuation_error(
+    error: AgentContinuationError,
+) -> TaskTranscriptReadError {
+    match error {
+        AgentContinuationError::NotFound | AgentContinuationError::ScheduledRun => {
+            TaskTranscriptReadError::NotFound
+        }
+        AgentContinuationError::ParentMismatch { .. }
+        | AgentContinuationError::TaskBindingMismatch { .. }
+        | AgentContinuationError::ContinuationMismatch { .. }
+        | AgentContinuationError::AttemptMismatch { .. }
+        | AgentContinuationError::CompatibilityMismatch => TaskTranscriptReadError::BindingMismatch,
+        AgentContinuationError::CheckpointMissing
+        | AgentContinuationError::Indeterminate
+        | AgentContinuationError::NotResumable { .. }
+        | AgentContinuationError::LeaseExpired
+        | AgentContinuationError::LeaseHeld { .. } => TaskTranscriptReadError::Unavailable,
+        AgentContinuationError::UnsupportedSchemaVersion { .. }
+        | AgentContinuationError::CorruptRecord { .. }
+        | AgentContinuationError::DigestMismatch => TaskTranscriptReadError::Corrupt,
+        AgentContinuationError::Persistence { .. }
+        | AgentContinuationError::AlreadyExists { .. }
+        | AgentContinuationError::InvalidUuid { .. }
+        | AgentContinuationError::WrongUuidVersion { .. }
+        | AgentContinuationError::InvalidTransition { .. }
+        | AgentContinuationError::InvalidAttemptTransition { .. }
+        | AgentContinuationError::RevisionConflict { .. }
+        | AgentContinuationError::RevisionExhausted
+        | AgentContinuationError::LeaseEpochMismatch { .. } => TaskTranscriptReadError::Unavailable,
+    }
+}
+
+impl TaskPersistence {
+    fn new(root: PathBuf, session_id: String) -> Self {
+        Self {
+            root,
+            session_id,
+            owner: None,
+            output: Arc::default(),
+        }
+    }
+
+    fn has_live_owner(&self, record: &TaskRecord) -> bool {
+        !is_terminal(record.status)
+            && record.registry_owner.as_ref().is_some_and(|stamp| {
+                crate::task_owner::RegistryOwner::alive(self.owner.as_deref(), &self.root, stamp)
+            })
+    }
+
+    fn write_current_task(&self, record: &TaskRecord) -> io::Result<()> {
+        // The index maps a task id to its owning session and is written with
+        // atomic replacement; readers never observe a partial file. The
+        // session lock serializes the record file write. The global index
+        // lock is taken only when the task is not yet indexed (creation), so
+        // concurrent updates of already-indexed tasks never queue on it.
+        let index = self.load_index()?;
+        let session_id = index
+            .get(&record.id)
+            .cloned()
+            .unwrap_or_else(|| self.session_id.clone());
+        let already_indexed = index.contains_key(&record.id);
+        let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(&session_id))
+            .map_err(io::Error::other)?;
+        let (mut records, _) = self.read_session_records(&session_id)?;
+        let admitting_scheduled_run =
+            !already_indexed && record.is_scheduled_run() && record.status == TaskStatus::Running;
+        let mut saved = record.clone();
+        if admitting_scheduled_run {
+            // A scheduled child holds capacity only after its index entry exists.
+            // A failed index write can leave this terminal record on disk safely.
+            saved.status = TaskStatus::Failed;
+            saved.completed_at_ms = saved.started_at_ms;
+        }
+        records.insert(record.id.clone(), saved);
+        self.write_session_records_unlocked(&session_id, &records)?;
+        if already_indexed {
+            return Ok(());
+        }
+        let index_result = (|| {
+            let _index_lock =
+                ExclusiveFileLock::acquire(&self.index_lock_path()).map_err(io::Error::other)?;
+            let mut index = self.load_index()?;
+            index.insert(record.id.clone(), session_id.clone());
+            self.write_index(&index)
+        })();
+        if admitting_scheduled_run {
+            index_result.map_err(|error| {
+                io::Error::other(format!("{TASK_INDEX_WRITE_FAILURE_PREFIX}{error}"))
+            })?;
+            records.insert(record.id.clone(), record.clone());
+            self.write_session_records_unlocked(&session_id, &records)
+        } else {
+            index_result
+        }
+    }
+
+    fn mutate_current_task<R, F>(
+        &self,
+        id: &str,
+        mutate: F,
+    ) -> Result<(R, TaskRecord), TaskLeaseError>
+    where
+        F: FnOnce(&mut TaskRecord) -> Result<R, TaskLeaseError>,
+    {
+        // The index maps a task id to its owning session. It is written with
+        // atomic replacement and read here without the index lock: the
+        // session lock below is what serializes the actual record file write,
+        // and index readers never observe a partially written file. Holding
+        // the global index lock on every mutation would serialize all task
+        // writes across every session.
+        let index = self
+            .load_index()
+            .map_err(|error| TaskLeaseError::Persistence(error.to_string()))?;
+        let session_id = index
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| self.session_id.clone());
+        let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(&session_id))
+            .map_err(|error| TaskLeaseError::Persistence(error.to_string()))?;
+        let mut records = self
+            .load_session_records_unlocked(&session_id)
+            .map_err(|error| TaskLeaseError::Persistence(error.to_string()))?;
+        let record = records.get_mut(id).ok_or(TaskLeaseError::NotFound)?;
+        let previous_result = ResultFacts::of(record);
+        let result = mutate(record)?;
+        previous_result.advance_revision(record);
+
+        let committed = record.clone();
+        self.write_session_records_unlocked(&session_id, &records)
+            .map_err(|error| TaskLeaseError::Persistence(error.to_string()))?;
+        Ok((result, committed))
+    }
+
+    fn load_record_by_id(
+        &self,
+        id: &str,
+        recover_interrupted: bool,
+        requesting_session_id: &str,
+    ) -> io::Result<Option<TaskRecord>> {
+        // Most lookups are for the requesting session's own tasks, which its
+        // records answer directly. The global index lists every task ever
+        // created, and parsing it on each relay poll kept a core busy.
+        {
+            let _session_lock =
+                ExclusiveFileLock::acquire(&self.session_lock_path(requesting_session_id))
+                    .map_err(io::Error::other)?;
+            let mut records = self.load_session_records_unlocked(requesting_session_id)?;
+            if let Some(record) = records.remove(id) {
+                return Ok(Some(record));
+            }
+        }
+        let index = self.load_index()?;
+        let Some(session_id) = index.get(id).cloned() else {
+            return Ok(None);
+        };
+        let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(&session_id))
+            .map_err(io::Error::other)?;
+        let mut records = self.load_session_records_unlocked(&session_id)?;
+        let Some(record) = records.get_mut(id) else {
+            return Ok(None);
+        };
+        if recover_interrupted
+            && session_id != requesting_session_id
+            && !self.has_live_owner(record)
+            && mark_interrupted_if_active(record)
+        {
+            self.write_session_records_unlocked(&session_id, &records)?;
+        }
+        Ok(records.remove(id))
+    }
+
+    fn load_session_records(&self, session_id: &str) -> io::Result<HashMap<String, TaskRecord>> {
+        let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(session_id))
+            .map_err(io::Error::other)?;
+        self.load_session_records_unlocked(session_id)
+    }
+
+    fn load_session_records_unlocked(
+        &self,
+        session_id: &str,
+    ) -> io::Result<HashMap<String, TaskRecord>> {
+        let (records, changed) = self.read_session_records(session_id)?;
+        if changed {
+            self.write_session_records_unlocked(session_id, &records)?;
+        }
+        Ok(records)
+    }
+
+    fn read_session_records(
+        &self,
+        session_id: &str,
+    ) -> io::Result<(HashMap<String, TaskRecord>, bool)> {
+        let path = self.session_tasks_path(session_id);
+        if !path.exists() {
+            return Ok((HashMap::new(), false));
+        }
+        let persisted: HashMap<String, PersistedTaskRecord> = read_json(&path)?;
+        let mut changed = false;
+        let records = persisted
+            .into_iter()
+            .map(|(id, record)| {
+                let (record, record_changed) = TaskRecord::from_persisted(record);
+                changed |= record_changed;
+                (id, record)
+            })
+            .collect::<HashMap<_, _>>();
+        Ok((records, changed))
+    }
+
+    fn write_session_records_unlocked(
+        &self,
+        session_id: &str,
+        records: &HashMap<String, TaskRecord>,
+    ) -> io::Result<()> {
+        let persisted = records
+            .iter()
+            .map(|(id, record)| (id.clone(), PersistedTaskRecord::from(record)))
+            .collect::<HashMap<_, _>>();
+        write_json_pretty(&self.session_tasks_path(session_id), &persisted)
+    }
+
+    fn load_typed_provider_outcomes_unlocked(
+        &self,
+        session_id: &str,
+    ) -> io::Result<HashMap<String, DurableTypedProviderOutcome>> {
+        let path = self.session_typed_provider_outcomes_path(session_id);
+        if !path.exists() {
+            return Ok(HashMap::new());
+        }
+        let persisted: HashMap<String, PersistedTypedProviderOutcome> = read_json(&path)?;
+        persisted
+            .into_iter()
+            .map(|(task_id, outcome)| {
+                DurableTypedProviderOutcome::try_from(outcome).map(|outcome| (task_id, outcome))
+            })
+            .collect()
+    }
+
+    fn write_typed_provider_outcomes(
+        &self,
+        session_id: &str,
+        outcomes: &HashMap<String, DurableTypedProviderOutcome>,
+    ) -> io::Result<()> {
+        let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(session_id))
+            .map_err(io::Error::other)?;
+        self.write_typed_provider_outcomes_unlocked(session_id, outcomes)
+    }
+
+    fn write_typed_provider_outcomes_unlocked(
+        &self,
+        session_id: &str,
+        outcomes: &HashMap<String, DurableTypedProviderOutcome>,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let mut failures = TYPED_PROVIDER_OUTCOME_WRITE_FAILURES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let remaining = failures.get_mut(session_id);
+            if let Some(remaining) = remaining {
+                if *remaining > 1 {
+                    *remaining -= 1;
+                } else {
+                    failures.remove(session_id);
+                }
+                return Err(io::Error::other(
+                    "injected typed provider outcome persistence failure",
+                ));
+            }
+        }
+        let persisted = outcomes
+            .iter()
+            .map(|(task_id, outcome)| {
+                (
+                    task_id.clone(),
+                    PersistedTypedProviderOutcome::from(outcome),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        write_json_pretty(
+            &self.session_typed_provider_outcomes_path(session_id),
+            &persisted,
+        )
+    }
+
+    fn load_index(&self) -> io::Result<HashMap<String, String>> {
+        let path = self.index_path();
+        if !path.exists() {
+            return Ok(HashMap::new());
+        }
+        read_json(&path)
+    }
+
+    fn write_index(&self, index: &HashMap<String, String>) -> io::Result<()> {
+        #[cfg(test)]
+        if TASK_INDEX_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&self.session_id)
+        {
+            return Err(io::Error::other("injected task index write failure"));
+        }
+        write_json_pretty(&self.index_path(), index)
+    }
+
+    fn session_tasks_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(safe_path_component(session_id))
+            .join("tasks.json")
+    }
+
+    fn session_typed_provider_outcomes_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(safe_path_component(session_id))
+            .join("typed-provider-outcomes.json")
+    }
+
+    fn session_detached_bindings_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(safe_path_component(session_id))
+            .join("detached-subagent-bindings.json")
+    }
+
+    fn session_detached_permission_requests_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(safe_path_component(session_id))
+            .join("detached-permission-requests.json")
+    }
+
+    fn load_detached_bindings_unlocked(
+        &self,
+        session_id: &str,
+    ) -> io::Result<HashMap<String, DetachedSubagentBinding>> {
+        let path = self.session_detached_bindings_path(session_id);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("detached binding file '{}' is a symlink", path.display()),
+                ));
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "detached binding file '{}' is not a regular file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(HashMap::new());
+            }
+            Err(error) => return Err(error),
+        }
+        let bindings: HashMap<String, DetachedSubagentBinding> =
+            read_json_bounded(&path, MAX_DETACHED_BINDING_FILE_BYTES)?;
+        validate_detached_subagent_binding_map(&bindings).map_err(io::Error::other)?;
+        Ok(bindings)
+    }
+
+    fn write_detached_bindings_unlocked(
+        &self,
+        session_id: &str,
+        bindings: &HashMap<String, DetachedSubagentBinding>,
+    ) -> io::Result<()> {
+        validate_detached_subagent_binding_map(bindings).map_err(io::Error::other)?;
+        let path = self.session_detached_bindings_path(session_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = serde_json::to_string_pretty(bindings)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if content.len() > MAX_DETACHED_BINDING_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "detached binding file exceeds the {} byte limit",
+                    MAX_DETACHED_BINDING_FILE_BYTES
+                ),
+            ));
+        }
+        atomic_write(&path, content.as_bytes(), AtomicWritePolicy::NoFollow)
+            .map_err(io::Error::other)
+    }
+
+    fn load_detached_permission_requests_unlocked(
+        &self,
+        session_id: &str,
+    ) -> io::Result<HashMap<String, DetachedPermissionRequest>> {
+        let path = self.session_detached_permission_requests_path(session_id);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "detached permission mailbox '{}' is a symlink",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "detached permission mailbox '{}' is not a regular file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(HashMap::new());
+            }
+            Err(error) => return Err(error),
+        }
+        let requests: HashMap<String, DetachedPermissionRequest> =
+            read_json_bounded(&path, MAX_DETACHED_PERMISSION_FILE_BYTES)?;
+        validate_detached_permission_map(&requests).map_err(io::Error::other)?;
+        Ok(requests)
+    }
+
+    fn write_detached_permission_requests_unlocked(
+        &self,
+        session_id: &str,
+        requests: &HashMap<String, DetachedPermissionRequest>,
+    ) -> io::Result<()> {
+        validate_detached_permission_map(requests).map_err(io::Error::other)?;
+        let path = self.session_detached_permission_requests_path(session_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = serde_json::to_string_pretty(requests)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if content.len() > MAX_DETACHED_PERMISSION_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "detached permission mailbox file exceeds the {} byte limit",
+                    MAX_DETACHED_PERMISSION_FILE_BYTES
+                ),
+            ));
+        }
+        atomic_write(&path, content.as_bytes(), AtomicWritePolicy::NoFollow)
+            .map_err(io::Error::other)
+    }
+
+    fn session_lock_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(safe_path_component(session_id))
+            .join("tasks.lock")
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.root.join("task-index.json")
+    }
+
+    fn index_lock_path(&self) -> PathBuf {
+        self.root.join("task-index.lock")
+    }
+}
+
+impl PersistedTaskRecord {
+    fn into_task_record(self) -> (TaskRecord, bool) {
+        let mut changed = false;
+        let person_stop_origin = match self.person_stop_origin.as_deref() {
+            Some("agents_panel") => Some(StopOrigin::AgentsPanel),
+            Some("agent_conversation") => Some(StopOrigin::AgentConversation),
+            _ => None,
+        };
+        let pending_provider_response = self
+            .pending_provider_response
+            .map(|value| serde_json::from_value::<PersistedProviderResponse>(value))
+            .transpose();
+        let mut record = TaskRecord {
+            id: self.id,
+            registry_owner: self.registry_owner,
+            parent_task_id: self.parent_task_id,
+            task_type: self.task_type,
+            status: self.status,
+            is_backgrounded: self.is_backgrounded,
+            description: self.description,
+            created_at_ms: self.created_at_ms,
+            started_at_ms: self.started_at_ms,
+            completed_at_ms: self.completed_at_ms,
+            name: self.name,
+            agent_type: self.agent_type,
+            tool: self.tool,
+            pending_tool_call: self.pending_tool_call,
+            pending_tool_approval_response: self.pending_tool_approval_response,
+            pending_provider_response: None,
+            workflow_run_id: self.workflow_run_id,
+            phase_count: self.phase_count,
+            workflow_progress: self.workflow_progress,
+            workflow_phases: self.workflow_phases,
+            workflow_agents: self.workflow_agents,
+            workflow_script_path: self.workflow_script_path,
+            workflow_launch_input: self.workflow_launch_input,
+            workflow_final_summary: self.workflow_final_summary,
+            workflow_failure_count: self.workflow_failure_count,
+            usage: self.usage,
+            applied_file_writes: self.applied_file_writes,
+            external_read: self.external_read,
+            blocker: self.blocker,
+            subagent_current_activity: self.subagent_current_activity,
+            subagent_activity_history: self.subagent_activity_history,
+            subagent_child_thread_id: self.subagent_child_thread_id,
+            subagent_batch_id: self.subagent_batch_id,
+            subagent_batch_size: self.subagent_batch_size,
+            subagent_turn: self.subagent_turn,
+            last_activity_at_ms: self.last_activity_at_ms,
+            continuation_id: self.continuation_id,
+            continuation_attempt_id: self.continuation_attempt_id,
+            continuation_checkpoint_id: self.continuation_checkpoint_id,
+            continuation_revision: self.continuation_revision,
+            continuation_resumable: self.continuation_resumable,
+            continuation_indeterminate: self.continuation_indeterminate,
+            result: self.result,
+            error: self.error,
+            result_delivery: self.result_delivery,
+            ended_on_resume: self.ended_on_resume,
+            result_revision: self.result_revision,
+            delivery_claim_id: self.delivery_claim_id,
+            delivery_claimed_at_ms: self.delivery_claimed_at_ms,
+            lifetime: self.lifetime,
+            sequence: self.sequence,
+            pending_child_messages: self.pending_child_messages,
+            pending_wait: self.pending_wait,
+            subagent_launch_intent: self.subagent_launch_intent,
+            subagent_execution_started: self.subagent_execution_started,
+            budget_reservation: self.budget_reservation,
+            deadline_at_ms: self.deadline_at_ms,
+            deadline_source: self.deadline_source,
+            wait_reason: self.wait_reason,
+            exit_code: self.exit_code,
+            retry_count: self.retry_count,
+            output_truncated: self.output_truncated,
+            worker_pid: self.worker_pid,
+            command: self.command,
+            lease_owner: self.lease_owner,
+            lease_epoch: self.lease_epoch,
+            lease_expires_at_ms: self.lease_expires_at_ms,
+            stop_requested: self.stop_requested,
+            publication_revision: self.publication_revision,
+            control: new_task_control(),
+        };
+        if let Some(origin) = person_stop_origin {
+            record.control.mark_stopped_by_person(origin);
+        }
+        match pending_provider_response {
+            Ok(Some(response)) => {
+                record.pending_provider_response =
+                    Some(response.into_runtime_response_with_migration_identity());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                fail_invalid_pending_provider_response(&mut record, &error);
+                changed = true;
+            }
+        }
+        // Written back where v0.6.5, which reads a frozen definition
+        // strictly, reads it.
+        if let Some(intent) = record.subagent_launch_intent.as_mut() {
+            changed |= intent.request.move_frozen_effort_beside();
+        }
+        (record, changed)
+    }
+}
+
+pub(crate) const SCHEDULED_RUN_REFUSAL: &str = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+pub(crate) const TASK_INDEX_WRITE_FAILURE_PREFIX: &str = "could not write the task index: ";
+const SCHEDULED_TASK_PREFIX: &str = "task-scheduled-";
+
+impl TaskRecord {
+    pub(crate) fn is_scheduled_run(&self) -> bool {
+        Self::is_scheduled_run_id(&self.id)
+    }
+
+    pub fn is_scheduled_run_id(id: &str) -> bool {
+        id.starts_with(SCHEDULED_TASK_PREFIX)
+    }
+
+    pub(crate) fn is_settled_subagent(&self) -> bool {
+        self.task_type == TaskType::Subagent
+            && matches!(
+                self.status,
+                TaskStatus::Completed
+                    | TaskStatus::Failed
+                    | TaskStatus::Blocked
+                    | TaskStatus::Cancelled
+                    | TaskStatus::Stopped
+            )
+    }
+
+    fn from_persisted(record: PersistedTaskRecord) -> (Self, bool) {
+        record.into_task_record()
+    }
+
+    pub(crate) fn continuation_projection(&self) -> Option<TaskContinuationProjection> {
+        Some(TaskContinuationProjection {
+            continuation_id: self.continuation_id.clone()?,
+            attempt_id: self.continuation_attempt_id.clone()?,
+            checkpoint_id: self.continuation_checkpoint_id.clone(),
+            revision: self.continuation_revision?,
+            resumable: self.continuation_resumable,
+            indeterminate: self.continuation_indeterminate,
+        })
+    }
+
+    fn set_continuation_projection(&mut self, projection: TaskContinuationProjection) {
+        self.continuation_id = Some(projection.continuation_id);
+        self.continuation_attempt_id = Some(projection.attempt_id);
+        self.continuation_checkpoint_id = projection.checkpoint_id;
+        self.continuation_revision = Some(projection.revision);
+        self.continuation_resumable = projection.resumable;
+        self.continuation_indeterminate = projection.indeterminate;
+    }
+}
+
+impl From<&TaskRecord> for PersistedTaskRecord {
+    fn from(record: &TaskRecord) -> Self {
+        let person_stop_origin = record
+            .control
+            .stopped_by_person()
+            .filter(|origin| {
+                record.task_type == TaskType::Subagent
+                    && record.status == TaskStatus::Stopped
+                    && is_a_persons_stop(Some(*origin), record.result.as_deref())
+            })
+            .map(|origin| match origin {
+                StopOrigin::AgentsPanel => "agents_panel".to_string(),
+                StopOrigin::AgentConversation => "agent_conversation".to_string(),
+            });
+        Self {
+            id: record.id.clone(),
+            registry_owner: record.registry_owner.clone(),
+            parent_task_id: record.parent_task_id.clone(),
+            task_type: record.task_type,
+            status: record.status,
+            is_backgrounded: record.is_backgrounded,
+            description: record.description.clone(),
+            created_at_ms: record.created_at_ms,
+            started_at_ms: record.started_at_ms,
+            completed_at_ms: record.completed_at_ms,
+            name: record.name.clone(),
+            agent_type: record.agent_type.clone(),
+            tool: record.tool.clone(),
+            pending_tool_call: record.pending_tool_call.clone(),
+            pending_tool_approval_response: record.pending_tool_approval_response,
+            pending_provider_response: record.pending_provider_response.as_ref().and_then(
+                |response| serde_json::to_value(PersistedProviderResponse::from(response)).ok(),
+            ),
+            workflow_run_id: record.workflow_run_id.clone(),
+            phase_count: record.phase_count,
+            workflow_progress: record.workflow_progress,
+            workflow_phases: record.workflow_phases.clone(),
+            workflow_agents: record.workflow_agents.clone(),
+            workflow_script_path: record.workflow_script_path.clone(),
+            workflow_launch_input: record.workflow_launch_input.clone(),
+            workflow_final_summary: record.workflow_final_summary.clone(),
+            workflow_failure_count: record.workflow_failure_count,
+            usage: record.usage,
+            applied_file_writes: record.applied_file_writes,
+            external_read: record.external_read.as_deref().map(redact_sensitive_text),
+            blocker: record.blocker.as_ref().map(|blocker| {
+                let mut blocker = blocker.clone();
+                blocker.summary = redact_sensitive_text(&blocker.summary);
+                blocker.question = blocker.question.as_deref().map(redact_sensitive_text);
+                blocker.fingerprint = redact_sensitive_text(&blocker.fingerprint);
+                for evidence in &mut blocker.evidence {
+                    evidence.summary = redact_sensitive_text(&evidence.summary);
+                    evidence.target = evidence.target.as_deref().map(redact_sensitive_text);
+                }
+                blocker
+            }),
+            subagent_current_activity: record.subagent_current_activity.clone(),
+            subagent_activity_history: record.subagent_activity_history.clone(),
+            subagent_child_thread_id: record.subagent_child_thread_id.clone(),
+            subagent_batch_id: record.subagent_batch_id.clone(),
+            subagent_batch_size: record.subagent_batch_size,
+            subagent_turn: record.subagent_turn,
+            last_activity_at_ms: record.last_activity_at_ms,
+            continuation_id: record.continuation_id.clone(),
+            continuation_attempt_id: record.continuation_attempt_id.clone(),
+            continuation_checkpoint_id: record.continuation_checkpoint_id.clone(),
+            continuation_revision: record.continuation_revision,
+            continuation_resumable: record.continuation_resumable,
+            continuation_indeterminate: record.continuation_indeterminate,
+            result: record.result.clone(),
+            person_stop_origin,
+            error: record.error.as_deref().map(redact_sensitive_text),
+            result_delivery: record.result_delivery,
+            ended_on_resume: record.ended_on_resume,
+            result_revision: record.result_revision,
+            delivery_claim_id: record.delivery_claim_id.clone(),
+            delivery_claimed_at_ms: record.delivery_claimed_at_ms,
+            lifetime: record.lifetime,
+            sequence: record.sequence,
+            pending_child_messages: record.pending_child_messages.clone(),
+            pending_wait: record.pending_wait.clone(),
+            subagent_launch_intent: record.subagent_launch_intent.clone(),
+            subagent_execution_started: record.subagent_execution_started,
+            budget_reservation: record.budget_reservation.clone(),
+            deadline_at_ms: record.deadline_at_ms,
+            deadline_source: record.deadline_source.clone(),
+            wait_reason: record.wait_reason,
+            exit_code: record.exit_code,
+            retry_count: record.retry_count,
+            output_truncated: record.output_truncated,
+            worker_pid: record.worker_pid,
+            command: record.command.clone(),
+            lease_owner: record.lease_owner.clone(),
+            lease_epoch: record.lease_epoch,
+            lease_expires_at_ms: record.lease_expires_at_ms,
+            stop_requested: record.stop_requested,
+            publication_revision: record.publication_revision,
+        }
+    }
+}
+
+impl TryFrom<PersistedTypedProviderOutcome> for DurableTypedProviderOutcome {
+    type Error = io::Error;
+
+    fn try_from(outcome: PersistedTypedProviderOutcome) -> Result<Self, Self::Error> {
+        let response = outcome
+            .response
+            .map(|value| serde_json::from_value::<PersistedProviderResponse>(value))
+            .transpose()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .map(PersistedProviderResponse::into_runtime_response_with_migration_identity);
+        Ok(Self {
+            status: outcome.status,
+            response,
+            error: outcome.error,
+            usage: outcome.usage,
+            operation_terminal: outcome.operation_terminal,
+            completed_at_ms: outcome.completed_at_ms,
