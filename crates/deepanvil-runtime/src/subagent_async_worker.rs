@@ -2353,3 +2353,787 @@ mod tests {
         let registry = TaskRegistry::new_for_cwd(session.clone(), cwd.path());
         assert!(!registry.is_process_local());
         let task = registry.create_subagent("Inspect".into(), Some("audit".into()));
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let frozen = request.frozen_agent.clone().unwrap();
+        let effective_cwd = cwd.path().display().to_string();
+        let compatibility_hash = compute_continuation_compatibility_hash(
+            &request.subagent_type,
+            request.model.as_deref(),
+            request.isolation,
+            &effective_cwd,
+            None,
+            &frozen.delegation,
+            &deepanvil_mcp::McpRegistry::default(),
+            &[],
+            Some(&frozen),
+        )
+        .unwrap();
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: None,
+                parent_task_id: None,
+                task_id: task.id.clone(),
+                prompt_id: AgentPromptId::new(),
+                compatibility: ContinuationCompatibility {
+                    subagent_type: "audit".into(),
+                    frozen_agent: Some(frozen),
+                    reasoning_effort: None,
+                    model: request.model.clone(),
+                    isolation: SubagentIsolation::None,
+                    effective_cwd,
+                    worktree: None,
+                    compatibility_hash,
+                },
+            })
+            .unwrap();
+        let binding = registry
+            .register_detached_subagent_binding(
+                &task.id,
+                &task.id,
+                prepared.attempt_id,
+                TaskRevision::try_new(1).unwrap(),
+                Some(crate::runtime_surface::SurfaceOperationFence {
+                    thread_id: crate::runtime_surface::SurfaceThreadId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    thread_owner_epoch: crate::runtime_surface::ThreadOwnerEpoch::new(1),
+                    operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    generation_id: crate::runtime_surface::SurfaceGenerationId::new(1),
+                }),
+            )
+            .unwrap();
+        let fixture = home.path().join("worker-fixture.json");
+        std::fs::write(&fixture, serde_json::to_vec(&serde_json::json!({
+            "cwd": cwd.path(), "request": request, "key": binding.permission_response_public_key,
+            "session": session, "task": task.id,
+        })).unwrap()).unwrap();
+        std::fs::remove_file(definition_path).unwrap();
+        registry.mark_worker_spawned(&task.id, 0).unwrap();
+        let child = ProcessCommand::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "subagent_async_worker::tests::custom_agent_detached_worker_process_entry",
+                "--nocapture",
+            ])
+            .env("DEEPANVIL_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .env("DEEPANVIL_CUSTOM_AGENT_WORKER_FIXTURE", &fixture)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        registry.mark_worker_spawned(&task.id, child.id()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let restored = coordinator.prepared(&task.id).unwrap();
+        assert_eq!(
+            restored.compatibility.frozen_agent,
+            prepared.compatibility.frozen_agent
+        );
+        assert!(restored.checkpoint.is_some());
+        assert!(matches!(
+            restored.terminal,
+            Some(AgentTerminal::Completed { .. })
+        ));
+    }
+
+    static CHILD_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Parks like a child waiting on a slow provider, until its run is
+    /// cancelled or a safety limit passes.
+    fn park_until_cancelled(
+        _config: &RunConfig,
+        _request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, io::Sink>,
+        _cost: &mut crate::cost::CostTracker,
+    ) -> io::Result<crate::agent_child::ChildAgentResult> {
+        CHILD_PARKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !runtime.cancel.is_cancelled() {
+            if Instant::now() > deadline {
+                return Err(io::Error::other("the parked child was never cancelled"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(crate::agent_child::ChildAgentResult {
+            status: RunStatus::Cancelled,
+            final_message: None,
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    /// A detached async subagent's request, task and continuation, as the
+    /// parent prepares them before spawning the worker.
+    struct PreparedDetachedSubagent {
+        request: subagent::SubagentRequest,
+        session: String,
+        registry: TaskRegistry,
+        task_id: String,
+        coordinator: ChildAgentCoordinator,
+        prepared: crate::agent_continuation::PreparedContinuation,
+    }
+
+    fn prepare_detached_subagent(cwd: &Path, description: &str) -> PreparedDetachedSubagent {
+        let config = async_test_config(cwd.to_path_buf());
+        let mut request = subagent::create_subagent_request(&ToolRequest {
+            id: "parked-async".into(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({
+                    "description": description, "prompt": "Wait for the provider", "mode": "async"
+                })
+                .to_string(),
+            ),
+        });
+        subagent::freeze_agent_request(
+            None,
+            &config,
+            cwd,
+            &deepanvil_mcp::McpRegistry::default(),
+            &mut request,
+        )
+        .unwrap();
+        let session = format!("parked-detached-{}", uuid::Uuid::now_v7());
+        let registry = TaskRegistry::new_for_cwd(session.clone(), cwd);
+        let task = registry.create_subagent(description.into(), None);
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let effective_cwd = cwd.display().to_string();
+        let compatibility_hash = compute_continuation_compatibility_hash(
+            &request.subagent_type,
+            request.model.as_deref(),
+            request.isolation,
+            &effective_cwd,
+            None,
+            &request
+                .frozen_agent
+                .as_ref()
+                .map(|frozen| frozen.delegation.clone())
+                .unwrap_or_default(),
+            &deepanvil_mcp::McpRegistry::default(),
+            &[],
+            request.frozen_agent.as_ref(),
+        )
+        .unwrap();
+        let prepared = coordinator
+            .create(CreateContinuationInput {
+                continuation_id: None,
+                parent_task_id: None,
+                task_id: task.id.clone(),
+                prompt_id: AgentPromptId::new(),
+                compatibility: ContinuationCompatibility {
+                    subagent_type: request.subagent_type.identifier().to_string(),
+                    frozen_agent: request.frozen_agent.clone(),
+                    reasoning_effort: None,
+                    model: request.model.clone(),
+                    isolation: SubagentIsolation::None,
+                    effective_cwd,
+                    worktree: None,
+                    compatibility_hash,
+                },
+            })
+            .unwrap();
+        PreparedDetachedSubagent {
+            request,
+            session,
+            registry,
+            task_id: task.id,
+            coordinator,
+            prepared,
+        }
+    }
+
+    fn find_dir_named(root: &Path, name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(root).ok()?.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.file_name().is_some_and(|file_name| file_name == name) {
+                return Some(path);
+            }
+            if let Some(found) = find_dir_named(&path, name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_heartbeat_recovers_after_a_projection_write_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let PreparedDetachedSubagent {
+            session,
+            registry,
+            task_id,
+            coordinator,
+            prepared,
+            ..
+        } = prepare_detached_subagent(cwd.path(), "Renew after storage recovers");
+        let lease = coordinator.acquire(&prepared).unwrap();
+        let store = registry.continuation_store().unwrap();
+
+        // Make only the task projection unavailable during renewal.
+        let tasks = home
+            .path()
+            .join("task-sessions")
+            .join(session)
+            .join("tasks.json");
+        let parked = tasks.with_file_name("tasks.parked");
+        std::fs::rename(&tasks, &parked).unwrap();
+        std::fs::create_dir(&tasks).unwrap();
+        let failure = coordinator.renew(&lease, lease.revision).unwrap_err();
+        std::fs::remove_dir(&tasks).unwrap();
+        std::fs::rename(&parked, &tasks).unwrap();
+        assert!(matches!(
+            failure,
+            crate::agent_continuation::AgentContinuationError::Persistence { .. }
+        ));
+        let committed = store.load_record(&lease.continuation_id).unwrap().unwrap();
+        assert_eq!(committed.revision.get(), lease.revision.get() + 1);
+        assert_eq!(
+            registry
+                .continuation_projection(&task_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            lease.revision
+        );
+
+        // The failed renewal leaves the heartbeat holding the old revision.
+        let revision = Arc::new(Mutex::new(lease.revision));
+        let cancel = CancelToken::new();
+        let heartbeat = SubagentLeaseHeartbeat::start(
+            None,
+            coordinator,
+            lease.clone(),
+            Arc::clone(&revision),
+            Some(cancel.clone()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *revision.lock().unwrap() == lease.revision
+            && !cancel.is_cancelled()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(heartbeat);
+
+        assert!(!cancel.is_cancelled(), "a projection failure ended the run");
+        let renewed = store.load_record(&lease.continuation_id).unwrap().unwrap();
+        assert!(renewed.revision > committed.revision);
+        assert_eq!(renewed.revision, *revision.lock().unwrap());
+        assert_eq!(renewed.current_attempt.attempt_id, lease.attempt_id);
+        assert_eq!(
+            renewed.current_attempt.owner_id.as_deref(),
+            Some(lease.owner_id.as_str())
+        );
+        assert_eq!(renewed.current_attempt.lease_epoch, lease.lease_epoch);
+        assert!(
+            renewed.current_attempt.lease_expires_at_ms
+                > committed.current_attempt.lease_expires_at_ms
+        );
+        assert_eq!(
+            registry
+                .continuation_projection(&task_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            renewed.revision
+        );
+    }
+
+    #[test]
+    fn a_stale_worker_cannot_renew_a_replacement_lease() {
+        use crate::agent_continuation::AgentContinuationError;
+        use crate::child_agent_types::ChildAgentCheckpointObservation;
+        use deepanvil_core::conversation::Conversation;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let PreparedDetachedSubagent {
+            registry,
+            coordinator,
+            prepared,
+            ..
+        } = prepare_detached_subagent(cwd.path(), "Original worker");
+        let old_lease = coordinator.acquire(&prepared).unwrap();
+        let (observer, revision) =
+            build_checkpoint_observer(coordinator.clone(), old_lease.clone(), &prepared);
+        let mut conversation = Conversation::new();
+        conversation.add_user("Inspect the workspace.".into());
+        conversation.add_assistant(Some("Inspection complete.".into()), None, vec![]);
+        observer
+            .checkpoint(ChildAgentCheckpointObservation {
+                conversation: &conversation,
+                turn: 1,
+                usage: Default::default(),
+                last_tool_boundary: None,
+            })
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &old_lease,
+                *revision.lock().unwrap(),
+                AgentTerminal::Completed { result: None },
+            )
+            .unwrap();
+
+        let replacement =
+            ChildAgentCoordinator::with_owner_id(registry.clone(), "replacement-worker".into())
+                .unwrap();
+        let task = registry.create_subagent("Continue inspection".into(), None);
+        let resumed = replacement
+            .prepare_resume(ResumeContinuationInput {
+                selector: old_lease.continuation_id.to_string(),
+                parent_task_id: None,
+                task_id: task.id,
+                prompt_id: AgentPromptId::new(),
+                compatibility: prepared.compatibility,
+            })
+            .unwrap();
+        let new_lease = replacement.acquire(&resumed).unwrap();
+        assert_ne!(old_lease.attempt_id, new_lease.attempt_id);
+        assert_ne!(old_lease.owner_id, new_lease.owner_id);
+        assert!(new_lease.lease_epoch > old_lease.lease_epoch);
+        assert!(matches!(
+            coordinator.renew(&old_lease, *revision.lock().unwrap()),
+            Err(AgentContinuationError::RevisionConflict { .. })
+        ));
+
+        let cancel = CancelToken::new();
+        let heartbeat = SubagentLeaseHeartbeat::start(
+            None,
+            coordinator,
+            old_lease,
+            revision,
+            Some(cancel.clone()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancel.is_cancelled() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(heartbeat);
+
+        let current = registry
+            .continuation_store()
+            .unwrap()
+            .load_record(&new_lease.continuation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.revision, new_lease.revision,
+            "the stale worker renewed the replacement lease"
+        );
+        assert_eq!(
+            current.current_attempt.lease_expires_at_ms,
+            Some(new_lease.expires_at_ms)
+        );
+        assert!(cancel.is_cancelled(), "the stale worker kept running");
+    }
+
+    #[test]
+    fn a_storage_hiccup_while_renewing_the_continuation_lease_keeps_the_run_going() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let PreparedDetachedSubagent {
+            registry,
+            task_id,
+            coordinator,
+            prepared,
+            ..
+        } = prepare_detached_subagent(cwd.path(), "Beat");
+        let task_lease = registry.acquire_task_lease(&task_id).unwrap();
+        registry
+            .mark_running_with_lease(&task_lease, &task_id)
+            .unwrap();
+        let continuation_lease = coordinator.acquire(&prepared).unwrap();
+        let revision = Arc::new(Mutex::new(continuation_lease.revision));
+        let cancel = CancelToken::new();
+        let heartbeat = SubagentLeaseHeartbeat::start(
+            Some((registry.clone(), task_lease, task_id.clone())),
+            coordinator.clone(),
+            continuation_lease,
+            Arc::clone(&revision),
+            Some(cancel.clone()),
+        );
+        thread::sleep(LEASE_HEARTBEAT_INTERVAL * 2);
+
+        // For a few beats the continuation records' directory is not one, so
+        // reading and writing a record fails the way a storage error does.
+        let continuations =
+            find_dir_named(home.path(), "continuations").expect("the continuation store");
+        let parked = continuations.with_file_name("continuations.away");
+        let blocker = continuations.with_file_name("continuations.blocker");
+        // The store takes this lock before it reads or writes a record.
+        let session_lock = continuations.with_file_name("tasks.lock");
+        assert!(session_lock.is_file(), "the continuation session lock");
+        // Swap the directory and the file by renames, holding the store's
+        // session lock across each pair. Between two renames the path is
+        // missing, and a renewal that read it then would find the record gone,
+        // which ends the run by design; under the lock a renewal sees the
+        // directory or the file, never the gap.
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        {
+            let _store_waits = ExclusiveFileLock::acquire(&session_lock).unwrap();
+            std::fs::rename(&continuations, &parked).unwrap();
+            std::fs::rename(&blocker, &continuations).unwrap();
+        }
+        thread::sleep(LEASE_HEARTBEAT_INTERVAL * 4);
+        {
+            let _store_waits = ExclusiveFileLock::acquire(&session_lock).unwrap();
+            std::fs::rename(&continuations, &blocker).unwrap();
+            std::fs::rename(&parked, &continuations).unwrap();
+        }
+        let before = revision.lock().unwrap().get();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while revision.lock().unwrap().get() == before
+            && !cancel.is_cancelled()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let cancelled = cancel.is_cancelled();
+        let after = revision.lock().unwrap().get();
+        drop(heartbeat);
+
+        assert!(!cancelled, "a transient storage error ended a healthy run");
+        assert!(
+            after > before,
+            "the lease is renewed again once storage is back: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn a_lease_renewal_failure_ends_the_run_only_once_the_lease_may_have_lapsed() {
+        let lease = Duration::from_secs(30);
+        for (storage_error, since_renewed, ends) in [
+            (true, Duration::from_secs(5), false),
+            (true, Duration::from_millis(29_999), false),
+            (true, Duration::from_secs(30), true),
+            (false, Duration::from_secs(1), true),
+        ] {
+            assert_eq!(
+                renewal_failure_ends_run(storage_error, since_renewed, lease),
+                ends,
+                "{storage_error} after {since_renewed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_persisted_by_the_parent_ends_the_detached_run_without_a_kill() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let PreparedDetachedSubagent {
+            request,
+            session,
+            registry,
+            task_id,
+            prepared,
+            ..
+        } = prepare_detached_subagent(cwd.path(), "Park");
+        let task = registry.get(&task_id).unwrap();
+        let binding = registry
+            .register_detached_subagent_binding(
+                &task.id,
+                &task.id,
+                prepared.attempt_id,
+                TaskRevision::try_new(1).unwrap(),
+                Some(crate::runtime_surface::SurfaceOperationFence {
+                    thread_id: crate::runtime_surface::SurfaceThreadId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    thread_owner_epoch: crate::runtime_surface::ThreadOwnerEpoch::new(1),
+                    operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    generation_id: crate::runtime_surface::SurfaceGenerationId::new(1),
+                }),
+            )
+            .unwrap();
+        // The worker runs on a thread here, so it adopts the test's own pid.
+        // Nothing below kills that pid: the stop is only persisted.
+        registry
+            .mark_worker_spawned(&task.id, std::process::id())
+            .unwrap();
+        let worker = {
+            let task_id = task.id.clone();
+            let cwd = cwd.path().to_path_buf();
+            let home = home.path().to_path_buf();
+            thread::spawn(move || {
+                // The test home is a per-thread override.
+                let _home = crate::history::redirect_test_deepanvil_home(&home);
+                run_async_subagent_worker_with_executor(AsyncSubagentWorkerContext {
+                    input: AsyncSubagentWorkerInput {
+                        config: async_test_config(cwd.clone()),
+                        cwd: cwd.clone(),
+                        child_cwd: cwd,
+                        task_session_id: session,
+                        agent_id: task_id,
+                        request,
+                        child_depth: 1,
+                        worktree: None,
+                        permission_response_public_key: binding.permission_response_public_key,
+                        child_turn_id: TurnId::new(),
+                        activity_start_precommitted: false,
+                    },
+                    child_executor: park_until_cancelled,
+                })
+            })
+        };
+        // Stop it mid-run, once the child is waiting on its provider.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !CHILD_PARKED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline && !worker.is_finished(),
+                "the worker never reached its child"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let stopped_at = Instant::now();
+        registry.signal_stop_tree(&task.id).unwrap();
+        while !worker.is_finished() {
+            assert!(
+                stopped_at.elapsed() < Duration::from_secs(5),
+                "the detached run kept going after its stop was persisted"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn inherited_async_worktree_is_preserved() {
+        let outcome = finish_async_worker_worktree(
+            Some(AsyncSubagentWorktree {
+                repo_root: PathBuf::from("/missing/repo"),
+                path: PathBuf::from("/missing/inherited-worktree"),
+            }),
+            false,
+        )
+        .expect("worktree outcome");
+
+        assert!(outcome.preserved);
+        assert_eq!(outcome.path, PathBuf::from("/missing/inherited-worktree"));
+    }
+
+    #[test]
+    fn detached_relay_sink_rejects_tampered_activity_before_append() {
+        let registry = TaskRegistry::new("relay-sink-validation".to_string());
+        let lease = crate::tasks::TaskLease {
+            task_id: "missing-task".to_string(),
+            owner_id: "worker".to_string(),
+            epoch: 1,
+            expires_at_ms: i64::MAX,
+        };
+        let sink = DetachedRelayActivitySink {
+            task_registry: registry,
+            task_lease: lease,
+            task_id: "missing-task".to_string(),
+            attempt_id: "attempt".to_string(),
+        };
+        let mut event = SubagentActivityEvent::new(
+            SurfaceTaskId::try_new("missing-task").unwrap(),
+            SurfaceSubagentId::try_new("missing-subagent").unwrap(),
+            crate::agent_continuation::AgentAttemptId::new(),
+            TurnId::new(),
+            1,
+            SubagentActivityOwner::DetachedTask {
+                task_id: SurfaceTaskId::try_new("missing-task").unwrap(),
+                task_revision: TaskRevision::try_new(1).unwrap(),
+                authority_digest: crate::runtime_surface::Sha256Digest::new([7; 32]),
+            },
+            SubagentActivityPayload::Started {
+                description: DisplayText::new("start"),
+                batch_id: "batch-test".to_string(),
+                batch_size: 1,
+            },
+        );
+        event.digest = crate::runtime_surface::Sha256Digest::new([0; 32]);
+
+        let error = sink
+            .publish(event)
+            .expect_err("tampered event must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn process_local_registry_rejects_async_subagent_before_spawn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = async_test_config(cwd.path().to_path_buf());
+        let tool_request = ToolRequest {
+            id: "ephemeral-async".to_string(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: Some("inspect later".to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "description": "inspect later",
+                    "prompt": "inspect later",
+                    "mode": "async"
+                })
+                .to_string(),
+            ),
+        };
+        let request = subagent::create_subagent_request(&tool_request);
+        let registry = TaskRegistry::new("ephemeral-thread".to_string());
+
+        let output = launch_async_subagent(AsyncSubagentLaunchContext {
+            config: &config,
+            cwd: cwd.path(),
+            tool_request: &tool_request,
+            request,
+            subagent_depth: 0,
+            task_registry: &registry,
+            root_task_id: None,
+            parent_fence: None,
+            activity_ingress: None,
+            enforce_admission: false,
+        });
+
+        assert_eq!(output.result.status, ToolStatus::Failed);
+        assert!(
+            output
+                .result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("persistent task ownership"))
+        );
+        assert!(output.task.is_none());
+        assert!(registry.list().is_empty());
+        assert!(!cwd.path().join(".deepanvil").exists());
+    }
+
+    fn async_test_config(cwd: PathBuf) -> RunConfig {
+        RunConfig {
+            app_version: "test".to_string(),
+            prompt: String::new(),
+            cwd: Some(cwd),
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).unwrap(),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::Dark,
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+
+    #[test]
+    fn async_subagent_worker_command_hides_key_and_owns_process_group() {
+        unsafe extern "C" {
+            fn getpgid(pid: i32) -> i32;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let key_file = temp.path().join("worker-key");
+        let sentinel = "deepanvil-secret-sentinel-not-for-argv";
+        let agent_id = "task-test-worker";
+        let mut command = ProcessCommand::new("sh");
+        prepare_async_subagent_worker_command(&mut command, agent_id);
+        command
+            .env("DEEPANVIL_TEST_KEY_FILE", &key_file)
+            .stdin(Stdio::piped())
+            .arg("-c")
+            .arg("cat > \"$DEEPANVIL_TEST_KEY_FILE\"; sleep 30");
+        let mut child = command.spawn().expect("spawn worker process-group fixture");
+        handoff_async_subagent_worker_api_key(&mut child, Some(sentinel))
+            .expect("hand off worker credential");
+        let pid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_to_string(&key_file).ok().as_deref() != Some(sentinel)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            key_file.exists(),
+            "worker did not receive API key through private stdin"
+        );
+
+        let pgid = unsafe { getpgid(pid) };
+        let pid_text = pid.to_string();
+        let command_line = ProcessCommand::new("/bin/ps")
+            .args(["-ww", "-p", pid_text.as_str(), "-o", "command="])
+            .output()
+            .expect("inspect worker command line");
+
+        assert_eq!(
+            pgid, pid,
+            "async worker must lead an isolated process group"
+        );
+        let command_line = String::from_utf8_lossy(&command_line.stdout);
+        assert!(
+            command_line.starts_with(&crate::tasks::subagent_worker_process_name(agent_id)),
+            "async worker must expose its persisted identity in argv0"
+        );
+        assert!(
+            !command_line.contains(sentinel),
+            "provider API key must not appear in worker argv"
+        );
+        assert!(
+            !command_line.contains("--api-key"),
+            "internal worker must not receive an API key argument"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key_file).unwrap(),
+            sentinel,
+            "worker must receive the provider API key through its private stdin"
+        );
+        deepanvil_tools::process::kill_child_tree(&mut child);
+        let _ = child.wait();
+    }
+}
