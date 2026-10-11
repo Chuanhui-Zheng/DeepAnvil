@@ -3378,3 +3378,848 @@ mod tests {
             "abcdef"
         );
         let eof = explicit_page(&service, &started.session_id, 6, 10);
+        assert!(eof.eof && eof.output.is_empty());
+        assert_eq!(eof, explicit_page(&service, &started.session_id, 6, 10));
+        assert_eq!(
+            service
+                .write_stdin_with_offset(
+                    &started.session_id,
+                    None,
+                    Some(7),
+                    Duration::ZERO,
+                    5,
+                    || false
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        drop(service);
+        let session_id = registry.session_id().to_string();
+        drop(registry);
+        let reopened_registry =
+            TaskRegistry::new_persistent(session_id, temp.path().join("tasks")).unwrap();
+        let reopened = TerminalService::new(reopened_registry);
+        assert_eq!(first, explicit_page(&reopened, &started.session_id, 0, 2));
+        assert!(
+            reopened
+                .write_stdin(&started.session_id, None, Duration::ZERO, 99, || false)
+                .unwrap()
+                .output
+                .is_empty()
+        );
+        assert!(
+            reopened
+                .write_stdin(
+                    &started.session_id,
+                    Some("input"),
+                    Duration::ZERO,
+                    99,
+                    || false
+                )
+                .is_err()
+        );
+        let foreign = TerminalService::new(
+            TaskRegistry::new_persistent("foreign".to_string(), temp.path().join("tasks")).unwrap(),
+        );
+        assert!(
+            foreign
+                .write_stdin_with_offset(
+                    &started.session_id,
+                    None,
+                    Some(0),
+                    Duration::ZERO,
+                    99,
+                    || false
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn live_offset_reads_cannot_write_or_advance_stdin_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let overlay = TurnPermissionOverlay::default();
+        let (service, registry) = service(temp.path());
+        let command = if cfg!(windows) {
+            "[Console]::Out.Write('seed'); [Console]::Out.Flush(); $line = [Console]::In.ReadLine(); [Console]::Out.Write(\":$line\")"
+        } else {
+            "printf seed; read line; printf ':%s' \"$line\""
+        };
+        let started = start(
+            &service,
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+            Duration::from_secs(1),
+            99,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(started.status, "running");
+        assert_eq!(started.output, "seed");
+        assert_eq!(
+            explicit_page(&service, &started.session_id, 0, 2).output,
+            "se"
+        );
+        let invalid = service
+            .write_stdin_with_offset(
+                &started.session_id,
+                Some("wrong\n"),
+                Some(0),
+                Duration::ZERO,
+                99,
+                || false,
+            )
+            .unwrap_err();
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+        let idle = service
+            .write_stdin(&started.session_id, None, Duration::ZERO, 99, || false)
+            .unwrap();
+        assert_eq!(idle.next_output_offset, 4);
+        assert!(idle.output.is_empty());
+        service
+            .write_stdin(
+                &started.session_id,
+                Some("hello\n"),
+                Duration::from_secs(2),
+                99,
+                || false,
+            )
+            .unwrap();
+        wait_for_status(&registry, &started.task_id, TaskStatus::Completed);
+        let output = explicit_page(&service, &started.session_id, 0, 99);
+        assert_eq!(output.output, "seed:hello");
+        assert!(output.eof);
+    }
+
+    #[test]
+    fn recovered_running_output_is_interrupted_and_storage_tampering_is_safe() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry =
+            TaskRegistry::new_persistent("recover".to_string(), temp.path().join("tasks")).unwrap();
+        let task = registry.create_shell("recovered".into(), "echo".into());
+        registry.mark_running(&task.id).unwrap();
+        let database = registry
+            .output_storage_root()
+            .unwrap()
+            .unwrap()
+            .join("archive.sqlite3");
+        {
+            let store = crate::task_output::TaskOutputStore::for_tasks(&registry);
+            store
+                .register_shell("shell-recovered", &task.id, false, false)
+                .unwrap();
+            store.append_stdout(&task.id, "before-restart").unwrap();
+        }
+        drop(registry);
+        let service = TerminalService::new(
+            TaskRegistry::new_persistent("recover".into(), temp.path().join("tasks")).unwrap(),
+        );
+        let page = explicit_page(&service, "shell-recovered", 0, 99);
+        assert_eq!(page.status, "interrupted");
+        assert_eq!(page.termination, "interrupted");
+        assert!(page.eof);
+        assert_eq!(page.output, "before-restart");
+        assert_eq!(page.exit_code, None);
+        {
+            std::fs::remove_file(database).unwrap();
+            assert!(
+                service
+                    .write_stdin_with_offset(
+                        "shell-recovered",
+                        None,
+                        Some(0),
+                        Duration::ZERO,
+                        99,
+                        || false
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_that_ended_before_its_deadline_is_not_timed_out_when_read_after_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = TurnPermissionOverlay::default();
+        let (service, _registry) = service(temp.path());
+        // Long enough for PowerShell to start and exit well before it.
+        let after = Duration::from_secs(4);
+        let deadline = ExecutionDeadline {
+            after,
+            source: "caller timeout_ms",
+        };
+        let started_at = Instant::now();
+        let started = start(
+            &service,
+            request_with_deadline("exit 0", temp.path(), &overlay, Some(deadline)),
+            Duration::ZERO,
+            8 * 1024,
+            || false,
+        )
+        .expect("started");
+        let read = || {
+            service
+                .read_output(&started.task_id, 8 * 1024)
+                .expect("read")
+                .expect("known task")
+        };
+        let ended = loop {
+            let observed = read();
+            if observed.status != "running" {
+                break observed;
+            }
+            assert!(
+                started_at.elapsed() < after,
+                "the command did not end in time"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_ne!(ended.termination, "timed_out", "{ended:?}");
+
+        std::thread::sleep((started_at + after + Duration::from_millis(300)) - Instant::now());
+        let late = read();
+        assert_ne!(late.termination, "timed_out", "{late:?}");
+        assert!(!late.deadline_reached, "{late:?}");
+    }
+
+    #[test]
+    fn execution_deadline_terminates_the_process_tree_and_reports_timed_out() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = TurnPermissionOverlay::default();
+        let (service, registry) = service(temp.path());
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 60"
+        } else {
+            "sleep 60"
+        };
+        // Cold Windows broker startup can take seconds. Keep its startup
+        // margin separate from the deadline-enforcement behavior under test.
+        let deadline_ms = if cfg!(windows) { 10_000 } else { 1_500 };
+        let deadline = ExecutionDeadline {
+            after: Duration::from_millis(deadline_ms),
+            source: "caller timeout_ms",
+        };
+
+        let started = start(
+            &service,
+            request_with_deadline(command, temp.path(), &overlay, Some(deadline)),
+            Duration::ZERO,
+            8 * 1024,
+            || false,
+        )
+        .expect("started");
+        assert_eq!(
+            started.status, "running",
+            "unexpected start output: {started:?}"
+        );
+        assert_eq!(started.effective_deadline_ms, Some(deadline_ms));
+        assert_eq!(started.deadline_source, Some("caller timeout_ms"));
+
+        // The process must end on its own at the deadline.
+        let give_up_at = Instant::now() + Duration::from_secs(25);
+        let terminal = loop {
+            let observed = service
+                .read_output(&started.task_id, 8 * 1024)
+                .expect("read")
+                .expect("known task");
+            if observed.status != "running" {
+                break observed;
+            }
+            assert!(
+                Instant::now() < give_up_at,
+                "the deadline did not stop the managed process"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        assert_eq!(terminal.termination, "timed_out");
+        assert!(
+            terminal.deadline_reached,
+            "deadline_reached must survive the terminal transition: {terminal:?}"
+        );
+        assert_eq!(terminal.deadline_source, Some("caller timeout_ms"));
+        assert_ne!(
+            terminal.exit_code,
+            Some(0),
+            "a command stopped by its deadline must never look like a clean exit"
+        );
+        let recorded = registry
+            .get(&started.task_id)
+            .map(|task| task.status)
+            .expect("task record");
+        assert!(
+            matches!(recorded, TaskStatus::Stopped | TaskStatus::Failed),
+            "the task record must not claim the deadline-killed command completed: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn no_deadline_leaves_the_process_running_past_the_yield() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = TurnPermissionOverlay::default();
+        let (service, _) = service(temp.path());
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+
+        let started = start(
+            &service,
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+            Duration::from_millis(200),
+            8 * 1024,
+            || false,
+        )
+        .expect("started");
+
+        assert_eq!(started.status, "running");
+        assert_eq!(
+            started.exit_code, None,
+            "a running command has no exit code to report"
+        );
+        assert_eq!(started.effective_deadline_ms, None);
+        assert_eq!(started.deadline_source, None);
+
+        std::thread::sleep(Duration::from_millis(400));
+        let observed = service
+            .read_output(&started.task_id, 8 * 1024)
+            .expect("read")
+            .expect("known task");
+        assert_eq!(
+            observed.status, "running",
+            "yield elapsing must never terminate the command"
+        );
+
+        service.stop_task(&started.task_id).expect("stop");
+    }
+
+    #[test]
+    fn cursor_reads_are_per_caller_and_idempotent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = TurnPermissionOverlay::default();
+        let (service, _) = service(temp.path());
+        let command = if cfg!(windows) {
+            "[Console]::Out.Write('abcdefghij')"
+        } else {
+            "printf abcdefghij"
+        };
+
+        let started = start(
+            &service,
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+            Duration::from_secs(5),
+            8 * 1024,
+            || false,
+        )
+        .expect("started");
+        assert_ne!(
+            started.status, "running",
+            "the command should have finished"
+        );
+        assert!(
+            service
+                .read_output(&started.task_id, 16)
+                .expect("lookup")
+                .is_some(),
+            "the finished task must remain addressable by task_id"
+        );
+
+        // Two readers asking for the same page get the same bytes: a read
+        // never consumes a shared position.
+        let first = service
+            .read_output_at(&started.task_id, 0, 4)
+            .expect("read")
+            .expect("known task");
+        let second = service
+            .read_output_at(&started.task_id, 0, 4)
+            .expect("read")
+            .expect("known task");
+        assert_eq!(first.output, second.output);
+        assert!(!first.output.is_empty());
+
+        let third = service
+            .read_output_at(&started.task_id, first.next_output_offset, 64)
+            .expect("read")
+            .expect("known task");
+        assert_ne!(third.output, first.output);
+
+        // An offset past the retained end is an explicit error rather than a
+        // silent restart from zero.
+        assert!(
+            service
+                .read_output_at(&started.task_id, usize::MAX, 16)
+                .is_err(),
+            "an out-of-range cursor must fail loudly"
+        );
+
+        // An unknown task is reported as absent, not as empty output.
+        assert!(
+            service
+                .read_output("cmd-does-not-exist", 16)
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn terminal_state_is_not_reopened_by_late_output() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let overlay = TurnPermissionOverlay::default();
+        let (service, _) = service(temp.path());
+        let command = if cfg!(windows) {
+            "[Console]::Out.Write('done')"
+        } else {
+            "printf done"
+        };
+
+        let started = start(
+            &service,
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+            Duration::from_secs(5),
+            8 * 1024,
+            || false,
+        )
+        .expect("started");
+        assert_ne!(started.status, "running");
+        let exit_code = started.exit_code;
+
+        for _ in 0..3 {
+            let observed = service
+                .read_output(&started.task_id, 8 * 1024)
+                .expect("read")
+                .expect("known task");
+            assert_ne!(
+                observed.status, "running",
+                "a terminal task must not return to running"
+            );
+            assert_eq!(observed.exit_code, exit_code);
+        }
+    }
+
+    fn wait_for_status(registry: &TaskRegistry, task_id: &str, expected: TaskStatus) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = registry.get(task_id).map(|record| record.status);
+            if status == Some(expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "task {task_id} did not reach {expected:?}; observed {status:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A service around a prepared state, for tests that shape output first.
+    fn service_around(state: TerminalServiceState) -> TerminalService {
+        let (sender, receiver) = mpsc::sync_channel(TERMINAL_COMMAND_CAPACITY);
+        let supervisor = std::thread::spawn(|| run_terminal_supervisor(state, receiver));
+        TerminalService {
+            sender,
+            supervisor: Mutex::new(Some(supervisor)),
+        }
+    }
+
+    /// A running gated command with the given output, wrapped in a service.
+    fn service_with_output(cwd: &Path, output: &str) -> (TerminalService, ShellSessionHandle) {
+        let registry = TaskRegistry::new_persistent(
+            format!("paged-{}", uuid::Uuid::new_v4()),
+            cwd.join("tasks"),
+        )
+        .unwrap();
+        let mut state = TerminalServiceState::new(registry, None);
+        let handle = start_gated_command(&mut state, cwd);
+        state
+            .manager
+            .output_store()
+            .append_stdout(&handle.task_id, output)
+            .unwrap();
+        state.mark_background(&handle.id);
+        (service_around(state), handle)
+    }
+
+    #[test]
+    fn background_tasks_lists_commands_that_outlive_their_call() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        assert!(service.background_tasks().expect("list").is_empty());
+
+        let command = host_shell_command(
+            "printf 'ready\\n'; exit 3",
+            "Write-Output 'ready'; exit 3",
+            CMD_FOREGROUND_EXIT,
+        );
+        let startup_deadline = Instant::now() + SHELL_START_TIMEOUT;
+        let ready = std::cell::OnceCell::new();
+        let mut startup_output = String::new();
+        // Keep this exec call open across startup so a foreground exit must
+        // still stay out of the background list.
+        let ended = service
+            .exec(
+                request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+                SHELL_START_TIMEOUT + COMMAND_FINISH_TIMEOUT,
+                8 * 1024,
+                || match ready.get() {
+                    Some(started) => Instant::now() >= *started + COMMAND_FINISH_TIMEOUT,
+                    None => Instant::now() >= startup_deadline,
+                },
+                &mut |chunk| {
+                    if ready.get().is_none() {
+                        startup_output.push_str(chunk);
+                        if startup_output.contains("ready") {
+                            let _ = ready.set(Instant::now());
+                        }
+                    }
+                },
+            )
+            .expect("exec");
+        assert!(
+            ready.get().is_some(),
+            "foreground command never started: {ended:?}"
+        );
+        assert_eq!(ended.status, "failed", "{ended:?}");
+        assert_eq!(ended.exit_code, Some(3), "{ended:?}");
+        let running = start(
+            &service,
+            request(
+                host_long_running_command(),
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pipe(),
+            ),
+            Duration::from_millis(50),
+            8 * 1024,
+            || false,
+        )
+        .expect("start long command");
+        assert_eq!(running.status, "running", "{running:?}");
+
+        let tasks = service.background_tasks().expect("list");
+        assert_eq!(
+            tasks.len(),
+            1,
+            "only the command that outlived its call: {tasks:?}"
+        );
+        assert_eq!(tasks[0].task_id, running.task_id);
+        assert_eq!(tasks[0].description, host_long_running_command());
+        assert_eq!(tasks[0].status, TaskStatus::Running);
+        assert_eq!(tasks[0].exit_code, None);
+        assert!(!tasks[0].timed_out);
+
+        // An ended command stays listed, with how it ended.
+        assert!(service.stop_task(&running.task_id).expect("stop task"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let tasks = service.background_tasks().expect("list");
+            assert_eq!(tasks.len(), 1, "{tasks:?}");
+            if tasks[0].status != TaskStatus::Running {
+                assert_eq!(tasks[0].status, TaskStatus::Stopped, "{tasks:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the stop never settled");
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn read_terminal_output_pages_by_offset() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let (service, handle) = service_with_output(temp.path(), "first line\nsecond line\n");
+        assert!(service.read_page("unknown-task", 0, 64).unwrap().is_none());
+
+        let first = service
+            .read_page(&handle.task_id, 0, 11)
+            .unwrap()
+            .expect("known task");
+        assert_eq!(first.text, "first line\n");
+        assert_eq!(
+            (first.offset, first.next_offset, first.omitted_before),
+            (0, 11, 0)
+        );
+        assert_eq!(first.status, TaskStatus::Running);
+        assert!(!first.eof);
+        let second = service
+            .read_page(&handle.task_id, first.next_offset, 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.text, "second line\n");
+        assert_eq!(second.next_offset, 23);
+        assert!(!second.eof, "the command still runs");
+
+        service
+            .write_stdin(
+                &handle.id,
+                Some("finish\n"),
+                Duration::from_millis(10),
+                64,
+                || false,
+            )
+            .expect("finish the command");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let last = loop {
+            let page = service
+                .read_page(&handle.task_id, second.next_offset, 64)
+                .unwrap()
+                .unwrap();
+            if page.eof {
+                break page;
+            }
+            assert!(Instant::now() < deadline, "the command never ended");
+            thread::sleep(POLL_INTERVAL);
+        };
+        assert_eq!(last.text, "");
+        assert_eq!(last.status, TaskStatus::Completed);
+        assert_eq!(last.exit_code, Some(0));
+    }
+
+    #[test]
+    fn a_dropped_prefix_is_reported_as_omitted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let retained_bytes = 32 * 1024 * 1024;
+        let output = format!("{}{}", "x".repeat(4096), "y".repeat(retained_bytes));
+        let (service, handle) = service_with_output(temp.path(), &output);
+        let page = service.read_page(&handle.task_id, 0, 8).unwrap().unwrap();
+        assert_eq!(page.omitted_before, 4096);
+        assert_eq!(page.text, "yyyyyyyy");
+        assert_eq!(page.next_offset, 4096 + 8);
+    }
+
+    #[test]
+    fn a_page_never_splits_a_character() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        // The 4-byte character spans offsets 3..7; a 5-byte page ends inside it.
+        let (service, handle) = service_with_output(temp.path(), "abc\u{1F600}d");
+        let page = service.read_page(&handle.task_id, 0, 5).unwrap().unwrap();
+        assert_eq!(page.text, "abc\u{1F600}");
+        assert_eq!(page.next_offset, 7);
+        let rest = service
+            .read_page(&handle.task_id, page.next_offset, 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest.text, "d");
+        let inside = service.read_page(&handle.task_id, 4, 64).unwrap().unwrap();
+        assert!(!inside.text.contains('\u{FFFD}'), "{inside:?}");
+    }
+
+    #[test]
+    fn every_status_label_reads_back_as_its_status() {
+        for status in [
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::Paused,
+            TaskStatus::Stopping,
+            TaskStatus::ApprovalRequired,
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+            TaskStatus::Blocked,
+            TaskStatus::Stopped,
+            TaskStatus::Cancelled,
+        ] {
+            assert_eq!(task_status_from_label(task_status_label(status)), status);
+        }
+        assert_eq!(task_status_from_label("interrupted"), TaskStatus::Failed);
+    }
+
+    #[test]
+    fn a_user_stop_queues_a_notice_for_the_model() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        let started = start(
+            &service,
+            request(
+                host_long_running_command(),
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pipe(),
+            ),
+            Duration::from_millis(50),
+            8 * 1024,
+            || false,
+        )
+        .expect("start long command");
+        assert_eq!(started.status, "running", "{started:?}");
+        assert!(service.stop_for_user(&started.task_id).expect("stop"));
+        let completions = service.drain_completions();
+        assert_eq!(completions.len(), 1, "the model is told: {completions:?}");
+        assert_eq!(completions[0].task_id, started.task_id);
+        assert_eq!(completions[0].status, "stopped");
+    }
+
+    #[test]
+    fn a_user_stop_of_an_ended_command_keeps_its_notice() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        let command = host_shell_command(
+            "printf 'ready\\n'; read -r line; exit 3",
+            "Write-Output 'ready'; $null = [Console]::ReadLine(); exit 3",
+            CMD_BACKGROUND_EXIT,
+        );
+        let started = start(
+            &service,
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+            Duration::ZERO,
+            8 * 1024,
+            || false,
+        )
+        .expect("start background command");
+        assert_eq!(started.status, "running", "{started:?}");
+
+        let startup_deadline = Instant::now() + SHELL_START_TIMEOUT;
+        loop {
+            let page = service.read_page(&started.task_id, 0, 64).unwrap().unwrap();
+            assert_eq!(page.status, TaskStatus::Running, "{page:?}");
+            if page.text.contains("ready") {
+                break;
+            }
+            assert!(
+                Instant::now() < startup_deadline,
+                "the command never started"
+            );
+            thread::sleep(POLL_INTERVAL);
+        }
+
+        // Release stdin without polling for the result. A polling write can
+        // acknowledge the notice that stop_for_user must leave pending.
+        let deadline = Instant::now() + COMMAND_FINISH_TIMEOUT;
+        let (response, written) = mpsc::sync_channel(1);
+        service
+            .send(TerminalCommand::Write {
+                session_id: started.session_id,
+                chars: if cfg!(windows) {
+                    "finish\r\n"
+                } else {
+                    "finish\n"
+                }
+                .into(),
+                response,
+            })
+            .expect("release background command");
+        written
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("receive background write response")
+            .expect("write to background command");
+        loop {
+            let tasks = service.background_tasks().expect("list");
+            let [task] = tasks.as_slice() else {
+                panic!("expected the background command: {tasks:?}");
+            };
+            assert_eq!(task.task_id, started.task_id);
+            if task.status != TaskStatus::Running {
+                assert_eq!(task.status, TaskStatus::Failed, "{task:?}");
+                assert_eq!(task.exit_code, Some(3), "{task:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the command never ended");
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(!service.stop_for_user(&started.task_id).expect("stop"));
+        let completions = service.drain_completions();
+        assert_eq!(
+            completions.len(),
+            1,
+            "the end's notice stays: {completions:?}"
+        );
+        assert_eq!(completions[0].task_id, started.task_id);
+        assert_eq!(completions[0].exit_code, Some(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(deprecated)]
+    fn terminal_drawer_fixtures_run_in_cmd_exe() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        use deepanvil_platform::process::{ProcessJob, read_child_pipe_line};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let shell = deepanvil_platform::shell::ShellResolver::for_current_host_in(cwd.path())
+            .resolve(Some("cmd.exe"))
+            .expect("resolve native cmd.exe");
+        for (script, input, stdout, code) in [
+            (CMD_LONG_RUNNING_COMMAND, None, "ready", None),
+            (CMD_GATED_COMMAND, Some(b"finish\r\n"), "", Some(0)),
+            (CMD_FOREGROUND_EXIT, None, "ready", Some(3)),
+            (CMD_BACKGROUND_EXIT, Some(b"finish\r\n"), "ready", Some(3)),
+        ] {
+            let mut command = shell.command(script).to_command();
+            command
+                .current_dir(cwd.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (mut child, job) =
+                ProcessJob::spawn_without_terminal(&mut command).expect("start cmd.exe");
+            let Some(code) = code else {
+                let mut output = child.stdout.take().unwrap();
+                let deadline = Instant::now() + SHELL_START_TIMEOUT;
+                let first_line = read_child_pipe_line(&mut output, || {
+                    Ok(Instant::now() >= deadline || child.try_wait()?.is_some())
+                });
+                let running = child.try_wait().unwrap().is_none();
+                job.terminate(1)
+                    .expect("stop the cmd fixture and its ping process");
+                let output = child.wait_with_output().expect("reap cmd.exe");
+                assert_eq!(first_line.unwrap().trim(), stdout, "{script}: {output:?}");
+                assert!(
+                    running,
+                    "the cmd fixture must still be running at readiness"
+                );
+                assert!(output.stderr.is_empty(), "{script}: {output:?}");
+                continue;
+            };
+            if let Some(input) = input {
+                child.stdin.take().unwrap().write_all(input).unwrap();
+            }
+            let output = child.wait_with_output().expect("wait for cmd.exe");
+            assert_eq!(output.status.code(), Some(code), "{script}: {output:?}");
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap().trim(),
+                stdout,
+                "{script}"
+            );
+            assert!(output.stderr.is_empty(), "{script}: {output:?}");
+        }
+    }
+
+    #[test]
+    fn a_listed_command_survives_an_output_read_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let registry = TaskRegistry::new_persistent(
+            format!("failing-{}", uuid::Uuid::new_v4()),
+            temp.path().join("tasks"),
+        )
+        .unwrap();
+        let mut state = TerminalServiceState::new(registry, None);
+        let handle = start_gated_command(&mut state, temp.path());
+        state.mark_background(&handle.id);
+        state
+            .manager
+            .output_store()
+            .fail_archive_for_test("task output persistence failed: disk full");
+        let service = service_around(state);
+        let tasks = service.background_tasks().expect("the list still answers");
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].task_id, handle.task_id);
+        assert_eq!(tasks[0].output_bytes_total, 0);
+    }
+}
