@@ -931,3 +931,936 @@ impl RuntimeShellSessionManager {
         timeout: Duration,
         should_cancel: impl Fn() -> bool,
         on_output: &mut dyn FnMut(&str),
+    ) -> io::Result<ShellSessionOutput> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        let task_id = self.session_mut(id)?.task_id.clone();
+        let mut output_offset = 0;
+        loop {
+            let completed = self.session_mut(id)?.try_wait()?.is_some();
+            output_offset = self.emit_available_output(&task_id, output_offset, on_output)?;
+            if completed {
+                break;
+            }
+            if should_cancel() {
+                return self.kill(id);
+            }
+            if Instant::now() >= deadline {
+                return self.terminate(id, ShellSessionTermination::TimedOut, true);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let mut session = self.take_session(id)?;
+        let result = (|| {
+            let status = session.finish_after_exit()?;
+            self.emit_available_output(&task_id, output_offset, on_output)?;
+            Self::record_exited_session(&session, id, status, ShellSessionTermination::Exited)
+        })();
+        self.settle_finish(id, &task_id, result, true)
+    }
+
+    fn emit_available_output(
+        &self,
+        task_id: &str,
+        from_offset: usize,
+        on_output: &mut dyn FnMut(&str),
+    ) -> io::Result<usize> {
+        let output = self.read_output_delta(task_id, from_offset, usize::MAX)?;
+        if !output.combined.is_empty() {
+            on_output(&output.combined);
+        }
+        Ok(output.next_offset)
+    }
+
+    pub fn kill(&mut self, id: &str) -> io::Result<ShellSessionOutput> {
+        self.terminate(id, ShellSessionTermination::Cancelled, true)
+    }
+
+    pub(crate) fn kill_preserving_output(&mut self, id: &str) -> io::Result<ShellSessionOutput> {
+        self.terminate(id, ShellSessionTermination::Cancelled, false)
+    }
+
+    /// Stops a command because its execution deadline expired.
+    ///
+    /// The reason is recorded even when the process happens to exit during the
+    /// stop grace window: the caller must be able to tell a deadline stop from
+    /// a command that finished on its own.
+    pub(crate) fn stop_for_deadline(&mut self, id: &str) -> io::Result<ShellSessionOutput> {
+        self.terminate(id, ShellSessionTermination::TimedOut, false)
+    }
+
+    fn terminate(
+        &mut self,
+        id: &str,
+        termination: ShellSessionTermination,
+        remove_completed_output: bool,
+    ) -> io::Result<ShellSessionOutput> {
+        debug_assert!(matches!(
+            termination,
+            ShellSessionTermination::Cancelled | ShellSessionTermination::TimedOut
+        ));
+        let already_exited =
+            wait_for_process_exit(self.session_mut(id)?, Duration::from_millis(150))?.is_some();
+        let mut session = self.take_session(id)?;
+        let result = Self::finish_terminated_session(&mut session, id, termination, already_exited);
+        self.settle_finish(id, &session.task_id, result, remove_completed_output)
+    }
+
+    fn finish_terminated_session(
+        session: &mut ShellSession,
+        id: &str,
+        termination: ShellSessionTermination,
+        already_exited: bool,
+    ) -> io::Result<ShellSessionOutput> {
+        if already_exited {
+            let status = session.finish_after_exit()?;
+            // A deadline remains authoritative after it expires. An ordinary
+            // kill preserves a process exit already observed during the grace
+            // window instead of rewriting it as cancellation.
+            return Self::record_exited_session(
+                session,
+                id,
+                status,
+                if termination == ShellSessionTermination::TimedOut {
+                    termination
+                } else {
+                    ShellSessionTermination::Exited
+                },
+            );
+        }
+        session.terminate_child_tree();
+        let status = session.child.wait()?;
+        session.join_readers();
+        let output = session.output(
+            id,
+            TaskStatus::Stopped,
+            process_exit_code(status),
+            termination,
+        )?;
+        session
+            .tasks
+            .stop(&output.task_id, output.stdout.clone())
+            .map_err(io::Error::other)?;
+        Ok(output)
+    }
+
+    pub fn terminate_all(&mut self) {
+        let ids = self.sessions.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let _ = self.terminate(&id, ShellSessionTermination::Cancelled, true);
+        }
+    }
+
+    /// Stops sessions owned by the task which started them.
+    ///
+    /// Workspace-owned services outlive the task and therefore survive
+    /// implicit runtime/session teardown. Missing task records are treated as
+    /// task-owned so an unknown ownership state cannot leak a process.
+    pub(crate) fn terminate_task_owned(&mut self) {
+        let ids = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| (!session.is_workspace_owned()).then_some(id.clone()))
+            .collect::<Vec<_>>();
+        for id in ids {
+            let _ = self.terminate(&id, ShellSessionTermination::Cancelled, true);
+        }
+    }
+
+    fn finish_terminal_session(
+        &mut self,
+        id: &str,
+        remove_completed_output: bool,
+    ) -> io::Result<ShellSessionOutput> {
+        let mut session = self.take_session(id)?;
+        let result = session.finish_after_exit().and_then(|status| {
+            Self::record_exited_session(&session, id, status, ShellSessionTermination::Exited)
+        });
+        self.settle_finish(id, &session.task_id, result, remove_completed_output)
+    }
+
+    fn record_exited_session(
+        session: &ShellSession,
+        id: &str,
+        status: ShellExitStatus,
+        termination: ShellSessionTermination,
+    ) -> io::Result<ShellSessionOutput> {
+        let output = session.output(
+            id,
+            if status.success() {
+                TaskStatus::Completed
+            } else {
+                TaskStatus::Failed
+            },
+            process_exit_code(status),
+            termination,
+        )?;
+        Self::record_terminal_output(&session.tasks, &output)?;
+        Ok(output)
+    }
+
+    fn settle_finish(
+        &mut self,
+        id: &str,
+        task_id: &str,
+        result: io::Result<ShellSessionOutput>,
+        remove_completed_output: bool,
+    ) -> io::Result<ShellSessionOutput> {
+        if remove_completed_output || result.is_err() {
+            self.remove_output(task_id);
+        }
+        result.map_err(|source| {
+            io::Error::other(ShellSessionFinishError {
+                session_id: id.to_owned(),
+                source,
+            })
+        })
+    }
+
+    fn record_terminal_output(tasks: &TaskRegistry, output: &ShellSessionOutput) -> io::Result<()> {
+        if output.status == TaskStatus::Completed {
+            tasks
+                .complete(&output.task_id, output.stdout.clone())
+                .map_err(io::Error::other)
+        } else {
+            tasks
+                .fail(&output.task_id, output.stderr_or_stdout())
+                .map_err(io::Error::other)
+        }
+    }
+
+    fn session_mut(&mut self, id: &str) -> io::Result<&mut ShellSession> {
+        self.sessions.get_mut(id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("shell session '{id}' not found"),
+            )
+        })
+    }
+
+    fn take_session(&mut self, id: &str) -> io::Result<ShellSession> {
+        self.sessions.remove(id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("shell session '{id}' not found"),
+            )
+        })
+    }
+}
+
+fn ensure_shell_sandbox_supported(shell: ShellKind, sandbox: ShellSandboxMode) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if matches!(shell, ShellKind::PowerShell(PowerShellEdition::Windows))
+            && windows_sandbox_uses_appcontainer(sandbox)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows PowerShell 5.1 runs in ConstrainedLanguage inside the AppContainer sandbox and cannot satisfy DeepAnvil's shell contract; install PowerShell 7 (pwsh.exe) or use cmd.exe",
+            ));
+        }
+        if !matches!(sandbox, ShellSandboxMode::DangerFullAccess)
+            && matches!(shell, ShellKind::GitBash)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Git Bash is not an eligible Windows sandbox shell",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if matches!(
+            shell,
+            ShellKind::PowerShell(_) | ShellKind::Cmd | ShellKind::GitBash
+        ) && !matches!(sandbox, ShellSandboxMode::DangerFullAccess)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows shell sandbox is not available for the requested permission mode",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_sandbox_uses_appcontainer(sandbox: ShellSandboxMode) -> bool {
+    match sandbox {
+        ShellSandboxMode::WorkspaceWrite { network_access, .. } => !network_access,
+        ShellSandboxMode::ReadOnly {
+            network_access,
+            allow_global_read,
+        } => !network_access || !allow_global_read,
+        ShellSandboxMode::DangerFullAccess => false,
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_sandbox(
+    command: &ShellSessionCommand,
+    metadata_writable_directories: &[PathBuf],
+    shell: &ShellSpec,
+    broker: &ExecutionBroker,
+    capability: &EffectiveCapability,
+    detached: bool,
+) -> io::Result<(
+    ShellChild,
+    ProcessJob,
+    ShellInput,
+    Box<dyn Read + Send>,
+    Option<Box<dyn Read + Send>>,
+    ShellTerminalMode,
+    CapabilityReceipt,
+)> {
+    let capability_receipt = broker.authorize_platform(capability).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Windows sandbox authorization rejected: {error:?}"),
+        )
+    })?;
+    let (mode, network_access) = match command.sandbox {
+        ShellSandboxMode::WorkspaceWrite { network_access, .. } => {
+            (SandboxFilesystemMode::WorkspaceWrite, network_access)
+        }
+        ShellSandboxMode::ReadOnly {
+            network_access,
+            allow_global_read,
+        } => (
+            SandboxFilesystemMode::ReadOnly { allow_global_read },
+            network_access,
+        ),
+        ShellSandboxMode::DangerFullAccess => unreachable!("full access uses std process spawn"),
+    };
+    let spec = session_command_spec(shell, command)?;
+    // AppContainer is denied by default from reading runner-managed runtime
+    // directories (for example the hosted Node or PowerShell install). Grant
+    // only the resolved executable's parent so the child can load its binary
+    // and adjacent runtime files; user data remains governed by the plan.
+    let mut readable_roots = command.additional_readable_directories.clone();
+    if let Some(parent) = spec.program.parent()
+        && !readable_roots.iter().any(|root| root == parent)
+    {
+        readable_roots.push(parent.to_path_buf());
+    }
+    let mut writable_roots = command.additional_working_directories.clone();
+    writable_roots.extend_from_slice(metadata_writable_directories);
+    let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+        mode,
+        cwd: command.cwd.clone(),
+        readable_roots,
+        writable_roots,
+        denied_roots: command.denied_working_directories.clone(),
+        network_access,
+    })
+    .map_err(io::Error::other)?;
+    let capability_root = deepanvil_core::config::folder_trust::config_dir()
+        .unwrap_or_else(|| deepanvil_core::project_dirs::project_state_dir(&command.cwd))
+        .join("windows-capabilities");
+    let capabilities = CapabilityStore::new(capability_root);
+    #[cfg(test)]
+    capabilities
+        .provision_setup(&command.cwd, deepanvil_windows_sandbox::SETUP_HELPER_VERSION)
+        .map_err(io::Error::other)?;
+    #[cfg(not(test))]
+    capabilities
+        .verify_setup_for_workspace(&command.cwd, deepanvil_windows_sandbox::SETUP_HELPER_VERSION)
+        .map_err(io::Error::other)?;
+    let request = || SandboxSpawnRequest {
+        program: &spec.program,
+        args: &spec.args,
+        cwd: &command.cwd,
+        env: &command.env,
+        plan: &plan,
+        capabilities: &capabilities,
+    };
+    let terminal = resolve_terminal_support(command.terminal, native_pty_supported())?;
+    if let ShellTerminalMode::Pty { cols, rows } = terminal {
+        let mut child = if detached {
+            SandboxedPty::spawn_detached(request(), cols, rows)
+        } else {
+            SandboxedPty::spawn(request(), cols, rows)
+        }
+        .map_err(io::Error::other)?;
+        let process_job = child.take_process_job()?;
+        let (input, output) = child.take_pty()?;
+        return Ok((
+            ShellChild::WindowsSandboxPty(child),
+            process_job,
+            ShellInput::WindowsSandboxPty(input),
+            output,
+            None,
+            terminal,
+            capability_receipt,
+        ));
+    }
+
+    let mut child = if detached {
+        SandboxedChild::spawn_detached(request())
+    } else {
+        SandboxedChild::spawn(request())
+    }
+    .map_err(io::Error::other)?;
+    let process_job = child.take_process_job()?;
+    let (stdin, stdout, stderr) = child.take_stdio()?;
+    Ok((
+        ShellChild::WindowsSandbox(child),
+        process_job,
+        ShellInput::WindowsSandbox(Some(stdin)),
+        stdout,
+        Some(stderr),
+        terminal,
+        capability_receipt,
+    ))
+}
+
+fn shell_command(shell: &ShellSpec, script: &str, cwd: &std::path::Path) -> std::process::Command {
+    let mut process = shell.command(script).to_command();
+    process.current_dir(cwd);
+    deepanvil_tools::process::prepare_non_interactive_command(&mut process);
+    process
+}
+
+fn session_command(shell: &ShellSpec, command: &ShellSessionCommand) -> std::process::Command {
+    #[cfg(windows)]
+    if let Some(argv) = command.argv.as_ref() {
+        let mut process = direct_command(argv, &command.cwd);
+        deepanvil_tools::process::prepare_non_interactive_command(&mut process);
+        return process;
+    }
+    shell_command(shell, &command.command, &command.cwd)
+}
+
+#[cfg(windows)]
+fn session_command_spec(
+    shell: &ShellSpec,
+    command: &ShellSessionCommand,
+) -> io::Result<deepanvil_platform::shell::CommandSpec> {
+    use std::ffi::OsString;
+
+    let Some(argv) = command.argv.as_ref() else {
+        return Ok(shell.command(&command.command));
+    };
+    let (program, args) = argv.split_first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "command argv must not be empty",
+        )
+    })?;
+    let program = deepanvil_platform::shell::resolve_program_in(program, Some(&command.cwd))
+        .unwrap_or_else(|| PathBuf::from(program));
+    Ok(deepanvil_platform::shell::CommandSpec {
+        program,
+        args: args.iter().map(OsString::from).collect(),
+    })
+}
+
+#[cfg(windows)]
+fn direct_command(argv: &[String], cwd: &std::path::Path) -> std::process::Command {
+    let (program, args) = argv
+        .split_first()
+        .expect("validated command/exec argv must not be empty");
+    let program = deepanvil_platform::shell::resolve_program_in(program, Some(cwd))
+        .unwrap_or_else(|| PathBuf::from(program));
+    let mut command = std::process::Command::new(program);
+    command.args(args).current_dir(cwd);
+    command
+}
+impl Drop for RuntimeShellSessionManager {
+    fn drop(&mut self) {
+        // Runtime/session teardown must preserve services whose task
+        // explicitly transferred ownership to the workspace. Explicit
+        // callers still use `terminate_all` when they intend to stop every
+        // session.
+        self.terminate_task_owned();
+    }
+}
+
+impl ShellSession {
+    fn is_workspace_owned(&self) -> bool {
+        // `Drop` asks this, so the read must not panic.
+        self.tasks.lifetime(&self.task_id) == Some(TaskLifetime::Workspace)
+    }
+
+    fn join_readers(&mut self) {
+        self.terminate_child_tree();
+        let _ = self.child.wait();
+        self.stop_and_join_readers();
+    }
+
+    fn stop_and_join_readers(&mut self) {
+        self.stdin.close();
+        self.stdin.close_terminal();
+        self.reader_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.stdout_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn finish_after_exit(&mut self) -> io::Result<ShellExitStatus> {
+        if cfg!(unix) && self.effective_terminal.is_pty() {
+            self.stdin.close();
+            thread::sleep(Duration::from_millis(50));
+            self.stop_and_join_readers();
+            self.terminate_child_tree();
+            self.child.wait()
+        } else {
+            let status = self.child.wait()?;
+            deepanvil_tools::process::global_process_interrupt_handle().clear(self.interrupt_pgid);
+            self.drain_windows_terminal_output();
+            self.stop_and_join_readers();
+            Ok(status)
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ShellExitStatus>> {
+        self.try_wait_at(Instant::now())
+    }
+
+    fn try_wait_at(&mut self, observed_at: Instant) -> io::Result<Option<ShellExitStatus>> {
+        let status = self.poll_exit_status()?;
+        if status.is_some() {
+            self.exited_at.get_or_insert(observed_at);
+        }
+        Ok(status)
+    }
+
+    fn poll_exit_status(&mut self) -> io::Result<Option<ShellExitStatus>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.effective_terminal.is_pty() {
+            return child_status_without_reaping(self.child.id()?);
+        }
+        self.child.try_wait()
+    }
+
+    fn output(
+        &self,
+        id: &str,
+        status: TaskStatus,
+        exit_code: Option<i32>,
+        termination: ShellSessionTermination,
+    ) -> io::Result<ShellSessionOutput> {
+        let result = (|| {
+            if termination != ShellSessionTermination::Running {
+                self.output_store.finish_shell(
+                    &self.task_id,
+                    match termination {
+                        ShellSessionTermination::Running => unreachable!(),
+                        ShellSessionTermination::Exited => "exited",
+                        ShellSessionTermination::Cancelled => "cancelled",
+                        ShellSessionTermination::TimedOut => "timed_out",
+                    },
+                    exit_code,
+                )?;
+            }
+            self.output_store.read_cached(&self.task_id)
+        })();
+        let output = result.map_err(|error| {
+            let _ = self.tasks.fail(
+                &self.task_id,
+                format!("shell output archive unavailable: {error}"),
+            );
+            error
+        })?;
+        let (stdout, stderr) = shell_output_text_with_omitted_prefix(
+            output.stdout,
+            output.stderr,
+            output.omitted_prefix_bytes,
+        );
+        Ok(ShellSessionOutput {
+            id: id.to_string(),
+            task_id: self.task_id.clone(),
+            stdout,
+            stderr,
+            exit_code,
+            status,
+            termination,
+            exited_at: self.exited_at,
+            requested_terminal: self.requested_terminal,
+            effective_terminal: self.effective_terminal,
+        })
+    }
+
+    fn output_size(&self) -> usize {
+        self.output_store.size(&self.task_id)
+    }
+
+    fn drain_windows_terminal_output(&self) {
+        #[cfg(windows)]
+        if self.effective_terminal.is_pty() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed = self.output_size();
+            let mut quiet_since = Instant::now();
+            loop {
+                thread::sleep(Duration::from_millis(10));
+                let current = self.output_size();
+                if current != observed {
+                    observed = current;
+                    quiet_since = Instant::now();
+                }
+                if quiet_since.elapsed() >= Duration::from_millis(200) || Instant::now() >= deadline
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn terminate_child_tree(&mut self) {
+        // Two-phase stop: let the shell forward SIGTERM to its children, give
+        // it the same short grace Codex uses, then make the stop uncatchable.
+        // A process stuck in a network syscall cannot defer the second signal.
+        #[cfg(unix)]
+        {
+            const SIGTERM: i32 = 15;
+            const SIGKILL: i32 = 9;
+            const TERM_GRACE: Duration = Duration::from_millis(50);
+            let pgid = -(self.interrupt_pgid as i32);
+            let sent = unsafe { libc::kill(pgid, SIGTERM) } == 0;
+            if sent {
+                thread::sleep(TERM_GRACE);
+                unsafe {
+                    let _ = libc::kill(pgid, SIGKILL);
+                }
+            }
+        }
+        let _ = self.process_job.terminate(137);
+        #[cfg(not(windows))]
+        self.child.kill();
+        deepanvil_tools::process::global_process_interrupt_handle().clear(self.interrupt_pgid);
+    }
+}
+
+impl Drop for ShellSession {
+    fn drop(&mut self) {
+        deepanvil_tools::process::global_process_interrupt_handle().clear(self.interrupt_pgid);
+        self.stdin.close();
+        if !self.is_workspace_owned() {
+            self.join_readers();
+        }
+    }
+}
+
+impl SpawnedShellChild {
+    fn new(child: ShellChild) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut ShellChild {
+        self.child.as_mut().expect("spawned shell child")
+    }
+
+    fn into_child(mut self) -> ShellChild {
+        self.child.take().expect("spawned shell child")
+    }
+}
+
+fn cleanup_failed_shell_start(
+    mut child: ShellChild,
+    process_job: ProcessJob,
+    mut stdin: ShellInput,
+    reader_stop: Arc<AtomicBool>,
+    stdout_handle: Option<thread::JoinHandle<()>>,
+    stderr_handle: Option<thread::JoinHandle<()>>,
+) {
+    let _ = process_job.terminate(137);
+    child.kill();
+    let _ = child.wait();
+    stdin.close();
+    reader_stop.store(true, Ordering::Release);
+    if let Some(handle) = stdout_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_handle {
+        let _ = handle.join();
+    }
+}
+
+impl Drop for SpawnedShellChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl ShellChild {
+    fn id(&self) -> io::Result<u32> {
+        match self {
+            Self::Process(child) => Ok(child.id()),
+            #[cfg(windows)]
+            Self::WindowsDetached(child) => Ok(child.id()),
+            #[cfg(windows)]
+            Self::WindowsSandbox(child) => Ok(child.id()),
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(child) => Ok(child.id()),
+            #[cfg(windows)]
+            Self::WindowsPty(child) => child.id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ShellExitStatus>> {
+        match self {
+            Self::Process(child) => child.try_wait().map(|status| status.map(Into::into)),
+            #[cfg(windows)]
+            Self::WindowsDetached(child) => child.try_wait().map(|status| status.map(Into::into)),
+            #[cfg(windows)]
+            Self::WindowsSandbox(child) => child.try_wait().map(|status| {
+                status.map(|status| ShellExitStatus {
+                    success: status.success(),
+                    code: status.code(),
+                })
+            }),
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(child) => child.try_wait().map(|status| {
+                status.map(|status| ShellExitStatus {
+                    success: status.success(),
+                    code: status.code(),
+                })
+            }),
+            #[cfg(windows)]
+            Self::WindowsPty(child) => child.try_wait().map(|status| {
+                status.map(|status| ShellExitStatus {
+                    success: status.success(),
+                    code: status.code(),
+                })
+            }),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ShellExitStatus> {
+        match self {
+            Self::Process(child) => child.wait().map(Into::into),
+            #[cfg(windows)]
+            Self::WindowsDetached(child) => child.wait().map(Into::into),
+            #[cfg(windows)]
+            Self::WindowsSandbox(child) => child.wait().map(|status| ShellExitStatus {
+                success: status.success(),
+                code: status.code(),
+            }),
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(child) => child.wait().map(|status| ShellExitStatus {
+                success: status.success(),
+                code: status.code(),
+            }),
+            #[cfg(windows)]
+            Self::WindowsPty(child) => child.wait().map(|status| ShellExitStatus {
+                success: status.success(),
+                code: status.code(),
+            }),
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            Self::Process(child) => deepanvil_tools::process::kill_child_tree(child),
+            #[cfg(windows)]
+            Self::WindowsDetached(child) => {
+                let _ = child.kill();
+            }
+            #[cfg(windows)]
+            Self::WindowsSandbox(child) => {
+                let _ = child.kill();
+            }
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(child) => {
+                let _ = child.kill();
+            }
+            #[cfg(windows)]
+            Self::WindowsPty(child) => {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    fn process_mut(&mut self) -> &mut Child {
+        match self {
+            Self::Process(child) => child,
+            #[cfg(windows)]
+            Self::WindowsDetached(_) => unreachable!("detached Windows process uses native pipes"),
+            #[cfg(windows)]
+            Self::WindowsSandbox(_) => unreachable!("sandbox child is not a standard child"),
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(_) => {
+                unreachable!("sandbox ConPTY child is not a standard child")
+            }
+            #[cfg(windows)]
+            Self::WindowsPty(_) => unreachable!("ConPTY child is not a standard process child"),
+        }
+    }
+}
+
+impl From<std::process::ExitStatus> for ShellExitStatus {
+    fn from(status: std::process::ExitStatus) -> Self {
+        Self {
+            success: status.success(),
+            code: status.code().or_else(|| {
+                #[cfg(unix)]
+                {
+                    status.signal().map(|signal| 128 + signal)
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            }),
+        }
+    }
+}
+
+impl ShellExitStatus {
+    fn success(self) -> bool {
+        self.success
+    }
+}
+
+impl ShellInput {
+    fn write_all(&mut self, id: &str, input: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Pipe(Some(stdin)) => stdin.write_all(input),
+            Self::Pipe(None) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("shell session '{id}' stdin is closed"),
+            )),
+            #[cfg(windows)]
+            Self::WindowsSandbox(Some(stdin)) => stdin.write_all(input),
+            #[cfg(windows)]
+            Self::WindowsSandbox(None) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("shell session '{id}' stdin is closed"),
+            )),
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(pty) => pty.write_all(input),
+            #[cfg(unix)]
+            Self::UnixPty(master) => master.write_all(input),
+            #[cfg(windows)]
+            Self::WindowsPty(pty) => pty.write_all(input),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::Pipe(stdin) => {
+                stdin.take();
+            }
+            #[cfg(windows)]
+            Self::WindowsSandbox(stdin) => {
+                stdin.take();
+            }
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(pty) => pty.close(),
+            #[cfg(unix)]
+            Self::UnixPty(_) => {}
+            #[cfg(windows)]
+            Self::WindowsPty(pty) => pty.close(),
+        }
+    }
+
+    fn close_terminal(&mut self) {
+        match self {
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(pty) => pty.close_terminal(),
+            #[cfg(windows)]
+            Self::WindowsPty(pty) => pty.close_terminal(),
+            _ => {}
+        }
+    }
+
+    fn resize_pty(&mut self, id: &str, cols: u16, rows: u16) -> io::Result<()> {
+        match self {
+            Self::Pipe(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("shell session '{id}' is not a PTY"),
+            )),
+            #[cfg(windows)]
+            Self::WindowsSandbox(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("shell session '{id}' is not a PTY"),
+            )),
+            #[cfg(windows)]
+            Self::WindowsSandboxPty(pty) => pty.resize(cols, rows),
+            #[cfg(unix)]
+            Self::UnixPty(master) => resize_pty(master, cols, rows),
+            #[cfg(windows)]
+            Self::WindowsPty(pty) => pty.resize(cols, rows),
+        }
+    }
+}
+
+enum ShellStdio {
+    Pipe,
+    #[cfg(unix)]
+    Pty {
+        master: File,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    },
+    #[cfg(windows)]
+    WindowsPty {
+        cols: Option<u16>,
+        rows: Option<u16>,
+    },
+}
+
+impl ShellStdio {
+    fn effective_terminal(&self) -> ShellTerminalMode {
+        match self {
+            Self::Pipe => ShellTerminalMode::pipe(),
+            #[cfg(unix)]
+            Self::Pty { cols, rows, .. } => ShellTerminalMode::pty(*cols, *rows),
+            #[cfg(windows)]
+            Self::WindowsPty { cols, rows } => ShellTerminalMode::pty(*cols, *rows),
+        }
+    }
+}
+
+fn configure_shell_stdio(
+    process: &mut std::process::Command,
+    terminal: ShellTerminalMode,
+) -> io::Result<ShellStdio> {
+    match resolve_terminal_support(terminal, native_pty_supported())? {
+        ShellTerminalMode::Pipe => {
+            process
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                process.process_group(0);
+            }
+            Ok(ShellStdio::Pipe)
+        }
+        ShellTerminalMode::Pty { cols, rows } => configure_pty_stdio(process, cols, rows),
+    }
+}
+
+fn shell_effective_capability(
+    command: &ShellSessionCommand,
+    request_id: &str,
+    metadata_writable_directories: &[PathBuf],
+) -> io::Result<EffectiveCapability> {
+    let (process_class, capabilities) = match command.sandbox {
+        ShellSandboxMode::DangerFullAccess => (
+            CapabilityProcessClass::UserTrustedIntegration,
+            CapabilitySet::all(),
+        ),
+        ShellSandboxMode::WorkspaceWrite { network_access, .. } => (
+            CapabilityProcessClass::SandboxedTool,
+            CapabilitySet {
+                read: true,
+                write: true,
+                metadata_write: !metadata_writable_directories.is_empty(),
+                network: network_access,
+                shell: true,
+                agent: false,
+            },
+        ),
+        ShellSandboxMode::ReadOnly { network_access, .. } => (
+            CapabilityProcessClass::SandboxedTool,
