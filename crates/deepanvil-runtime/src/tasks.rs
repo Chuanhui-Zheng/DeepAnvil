@@ -4138,3 +4138,831 @@ impl TaskRegistry {
             task_type: TaskType::MainSession,
             status: TaskStatus::Queued,
             is_backgrounded: false,
+            description,
+            created_at_ms,
+            started_at_ms: None,
+            completed_at_ms: None,
+            name: None,
+            agent_type: Some("main-session".to_string()),
+            tool: None,
+            pending_tool_call: None,
+            pending_tool_approval_response: None,
+            pending_provider_response: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            applied_file_writes: 0,
+            external_read: None,
+            blocker: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation_id: None,
+            continuation_attempt_id: None,
+            continuation_checkpoint_id: None,
+            continuation_revision: None,
+            continuation_resumable: false,
+            continuation_indeterminate: false,
+            result: None,
+            error: None,
+            result_delivery: ResultDelivery::InBand,
+            ended_on_resume: false,
+            result_revision: 0,
+            delivery_claim_id: None,
+            delivery_claimed_at_ms: None,
+            lifetime: TaskLifetime::Task,
+            pending_child_messages: Vec::new(),
+            pending_wait: None,
+            subagent_launch_intent: None,
+            subagent_execution_started: false,
+            budget_reservation: None,
+            deadline_at_ms: None,
+            deadline_source: None,
+            wait_reason: None,
+            exit_code: None,
+            retry_count: 0,
+            output_truncated: false,
+            worker_pid: None,
+            command: None,
+            lease_owner: None,
+            lease_epoch: 0,
+            lease_expires_at_ms: None,
+            stop_requested: false,
+            publication_revision: 0,
+            control,
+        };
+
+        self.insert_task(id.clone(), record)
+            .expect("task registry insert failed");
+
+        TaskHandle {
+            id,
+            task_type: TaskType::MainSession,
+            workflow_run_id: None,
+        }
+    }
+
+    pub fn create_shell(&self, description: String, command: String) -> TaskHandle {
+        let id = new_task_id();
+        let created_at_ms = now_ms();
+        let control = TaskControl {
+            cancel: CancelToken::new(),
+            pause: Arc::new(AtomicBool::new(false)),
+            stopped_by_person: Arc::new(Mutex::new(None)),
+            runs_on_its_own_thread: Arc::new(AtomicBool::new(false)),
+            gets_a_thread_of_its_own: false,
+            end_reported: Arc::new(AtomicBool::new(false)),
+            worker: Arc::new(Mutex::new(None)),
+        };
+        let sequence = self
+            .allocate_sequence()
+            .expect("submission sequence persistence failed");
+        let record = TaskRecord {
+            id: id.clone(),
+            registry_owner: self.owner_stamp(),
+            sequence,
+            parent_task_id: None,
+            task_type: TaskType::Shell,
+            status: TaskStatus::Queued,
+            is_backgrounded: false,
+            description,
+            created_at_ms,
+            started_at_ms: None,
+            completed_at_ms: None,
+            name: None,
+            agent_type: None,
+            tool: None,
+            pending_tool_call: None,
+            pending_tool_approval_response: None,
+            pending_provider_response: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            applied_file_writes: 0,
+            external_read: None,
+            blocker: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation_id: None,
+            continuation_attempt_id: None,
+            continuation_checkpoint_id: None,
+            continuation_revision: None,
+            continuation_resumable: false,
+            continuation_indeterminate: false,
+            result: None,
+            error: None,
+            result_delivery: ResultDelivery::InBand,
+            ended_on_resume: false,
+            result_revision: 0,
+            delivery_claim_id: None,
+            delivery_claimed_at_ms: None,
+            lifetime: TaskLifetime::Task,
+            pending_child_messages: Vec::new(),
+            pending_wait: None,
+            subagent_launch_intent: None,
+            subagent_execution_started: false,
+            budget_reservation: None,
+            deadline_at_ms: None,
+            deadline_source: None,
+            wait_reason: None,
+            exit_code: None,
+            retry_count: 0,
+            output_truncated: false,
+            worker_pid: None,
+            command: Some(command),
+            lease_owner: None,
+            lease_epoch: 0,
+            lease_expires_at_ms: None,
+            stop_requested: false,
+            publication_revision: 0,
+            control,
+        };
+
+        self.insert_task(id.clone(), record)
+            .expect("task registry insert failed");
+
+        TaskHandle {
+            id,
+            task_type: TaskType::Shell,
+            workflow_run_id: None,
+        }
+    }
+
+    pub fn list(&self) -> Vec<BackgroundTaskSummary> {
+        let _ = self.refresh_session_from_persistence();
+        let mut summaries = self
+            .with_tasks(|tasks| tasks.values().map(task_summary).collect::<Vec<_>>())
+            .expect("task registry lock poisoned");
+        summaries.sort_by(|left, right| left.id.cmp(&right.id));
+        summaries
+    }
+
+    pub fn has_active_tasks(&self) -> bool {
+        self.activity_summary().has_active_tasks()
+    }
+
+    /// Child tasks that currently hold an execution lease.
+    ///
+    /// `Running` and `Stopping` only. A `Stopping` task still holds its lease:
+    /// a cancellation request is not proof that execution stopped. A queued
+    /// task holds no lease — it is waiting for one, which is exactly what the
+    /// scope's queue is for. The count comes from durable records, so it stays
+    /// correct across worker processes and restarts.
+    pub fn active_subagent_lease_count(&self) -> usize {
+        self.execution_scope(&deepanvil_core::subagent_config::SubagentLimits::default())
+            .running()
+    }
+
+    /// The execution scope that owns capacity for this task tree.
+    pub(crate) fn set_child_budget(
+        &self,
+        parent: Option<&str>,
+        tool_id: &str,
+        reservation: crate::child_budget_ledger::ChildBudgetReservation,
+    ) {
+        self.child_budgets
+            .lock()
+            .expect("child budget bindings")
+            .insert((parent.map(str::to_owned), tool_id.to_owned()), reservation);
+    }
+    pub(crate) fn take_child_budget(
+        &self,
+        parent: Option<&str>,
+        tool_id: &str,
+    ) -> Option<crate::child_budget_ledger::ChildBudgetReservation> {
+        self.child_budgets
+            .lock()
+            .expect("child budget bindings")
+            .remove(&(parent.map(str::to_owned), tool_id.to_owned()))
+    }
+
+    pub(crate) fn records_snapshot(&self) -> Result<Vec<TaskRecord>, String> {
+        self.refresh_session_from_persistence()?;
+        self.with_tasks(|tasks| tasks.values().cloned().collect())
+            .map_err(|_| "task registry lock poisoned".into())
+    }
+
+    pub(crate) fn record_applied_write(&self, task_id: &str) -> Result<(), String> {
+        // Hosted turns without a main task use an unregistered scope identity.
+        // Their direct writes still have the transcript fallback in the controller.
+        if self.refresh_task_from_persistence(task_id)?.is_none() {
+            return Ok(());
+        }
+        self.update_task(task_id, |record| {
+            record.applied_file_writes = record.applied_file_writes.saturating_add(1);
+            Ok(())
+        })
+    }
+
+    /// Notes that this task's agent read content from outside the workspace.
+    pub(crate) fn record_external_read(&self, task_id: &str, source: &str) -> Result<(), String> {
+        // A hosted turn without a main task has an unregistered scope; its
+        // own conversation keeps what it read.
+        if self.refresh_task_from_persistence(task_id)?.is_none() {
+            return Ok(());
+        }
+        self.update_task(task_id, |record| {
+            record.external_read = Some(source.to_owned());
+            Ok(())
+        })
+    }
+
+    /// What this task or any task below it read from outside the workspace.
+    /// A direct read is named before one a child passed on (`… via …`).
+    pub(crate) fn external_read_in_tree(&self, task_id: &str) -> Option<String> {
+        let records = self.records_snapshot().ok()?;
+        let by_id: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+        let mut reads = records
+            .iter()
+            .filter_map(|record| Some((record.id.as_str(), record.external_read.as_deref()?)))
+            .filter(|(id, _)| {
+                let mut cursor = Some(*id);
+                let mut visited = HashSet::new();
+                while let Some(id) = cursor {
+                    if id == task_id {
+                        return true;
+                    }
+                    if !visited.insert(id) {
+                        break;
+                    }
+                    cursor = by_id
+                        .get(id)
+                        .and_then(|record| record.parent_task_id.as_deref());
+                }
+                false
+            })
+            .map(|(_, read)| read)
+            .collect::<Vec<_>>();
+        reads.sort_by_key(|read| (read.contains(" via "), *read));
+        reads.first().map(|read| (*read).to_owned())
+    }
+
+    /// What a listing of `listed` may repeat from outside the workspace: a
+    /// read by a listed task or one below it (its waiting call is its own
+    /// text), or by a task above one (its subject is its creator's text). A
+    /// background command records no creator, so a listing that shows one
+    /// counts any read. A direct read is named before one passed on.
+    pub(crate) fn external_read_behind(&self, listed: &[BackgroundTaskSummary]) -> Option<String> {
+        let records = self.records_snapshot().ok()?;
+        let parent_of: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record.parent_task_id.as_deref()))
+            .collect();
+        let listed_ids = listed
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<HashSet<_>>();
+        let any_read = listed.iter().any(|task| {
+            task.parent_task_id.is_none()
+                && matches!(task.task_type, TaskType::Shell | TaskType::Monitor)
+        });
+        let mut above_listed = HashSet::new();
+        for task in listed {
+            let mut cursor = parent_of.get(task.id.as_str()).copied().flatten();
+            while let Some(id) = cursor {
+                if !above_listed.insert(id) {
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+        }
+        let in_a_listed_tree = |id: &str| {
+            let mut cursor = Some(id);
+            let mut visited = HashSet::new();
+            while let Some(id) = cursor {
+                if listed_ids.contains(id) {
+                    return true;
+                }
+                if !visited.insert(id) {
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+            false
+        };
+        let mut reads = records
+            .iter()
+            .filter_map(|record| Some((record.id.as_str(), record.external_read.as_deref()?)))
+            .filter(|(id, _)| any_read || above_listed.contains(id) || in_a_listed_tree(id))
+            .map(|(_, read)| read)
+            .collect::<Vec<_>>();
+        reads.sort_by_key(|read| (read.contains(" via "), *read));
+        reads.first().map(|read| (*read).to_owned())
+    }
+
+    pub(crate) fn file_write_baseline(&self) -> Result<HashMap<String, u64>, String> {
+        Ok(self
+            .records_snapshot()?
+            .into_iter()
+            .map(|record| (record.id, record.applied_file_writes))
+            .collect())
+    }
+
+    /// Includes detached descendants after refreshing their durable receipts.
+    /// Count only this turn's writes, even when the root scope is reused.
+    pub(crate) fn task_tree_writes_applied(
+        &self,
+        root_id: &str,
+        baseline: &HashMap<String, u64>,
+    ) -> Result<bool, String> {
+        let records = self.records_snapshot()?;
+        let by_id: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+        for record in records.iter().filter(|record| {
+            record.applied_file_writes > baseline.get(&record.id).copied().unwrap_or(0)
+        }) {
+            let mut cursor = Some(record.id.as_str());
+            let mut visited = HashSet::new();
+            while let Some(id) = cursor {
+                if id == root_id {
+                    return Ok(true);
+                }
+                if !visited.insert(id) {
+                    break;
+                }
+                cursor = by_id
+                    .get(id)
+                    .and_then(|record| record.parent_task_id.as_deref());
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn task_tree_blockers(
+        &self,
+        root_id: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let records = self.records_snapshot()?;
+        let by_id: HashMap<_, _> = records.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut blockers = vec![];
+        let mut continuations = HashMap::new();
+        for record in records.iter().filter(|r| r.status == TaskStatus::Blocked) {
+            if record.task_type == TaskType::Subagent
+                && let Some(projection) = record.continuation_projection()
+            {
+                // A moved latest_task_id only proves admission. Retain the old
+                // blocker until both the authoritative attempt and its task
+                // have settled successfully, including detached settlement.
+                let continuation = continuations
+                    .entry(projection.continuation_id.clone())
+                    .or_insert_with(|| {
+                        self.continuation_store
+                            .load_record(&projection.continuation_id)
+                            .ok()
+                            .flatten()
+                    });
+                // Unavailable or corrupt continuation evidence cannot resolve
+                // a blocker. Keep historical records intact for inspection.
+                if let Some(continuation) = continuation.as_ref()
+                    && continuation.parent_session_id == self.session_id
+                    && continuation.parent_task_id == record.parent_task_id
+                    && continuation.status == ContinuationStatus::Completed
+                    && matches!(
+                        continuation.terminal.as_ref(),
+                        Some(AgentTerminal::Completed { .. })
+                    )
+                    && continuation
+                        .current_attempt
+                        .resumed_from_attempt_id
+                        .is_some()
+                    && continuation.current_attempt.attempt_id != projection.attempt_id
+                    && continuation.revision > projection.revision
+                    && let Some(replacement) = by_id.get(continuation.latest_task_id.as_str())
+                    && replacement.id != record.id
+                    && replacement.task_type == TaskType::Subagent
+                    && replacement.status == TaskStatus::Completed
+                    && replacement.parent_task_id == continuation.parent_task_id
+                    && replacement.continuation_projection().as_ref()
+                        == Some(&TaskContinuationProjection::from(
+                            &ContinuationProjection::from(continuation),
+                        ))
+                {
+                    continue;
+                }
+            }
+            let mut cursor = Some(record.id.as_str());
+            let mut visited = HashSet::new();
+            while let Some(id) = cursor {
+                if id == root_id {
+                    let mut value = record.blocker.as_ref().and_then(|b| serde_json::to_value(b).ok())
+                        .unwrap_or_else(|| serde_json::json!({"kind": null, "summary": record.error, "evidence": []}));
+                    value["task_id"] = serde_json::json!(record.id);
+                    value["parent_task_id"] = serde_json::json!(record.parent_task_id);
+                    value["resolution"] = serde_json::json!("unresolved");
+                    blockers.push(value);
+                    break;
+                }
+                if !visited.insert(id) {
+                    break;
+                }
+                cursor = by_id.get(id).and_then(|r| r.parent_task_id.as_deref());
+            }
+        }
+        blockers.sort_by(|a, b| a["task_id"].as_str().cmp(&b["task_id"].as_str()));
+        Ok(blockers)
+    }
+
+    pub(crate) fn execution_scope_lock(&self) -> std::io::Result<Option<ExclusiveFileLock>> {
+        self.persistence
+            .as_ref()
+            .map(|storage| {
+                let path = storage
+                    .session_lock_path(&self.session_id)
+                    .with_file_name("execution-scope.lock");
+                ExclusiveFileLock::acquire(&path).map_err(std::io::Error::other)
+            })
+            .transpose()
+    }
+
+    /// The caller holds execution_scope_lock while reading/updating this cursor.
+    pub(crate) fn execution_scope_cursor(&self) -> io::Result<Option<String>> {
+        let Some(storage) = &self.persistence else {
+            return Ok(None);
+        };
+        let path = storage
+            .session_lock_path(&self.session_id)
+            .with_file_name("execution-scope-cursor.json");
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn set_execution_scope_cursor(&self, branch: &str) -> io::Result<()> {
+        let Some(storage) = &self.persistence else {
+            return Ok(());
+        };
+        let path = storage
+            .session_lock_path(&self.session_id)
+            .with_file_name("execution-scope-cursor.json");
+        deepanvil_platform::fs::atomic_write(
+            &path,
+            &serde_json::to_vec(branch).map_err(io::Error::other)?,
+            deepanvil_platform::fs::AtomicWritePolicy::NoFollow,
+        )
+        .map_err(io::Error::other)
+    }
+
+    pub fn execution_scope<'a>(
+        &'a self,
+        limits: &deepanvil_core::subagent_config::SubagentLimits,
+    ) -> crate::execution_scope::ExecutionScope<'a> {
+        crate::execution_scope::ExecutionScope::new(self, limits.normalized())
+    }
+
+    /// This tree's admission arbiter.
+    pub fn scope_arbiter(&self) -> &Arc<crate::execution_scope::ScopeArbiter> {
+        &self.scope_arbiter
+    }
+
+    /// Announces that capacity-relevant task facts changed.
+    ///
+    /// Called after the mutation is committed, never while the task map lock
+    /// is held: admission takes the arbiter first and the task map second, so
+    /// the reverse order would deadlock.
+    fn announce_scope(&self) {
+        self.scope_arbiter.announce();
+    }
+
+    /// Returns a parent to the queue while it waits for a resumed lease.
+    ///
+    /// A parent that wakes from waiting on its children is not admitted just
+    /// because they finished: it goes back into the same queue as any other
+    /// ready task and waits for a lease. The status is the reservation, so
+    /// nothing may treat it as running before
+    /// [`crate::execution_scope::ExecutionScope::acquire`] grants one.
+    pub fn requeue_for_resume(&self, id: &str, reason: crate::task_view::WaitReason) -> bool {
+        let mut queued = false;
+        let result = self.mutate_task(id, |record| {
+            if is_terminal(record.status) || record.control.cancel.is_cancelled() {
+                return Ok(((), false));
+            }
+            record.blocker = None;
+            record.status = TaskStatus::Queued;
+            record.wait_reason = Some(reason);
+            queued = true;
+            Ok(((), true))
+        });
+        match result {
+            Ok(()) => queued,
+            Err(_) => false,
+        }
+    }
+
+    /// Marks a detached child as owing the parent model a result summary.
+    ///
+    /// Called only for children the parent is not blocked on. A synchronous
+    /// child keeps the default `InBand` state because its outcome is already
+    /// in the tool result that launched it.
+    pub fn mark_subagent_result_pending(&self, id: &str) -> bool {
+        self.mutate_task(id, |record| {
+            if record.task_type != TaskType::Subagent
+                || record.result_delivery == ResultDelivery::Delivered
+            {
+                return Ok((false, false));
+            }
+            record.result_delivery = ResultDelivery::Pending;
+            Ok((true, true))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Claims child results the parent model has not been told about yet.
+    ///
+    /// Claiming is not delivering. The claim is durable and idempotent: the
+    /// result stays claimable until [`TaskRegistry::ack_subagent_result`]
+    /// confirms the notification reached the parent conversation. A crash
+    /// between the two leaves the claim behind, and it is retried after
+    /// [`DELIVERY_CLAIM_GRACE_MS`] rather than being lost.
+    ///
+    /// A result is identified by `(task_id, result_revision)`, so a child that
+    /// produces a new result is delivered again while a repeated attempt at
+    /// the same result is not.
+    pub fn claim_pending_subagent_results(&self) -> Vec<PendingSubagentResult> {
+        let _ = self.refresh_session_from_persistence();
+        let now = now_ms();
+        let mut claimed = Vec::new();
+        for summary in self.list() {
+            let Some(record) = self.get(&summary.id) else {
+                continue;
+            };
+            if record.task_type != TaskType::Subagent {
+                continue;
+            }
+            if let Some(claim) = self.claim_one(&record.id, now) {
+                claimed.push(claim);
+            }
+        }
+        claimed.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+        claimed
+    }
+
+    /// Only the delegating conversation may consume a child's result.
+    pub(crate) fn claim_subagent_results_for_parent(
+        &self,
+        parent: Option<&str>,
+    ) -> Vec<PendingSubagentResult> {
+        self.list()
+            .into_iter()
+            .filter_map(|summary| self.get(&summary.id))
+            .filter(|record| record.task_type == TaskType::Subagent)
+            .filter(|record| match parent {
+                Some(parent) => record.parent_task_id.as_deref() == Some(parent),
+                None => record
+                    .parent_task_id
+                    .as_deref()
+                    .and_then(|id| self.get(id))
+                    .is_none_or(|parent| parent.task_type != TaskType::Subagent),
+            })
+            .filter_map(|record| self.claim_one(&record.id, now_ms()))
+            .map(|result| result.with_external_source(self))
+            .collect()
+    }
+
+    fn claim_one(&self, id: &str, now: i64) -> Option<PendingSubagentResult> {
+        let claim_id = new_task_id();
+        let claim_id = format!("claim-{claim_id}");
+        let captured = std::cell::RefCell::new(None);
+        // The mutation reads the saved origin. The live control also covers
+        // a registry whose tasks exist only in this process.
+        let marked = self.marked_stopped_by_person(id);
+        let result = self.mutate_task(id, |record| {
+            if record.task_type != TaskType::Subagent
+                || !is_terminal(record.status)
+                || !matches!(
+                    record.result_delivery,
+                    ResultDelivery::Pending | ResultDelivery::Claimed
+                )
+            {
+                return Ok((false, false));
+            }
+            let claim_is_live = record
+                .delivery_claim_id
+                .as_deref()
+                .is_some_and(|existing| existing != claim_id)
+                && record.delivery_claimed_at_ms.is_some_and(|claimed_at| {
+                    now.saturating_sub(claimed_at) < DELIVERY_CLAIM_GRACE_MS
+                });
+            if claim_is_live {
+                // Another turn is already delivering this result.
+                return Ok((false, false));
+            }
+            record.result_delivery = ResultDelivery::Claimed;
+            record.delivery_claim_id = Some(claim_id.clone());
+            record.delivery_claimed_at_ms = Some(now);
+            *captured.borrow_mut() = Some(PendingSubagentResult {
+                task_id: record.id.clone(),
+                result_revision: record.result_revision,
+                claim_id: claim_id.clone(),
+                description: record.description.clone(),
+                agent_type: record.agent_type.clone(),
+                status: record.status,
+                result: record.result.clone(),
+                error: record.error.clone(),
+                output_truncated: record.output_truncated,
+                continuation_id: record.continuation_id.as_ref().map(|id| id.to_string()),
+                external_source: None,
+                stopped_by_person: is_a_persons_stop(
+                    record.control.stopped_by_person().or(marked),
+                    record.result.as_deref(),
+                ),
+            });
+            Ok((true, true))
+        });
+        match result {
+            Ok(true) => captured.into_inner(),
+            _ => None,
+        }
+    }
+
+    /// Confirms that a claimed result reached the parent conversation.
+    ///
+    /// The acknowledgement carries the same `(task_id, result_revision,
+    /// claim_id)` the claim returned. A stale or unknown claim is rejected, so
+    /// a replayed acknowledgement cannot mark a newer result delivered.
+    pub fn ack_subagent_result(&self, ack: &DeliveryAck) -> bool {
+        let result = self.mutate_task(&ack.task_id, |record| {
+            if record.result_revision != ack.result_revision
+                || record.delivery_claim_id.as_deref() != Some(ack.claim_id.as_str())
+            {
+                return Ok((false, false));
+            }
+            record.result_delivery = ResultDelivery::Delivered;
+            record.delivery_claim_id = None;
+            record.delivery_claimed_at_ms = None;
+            Ok((true, true))
+        });
+        matches!(result, Ok(true))
+    }
+
+    /// Returns an unacknowledged claim so it can be delivered again.
+    ///
+    /// Used when the parent conversation could not be written: the result is
+    /// not lost, and the next turn claims it again.
+    pub fn release_subagent_result_claim(&self, ack: &DeliveryAck) -> bool {
+        let result = self.mutate_task(&ack.task_id, |record| {
+            if record.delivery_claim_id.as_deref() != Some(ack.claim_id.as_str()) {
+                return Ok((false, false));
+            }
+            record.result_delivery = ResultDelivery::Pending;
+            record.delivery_claim_id = None;
+            record.delivery_claimed_at_ms = None;
+            Ok((true, true))
+        });
+        matches!(result, Ok(true))
+    }
+
+    /// Pending root results that should start a turn, in stable order. A
+    /// result recovered on resume waits for the ordinary turn-boundary drain.
+    pub(crate) fn root_subagent_results_that_wake_parent(&self) -> Vec<String> {
+        self.with_tasks(|tasks| {
+            let mut ids = tasks
+                .values()
+                .filter(|record| {
+                    record.task_type == TaskType::Subagent
+                        && is_terminal(record.status)
+                        && record.result_delivery == ResultDelivery::Pending
+                        && !record.ended_on_resume
+                        && record
+                            .parent_task_id
+                            .as_deref()
+                            .and_then(|id| tasks.get(id))
+                            .is_none_or(|parent| parent.task_type != TaskType::Subagent)
+                })
+                .map(|record| record.id.clone())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn outstanding_subagent_results(&self) -> Vec<PendingSubagentResult> {
+        self.list()
+            .into_iter()
+            .filter_map(|summary| self.get(&summary.id))
+            .filter(|record| {
+                record.task_type == TaskType::Subagent
+                    && is_terminal(record.status)
+                    && matches!(
+                        record.result_delivery,
+                        ResultDelivery::Pending | ResultDelivery::Claimed
+                    )
+            })
+            .map(|record| PendingSubagentResult {
+                stopped_by_person: is_a_persons_stop(
+                    record.control.stopped_by_person(),
+                    record.result.as_deref(),
+                ),
+                task_id: record.id.clone(),
+                result_revision: record.result_revision,
+                claim_id: record.delivery_claim_id.clone().unwrap_or_default(),
+                description: record.description,
+                agent_type: record.agent_type,
+                status: record.status,
+                result: record.result,
+                error: record.error,
+                output_truncated: record.output_truncated,
+                continuation_id: record.continuation_id.as_ref().map(|id| id.to_string()),
+                external_source: None,
+            })
+            .map(|result| result.with_external_source(self))
+            .collect()
+    }
+
+    /// Whether the registry's current control carries a person's stop origin.
+    fn marked_stopped_by_person(&self, id: &str) -> Option<StopOrigin> {
+        self.with_tasks(|tasks| {
+            tasks
+                .get(id)
+                .and_then(|record| record.control.stopped_by_person())
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Queues guidance for a task to read at its next safe boundary.
+    ///
+    /// Sending is not scheduling: it takes no execution lease, so a saturated
+    /// scope can still steer work that is already running. A task that is
+    /// already finished cannot be steered, and a full queue is refused rather
+    /// than silently growing.
+    pub fn queue_child_message(
+        &self,
+        id: &str,
+        text: impl Into<String>,
+    ) -> Result<QueuedChildMessage, String> {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return Err("message must not be empty".to_string());
+        }
+        let message = QueuedChildMessage {
+            message_id: format!("msg-{}", new_task_id()),
+            text,
+            queued_at_ms: now_ms(),
+        };
+        let queued = message.clone();
+        self.mutate_task(id, |record| {
+            if record.is_scheduled_run() {
+                return Err(SCHEDULED_RUN_REFUSAL.into());
+            }
+            if is_terminal(record.status) {
+                return Err(format!(
+                    "task '{}' is {} and can no longer be steered; resume it with resume_from instead",
+                    record.id,
+                    status_label_for_error(record.status)
+                ));
+            }
+            if record.pending_child_messages.len() >= MAX_QUEUED_CHILD_MESSAGES {
+                return Err(format!(
+                    "task '{}' already holds {} unread messages",
+                    record.id, MAX_QUEUED_CHILD_MESSAGES
+                ));
+            }
+            record.pending_child_messages.push(queued);
+            Ok((message, true))
+        })
+    }
+
+    /// Takes every message queued for a task.
+    ///
+    /// Draining and clearing are one critical section, so two turns of the
+    /// same task cannot each deliver the same guidance.
+    pub(crate) fn bind_child_budget(
+        &self,
+        id: &str,
+        binding: crate::child_budget_ledger::ChildBudgetReservation,
+    ) -> Result<(), String> {
+        self.update_task(id, |record| {
+            record.budget_reservation = Some(binding);
