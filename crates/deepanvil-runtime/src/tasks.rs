@@ -3310,3 +3310,831 @@ impl TaskRegistry {
         }
         let Some(persistence) = self.persistence.as_ref() else {
             return Ok(None);
+        };
+        let _session_lock =
+            ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                .map_err(|error| error.to_string())?;
+        let persisted = persistence
+            .load_session_records_unlocked(&self.session_id)
+            .map_err(|error| error.to_string())?;
+        let mut records = persisted
+            .into_values()
+            .filter(terminal_main_session_reconciliation_eligible)
+            .map(|record| LegacyTerminalTaskReconciliationRecord {
+                id: record.id,
+                status: record.status,
+                description: record.description,
+                created_at_ms: record.created_at_ms,
+                started_at_ms: record.started_at_ms,
+                completed_at_ms: record.completed_at_ms,
+                usage: record.usage,
+                result: record.result,
+                error: record.error,
+                retry_count: record.retry_count,
+                output_truncated: record.output_truncated,
+                publication_revision: record.publication_revision,
+            })
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+        let publication_horizon = records
+            .iter()
+            .map(|record| record.publication_revision)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "legacy task publication revision exhausted".to_string())?;
+        let digest =
+            legacy_terminal_reconciliation_digest(&self.session_id, publication_horizon, &records)
+                .map_err(|error| error.to_string())?;
+        let receipt = LegacyTerminalTaskReconciliationReceipt {
+            session_id: self.session_id.clone(),
+            publication_horizon,
+            digest,
+            records,
+        };
+        Ok(Some(reconcile(&receipt)))
+    }
+
+    pub(crate) fn with_active_main_session_adoption<R>(
+        &self,
+        adopt: impl FnOnce(&LegacyActiveTaskAdoptionReceipt) -> R,
+    ) -> Result<Option<R>, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let Some(persistence) = self.persistence.as_ref() else {
+            return Ok(None);
+        };
+        let _session_lock =
+            ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                .map_err(|error| error.to_string())?;
+        let persisted = persistence
+            .load_session_records_unlocked(&self.session_id)
+            .map_err(|error| error.to_string())?;
+        let typed_provider_outcomes = persistence
+            .load_typed_provider_outcomes_unlocked(&self.session_id)
+            .map_err(|error| error.to_string())?;
+        let mut records = persisted
+            .into_values()
+            .filter(|record| {
+                active_main_session_adoption_eligible(record)
+                    && !typed_provider_outcomes.contains_key(&record.id)
+            })
+            .map(|record| LegacyActiveTaskAdoptionRecord {
+                id: record.id,
+                description: record.description,
+                created_at_ms: record.created_at_ms,
+                started_at_ms: record.started_at_ms,
+                usage: record.usage,
+                retry_count: record.retry_count,
+                output_truncated: record.output_truncated,
+                publication_revision: record.publication_revision,
+            })
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+        let publication_horizon = records
+            .iter()
+            .map(|record| record.publication_revision)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "legacy task publication revision exhausted".to_string())?;
+        let digest =
+            legacy_active_task_adoption_digest(&self.session_id, publication_horizon, &records)
+                .map_err(|error| error.to_string())?;
+        let receipt = LegacyActiveTaskAdoptionReceipt {
+            session_id: self.session_id.clone(),
+            publication_horizon,
+            digest,
+            records,
+        };
+        Ok(Some(adopt(&receipt)))
+    }
+
+    pub fn acquire_task_lease(&self, id: &str) -> Result<TaskLease, TaskLeaseError> {
+        let owner_id = self.owner_id.clone();
+        self.mutate_task_for_lease(id, move |record| {
+            if is_terminal(record.status) {
+                return Err(TaskLeaseError::Terminal);
+            }
+            let now = now_ms();
+            if let (Some(current_owner), Some(expires_at_ms)) =
+                (&record.lease_owner, record.lease_expires_at_ms)
+                && current_owner != &owner_id
+                && expires_at_ms > now
+            {
+                return Err(TaskLeaseError::Held {
+                    owner_id: current_owner.clone(),
+                    expires_at_ms,
+                });
+            }
+            record.lease_epoch = record.lease_epoch.saturating_add(1).max(1);
+            let expires_at_ms = now.saturating_add(TASK_LEASE_DURATION_MS);
+            record.lease_owner = Some(owner_id.clone());
+            record.lease_expires_at_ms = Some(expires_at_ms);
+            record.publication_revision = record.publication_revision.saturating_add(1);
+            Ok(TaskLease {
+                task_id: record.id.clone(),
+                owner_id: owner_id.clone(),
+                epoch: record.lease_epoch,
+                expires_at_ms,
+            })
+        })
+    }
+
+    pub fn mark_running_with_lease(
+        &self,
+        lease: &TaskLease,
+        id: &str,
+    ) -> Result<(), TaskLeaseError> {
+        let owner_id = self.owner_id.clone();
+        self.mutate_task_for_lease(id, |record| {
+            validate_task_lease(record, lease, &owner_id)?;
+            if record.stop_requested {
+                return Err(TaskLeaseError::Fenced);
+            }
+            record.registry_owner = self.owner_stamp();
+            record.blocker = None;
+            record.status = TaskStatus::Running;
+            if record.started_at_ms.is_none() {
+                record.started_at_ms = Some(now_ms());
+            }
+            record.completed_at_ms = None;
+            record.control.pause.store(false, Ordering::Release);
+            record.publication_revision = record.publication_revision.saturating_add(1);
+            Ok(())
+        })
+    }
+
+    pub fn renew_task_lease(&self, lease: &TaskLease, id: &str) -> Result<(), TaskLeaseError> {
+        let owner_id = self.owner_id.clone();
+        self.mutate_task_for_lease(id, |record| {
+            validate_task_lease(record, lease, &owner_id)?;
+            record.lease_expires_at_ms = Some(now_ms().saturating_add(TASK_LEASE_DURATION_MS));
+            record.publication_revision = record.publication_revision.saturating_add(1);
+            Ok(())
+        })
+    }
+
+    /// Appends a detached subagent event while holding the task's current
+    /// lease mutation boundary.  The relay itself is the durable delivery
+    /// journal; this method only admits a record when the task owner, lease
+    /// epoch, task type, and current continuation attempt all agree.
+    #[allow(dead_code)] // Wired into the detached worker by Task 4.
+    pub(crate) fn append_subagent_event_with_lease(
+        &self,
+        lease: &TaskLease,
+        id: &str,
+        attempt_id: &str,
+        record: RelayRecord,
+    ) -> Result<crate::subagent_event_relay::AppendResult, TaskLeaseError> {
+        let owner_id = self.owner_id.clone();
+        let root = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.root.clone())
+            .ok_or_else(|| {
+                TaskLeaseError::Persistence(
+                    "detached subagent relay requires a persistent task-session root".to_string(),
+                )
+            })?;
+        self.mutate_task_for_lease(id, |task| {
+            validate_task_lease(task, lease, &owner_id)?;
+            if lease.task_id() != id {
+                return Err(TaskLeaseError::Fenced);
+            }
+            if task.task_type != TaskType::Subagent {
+                return Err(TaskLeaseError::Persistence(
+                    "subagent relay append requires a subagent task".to_string(),
+                ));
+            }
+            if task
+                .continuation_attempt_id
+                .as_ref()
+                .is_none_or(|expected| expected.as_str() != attempt_id)
+            {
+                return Err(TaskLeaseError::Fenced);
+            }
+            let relay_lease = RelayLease::new(
+                id,
+                task.task_type.into(),
+                lease.owner_id(),
+                lease.epoch(),
+                attempt_id,
+            )
+            .map_err(TaskLeaseError::Relay)?;
+            let relay =
+                SubagentEventRelay::open(&root, relay_lease).map_err(TaskLeaseError::Relay)?;
+            let result = relay.append(record).map_err(TaskLeaseError::Relay)?;
+            // The mirror is deliberately updated only after the relay append
+            // is durable.  A duplicate does not mutate the repairable mirror:
+            // its delivery result is idempotent as well as the journal write.
+            if matches!(
+                result,
+                crate::subagent_event_relay::AppendResult::Appended { .. }
+            ) {
+                task.last_activity_at_ms = Some(now_ms());
+                task.publication_revision = task.publication_revision.saturating_add(1);
+            }
+            Ok(result)
+        })
+    }
+
+    /// Opens a read-only relay for an attempt owned by a durable subagent task.
+    /// The actor can drain this handle while the detached worker retains the
+    /// task's write lease; no task snapshot or relay source bytes are mutated.
+    #[allow(dead_code)] // Wired into the actor-owned relay drainer by Task 4.
+    pub(crate) fn open_subagent_event_relay_reader(
+        &self,
+        id: &str,
+        attempt_id: &str,
+    ) -> Result<SubagentEventRelayReader, TaskLeaseError> {
+        let root = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.root.clone())
+            .ok_or_else(|| {
+                TaskLeaseError::Persistence(
+                    "detached subagent relay requires a persistent task-session root".to_string(),
+                )
+            })?;
+        let task = self.get(id).ok_or(TaskLeaseError::NotFound)?;
+        if task.task_type != TaskType::Subagent {
+            return Err(TaskLeaseError::Persistence(
+                "subagent relay read requires a subagent task".to_string(),
+            ));
+        }
+        let target = RelayReadTarget::new(id, task.task_type.into(), attempt_id)
+            .map_err(TaskLeaseError::Relay)?;
+        SubagentEventRelayReader::open(&root, target).map_err(TaskLeaseError::Relay)
+    }
+
+    pub fn complete_with_usage_and_lease(
+        &self,
+        lease: &TaskLease,
+        id: &str,
+        result: String,
+        usage: Option<UsageTotals>,
+    ) -> Result<(), TaskLeaseError> {
+        self.update_task_with_lease(lease, id, |record| {
+            record.blocker = None;
+            record.status = TaskStatus::Completed;
+            if record.started_at_ms.is_none() {
+                record.started_at_ms = Some(now_ms());
+            }
+            record.completed_at_ms = Some(now_ms());
+            record.result = Some(result);
+            record.error = None;
+            record.usage = usage;
+            record.tool = None;
+            record.pending_tool_call = None;
+            record.pending_tool_approval_response = None;
+            record.pending_provider_response = None;
+            record.worker_pid = None;
+            record.control.pause.store(false, Ordering::Release);
+        })
+    }
+
+    pub fn fail_with_usage_and_lease(
+        &self,
+        lease: &TaskLease,
+        id: &str,
+        error: String,
+        usage: Option<UsageTotals>,
+    ) -> Result<(), TaskLeaseError> {
+        self.update_task_with_lease(lease, id, |record| {
+            record.blocker = None;
+            record.status = TaskStatus::Failed;
+            if record.started_at_ms.is_none() {
+                record.started_at_ms = Some(now_ms());
+            }
+            record.completed_at_ms = Some(now_ms());
+            record.error = Some(error);
+            record.result = None;
+            record.usage = usage;
+            record.tool = None;
+            record.pending_tool_call = None;
+            record.pending_tool_approval_response = None;
+            record.pending_provider_response = None;
+            record.worker_pid = None;
+            record.control.pause.store(false, Ordering::Release);
+        })
+    }
+
+    pub(crate) fn block_with_usage_and_lease(
+        &self,
+        lease: &TaskLease,
+        id: &str,
+        error: String,
+        blocker: deepanvil_core::goal_runtime::BlockerSummary,
+        usage: Option<UsageTotals>,
+    ) -> Result<(), TaskLeaseError> {
+        self.update_task_with_lease(lease, id, |record| {
+            record.blocker = Some(blocker);
+            record.status = TaskStatus::Blocked;
+            if record.started_at_ms.is_none() {
+                record.started_at_ms = Some(now_ms());
+            }
+            record.completed_at_ms = Some(now_ms());
+            record.error = Some(error);
+            record.result = None;
+            record.usage = usage;
+            record.tool = None;
+            record.pending_tool_call = None;
+            record.pending_tool_approval_response = None;
+            record.pending_provider_response = None;
+            record.worker_pid = None;
+            record.control.pause.store(false, Ordering::Release);
+        })
+    }
+
+    fn update_task_with_lease<F>(
+        &self,
+        lease: &TaskLease,
+        id: &str,
+        update: F,
+    ) -> Result<(), TaskLeaseError>
+    where
+        F: FnOnce(&mut TaskRecord),
+    {
+        let owner_id = self.owner_id.clone();
+        self.mutate_task_for_lease(id, |record| {
+            validate_task_lease(record, lease, &owner_id)?;
+            if is_terminal(record.status) || record.stop_requested {
+                return Err(TaskLeaseError::Fenced);
+            }
+            update(record);
+            record.publication_revision = record.publication_revision.saturating_add(1);
+            Ok(())
+        })
+    }
+
+    fn mutate_task_for_lease<R, F>(&self, id: &str, mutate: F) -> Result<R, TaskLeaseError>
+    where
+        F: FnOnce(&mut TaskRecord) -> Result<R, TaskLeaseError>,
+    {
+        if let Some(persistence) = &self.persistence {
+            let (result, record) = persistence.mutate_current_task(id, mutate)?;
+            self.install_persisted_task(id, record)?;
+            return Ok(result);
+        }
+        self.with_tasks(|tasks| {
+            let record = tasks.get_mut(id).ok_or(TaskLeaseError::NotFound)?;
+            mutate(record)
+        })
+        .map_err(|_| TaskLeaseError::Persistence("task registry lock poisoned".to_string()))?
+    }
+
+    fn install_persisted_task(
+        &self,
+        id: &str,
+        mut record: TaskRecord,
+    ) -> Result<(), TaskLeaseError> {
+        self.with_tasks(|tasks| {
+            if let Some(current) = tasks.get(id) {
+                let cancel_requested =
+                    record.stop_requested || record.control.cancel.is_cancelled();
+                record.control = current.control.clone();
+                if cancel_requested {
+                    record.control.cancel.cancel();
+                }
+            }
+            tasks.insert(id.to_string(), record);
+        })
+        .map_err(|_| TaskLeaseError::Persistence("task registry lock poisoned".to_string()))
+    }
+
+    pub(crate) fn record_typed_provider_outcome(
+        &self,
+        task_id: &str,
+        outcome: DurableTypedProviderOutcome,
+    ) -> Result<(), String> {
+        let task = self
+            .get(task_id)
+            .ok_or_else(|| format!("task '{task_id}' not found"))?;
+        if task.task_type != TaskType::MainSession {
+            return Err("typed provider outcome requires a main session task".to_string());
+        }
+        let mut outcomes = self
+            .typed_provider_outcomes
+            .lock()
+            .map_err(|_| "typed provider outcome lock poisoned".to_string())?;
+        let previous = outcomes.insert(task_id.to_string(), outcome);
+        if let Err(error) = self.persist_typed_provider_outcomes(&outcomes) {
+            match previous {
+                Some(previous) => {
+                    outcomes.insert(task_id.to_string(), previous);
+                }
+                None => {
+                    outcomes.remove(task_id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn typed_provider_outcome(
+        &self,
+        task_id: &str,
+    ) -> Option<DurableTypedProviderOutcome> {
+        self.typed_provider_outcomes
+            .lock()
+            .ok()
+            .and_then(|outcomes| outcomes.get(task_id).cloned())
+    }
+
+    pub(crate) fn clear_typed_provider_outcome(&self, task_id: &str) -> Result<(), String> {
+        let mut outcomes = self
+            .typed_provider_outcomes
+            .lock()
+            .map_err(|_| "typed provider outcome lock poisoned".to_string())?;
+        let previous = outcomes.remove(task_id);
+        if let Err(error) = self.persist_typed_provider_outcomes(&outcomes) {
+            if let Some(previous) = previous {
+                outcomes.insert(task_id.to_string(), previous);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn create_workflow(
+        &self,
+        workflow_run_id: String,
+        name: String,
+        description: String,
+        phase_count: usize,
+    ) -> TaskHandle {
+        let id = new_task_id();
+        self.activate_prepared_workflow(
+            id,
+            workflow_run_id,
+            name,
+            description,
+            phase_count,
+            now_ms(),
+        )
+        .expect("task registry insert failed")
+    }
+
+    pub(crate) fn activate_prepared_workflow(
+        &self,
+        id: String,
+        workflow_run_id: String,
+        name: String,
+        description: String,
+        phase_count: usize,
+        created_at_ms: i64,
+    ) -> Result<TaskHandle, String> {
+        let control = TaskControl {
+            cancel: CancelToken::new(),
+            pause: Arc::new(AtomicBool::new(false)),
+            stopped_by_person: Arc::new(Mutex::new(None)),
+            runs_on_its_own_thread: Arc::new(AtomicBool::new(false)),
+            gets_a_thread_of_its_own: false,
+            end_reported: Arc::new(AtomicBool::new(false)),
+            worker: Arc::new(Mutex::new(None)),
+        };
+        let sequence = self
+            .allocate_sequence()
+            .expect("submission sequence persistence failed");
+        let record = TaskRecord {
+            id: id.clone(),
+            registry_owner: self.owner_stamp(),
+            sequence,
+            parent_task_id: None,
+            task_type: TaskType::Workflow,
+            status: TaskStatus::Queued,
+            is_backgrounded: false,
+            description,
+            created_at_ms,
+            started_at_ms: None,
+            completed_at_ms: None,
+            name: Some(name),
+            agent_type: None,
+            tool: None,
+            pending_tool_call: None,
+            pending_tool_approval_response: None,
+            pending_provider_response: None,
+            workflow_run_id: Some(workflow_run_id.clone()),
+            phase_count: Some(phase_count),
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            applied_file_writes: 0,
+            external_read: None,
+            blocker: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation_id: None,
+            continuation_attempt_id: None,
+            continuation_checkpoint_id: None,
+            continuation_revision: None,
+            continuation_resumable: false,
+            continuation_indeterminate: false,
+            result: None,
+            error: None,
+            result_delivery: ResultDelivery::InBand,
+            ended_on_resume: false,
+            result_revision: 0,
+            delivery_claim_id: None,
+            delivery_claimed_at_ms: None,
+            lifetime: TaskLifetime::Task,
+            pending_child_messages: Vec::new(),
+            pending_wait: None,
+            subagent_launch_intent: None,
+            subagent_execution_started: false,
+            budget_reservation: None,
+            deadline_at_ms: None,
+            deadline_source: None,
+            wait_reason: None,
+            exit_code: None,
+            retry_count: 0,
+            output_truncated: false,
+            worker_pid: None,
+            command: None,
+            lease_owner: None,
+            lease_epoch: 0,
+            lease_expires_at_ms: None,
+            stop_requested: false,
+            publication_revision: 0,
+            control,
+        };
+
+        self.with_tasks(|tasks| {
+            if tasks.contains_key(&id) {
+                return Err(format!("task '{id}' already exists"));
+            }
+            tasks.insert(id.clone(), record);
+            self.persist_current_task(tasks, &id)
+        })
+        .map_err(|_| "task registry lock poisoned".to_string())??;
+
+        Ok(TaskHandle {
+            id,
+            task_type: TaskType::Workflow,
+            workflow_run_id: Some(workflow_run_id),
+        })
+    }
+
+    pub fn create_subagent(&self, description: String, agent_type: Option<String>) -> TaskHandle {
+        self.create_subagent_with_parent(description, agent_type, None)
+    }
+
+    pub fn create_subagent_with_parent(
+        &self,
+        description: String,
+        agent_type: Option<String>,
+        parent_task_id: Option<String>,
+    ) -> TaskHandle {
+        self.create_subagent_with_parent_and_intent(
+            description,
+            agent_type,
+            parent_task_id,
+            None,
+            false,
+        )
+    }
+
+    /// Records a subagent, with `launch_intent` when it is accepted to run
+    /// in this process, and `gets_a_thread_of_its_own` when its worker will
+    /// run it there on a thread of its own: the record says so from the
+    /// moment it can be seen.
+    pub(crate) fn create_subagent_with_parent_and_intent(
+        &self,
+        description: String,
+        agent_type: Option<String>,
+        parent_task_id: Option<String>,
+        launch_intent: Option<QueuedSubagentLaunchIntent>,
+        gets_a_thread_of_its_own: bool,
+    ) -> TaskHandle {
+        self.insert_subagent(
+            description,
+            agent_type,
+            parent_task_id,
+            launch_intent,
+            gets_a_thread_of_its_own,
+            false,
+        )
+        .expect("task registry insert failed")
+    }
+
+    pub(crate) fn insert_scheduled_run(&self, description: String) -> Result<TaskRecord, String> {
+        let handle =
+            self.insert_subagent(description, Some("general".into()), None, None, true, true)?;
+        self.get(&handle.id)
+            .ok_or_else(|| "scheduled task record is unavailable".into())
+    }
+
+    fn insert_subagent(
+        &self,
+        description: String,
+        agent_type: Option<String>,
+        parent_task_id: Option<String>,
+        launch_intent: Option<QueuedSubagentLaunchIntent>,
+        gets_a_thread_of_its_own: bool,
+        scheduled: bool,
+    ) -> Result<TaskHandle, String> {
+        if let Some(intent) = &launch_intent {
+            intent
+                .validate()
+                .expect("invalid queued subagent launch intent");
+        }
+        let mut ancestor_id = parent_task_id.clone();
+        let mut refreshed = HashSet::new();
+        while let Some(id) = ancestor_id {
+            if !refreshed.insert(id.clone()) {
+                break;
+            }
+            ancestor_id = self
+                .refresh_task_from_persistence(&id)
+                .expect("task registry parent refresh failed")
+                .and_then(|record| record.parent_task_id);
+        }
+        let id = if scheduled {
+            format!("{SCHEDULED_TASK_PREFIX}{}", uuid::Uuid::new_v4())
+        } else {
+            new_task_id()
+        };
+        let created_at_ms = now_ms();
+        let control = TaskControl {
+            cancel: CancelToken::new(),
+            pause: Arc::new(AtomicBool::new(false)),
+            stopped_by_person: Arc::new(Mutex::new(None)),
+            runs_on_its_own_thread: Arc::new(AtomicBool::new(scheduled)),
+            gets_a_thread_of_its_own,
+            end_reported: Arc::new(AtomicBool::new(false)),
+            worker: Arc::new(Mutex::new(None)),
+        };
+        let sequence = self
+            .allocate_sequence()
+            .map_err(|error| error.to_string())?;
+        let record = TaskRecord {
+            id: id.clone(),
+            registry_owner: self.owner_stamp(),
+            sequence,
+            parent_task_id,
+            task_type: TaskType::Subagent,
+            status: if scheduled {
+                TaskStatus::Running
+            } else {
+                TaskStatus::Queued
+            },
+            is_backgrounded: false,
+            description,
+            created_at_ms,
+            started_at_ms: scheduled.then_some(created_at_ms),
+            completed_at_ms: None,
+            name: None,
+            agent_type,
+            tool: None,
+            pending_tool_call: None,
+            pending_tool_approval_response: None,
+            pending_provider_response: None,
+            workflow_run_id: None,
+            phase_count: None,
+            workflow_progress: None,
+            workflow_phases: Vec::new(),
+            workflow_agents: Vec::new(),
+            workflow_script_path: None,
+            workflow_launch_input: None,
+            workflow_final_summary: None,
+            workflow_failure_count: 0,
+            usage: None,
+            applied_file_writes: 0,
+            external_read: None,
+            blocker: None,
+            subagent_current_activity: None,
+            subagent_activity_history: Vec::new(),
+            subagent_child_thread_id: None,
+            subagent_batch_id: None,
+            subagent_batch_size: None,
+            subagent_turn: None,
+            last_activity_at_ms: None,
+            continuation_id: None,
+            continuation_attempt_id: None,
+            continuation_checkpoint_id: None,
+            continuation_revision: None,
+            continuation_resumable: false,
+            continuation_indeterminate: false,
+            result: None,
+            error: None,
+            result_delivery: ResultDelivery::InBand,
+            ended_on_resume: false,
+            result_revision: 0,
+            delivery_claim_id: None,
+            delivery_claimed_at_ms: None,
+            lifetime: TaskLifetime::Task,
+            pending_child_messages: Vec::new(),
+            pending_wait: None,
+            subagent_launch_intent: launch_intent,
+            subagent_execution_started: false,
+            budget_reservation: None,
+            deadline_at_ms: None,
+            deadline_source: None,
+            wait_reason: None,
+            exit_code: None,
+            retry_count: 0,
+            output_truncated: false,
+            worker_pid: None,
+            command: None,
+            lease_owner: None,
+            lease_epoch: 0,
+            lease_expires_at_ms: None,
+            stop_requested: false,
+            publication_revision: 0,
+            control,
+        };
+
+        let cancelled_roots = self
+            .cancelled_roots
+            .lock()
+            .expect("cancelled task roots lock poisoned");
+        let mut tasks = self.inner.lock().expect("task registry lock poisoned");
+        let mut ancestor_id = record.parent_task_id.as_deref();
+        let mut inspected = HashSet::new();
+        let mut parent_cancelled = false;
+        let mut inherited_deadline: Option<i64> = None;
+        while let Some(id) = ancestor_id {
+            if !inspected.insert(id.to_string()) {
+                break;
+            }
+            if let Some(deadline) = tasks.get(id).and_then(|ancestor| ancestor.deadline_at_ms) {
+                inherited_deadline =
+                    Some(inherited_deadline.map_or(deadline, |current| current.min(deadline)));
+            }
+            if cancelled_roots.contains(id)
+                || tasks.get(id).is_some_and(|ancestor| {
+                    is_terminal(ancestor.status)
+                        || ancestor.status == TaskStatus::Stopping
+                        || ancestor.control.cancel.is_cancelled()
+                })
+            {
+                parent_cancelled = true;
+                break;
+            }
+            ancestor_id = tasks
+                .get(id)
+                .and_then(|ancestor| ancestor.parent_task_id.as_deref());
+        }
+        let mut record = record;
+        record.deadline_at_ms = inherited_deadline;
+        record.deadline_source =
+            inherited_deadline.map(|_| "inherited ancestor deadline".to_string());
+        if parent_cancelled {
+            record.blocker = None;
+            record.status = TaskStatus::Stopping;
+            record.started_at_ms = Some(now_ms());
+            record.control.cancel.cancel();
+        }
+        tasks.insert(id.clone(), record);
+        if let Err(error) = self.persist_current_task(&tasks, &id) {
+            tasks.remove(&id);
+            return Err(error);
+        }
+        drop(tasks);
+        // A new child moves the queue and live counts; a caller waiting for
+        // capacity must see it, not only its own submissions.
+        self.announce_scope();
+
+        Ok(TaskHandle {
+            id,
+            task_type: TaskType::Subagent,
+            workflow_run_id: None,
+        })
+    }
+
+    pub fn create_main_session(&self, description: String) -> TaskHandle {
+        let id = new_task_id();
+        let created_at_ms = now_ms();
+        let control = TaskControl {
+            cancel: CancelToken::new(),
+            pause: Arc::new(AtomicBool::new(false)),
+            stopped_by_person: Arc::new(Mutex::new(None)),
+            runs_on_its_own_thread: Arc::new(AtomicBool::new(false)),
+            gets_a_thread_of_its_own: false,
+            end_reported: Arc::new(AtomicBool::new(false)),
+            worker: Arc::new(Mutex::new(None)),
+        };
+        let sequence = self
+            .allocate_sequence()
+            .expect("submission sequence persistence failed");
+        let record = TaskRecord {
+            id: id.clone(),
+            registry_owner: self.owner_stamp(),
+            sequence,
+            parent_task_id: None,
+            task_type: TaskType::MainSession,
+            status: TaskStatus::Queued,
+            is_backgrounded: false,
