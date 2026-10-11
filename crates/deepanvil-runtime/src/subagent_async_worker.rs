@@ -783,3 +783,788 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                     continuation_error("failed to commit async continuation terminal", &error);
                 let error = async_subagent_result_payload(error, Some(completed_task.payload()));
                 let _ =
+                    task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, error, usage);
+                return 1;
+            }
+        };
+        output = append_projection_footer(output, Some(&projection));
+        if let Err(error) = activity.publish_payload(SubagentActivityPayload::Completed {
+            status: terminal_status.clone(),
+            output: Some(DisplayText::new(&output)),
+            error: None,
+            usage: Some(child_cost_tracker.totals()),
+        }) {
+            let error = format!("child activity terminal could not be durably published: {error}");
+            let error = async_subagent_result_payload(
+                error,
+                Some(
+                    completed_task
+                        .with_status(RuntimeTaskStatus::Failed)
+                        .payload(),
+                ),
+            );
+            let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, error, usage);
+            return 1;
+        }
+        let output = async_subagent_result_payload(output, Some(completed_task.payload()));
+        if task_registry
+            .complete_with_usage_and_lease(&task_lease, &agent_id, output, usage)
+            .is_ok()
+        {
+            return 0;
+        }
+    } else {
+        let mut error = match &child.status {
+            RunStatus::Blocked { blocker } => {
+                crate::runtime_subagent_call::blocked_subagent_output(blocker)
+            }
+            _ => child
+                .error
+                .or(child.final_message)
+                .unwrap_or_else(|| format!("subagent ended with status {:?}", child.status)),
+        };
+        append_worktree_outcome(&mut error, worktree.as_ref());
+        let terminal = match child.status {
+            RunStatus::Cancelled => AgentTerminal::Cancelled {
+                reason: Some(error.clone()),
+            },
+            _ => AgentTerminal::Failed {
+                error: error.clone(),
+            },
+        };
+        let projection = match commit_async_terminal(
+            &coordinator,
+            &continuation_lease,
+            Some(&shared_revision),
+            terminal,
+        ) {
+            Ok(projection) => projection,
+            Err(commit_error) => {
+                let error = format!(
+                    "{error}\n\nfailed to commit async continuation terminal: {commit_error}"
+                );
+                let error = async_subagent_result_payload(
+                    error,
+                    Some(
+                        completed_task
+                            .with_status(RuntimeTaskStatus::Failed)
+                            .payload(),
+                    ),
+                );
+                let _ =
+                    task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, error, usage);
+                return 1;
+            }
+        };
+        let mut error = append_projection_footer(error, Some(&projection));
+        if let Err(activity_error) = activity.publish_payload(SubagentActivityPayload::Completed {
+            status: terminal_status,
+            output: None,
+            error: Some(DisplayText::new(&error)),
+            usage: Some(child_cost_tracker.totals()),
+        }) {
+            error.push_str(&format!(
+                "\n\nchild activity terminal could not be durably published: {activity_error}"
+            ));
+        }
+        let error = async_subagent_result_payload(error, Some(completed_task.payload()));
+        let settlement = if let RunStatus::Blocked { blocker } = &child.status {
+            task_registry.block_with_usage_and_lease(
+                &task_lease,
+                &agent_id,
+                error,
+                blocker.clone(),
+                usage,
+            )
+        } else {
+            task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, error, usage)
+        };
+        if settlement.is_ok() {
+            return 1;
+        }
+    }
+    1
+}
+
+fn restore_worker_agent(
+    config: &mut RunConfig,
+    request: &subagent::SubagentRequest,
+    prepared: &PreparedContinuation,
+) -> Result<(), String> {
+    if request.frozen_agent != prepared.compatibility.frozen_agent {
+        return Err("custom agent launch snapshot does not match the durable continuation".into());
+    }
+    if request.frozen_agent.is_some()
+        && (request.subagent_type.identifier() != prepared.compatibility.subagent_type
+            || request.model != prepared.compatibility.model)
+    {
+        return Err("custom agent launch identity does not match the durable continuation".into());
+    }
+    subagent::apply_frozen_agent(
+        config,
+        &request.subagent_type,
+        prepared.compatibility.frozen_agent.as_ref(),
+        prepared.compatibility.reasoning_effort,
+    )
+}
+
+pub(crate) fn launch_async_subagent(
+    context: AsyncSubagentLaunchContext<'_>,
+) -> AsyncSubagentLaunchOutput {
+    if context.task_registry.is_process_local()
+        || context.parent_fence.is_none()
+        || context.activity_ingress.is_none()
+    {
+        return AsyncSubagentLaunchOutput {
+            task: None,
+            result: tool_types::ToolResult::failed_before_start(
+                context.tool_request,
+                "async subagents require persistent task ownership and an actor-owned parent fence and activity ingress",
+                None,
+            ),
+        };
+    }
+
+    let registry = context.task_registry.clone();
+    let config = context.config.clone();
+    let limits = config.subagents.limits;
+    let submission = match registry.execution_scope(&limits).submit_subagent(
+        context.request.description.clone(),
+        serialized_subagent_type(&context.request.subagent_type),
+        context.root_task_id.map(str::to_owned),
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        Ok(submission) => submission,
+        Err(error) => {
+            return AsyncSubagentLaunchOutput {
+                result: tool_types::ToolResult::failed_before_start(
+                    context.tool_request,
+                    error.message(),
+                    None,
+                ),
+                task: None,
+            };
+        }
+    };
+    let task_id = submission.task_id;
+    if submission.cancelled {
+        return async_launch_output(
+            &registry,
+            &task_id,
+            tool_types::ToolResult::cancelled_before_start(
+                context.tool_request,
+                "parent cancelled",
+            ),
+        );
+    }
+    registry.mark_subagent_result_pending(&task_id);
+    if let Some(reservation) = &context.request.budget_reservation {
+        if let Err(error) = reservation.bind_task(&task_id).and_then(|_| {
+            registry
+                .bind_child_budget(&task_id, reservation.clone())
+                .map_err(io::Error::other)
+        }) {
+            let _ = registry.fail(&task_id, error.to_string());
+            return async_launch_output(
+                &registry,
+                &task_id,
+                tool_types::ToolResult::failed_before_start(
+                    context.tool_request,
+                    error.to_string(),
+                    None,
+                ),
+            );
+        }
+    }
+    let mut budget_guard = crate::child_budget_ledger::PendingChildBudget::new(
+        context.request.budget_reservation.clone(),
+    );
+
+    if let Some(duration) = context.request.deadline_ms {
+        let deadline = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(duration.min(i64::MAX as u64) as i64);
+        let _ = registry.set_deadline_at(&task_id, deadline, "caller deadline");
+    }
+    let result = tool_types::ToolResult::running(context.tool_request, serde_json::json!({
+        "task_id": task_id, "agent_id": task_id, "accepted": true,
+        "status": if submission.admission == crate::execution_scope::Admission::Started { "running" } else { "queued" },
+        "wait_reason": if submission.admission == crate::execution_scope::Admission::Queued { Some("execution_capacity") } else { None },
+    }).to_string(), false);
+    let cwd = context.cwd.to_path_buf();
+    let tool_request = context.tool_request.clone();
+    let request = context.request;
+    let depth = context.subagent_depth;
+    let root = context.root_task_id.map(str::to_owned);
+    let fence = context.parent_fence;
+    let ingress = context.activity_ingress;
+    let child_registry = registry.clone();
+    let child_id = task_id.clone();
+    let queued =
+        registry
+            .scope_arbiter()
+            .enqueue(registry.clone(), task_id.clone(), limits, move || {
+                budget_guard.start();
+                let output = launch_admitted_async_subagent(
+                    AsyncSubagentLaunchContext {
+                        config: &config,
+                        cwd: &cwd,
+                        tool_request: &tool_request,
+                        request,
+                        subagent_depth: depth,
+                        task_registry: &child_registry,
+                        root_task_id: root.as_deref(),
+                        parent_fence: fence,
+                        activity_ingress: ingress,
+                        enforce_admission: false,
+                    },
+                    &child_id,
+                );
+                if output.result.terminal().started == tool_types::ToolInvocationStarted::No
+                    && let Some(reservation) = &budget_guard.reservation
+                    && let Err(error) =
+                        reservation.settle(deepanvil_core::budget::BudgetUsage::default())
+                {
+                    let _ = child_registry.fail(
+                        &child_id,
+                        format!("child budget settlement failed: {error}"),
+                    );
+                }
+                if matches!(
+                    output.result.status,
+                    deepanvil_core::tool_types::ToolStatus::Failed
+                ) {
+                    let _ = child_registry.fail(
+                        &child_id,
+                        output
+                            .result
+                            .output
+                            .unwrap_or_else(|| "launch failed".into()),
+                    );
+                }
+            });
+    if let Err(error) = queued {
+        let _ = registry.fail(&task_id, error.to_string());
+        return async_launch_output(
+            &registry,
+            &task_id,
+            tool_types::ToolResult::failed_before_start(
+                context.tool_request,
+                error.to_string(),
+                None,
+            ),
+        );
+    }
+    async_launch_output(&registry, &task_id, result)
+}
+
+fn launch_admitted_async_subagent(
+    context: AsyncSubagentLaunchContext<'_>,
+    submitted_task_id: &str,
+) -> AsyncSubagentLaunchOutput {
+    let AsyncSubagentLaunchContext {
+        config,
+        cwd,
+        tool_request,
+        request,
+        subagent_depth,
+        task_registry,
+        root_task_id,
+        parent_fence,
+        activity_ingress,
+        enforce_admission,
+    } = context;
+    let mut request = subagent::with_delegation_snapshot(
+        request,
+        deepanvil_core::config::DelegationSnapshot::from_config(config),
+    );
+    if task_registry.is_process_local() {
+        return AsyncSubagentLaunchOutput {
+            result: tool_types::ToolResult::failed(
+                tool_request,
+                "background subagents require persistent task ownership; enable saved history for this run",
+                None,
+            ),
+            task: None,
+        };
+    }
+    if parent_fence.is_none() {
+        return AsyncSubagentLaunchOutput {
+            result: tool_types::ToolResult::failed(
+                tool_request,
+                "async subagents require an actor-owned parent operation fence",
+                None,
+            ),
+            task: None,
+        };
+    }
+    let Some(activity_ingress) = activity_ingress else {
+        return AsyncSubagentLaunchOutput {
+            result: tool_types::ToolResult::failed(
+                tool_request,
+                "async subagents require an actor-owned activity ingress for pre-launch Started",
+                None,
+            ),
+            task: None,
+        };
+    };
+    // Capacity is decided by the scope, before any durable task or OS process
+    // exists. Only a real boundary refuses; a full execution pool is not a
+    // refusal, it is a queue position, so the child is still accepted and the
+    // caller is told it is waiting rather than being asked to resubmit.
+    if enforce_admission {
+        let scope = task_registry.execution_scope(&config.subagents.limits);
+        if let Some(refusal) = scope.refuses() {
+            return AsyncSubagentLaunchOutput {
+                result: tool_types::ToolResult::failed_before_start(
+                    tool_request,
+                    refusal.message(),
+                    None,
+                ),
+                task: None,
+            };
+        }
+    }
+    let coordinator = match ChildAgentCoordinator::new(task_registry.clone()) {
+        Ok(coordinator) => coordinator,
+        Err(error) => {
+            return AsyncSubagentLaunchOutput {
+                result: tool_types::ToolResult::failed(
+                    tool_request,
+                    continuation_error("failed to initialize async continuation", &error),
+                    None,
+                ),
+                task: None,
+            };
+        }
+    };
+    let source = match request.resume_from.as_deref() {
+        Some(selector) => match coordinator.prepared(selector) {
+            Ok(source) => Some(source),
+            Err(error) => {
+                return AsyncSubagentLaunchOutput {
+                    result: tool_types::ToolResult::failed(
+                        tool_request,
+                        continuation_error("failed to resolve async continuation", &error),
+                        None,
+                    ),
+                    task: None,
+                };
+            }
+        },
+        None => None,
+    };
+    let agent_type = source
+        .as_ref()
+        .map(|source| source.compatibility.subagent_type.clone())
+        .or_else(|| serialized_subagent_type(&request.subagent_type));
+    let _ = agent_type;
+    let agent_id = submitted_task_id.to_owned();
+    if task_registry.is_cancelled(&agent_id) {
+        let _ = task_registry.stop(
+            &agent_id,
+            "Task stopped because its foreground owner was cancelled".to_string(),
+        );
+        return async_launch_output(
+            task_registry,
+            &agent_id,
+            tool_types::ToolResult::cancelled_before_start(
+                tool_request,
+                "the foreground operation was cancelled before the async subagent started",
+            ),
+        );
+    }
+    if let Some(source) = source.as_ref()
+        && let Err(error) = validate_resume_overrides(
+            tool_request,
+            &request.subagent_type,
+            request.model.as_deref(),
+            request.isolation,
+            source,
+        )
+    {
+        let _ = task_registry.fail(&agent_id, error.clone());
+        return async_launch_output(
+            task_registry,
+            &agent_id,
+            tool_types::ToolResult::failed(tool_request, error, None),
+        );
+    }
+    request.subagent_type = source
+        .as_ref()
+        .map(|source| SubagentType::from_str(&source.compatibility.subagent_type))
+        .unwrap_or(request.subagent_type);
+    request.model = source
+        .as_ref()
+        .map(|source| source.compatibility.model.clone())
+        .unwrap_or(request.model);
+    request.isolation = source
+        .as_ref()
+        .map(|source| source.compatibility.isolation)
+        .unwrap_or(request.isolation);
+    let mcp_registry =
+        deepanvil_mcp::initialize_registry(&config.mcp_servers, config.mcp_credentials_path.clone());
+    mcp_registry.wait_for_startup(&|| false);
+    // A custom agent's effort is frozen with it, beside its definition: a
+    // resume takes the continuation's, a launch the one the freeze chose.
+    let source_effort = source
+        .as_ref()
+        .map(|source| source.compatibility.reasoning_effort);
+    let freeze_result = if let Some(source) = &source {
+        subagent::restore_frozen_agent(config, source).map(|frozen| {
+            request.frozen_agent = frozen;
+        })
+    } else {
+        subagent::freeze_agent_request(None, config, cwd, &mcp_registry, &mut request)
+    };
+    if let Err(error) = freeze_result {
+        let _ = task_registry.fail(&agent_id, error.clone());
+        return async_launch_output(
+            task_registry,
+            &agent_id,
+            tool_types::ToolResult::failed_before_start(tool_request, error, None),
+        );
+    }
+    if let Some(frozen) = &request.frozen_agent {
+        request.delegation = Some(frozen.delegation.clone());
+    }
+    let frozen_effort = request
+        .frozen_agent
+        .as_ref()
+        .and(source_effort.unwrap_or(request.reasoning_effort));
+    let delegation = request
+        .delegation
+        .clone()
+        .unwrap_or_else(|| deepanvil_core::config::DelegationSnapshot::from_config(config));
+    let mut child_config = config.clone();
+    delegation.apply_to(&mut child_config, request.model.clone());
+    if let Err(error) = subagent::apply_frozen_agent(
+        &mut child_config,
+        &request.subagent_type,
+        request.frozen_agent.as_ref(),
+        frozen_effort,
+    ) {
+        let _ = task_registry.fail(&agent_id, error.clone());
+        return async_launch_output(
+            task_registry,
+            &agent_id,
+            tool_types::ToolResult::failed_before_start(tool_request, error, None),
+        );
+    }
+    request.model = child_config.model.as_option();
+    let launch_worktree =
+        match prepare_async_launch_worktree(source.as_ref(), request.isolation, cwd) {
+            Ok(worktree) => worktree,
+            Err(error) => {
+                let _ = task_registry.fail(&agent_id, error.clone());
+                return async_launch_output(
+                    task_registry,
+                    &agent_id,
+                    tool_types::ToolResult::failed(tool_request, error, None),
+                );
+            }
+        };
+    let worktree_binding = launch_worktree
+        .worker
+        .as_ref()
+        .map(|worktree| WorktreeBinding {
+            repo_root: worktree.repo_root.display().to_string(),
+            path: worktree.path.display().to_string(),
+        });
+    let effective_cwd = launch_worktree.child_cwd.display().to_string();
+    let (compatibility_model, compatibility_hash) = match compute_resumable_model_compatibility(
+        source.as_ref(),
+        &request.subagent_type,
+        request.model.as_deref(),
+        request.isolation,
+        &effective_cwd,
+        worktree_binding.as_ref(),
+        &delegation,
+        &mcp_registry,
+        &child_config.external_tools,
+        request.frozen_agent.as_ref(),
+    ) {
+        Ok(compatibility) => compatibility,
+        Err(error) => {
+            let worktree = launch_worktree.finish_fresh();
+            let mut error = continuation_error("failed to compute async compatibility", &error);
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            let _ = task_registry.fail(&agent_id, error.clone());
+            return async_launch_output(
+                task_registry,
+                &agent_id,
+                tool_types::ToolResult::failed(tool_request, error, None),
+            );
+        }
+    };
+    let compatibility = ContinuationCompatibility {
+        subagent_type: serialized_subagent_type(&request.subagent_type)
+            .unwrap_or_else(|| "general".to_string()),
+        frozen_agent: request.frozen_agent.clone(),
+        reasoning_effort: frozen_effort,
+        model: compatibility_model,
+        isolation: request.isolation,
+        effective_cwd,
+        worktree: worktree_binding,
+        compatibility_hash,
+    };
+    let prompt_id = AgentPromptId::new();
+    let prepared = match source.as_ref() {
+        Some(_) => coordinator.prepare_resume_with_parent_fence(
+            ResumeContinuationInput {
+                selector: request
+                    .resume_from
+                    .clone()
+                    .expect("resolved async resume source has selector"),
+                parent_task_id: root_task_id.map(str::to_string),
+                task_id: agent_id.clone(),
+                prompt_id,
+                compatibility,
+            },
+            parent_fence.as_ref(),
+        ),
+        None => coordinator.create_with_fork(
+            CreateContinuationInput {
+                continuation_id: Some(AgentContinuationId::new()),
+                parent_task_id: root_task_id.map(str::to_string),
+                task_id: agent_id.clone(),
+                prompt_id,
+                compatibility,
+            },
+            request.fork_prefix_ref,
+        ),
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let worktree = launch_worktree.finish_fresh();
+            let mut error = continuation_error("failed to prepare async continuation", &error);
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            let _ = task_registry.fail(&agent_id, error.clone());
+            return async_launch_output(
+                task_registry,
+                &agent_id,
+                tool_types::ToolResult::failed(tool_request, error, None),
+            );
+        }
+    };
+    // Persist the actor-issued detached owner before the worker is spawned.
+    // The worker later reloads this binding after adoption; configuration
+    // compatibility hashes are not used as authority credentials.
+    let detached_binding = match task_registry.register_detached_subagent_binding(
+        &agent_id,
+        &agent_id,
+        prepared.attempt_id.clone(),
+        TaskRevision::try_new(1).expect("one is a valid task revision"),
+        parent_fence,
+    ) {
+        Ok(binding) => binding,
+        Err(error) => {
+            let worktree = launch_worktree.finish_fresh();
+            let mut error = format!("failed to persist detached subagent owner: {error}");
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            let projection = coordinator
+                .commit_prepared_terminal(
+                    &prepared,
+                    AgentTerminal::Failed {
+                        error: error.clone(),
+                    },
+                )
+                .ok();
+            let error = append_projection_footer(error, projection.as_ref());
+            let _ = task_registry.fail(&agent_id, error.clone());
+            return async_launch_output(
+                task_registry,
+                &agent_id,
+                tool_types::ToolResult::failed(tool_request, error, None),
+            );
+        }
+    };
+    let child_turn_id = TurnId::new();
+    let parent_activity = Arc::new(ChildAgentActivityEmitter::new(
+        SubagentActivityIdentity {
+            task_id: SurfaceTaskId::try_new(agent_id.clone())
+                .expect("async task registry created a non-empty task id"),
+            subagent_id: SurfaceSubagentId::try_new(agent_id.clone())
+                .expect("async task registry created a non-empty task id"),
+            attempt_id: prepared.attempt_id.clone(),
+            turn_id: child_turn_id.clone(),
+            owner: SubagentActivityOwner::DetachedTask {
+                task_id: SurfaceTaskId::try_new(agent_id.clone())
+                    .expect("async task registry created a non-empty task id"),
+                task_revision: detached_binding.task_revision,
+                authority_digest: detached_binding.authority_digest,
+            },
+        },
+        Arc::new(SurfaceActivitySink {
+            ingress: activity_ingress.clone(),
+        }),
+    ));
+    if let Err(error) = parent_activity.publish_payload(SubagentActivityPayload::Started {
+        description: DisplayText::new(&request.description),
+        batch_id: format!("async-{agent_id}"),
+        batch_size: 1,
+    }) {
+        let worktree = launch_worktree.finish_fresh();
+        let mut message = format!("failed to commit async subagent Started activity: {error}");
+        append_worktree_outcome(&mut message, worktree.as_ref());
+        // The surface sequence starts at one. If Started itself was rejected,
+        // publishing a sequence-two terminal would create an orphaned gap.
+        // Keep the durable continuation/task state fail-closed and let the
+        // rejected Started remain absent from the surface projection.
+        let projection = match coordinator.commit_prepared_terminal(
+            &prepared,
+            AgentTerminal::Failed {
+                error: message.clone(),
+            },
+        ) {
+            Ok(projection) => Some(projection),
+            Err(commit_error) => {
+                message.push_str(&format!(
+                    "\n\nfailed to commit async continuation terminal: {commit_error}"
+                ));
+                None
+            }
+        };
+        let message = append_projection_footer(message, projection.as_ref());
+        let _ = task_registry.fail(&agent_id, message.clone());
+        return async_launch_output(
+            task_registry,
+            &agent_id,
+            tool_types::ToolResult::failed(tool_request, message, None),
+        );
+    }
+    if let Err(error) = task_registry.mark_worker_spawned(&agent_id, 0) {
+        let worktree = launch_worktree.finish_fresh();
+        let mut error = error;
+        append_worktree_outcome(&mut error, worktree.as_ref());
+        error = finish_async_launch_failure(&coordinator, &prepared, &parent_activity, error);
+        let _ = task_registry.fail(&agent_id, error.clone());
+        return async_launch_output(
+            task_registry,
+            &agent_id,
+            tool_types::ToolResult::failed(tool_request, error, None),
+        );
+    }
+    match spawn_async_subagent_worker(AsyncSubagentWorkerSpawnContext {
+        config: &child_config,
+        cwd,
+        child_cwd: &launch_worktree.child_cwd,
+        task_session_id: task_registry.session_id(),
+        agent_id: &agent_id,
+        request: &request,
+        child_depth: subagent_depth + 1,
+        worktree: launch_worktree.worker.as_ref(),
+        permission_response_public_key: &detached_binding.permission_response_public_key,
+        child_turn_id: &child_turn_id,
+        activity_start_precommitted: true,
+    }) {
+        Ok((child, process_job)) => {
+            if let Err(error) =
+                task_registry.adopt_subagent_worker_with_job(&agent_id, child, process_job)
+            {
+                let worktree = launch_worktree.finish_fresh();
+                let mut error = format!("failed to own async subagent worker: {error}");
+                append_worktree_outcome(&mut error, worktree.as_ref());
+                error =
+                    finish_async_launch_failure(&coordinator, &prepared, &parent_activity, error);
+                let _ = task_registry.fail(&agent_id, error.clone());
+                return async_launch_output(
+                    task_registry,
+                    &agent_id,
+                    tool_types::ToolResult::failed(tool_request, error, None),
+                );
+            }
+            launch_worktree.detach();
+        }
+        Err(error) => {
+            let worktree = launch_worktree.finish_fresh();
+            let mut error = format!("failed to start async subagent worker: {error}");
+            append_worktree_outcome(&mut error, worktree.as_ref());
+            error = finish_async_launch_failure(&coordinator, &prepared, &parent_activity, error);
+            let _ = task_registry.fail(&agent_id, error.clone());
+            return async_launch_output(
+                task_registry,
+                &agent_id,
+                tool_types::ToolResult::failed(tool_request, error, None),
+            );
+        }
+    }
+
+    let projection = coordinator.projection(&agent_id).ok();
+    let output = serde_json::json!({
+        "status": "async_launched",
+        "agent_id": agent_id,
+        "description": request.description,
+        "continuation_id": projection.as_ref().map(|projection| projection.continuation_id.to_string()),
+        "attempt_id": projection.as_ref().map(|projection| projection.attempt_id.to_string()),
+        "checkpoint_id": projection.as_ref().and_then(|projection| projection.checkpoint_id.as_ref().map(ToString::to_string)),
+        "resumable": projection.as_ref().is_some_and(|projection| projection.resumable),
+        "indeterminate": projection.as_ref().is_some_and(|projection| projection.indeterminate),
+    })
+    .to_string();
+    async_launch_output(
+        task_registry,
+        &agent_id,
+        tool_types::ToolResult::completed(tool_request, output, false),
+    )
+}
+
+fn async_launch_output(
+    task_registry: &TaskRegistry,
+    agent_id: &str,
+    result: tool_types::ToolResult,
+) -> AsyncSubagentLaunchOutput {
+    AsyncSubagentLaunchOutput {
+        result,
+        task: task_registry.summary(agent_id),
+    }
+}
+
+fn finish_async_launch_failure(
+    coordinator: &ChildAgentCoordinator,
+    prepared: &PreparedContinuation,
+    activity: &ChildAgentActivityEmitter,
+    mut error: String,
+) -> String {
+    let projection = match coordinator.commit_prepared_terminal(
+        prepared,
+        AgentTerminal::Failed {
+            error: error.clone(),
+        },
+    ) {
+        Ok(projection) => Some(projection),
+        Err(commit_error) => {
+            error.push_str(&format!(
+                "\n\nfailed to commit async continuation terminal: {commit_error}"
+            ));
+            None
+        }
+    };
+    error = append_projection_footer(error, projection.as_ref());
+    if let Err(activity_error) = activity.publish_payload(SubagentActivityPayload::Completed {
+        status: SurfaceSubagentTerminalStatus::Failed,
+        output: None,
+        error: Some(DisplayText::new(&error)),
+        usage: None,
+    }) {
+        error.push_str(&format!(
+            "\n\nchild activity terminal could not be durably published: {activity_error}"
+        ));
+    }
+    error
+}
+
+fn prepare_async_launch_worktree(
+    source: Option<&PreparedContinuation>,
+    isolation: SubagentIsolation,
+    parent_cwd: &Path,
+) -> Result<AsyncLaunchWorktree, String> {
+    if let Some(source) = source {
+        let child_cwd = PathBuf::from(&source.compatibility.effective_cwd);
+        if !child_cwd.is_dir() {
+            return Err(
+                "continuation_incompatible: inherited effective cwd is missing or not a directory"
+                    .to_string(),
+            );
+        }
