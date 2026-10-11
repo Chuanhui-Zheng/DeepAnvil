@@ -797,3 +797,802 @@ pub(crate) fn prepare_directory(path: &Path) -> io::Result<()> {
             builder.mode(0o700);
         }
         builder.create(path)?;
+    }
+    check_components(path)?;
+    check_private(&fs::symlink_metadata(path)?, true)
+}
+
+pub(crate) fn check_components(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(invalid("task output root must be absolute"));
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(invalid("task output root cannot contain parent traversal"));
+        }
+        current.push(component);
+        // A Windows drive prefix such as `D:` is drive-relative until the
+        // following root component is appended, so it cannot be inspected yet.
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if is_link(&meta) => {
+                // macOS exposes its system temp directories through these aliases.
+                #[cfg(target_os = "macos")]
+                if current == Path::new("/var") || current == Path::new("/tmp") {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "task output path contains a symlink",
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(invalid("task output root is not a directory"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            check_private(&fs::symlink_metadata(path)?, false)?;
+            open_nofollow_nonblocking(path).map_err(io::Error::other)?
+        }
+        Err(error) => return Err(error),
+    };
+    verify_identity(path, &file, false)?;
+    Ok(file)
+}
+
+fn existing_private_file(path: &Path) -> io::Result<File> {
+    check_private(&fs::symlink_metadata(path)?, false)?;
+    let file = open_nofollow_nonblocking(path).map_err(io::Error::other)?;
+    verify_identity(path, &file, false)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.open(path)
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn check_private(meta: &fs::Metadata, directory: bool) -> io::Result<()> {
+    if is_link(meta) || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe task output artifact type",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+            || (!directory && meta.nlink() != 1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "task output artifacts must be private and owned by the current user",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_identity(path: &Path, file: &File, directory: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    check_private(&meta, directory)?;
+    let opened = file.metadata()?;
+    check_private(&opened, directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "task output artifact was replaced",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_named_path(path: &Path, directory: bool) -> io::Result<()> {
+    check_private(&fs::symlink_metadata(path)?, directory)
+}
+
+fn check_sidecars(root: &Path) -> io::Result<()> {
+    for name in [
+        "archive.sqlite3-journal",
+        "archive.sqlite3-wal",
+        "archive.sqlite3-shm",
+    ] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(meta) => check_private(&meta, false)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn io_context(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
+pub(super) fn missing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "task output archive entry is missing or expired in this session",
+    )
+}
+
+fn sql_error(error: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("task output archive unavailable: {error}"))
+}
+
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::other("task output archive lock poisoned")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn archive(root: &Path, limits: ArchiveLimits) -> OutputArchive {
+        OutputArchive::open_exclusive(root, "test-session", limits).unwrap()
+    }
+
+    fn register(archive: &mut OutputArchive, suffix: &str) {
+        archive
+            .register(
+                &format!("shell-{suffix}"),
+                &format!("task-{suffix}"),
+                false,
+                false,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn archive_pages_match_memory_utf8_contract_and_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = archive(&temp.path().join("output"), ArchiveLimits::default());
+        register(&mut archive, "one");
+        let empty = archive.read("task-one", 0, 10).unwrap();
+        assert_eq!(empty.bytes_total, 0);
+        assert_eq!(empty.next_offset, 0);
+        assert_eq!(empty.combined, "");
+        let memory = super::super::TaskOutputStore::new();
+        for (stream, text) in [
+            (TaskOutputStream::Stdout, "first\n"),
+            (TaskOutputStream::Stderr, "\u{9519}\u{8bef}\n"),
+            (TaskOutputStream::Stdout, "last\n"),
+        ] {
+            archive.append("task-one", stream, text).unwrap();
+            memory.append("task-one", stream, text).unwrap();
+        }
+        for from in 0..=18 {
+            for limit in 0..=20 {
+                let page = archive.read("task-one", from, limit).unwrap();
+                assert_eq!(
+                    page,
+                    memory.read_delta("task-one", from, limit).unwrap(),
+                    "offset={from}, limit={limit}"
+                );
+                assert_eq!(archive.read("task-one", from, limit).unwrap(), page);
+            }
+        }
+        for limit in 0..=20 {
+            assert_eq!(
+                archive.tail("task-one", limit).unwrap(),
+                memory.tail("task-one", limit).unwrap()
+            );
+        }
+        let first = archive.read("task-one", 0, 6).unwrap();
+        let next = archive.read("task-one", first.next_offset, 7).unwrap();
+        assert_eq!(first.combined, "first\n");
+        assert_eq!(next.stderr, "\u{9519}\u{8bef}\n");
+        assert_eq!(archive.read("task-one", 18, 10).unwrap().bytes_read, 0);
+        for from in [19, usize::MAX] {
+            assert_eq!(
+                archive.read("task-one", from, 8).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            archive.read("missing", 0, 8).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            archive.shell("../shell-one").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn archive_caps_trim_utf8_and_keep_absolute_stream_prefixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = archive(
+            &temp.path().join("output"),
+            ArchiveLimits {
+                task_bytes: 4,
+                ..ArchiveLimits::default()
+            },
+        );
+        register(&mut archive, "one");
+        archive
+            .append("task-one", TaskOutputStream::Stdout, "a\u{9519}\u{8bef}b")
+            .unwrap();
+        let page = archive.read("task-one", 0, 99).unwrap();
+        assert_eq!(page.combined, "\u{8bef}b");
+        assert_eq!(
+            (
+                page.omitted_prefix_bytes,
+                page.stdout_prefix_bytes,
+                page.bytes_total
+            ),
+            (4, 4, 8)
+        );
+        archive
+            .append("task-one", TaskOutputStream::Stderr, "!!")
+            .unwrap();
+        let page = archive.read("task-one", 0, 99).unwrap();
+        assert_eq!(page.combined, "b!!");
+        assert_eq!(
+            (
+                page.omitted_prefix_bytes,
+                page.stdout_prefix_bytes,
+                page.stderr_prefix_bytes
+            ),
+            (7, 7, 0)
+        );
+        assert_eq!(page.next_offset, 10);
+    }
+
+    #[test]
+    fn archive_bounds_session_bytes_chunk_rows_and_task_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        let mut archive = archive(
+            &root,
+            ArchiveLimits {
+                task_bytes: 12,
+                session_bytes: 12,
+                tasks: 2,
+                chunks: 3,
+            },
+        );
+        register(&mut archive, "one");
+        archive
+            .append("task-one", TaskOutputStream::Stdout, "12345678")
+            .unwrap();
+        register(&mut archive, "two");
+        archive
+            .append("task-two", TaskOutputStream::Stderr, "abcdefgh")
+            .unwrap();
+        let trimmed = archive.read("task-one", 0, 20).unwrap();
+        assert_eq!(trimmed.combined, "");
+        assert_eq!((trimmed.omitted_prefix_bytes, trimmed.bytes_total), (8, 8));
+        assert!(
+            archive
+                .register("shell-three", "task-three", false, false)
+                .is_err()
+        );
+        archive.finish("task-one", "exited", Some(0)).unwrap();
+        register(&mut archive, "three");
+        assert_eq!(
+            archive.shell("shell-one").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        for _ in 0..20 {
+            archive
+                .append("task-three", TaskOutputStream::Stdout, "x")
+                .unwrap();
+        }
+        let (bytes, chunks): (usize, usize) = archive
+            .connection
+            .query_row("SELECT bytes, chunks FROM usage WHERE id = 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert!(bytes <= 12);
+        assert!(chunks <= 3);
+        assert_eq!(
+            archive
+                .read("task-three", 0, 100)
+                .unwrap()
+                .omitted_prefix_bytes,
+            17
+        );
+        let count: usize = archive
+            .connection
+            .query_row("SELECT COUNT(*) FROM shells", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let size: u64 = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(size < 1024 * 1024, "small archive grew to {size} bytes");
+    }
+
+    #[test]
+    fn archive_page_allocation_and_chunk_sizes_are_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = archive(&temp.path().join("output"), ArchiveLimits::default());
+        register(&mut archive, "one");
+        let text = format!(
+            "{}\u{9519}{}",
+            "a".repeat(CHUNK_BYTES - 1),
+            "b".repeat(MAX_PAGE_BYTES)
+        );
+        archive
+            .append("task-one", TaskOutputStream::Stdout, &text)
+            .unwrap();
+        let page = archive.read("task-one", 0, usize::MAX).unwrap();
+        assert!(page.combined.len() <= MAX_PAGE_BYTES + 3);
+        assert_eq!(&text[..page.next_offset], page.combined);
+        let next = archive
+            .read("task-one", page.next_offset, usize::MAX)
+            .unwrap();
+        assert_eq!(page.combined + &next.combined, text);
+        let max_chunk: usize = archive
+            .connection
+            .query_row("SELECT MAX(length(content)) FROM chunks", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(max_chunk <= CHUNK_BYTES + 3);
+    }
+
+    #[test]
+    fn archive_reopen_preserves_mapping_cursor_and_completed_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        {
+            let mut archive = archive(&root, ArchiveLimits::default());
+            archive
+                .register("shell-one", "task-one", true, true)
+                .unwrap();
+            archive
+                .append("task-one", TaskOutputStream::Stdout, "complete")
+                .unwrap();
+            archive.set_cursor("shell-one", 3).unwrap();
+            archive.finish("task-one", "exited", Some(7)).unwrap();
+        }
+        let archive = archive(&root, ArchiveLimits::default());
+        let shell = archive.shell("shell-one").unwrap();
+        assert_eq!(
+            (
+                shell.task_id.as_str(),
+                shell.state.as_str(),
+                shell.exit_code,
+                shell.cursor
+            ),
+            ("task-one", "exited", Some(7), 3)
+        );
+        assert!(shell.requested_pty && shell.effective_pty);
+        assert_eq!(
+            archive.read("task-one", shell.cursor, 99).unwrap().combined,
+            "plete"
+        );
+        assert!(archive.verify_session("other-session").is_err());
+    }
+
+    #[test]
+    fn archive_owner_lock_and_process_restart_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        let run_child = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env_remove("DEEPANVIL_HOME")
+                .args([
+                    "--exact",
+                    "task_output::persistence::tests::archive_process_fixture",
+                    "--nocapture",
+                ])
+                .env("DEEPANVIL_OUTPUT_TEST_ROOT", &root)
+                .env("DEEPANVIL_OUTPUT_TEST_MODE", mode)
+                .output()
+                .unwrap()
+        };
+        {
+            let _owner = archive(&root, ArchiveLimits::default());
+            let result = run_child("locked");
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        let result = run_child("write");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let archive = archive(&root, ArchiveLimits::default());
+        let shell = archive.shell("shell-restart").unwrap();
+        assert_eq!(shell.state, "interrupted");
+        assert_eq!(shell.exit_code, None);
+        assert_eq!(
+            archive.read("task-restart", 0, 99).unwrap().combined,
+            "durable"
+        );
+    }
+
+    #[test]
+    fn archive_process_fixture() {
+        let Some(root) = std::env::var_os("DEEPANVIL_OUTPUT_TEST_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        if std::env::var("DEEPANVIL_OUTPUT_TEST_MODE").unwrap() == "locked" {
+            assert!(
+                OutputArchive::open_exclusive(&root, "test-session", ArchiveLimits::default())
+                    .is_err()
+            );
+            return;
+        }
+        let mut archive = archive(&root, ArchiveLimits::default());
+        register(&mut archive, "restart");
+        archive
+            .append("task-restart", TaskOutputStream::Stdout, "durable")
+            .unwrap();
+        // Exit without destructors, as when a runtime host disappears.
+        std::process::exit(0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_missing_database_is_not_an_empty_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        let mut archive = archive(&root, ArchiveLimits::default());
+        register(&mut archive, "one");
+        fs::remove_file(root.join(DATABASE)).unwrap();
+        assert_eq!(
+            archive.read("task-one", 0, 10).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn archive_database_cannot_be_removed_while_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        let mut archive = archive(&root, ArchiveLimits::default());
+        register(&mut archive, "one");
+        assert!(fs::remove_file(root.join(DATABASE)).is_err());
+        assert_eq!(archive.read("task-one", 0, 10).unwrap().bytes_total, 0);
+    }
+
+    #[test]
+    fn archive_rejects_corruption_and_non_file_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        {
+            let _archive = archive(&root, ArchiveLimits::default());
+        }
+        fs::write(root.join(DATABASE), "not sqlite").unwrap();
+        assert!(OutputArchive::open(&root, "test-session").is_err());
+        fs::remove_file(root.join(DATABASE)).unwrap();
+        fs::create_dir(root.join(DATABASE)).unwrap();
+        assert!(OutputArchive::open(&root, "test-session").is_err());
+    }
+
+    #[test]
+    fn archive_rejects_inconsistent_totals_and_missing_chunk_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = archive(&temp.path().join("output"), ArchiveLimits::default());
+        register(&mut archive, "one");
+        archive
+            .append("task-one", TaskOutputStream::Stdout, "abc")
+            .unwrap();
+        archive
+            .connection
+            .execute("DELETE FROM chunks", [])
+            .unwrap();
+        archive
+            .connection
+            .execute("UPDATE shells SET retained_start = 0", [])
+            .unwrap();
+        for limit in [0, 10] {
+            assert_eq!(
+                archive.read("task-one", 0, limit).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        archive
+            .connection
+            .execute("UPDATE shells SET total = 2", [])
+            .unwrap();
+        assert_eq!(
+            archive.read("task-one", 0, 10).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn archive_write_failure_blocks_successful_partial_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive = archive(&temp.path().join("output"), ArchiveLimits::default());
+        register(&mut archive, "one");
+        archive
+            .append("task-one", TaskOutputStream::Stdout, "before")
+            .unwrap();
+        archive
+            .connection
+            .pragma_update(None, "query_only", true)
+            .unwrap();
+        assert!(
+            archive
+                .append("task-one", TaskOutputStream::Stdout, "lost")
+                .is_err()
+        );
+        assert!(archive.read("task-one", 0, 99).is_err());
+        assert!(archive.shell("shell-one").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_output_persists_through_a_symlinked_home_path() {
+        use crate::{task_output::TaskOutputStore, tasks::TaskRegistry};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let storage = root.join("storage");
+        fs::create_dir(&storage).unwrap();
+        let alias = root.join("linked");
+        symlink(&storage, &alias).unwrap();
+
+        let session = "symlinked-home";
+        let task_id = crate::history::with_test_deepanvil_home(&alias.join("home"), |_| {
+            let tasks = TaskRegistry::new_for_cwd(session.into(), &root);
+            let task = tasks.create_shell("write output".into(), "echo".into());
+            let store = TaskOutputStore::for_tasks(&tasks);
+            store
+                .register_shell("shell", &task.id, false, false)
+                .unwrap();
+            store.append_stdout(&task.id, "saved").unwrap();
+            task.id
+        });
+
+        crate::history::with_test_deepanvil_home(&storage.join("home"), |_| {
+            let tasks = TaskRegistry::resume_for_cwd(session.into(), &root);
+            let store = TaskOutputStore::for_tasks(&tasks);
+            assert_eq!(store.archived_shell("shell").unwrap().task_id, task_id);
+            assert_eq!(store.tail(&task_id, 10).unwrap().combined, "saved");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_rejects_links_nonprivate_paths_and_scope_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = temp.path().join("linked");
+        symlink(outside.path(), &link).unwrap();
+        assert!(OutputArchive::open(&link, "one").is_err());
+        let root = temp.path().join("root");
+        {
+            let mut archive = archive(&root, ArchiveLimits::default());
+            register(&mut archive, "one");
+            assert!(archive.verify_session("other").is_err());
+            let metadata = fs::metadata(root.join(DATABASE)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            symlink(
+                outside.path().join("victim"),
+                root.join("archive.sqlite3-journal"),
+            )
+            .unwrap();
+            assert!(archive.read("task-one", 0, 10).is_err());
+            fs::remove_file(root.join("archive.sqlite3-journal")).unwrap();
+            fs::remove_file(root.join(DATABASE)).unwrap();
+            symlink(outside.path().join("victim"), root.join(DATABASE)).unwrap();
+            assert!(archive.read("task-one", 0, 10).is_err());
+        }
+        assert!(OutputArchive::open(&root, "test-session").is_err());
+        fs::remove_file(root.join(DATABASE)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(OutputArchive::open(&root, "test-session").is_err());
+        assert!(!outside.path().join("victim").exists());
+    }
+
+    #[test]
+    fn a_v0_5_7_task_output_database_still_reads_and_writes() {
+        // Written by DeepAnvil 0.5.7 (rusqlite 0.32, SQLite 3.46) through
+        // `OutputArchive`: one finished shell whose output arrived as three
+        // chunks (offsets 0, 23 and 45), the middle one stderr with
+        // multi-byte text, and an automatic-output cursor at 23.
+        const FIXTURE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sqlite-v0.5.7/task-output.sqlite3"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("output");
+        prepare_directory(&root).unwrap();
+        // The archive refuses a database that is not private to this user, so
+        // the fixture goes into a file created by the archive's own helper.
+        drop(private_file(&root.join(DATABASE)).unwrap());
+        fs::write(root.join(DATABASE), fs::read(FIXTURE).unwrap()).unwrap();
+
+        {
+            let mut archive = archive(&root, ArchiveLimits::default());
+            let shell = archive.shell("shell-fixture").unwrap();
+            assert_eq!(
+                (
+                    shell.task_id.as_str(),
+                    shell.state.as_str(),
+                    shell.exit_code,
+                    shell.cursor
+                ),
+                ("task-fixture", "exited", Some(3), 23)
+            );
+            assert!(shell.requested_pty && shell.effective_pty);
+
+            let whole = archive.read("task-fixture", 0, 99).unwrap();
+            assert_eq!(
+                whole.combined,
+                "building fixture crate\nwarning: 缺少文件\ndone\n"
+            );
+            assert_eq!(whole.stdout, "building fixture crate\ndone\n");
+            assert_eq!(whole.stderr, "warning: 缺少文件\n");
+            assert_eq!(
+                (whole.bytes_total, whole.bytes_read, whole.next_offset),
+                (50, 50, 50)
+            );
+            let from_cursor = archive.read("task-fixture", shell.cursor, 99).unwrap();
+            assert_eq!(from_cursor.combined, "warning: 缺少文件\ndone\n");
+            assert_eq!(
+                (
+                    from_cursor.stdout_prefix_bytes,
+                    from_cursor.stderr_prefix_bytes,
+                    from_cursor.next_offset
+                ),
+                (23, 0, 50)
+            );
+            let tail = archive.tail("task-fixture", 5).unwrap();
+            assert_eq!(tail.combined, "done\n");
+            assert_eq!(
+                (
+                    tail.omitted_prefix_bytes,
+                    tail.stdout_prefix_bytes,
+                    tail.stderr_prefix_bytes
+                ),
+                (45, 23, 22)
+            );
+
+            archive
+                .register("shell-new", "task-new", false, false)
+                .unwrap();
+            archive
+                .append(
+                    "task-new",
+                    TaskOutputStream::Stdout,
+                    "written after the upgrade\n",
+                )
+                .unwrap();
+            archive.finish("task-new", "exited", Some(0)).unwrap();
+        }
+
+        let archive = archive(&root, ArchiveLimits::default());
+        let old = archive.shell("shell-fixture").unwrap();
+        assert_eq!(
+            (old.state.as_str(), old.exit_code, old.cursor),
+            ("exited", Some(3), 23)
+        );
+        assert_eq!(
+            archive.read("task-fixture", 0, 99).unwrap().combined,
+            "building fixture crate\nwarning: 缺少文件\ndone\n"
+        );
+        let new = archive.shell("shell-new").unwrap();
+        assert_eq!(
+            (new.task_id.as_str(), new.state.as_str(), new.exit_code),
+            ("task-new", "exited", Some(0))
+        );
+        assert_eq!(
+            archive.read("task-new", 0, 99).unwrap().combined,
+            "written after the upgrade\n"
+        );
+        let (bytes, chunks): (usize, usize) = archive
+            .connection
+            .query_row("SELECT bytes, chunks FROM usage WHERE id = 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((bytes, chunks), (76, 4));
+    }
+
+    #[test]
+    fn unsigned_values_are_stored_as_integers_and_overflow_is_an_error() {
+        // rusqlite 0.38 made `u64` and `usize` opt-in; the `fallible_uint`
+        // feature keeps them what they were: an INTEGER up to `i64::MAX`, an
+        // error above it (never a wrapped or clamped value), and an error when
+        // a negative integer is read back.
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE offsets(label TEXT, value INTEGER)")
+            .unwrap();
+        let insert = "INSERT INTO offsets VALUES (?1, ?2)";
+        connection
+            .execute(insert, params!["u64", i64::MAX as u64])
+            .unwrap();
+        connection
+            .execute(insert, params!["usize", 7usize])
+            .unwrap();
+        for too_big in [i64::MAX as u64 + 1, u64::MAX] {
+            assert!(matches!(
+                connection.execute(insert, params!["too big", too_big]),
+                Err(rusqlite::Error::ToSqlConversionFailure(_))
+            ));
+        }
+        let stored: Vec<(String, String, i64)> = connection
+            .prepare("SELECT label, typeof(value), value FROM offsets ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            vec![
+                ("u64".to_string(), "integer".to_string(), i64::MAX),
+                ("usize".to_string(), "integer".to_string(), 7),
+            ]
+        );
+        let read: (u64, usize) = connection
+            .query_row("SELECT 9223372036854775807, 7", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(read, (i64::MAX as u64, 7));
+        assert!(matches!(
+            connection.query_row("SELECT -1", [], |row| row.get::<_, usize>(0)),
+            Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
+        ));
+    }
+}
