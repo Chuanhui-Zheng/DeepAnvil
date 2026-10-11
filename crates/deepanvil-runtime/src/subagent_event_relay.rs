@@ -931,3 +931,936 @@ impl SubagentEventRelayReader {
     }
 
     /// Actor drain semantics preserve corruption and quarantine as typed
+    /// failures. An empty page means the reader is genuinely caught up; it
+    /// must never also mean that unread source activity was discarded.
+    pub(crate) fn read_page_for_drain(&self, after_sequence: u64) -> Result<RelayPage, RelayError> {
+        self.read_page(after_sequence)
+    }
+
+    fn scan_records(&self) -> Result<ScanResult, RelayError> {
+        if !self.relay_path.exists() {
+            return Ok(ScanResult::default());
+        }
+        reject_symlink(&self.relay_path)?;
+        let mut file =
+            open_nofollow(&self.relay_path).map_err(|error| RelayError::Io(error.to_string()))?;
+        let file_len = file.metadata().map_err(io_error)?.len();
+        if file_len > MAX_RELAY_ATTEMPT_BYTES {
+            return Err(RelayError::AttemptTooLarge {
+                observed: file_len,
+                maximum: MAX_RELAY_ATTEMPT_BYTES,
+            });
+        }
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        Read::by_ref(&mut file)
+            .take(MAX_RELAY_ATTEMPT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() as u64 > MAX_RELAY_ATTEMPT_BYTES {
+            return Err(RelayError::AttemptTooLarge {
+                observed: bytes.len() as u64,
+                maximum: MAX_RELAY_ATTEMPT_BYTES,
+            });
+        }
+        let marker_lease = RelayLease::new(
+            self.target.task_id.clone(),
+            self.target.task_type,
+            "reader",
+            u64::MAX,
+            self.target.attempt_id.clone(),
+        )?;
+        scan_bytes(&bytes, &marker_lease)
+    }
+
+    fn ensure_not_quarantined(&self) -> Result<(), RelayError> {
+        if !self.quarantine_path.exists() {
+            return Ok(());
+        }
+        reject_symlink(&self.quarantine_path)?;
+        let file = open_nofollow(&self.quarantine_path)
+            .map_err(|error| RelayError::Io(error.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take((MAX_QUARANTINE_MARKER_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() > MAX_QUARANTINE_MARKER_BYTES {
+            return Err(RelayError::Corrupt {
+                offset: 0,
+                reason: "quarantine marker exceeds limit".into(),
+            });
+        }
+        let reason = String::from_utf8_lossy(&bytes).trim().to_string();
+        Err(RelayError::Quarantined(if reason.is_empty() {
+            "relay was quarantined".into()
+        } else {
+            reason
+        }))
+    }
+
+    fn quarantine(&self, error: &RelayError) {
+        if self.quarantine_path.exists() {
+            return;
+        }
+        let _ = atomic_write(
+            &self.quarantine_path,
+            error.to_string().as_bytes(),
+            AtomicWritePolicy::NoFollow,
+        );
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScanResult {
+    records: Vec<RelayRecord>,
+    valid_end: u64,
+    incomplete_tail_offset: Option<u64>,
+    max_lease_epoch: Option<u64>,
+    latest_owner: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct LeaseMarker {
+    schema_version: u16,
+    task_id: String,
+    task_type: RelayTaskType,
+    owner_id: String,
+    lease_epoch: u64,
+    attempt_id: String,
+}
+
+impl From<&RelayLease> for LeaseMarker {
+    fn from(lease: &RelayLease) -> Self {
+        Self {
+            schema_version: RELAY_SCHEMA_VERSION,
+            task_id: lease.task_id.clone(),
+            task_type: lease.task_type,
+            owner_id: lease.owner_id.clone(),
+            lease_epoch: lease.lease_epoch,
+            attempt_id: lease.attempt_id.clone(),
+        }
+    }
+}
+
+fn highest_observed_lease<'a>(
+    current_marker: Option<&'a LeaseMarker>,
+    attempt_marker: Option<&'a LeaseMarker>,
+    scanned: Option<(u64, &'a str)>,
+) -> Result<(u64, Option<&'a str>), RelayError> {
+    let mut highest_epoch = 0;
+    let mut highest_owner = None;
+    for (epoch, owner) in [
+        current_marker.map(|marker| (marker.lease_epoch, marker.owner_id.as_str())),
+        attempt_marker.map(|marker| (marker.lease_epoch, marker.owner_id.as_str())),
+        scanned,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if epoch > highest_epoch {
+            highest_epoch = epoch;
+            highest_owner = Some(owner);
+        } else if epoch == highest_epoch
+            && highest_owner.is_some_and(|previous_owner| previous_owner != owner)
+        {
+            return Err(RelayError::LeaseMarkerConflict);
+        }
+    }
+    Ok((highest_epoch, highest_owner))
+}
+
+fn scan_bytes(bytes: &[u8], lease: &RelayLease) -> Result<ScanResult, RelayError> {
+    let mut result = ScanResult::default();
+    let mut offset = 0usize;
+    let mut expected_sequence = 1u64;
+    let mut commits = HashSet::<SurfaceCommitId>::new();
+    let mut epochs = HashMap::<u64, String>::new();
+    let mut previous_lease_epoch = None;
+    while offset < bytes.len() {
+        let remaining = bytes.len() - offset;
+        if remaining < FRAME_PREFIX_BYTES {
+            result.incomplete_tail_offset = Some(offset as u64);
+            break;
+        }
+        let frame_len = u32::from_be_bytes(
+            bytes[offset..offset + FRAME_PREFIX_BYTES]
+                .try_into()
+                .expect("length prefix has four bytes"),
+        ) as usize;
+        if frame_len == 0 || frame_len > MAX_RELAY_RECORD_BYTES {
+            return Err(RelayError::RecordTooLarge {
+                observed: frame_len,
+                maximum: MAX_RELAY_RECORD_BYTES,
+            });
+        }
+        let total = FRAME_PREFIX_BYTES
+            .checked_add(frame_len)
+            .and_then(|value| value.checked_add(CHECKSUM_BYTES))
+            .ok_or(RelayError::RecordTooLarge {
+                observed: usize::MAX,
+                maximum: MAX_RELAY_RECORD_BYTES,
+            })?;
+        if remaining < total {
+            result.incomplete_tail_offset = Some(offset as u64);
+            break;
+        }
+        let payload_start = offset + FRAME_PREFIX_BYTES;
+        let payload_end = payload_start + frame_len;
+        let payload = &bytes[payload_start..payload_end];
+        let checksum = &bytes[payload_end..payload_end + CHECKSUM_BYTES];
+        let expected_checksum: [u8; 32] = Sha256::digest(payload).into();
+        if checksum != expected_checksum {
+            return Err(RelayError::Corrupt {
+                offset: offset as u64,
+                reason: "frame checksum mismatch".into(),
+            });
+        }
+        let record: RelayRecord =
+            serde_json::from_slice(payload).map_err(|error| RelayError::Corrupt {
+                offset: offset as u64,
+                reason: format!("invalid record payload: {error}"),
+            })?;
+        validate_scanned_record(
+            &record,
+            lease,
+            expected_sequence,
+            &mut commits,
+            &mut epochs,
+            &mut previous_lease_epoch,
+        )
+        .map_err(|error| RelayError::Corrupt {
+            offset: offset as u64,
+            reason: error.to_string(),
+        })?;
+        result.max_lease_epoch = Some(
+            result
+                .max_lease_epoch
+                .map_or(record.lease_epoch, |epoch| epoch.max(record.lease_epoch)),
+        );
+        if result
+            .max_lease_epoch
+            .is_some_and(|epoch| epoch == record.lease_epoch)
+        {
+            result.latest_owner = Some(record.owner_id.clone());
+        }
+        result.records.push(record);
+        expected_sequence = expected_sequence
+            .checked_add(1)
+            .ok_or(RelayError::SequenceGap {
+                expected: u64::MAX,
+                observed: u64::MAX,
+            })?;
+        offset += total;
+        result.valid_end = offset as u64;
+    }
+    Ok(result)
+}
+
+fn page_from_scan(scan: ScanResult, after_sequence: u64) -> Result<RelayPage, RelayError> {
+    let mut records = Vec::new();
+    let mut encoded_bytes = 0usize;
+    let mut has_more = false;
+    for record in scan
+        .records
+        .into_iter()
+        .filter(|record| record.source_sequence > after_sequence)
+    {
+        let size = frame_size(&record)?;
+        if records.len() == MAX_RELAY_PAGE_RECORDS
+            || (encoded_bytes > 0 && encoded_bytes.saturating_add(size) > MAX_RELAY_PAGE_BYTES)
+        {
+            has_more = true;
+            break;
+        }
+        if size > MAX_RELAY_PAGE_BYTES {
+            return Err(RelayError::PageLimit);
+        }
+        encoded_bytes = encoded_bytes.saturating_add(size);
+        records.push(record);
+    }
+    Ok(RelayPage {
+        next_source_sequence: records.last().map(|record| record.source_sequence),
+        records,
+        has_more,
+        encoded_bytes,
+    })
+}
+
+fn validate_scanned_record(
+    record: &RelayRecord,
+    lease: &RelayLease,
+    expected_sequence: u64,
+    commits: &mut HashSet<SurfaceCommitId>,
+    epochs: &mut HashMap<u64, String>,
+    previous_lease_epoch: &mut Option<u64>,
+) -> Result<(), RelayError> {
+    if record.schema_version != RELAY_SCHEMA_VERSION {
+        return Err(RelayError::UnsupportedSchema(record.schema_version));
+    }
+    if record.task_id != lease.task_id
+        || record.task_type != lease.task_type
+        || record.attempt_id != lease.attempt_id
+    {
+        return Err(RelayError::CrossTaskAccess);
+    }
+    if record.lease_epoch == 0 || record.lease_epoch > lease.lease_epoch {
+        return Err(RelayError::StaleLease {
+            expected_epoch: lease.lease_epoch,
+            observed_epoch: record.lease_epoch,
+        });
+    }
+    if let Some(previous_epoch) = previous_lease_epoch
+        && record.lease_epoch < *previous_epoch
+    {
+        return Err(RelayError::StaleLease {
+            expected_epoch: *previous_epoch,
+            observed_epoch: record.lease_epoch,
+        });
+    }
+    *previous_lease_epoch = Some(record.lease_epoch);
+    validate_owner_id(&record.owner_id)?;
+    if let Some(previous_owner) = epochs.get(&record.lease_epoch)
+        && previous_owner != &record.owner_id
+    {
+        return Err(RelayError::LeaseMarkerConflict);
+    }
+    epochs.insert(record.lease_epoch, record.owner_id.clone());
+    if record.source_sequence != expected_sequence {
+        return Err(RelayError::SequenceGap {
+            expected: expected_sequence,
+            observed: record.source_sequence,
+        });
+    }
+    if !commits.insert(record.surface_commit_id.clone()) {
+        return Err(RelayError::CommitConflict {
+            surface_commit_id: record.surface_commit_id.clone(),
+        });
+    }
+    if record.digest != record.compute_digest() {
+        return Err(RelayError::DigestMismatch {
+            source_sequence: record.source_sequence,
+        });
+    }
+    Ok(())
+}
+
+fn encode_frame(record: &RelayRecord) -> Result<Vec<u8>, RelayError> {
+    let payload =
+        serde_json::to_vec(record).map_err(|error| RelayError::Serialization(error.to_string()))?;
+    if payload.len() > MAX_RELAY_RECORD_BYTES {
+        return Err(RelayError::RecordTooLarge {
+            observed: payload.len(),
+            maximum: MAX_RELAY_RECORD_BYTES,
+        });
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| RelayError::RecordTooLarge {
+        observed: payload.len(),
+        maximum: MAX_RELAY_RECORD_BYTES,
+    })?;
+    let mut frame = Vec::with_capacity(FRAME_PREFIX_BYTES + payload.len() + CHECKSUM_BYTES);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(&Sha256::digest(&payload));
+    Ok(frame)
+}
+
+fn frame_size(record: &RelayRecord) -> Result<usize, RelayError> {
+    encode_frame(record).map(|frame| frame.len())
+}
+
+fn prepare_root(root: &Path) -> Result<PathBuf, RelayError> {
+    reject_symlink(root)?;
+    fs::create_dir_all(root).map_err(io_error)?;
+    reject_symlink(root)?;
+    fs::canonicalize(root).map_err(io_error)
+}
+
+fn prepare_existing_root(root: &Path) -> Result<PathBuf, RelayError> {
+    reject_symlink(root)?;
+    if !root.is_dir() {
+        return Err(RelayError::Io(format!(
+            "relay root does not exist: {}",
+            root.display()
+        )));
+    }
+    fs::canonicalize(root).map_err(io_error)
+}
+
+fn ensure_directory(path: &Path, root: &Path) -> Result<(), RelayError> {
+    reject_symlink(path)?;
+    fs::create_dir_all(path).map_err(io_error)?;
+    reject_symlink(path)?;
+    if !path.is_dir() {
+        return Err(RelayError::InvalidIdentity(format!(
+            "relay path is not a directory: {}",
+            path.display()
+        )));
+    }
+    ensure_contained(root, path)
+}
+
+fn ensure_existing_directory(path: &Path, root: &Path) -> Result<(), RelayError> {
+    reject_symlink(path)?;
+    if !path.is_dir() {
+        return Err(RelayError::Io(format!(
+            "relay directory does not exist: {}",
+            path.display()
+        )));
+    }
+    ensure_contained(root, path)
+}
+
+fn ensure_contained(root: &Path, path: &Path) -> Result<(), RelayError> {
+    let parent = path.parent().unwrap_or(path);
+    let canonical_parent = fs::canonicalize(parent).map_err(io_error)?;
+    if !canonical_parent.starts_with(root) {
+        return Err(RelayError::ContainmentViolation);
+    }
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), RelayError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                Err(RelayError::ContainmentViolation)
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+fn validate_identity(value: &str, label: &str) -> Result<(), RelayError> {
+    if value.is_empty() || value.len() > 256 {
+        return Err(RelayError::InvalidIdentity(format!(
+            "{label} must contain 1..=256 bytes"
+        )));
+    }
+    if value == "."
+        || value == ".."
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(RelayError::InvalidIdentity(format!(
+            "{label} contains path or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_owner_id(value: &str) -> Result<(), RelayError> {
+    if value.is_empty() || value.len() > 1024 {
+        return Err(RelayError::InvalidIdentity(
+            "owner id must contain 1..=1024 bytes".into(),
+        ));
+    }
+    if value.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(RelayError::InvalidIdentity(
+            "owner id contains control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn acquire_no_follow_lock(path: &Path) -> Result<ExclusiveFileLock, RelayError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    reject_symlink(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = options.open(path).map_err(io_error)?;
+    ExclusiveFileLock::acquire_file(path, file).map_err(|error| RelayError::Io(error.to_string()))
+}
+
+fn io_error(error: impl ToString) -> RelayError {
+    RelayError::Io(error.to_string())
+}
+
+fn put_u16(hasher: &mut Sha256, value: u16) {
+    hasher.update(value.to_be_bytes());
+}
+
+fn put_u64(hasher: &mut Sha256, value: u64) {
+    hasher.update(value.to_be_bytes());
+}
+
+fn put_string(hasher: &mut Sha256, value: &str) {
+    put_bytes(hasher, value.as_bytes());
+}
+
+fn put_bytes(hasher: &mut Sha256, value: &[u8]) {
+    put_u64(hasher, value.len() as u64);
+    hasher.update(value);
+}
+
+fn task_type_tag(task_type: RelayTaskType) -> u8 {
+    match task_type {
+        RelayTaskType::MainSession => 1,
+        RelayTaskType::Workflow => 2,
+        RelayTaskType::Subagent => 3,
+        RelayTaskType::Shell => 4,
+        RelayTaskType::Monitor => 5,
+    }
+}
+
+fn display_commit_id(commit_id: &SurfaceCommitId) -> String {
+    commit_id
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    fn lease(root: &Path, owner: &str, epoch: u64) -> (PathBuf, RelayLease) {
+        let task_root = root.to_path_buf();
+        let lease =
+            RelayLease::new("task-1", RelayTaskType::Subagent, owner, epoch, "attempt-1").unwrap();
+        (task_root, lease)
+    }
+
+    fn commit_id(seed: u16) -> SurfaceCommitId {
+        let mut bytes = [0; 16];
+        bytes[..2].copy_from_slice(&seed.to_be_bytes());
+        bytes[6] = 0x70 | ((seed as u8) & 0x0f);
+        bytes[8] = 0x80 | ((seed as u8) & 0x3f);
+        SurfaceCommitId::try_from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn duplicate_commit_is_idempotent_but_conflicting_digest_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, lease) = lease(root.path(), "owner-a", 1);
+        let relay = SubagentEventRelay::open(&path, lease.clone()).unwrap();
+        let record = RelayRecord::new(&lease, 1, commit_id(1), b"started".to_vec());
+        assert!(matches!(
+            relay.append(record.clone()),
+            Ok(AppendResult::Appended { .. })
+        ));
+        assert!(matches!(
+            relay.append(record),
+            Ok(AppendResult::AlreadyApplied { .. })
+        ));
+        let commit_conflict = RelayRecord::new(&lease, 2, commit_id(1), b"reused".to_vec());
+        assert!(matches!(
+            relay.append(commit_conflict),
+            Err(RelayError::CommitConflict { .. })
+        ));
+        let mut conflict = RelayRecord::new(&lease, 1, commit_id(1), b"changed".to_vec());
+        conflict.digest = conflict.compute_digest();
+        assert!(matches!(
+            relay.append(conflict),
+            Err(RelayError::SequenceConflict { source_sequence: 1 })
+        ));
+    }
+
+    #[test]
+    fn sequence_gaps_and_cross_task_records_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = lease(root.path(), "owner-a", 1);
+        let relay = SubagentEventRelay::open(root.path(), lease.clone()).unwrap();
+        let gap = RelayRecord::new(&lease, 2, commit_id(2), b"progress".to_vec());
+        assert!(matches!(
+            relay.append(gap),
+            Err(RelayError::SequenceGap {
+                expected: 1,
+                observed: 2
+            })
+        ));
+        let other = RelayLease::new(
+            "other-task",
+            RelayTaskType::Subagent,
+            "owner-a",
+            1,
+            "attempt-1",
+        )
+        .unwrap();
+        let record = RelayRecord::new(&other, 1, commit_id(3), b"x".to_vec());
+        assert!(matches!(
+            relay.append(record),
+            Err(RelayError::CrossTaskAccess)
+        ));
+    }
+
+    #[test]
+    fn stale_owner_is_fenced_after_higher_epoch_takeover() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, first_lease) = lease(root.path(), "owner-a", 1);
+        let first = SubagentEventRelay::open(root.path(), first_lease.clone()).unwrap();
+        first
+            .append(RelayRecord::new(
+                &first_lease,
+                1,
+                commit_id(1),
+                b"x".to_vec(),
+            ))
+            .unwrap();
+        let (_, second_lease) = lease(root.path(), "owner-b", 2);
+        let second = SubagentEventRelay::open(root.path(), second_lease.clone()).unwrap();
+        second
+            .append(RelayRecord::new(
+                &second_lease,
+                2,
+                commit_id(2),
+                b"y".to_vec(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            first.append(RelayRecord::new(
+                &first_lease,
+                3,
+                commit_id(3),
+                b"z".to_vec()
+            )),
+            Err(RelayError::StaleLease { .. })
+        ));
+    }
+
+    #[test]
+    fn a_new_attempt_can_take_over_the_task_after_a_previous_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, first_lease) = lease(root.path(), "owner-a", 1);
+        let first = SubagentEventRelay::open(root.path(), first_lease.clone()).unwrap();
+        first
+            .append(RelayRecord::new(
+                &first_lease,
+                1,
+                commit_id(1),
+                b"started".to_vec(),
+            ))
+            .unwrap();
+
+        let second_lease =
+            RelayLease::new("task-1", RelayTaskType::Subagent, "owner-b", 2, "attempt-2").unwrap();
+        let second = SubagentEventRelay::open(root.path(), second_lease.clone()).unwrap();
+        second
+            .append(RelayRecord::new(
+                &second_lease,
+                1,
+                commit_id(2),
+                b"restarted".to_vec(),
+            ))
+            .unwrap();
+        assert_eq!(second.read_page(0).unwrap().records.len(), 1);
+        assert!(matches!(
+            first.read_page(0),
+            Err(RelayError::StaleLease { .. })
+        ));
+    }
+
+    #[test]
+    fn same_epoch_cannot_replace_the_current_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, first_lease) = lease(root.path(), "owner-a", 1);
+        SubagentEventRelay::open(root.path(), first_lease).unwrap();
+        let replacement =
+            RelayLease::new("task-1", RelayTaskType::Subagent, "owner-a", 1, "attempt-2").unwrap();
+        assert!(matches!(
+            SubagentEventRelay::open(root.path(), replacement),
+            Err(RelayError::LeaseMarkerConflict)
+        ));
+    }
+
+    #[test]
+    fn reader_drains_a_prior_attempt_after_a_new_writer_takes_over() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, first_lease) = lease(root.path(), "owner-a", 1);
+        let first = SubagentEventRelay::open(root.path(), first_lease.clone()).unwrap();
+        first
+            .append(RelayRecord::new(
+                &first_lease,
+                1,
+                commit_id(1),
+                b"started".to_vec(),
+            ))
+            .unwrap();
+
+        let second_lease =
+            RelayLease::new("task-1", RelayTaskType::Subagent, "owner-b", 2, "attempt-2").unwrap();
+        SubagentEventRelay::open(root.path(), second_lease).unwrap();
+
+        let reader = SubagentEventRelayReader::open(
+            root.path(),
+            RelayReadTarget::new("task-1", RelayTaskType::Subagent, "attempt-1").unwrap(),
+        )
+        .unwrap();
+        let page = reader.read_page(0).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].source_sequence, 1);
+    }
+
+    #[test]
+    fn reader_rejects_missing_task_without_creating_relay_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let target = RelayReadTarget::new("task-1", RelayTaskType::Subagent, "attempt-1").unwrap();
+        assert!(matches!(
+            SubagentEventRelayReader::open(root.path(), target),
+            Err(RelayError::Io(_))
+        ));
+        assert!(!root.path().join("task-1").exists());
+    }
+
+    #[test]
+    fn relay_enforces_record_attempt_and_page_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease_value) = lease(root.path(), "owner-a", 1);
+        let relay = SubagentEventRelay::open(root.path(), lease_value.clone()).unwrap();
+        let oversized = RelayRecord::new(
+            &lease_value,
+            1,
+            commit_id(1),
+            vec![b'x'; MAX_RELAY_RECORD_BYTES],
+        );
+        assert!(matches!(
+            relay.append(oversized),
+            Err(RelayError::RecordTooLarge { .. })
+        ));
+
+        for sequence in 1..=MAX_RELAY_PAGE_RECORDS as u64 + 1 {
+            relay
+                .append(RelayRecord::new(
+                    &lease_value,
+                    sequence,
+                    commit_id(sequence as u16),
+                    b"x".to_vec(),
+                ))
+                .unwrap();
+        }
+        let page = relay.read_page(0).unwrap();
+        assert_eq!(page.records.len(), MAX_RELAY_PAGE_RECORDS);
+        assert!(page.has_more);
+        let tail = relay
+            .read_page(page.next_source_sequence.expect("page cursor"))
+            .unwrap();
+        assert_eq!(tail.records.len(), 1);
+
+        let limited_root = tempfile::tempdir().unwrap();
+        let (_, limited_lease) = lease(limited_root.path(), "owner-a", 1);
+        let limited = SubagentEventRelay::open(limited_root.path(), limited_lease.clone()).unwrap();
+        let path = limited.path().to_path_buf();
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_RELAY_ATTEMPT_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            limited.read_page(0),
+            Err(RelayError::AttemptTooLarge { .. })
+        ));
+        assert!(limited.is_quarantined());
+    }
+
+    #[test]
+    fn page_stops_before_its_encoded_byte_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = lease(root.path(), "owner-a", 1);
+        let relay = SubagentEventRelay::open(root.path(), lease.clone()).unwrap();
+        for sequence in 1..=20 {
+            relay
+                .append(RelayRecord::new(
+                    &lease,
+                    sequence,
+                    commit_id(sequence as u16),
+                    vec![b'x'; 14_000],
+                ))
+                .unwrap();
+        }
+        let page = relay.read_page(0).unwrap();
+        assert!(page.encoded_bytes <= MAX_RELAY_PAGE_BYTES);
+        assert!(page.records.len() < 20);
+        assert!(page.has_more);
+    }
+
+    #[test]
+    fn concurrent_appends_are_serialized_and_ordered() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = lease(root.path(), "owner-a", 1);
+        let relay =
+            std::sync::Arc::new(SubagentEventRelay::open(root.path(), lease.clone()).unwrap());
+        let first = relay.clone();
+        let second = relay.clone();
+        let lease1 = lease.clone();
+        let a = thread::spawn(move || {
+            first.append(RelayRecord::new(&lease1, 1, commit_id(1), b"a".to_vec()))
+        });
+        let lease2 =
+            RelayLease::new("task-1", RelayTaskType::Subagent, "owner-a", 1, "attempt-1").unwrap();
+        let lease2_for_thread = lease2.clone();
+        let b = thread::spawn(move || {
+            second.append(RelayRecord::new(
+                &lease2_for_thread,
+                2,
+                commit_id(2),
+                b"b".to_vec(),
+            ))
+        });
+        let _ = a.join().unwrap();
+        if matches!(
+            b.join().unwrap(),
+            Err(RelayError::SequenceGap {
+                expected: 1,
+                observed: 2
+            })
+        ) {
+            relay
+                .append(RelayRecord::new(&lease2, 2, commit_id(2), b"b".to_vec()))
+                .unwrap();
+        }
+        let page = relay.read_page(0).unwrap();
+        assert_eq!(page.records.len(), 2);
+        assert_eq!(page.records[0].source_sequence, 1);
+        assert_eq!(page.records[1].source_sequence, 2);
+    }
+
+    #[test]
+    fn complete_corruption_is_quarantined_without_truncation() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = lease(root.path(), "owner-a", 1);
+        let relay = SubagentEventRelay::open(root.path(), lease.clone()).unwrap();
+        relay
+            .append(RelayRecord::new(&lease, 1, commit_id(1), b"x".to_vec()))
+            .unwrap();
+        let path = relay.path().to_path_buf();
+        let before = fs::read(&path).unwrap();
+        let mut bytes = before.clone();
+        *bytes.last_mut().unwrap() ^= 0xFF;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            relay.read_page(0),
+            Err(RelayError::Corrupt { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(relay.is_quarantined());
+        let reader = SubagentEventRelayReader::open(
+            root.path(),
+            RelayReadTarget::new("task-1", RelayTaskType::Subagent, "attempt-1").unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.read_page_for_drain(0),
+            Err(RelayError::Quarantined(_))
+        ));
+    }
+
+    #[test]
+    fn corrupt_middle_record_is_quarantined_without_rewriting_source() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease) = lease(root.path(), "owner-a", 1);
+        let relay = SubagentEventRelay::open(root.path(), lease.clone()).unwrap();
+        relay
+            .append(RelayRecord::new(&lease, 1, commit_id(1), b"first".to_vec()))
+            .unwrap();
+        relay
+            .append(RelayRecord::new(
+                &lease,
+                2,
+                commit_id(2),
+                b"second".to_vec(),
+            ))
+            .unwrap();
+        let path = relay.path().to_path_buf();
+        let mut bytes = fs::read(&path).unwrap();
+        let first_payload_len =
+            u32::from_be_bytes(bytes[..FRAME_PREFIX_BYTES].try_into().unwrap()) as usize;
+        bytes[FRAME_PREFIX_BYTES + first_payload_len] ^= 0xFF;
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(matches!(
+            relay.read_page(0),
+            Err(RelayError::Corrupt { offset: 0, .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(relay.is_quarantined());
+    }
+
+    #[test]
+    fn relay_history_rejects_regressing_lease_epochs() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease_two) = lease(root.path(), "owner-a", 2);
+        let relay = SubagentEventRelay::open(root.path(), lease_two.clone()).unwrap();
+        relay
+            .append(RelayRecord::new(
+                &lease_two,
+                1,
+                commit_id(1),
+                b"current".to_vec(),
+            ))
+            .unwrap();
+
+        let lease_one =
+            RelayLease::new("task-1", RelayTaskType::Subagent, "owner-a", 1, "attempt-1").unwrap();
+        let stale_record = RelayRecord::new(&lease_one, 2, commit_id(2), b"stale".to_vec());
+        let mut file = OpenOptions::new().append(true).open(relay.path()).unwrap();
+        file.write_all(&encode_frame(&stale_record).unwrap())
+            .unwrap();
+        file.sync_all().unwrap();
+
+        let (_, lease_three) = lease(root.path(), "owner-b", 3);
+        assert!(matches!(
+            SubagentEventRelay::open(root.path(), lease_three),
+            Err(RelayError::Corrupt { .. })
+        ));
+        assert!(relay.is_quarantined());
+    }
+
+    #[test]
+    fn incomplete_tail_is_repaired_only_by_a_new_epoch() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, lease_one) = lease(root.path(), "owner-a", 1);
+        let first = SubagentEventRelay::open(root.path(), lease_one.clone()).unwrap();
+        first
+            .append(RelayRecord::new(&lease_one, 1, commit_id(1), b"x".to_vec()))
+            .unwrap();
+        let path = first.path().to_path_buf();
+        let original_len = fs::metadata(&path).unwrap().len();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0, 0, 0, 20, 1, 2]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(first.read_page(0), Ok(RelayPage { .. })));
+        assert!(matches!(
+            first.append(RelayRecord::new(&lease_one, 2, commit_id(2), b"y".to_vec())),
+            Err(RelayError::IncompleteTail { .. })
+        ));
+        drop(first);
+        let (_, lease_two) = lease(root.path(), "owner-b", 2);
+        let second = SubagentEventRelay::open(root.path(), lease_two.clone()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), original_len);
+        second
+            .append(RelayRecord::new(&lease_two, 2, commit_id(2), b"y".to_vec()))
+            .unwrap();
+    }
+
+    #[test]
+    fn path_identity_rejects_traversal_and_symlinked_task_directory() {
+        let invalid = RelayLease::new(
+            "../outside",
+            RelayTaskType::Subagent,
+            "owner-a",
+            1,
+            "attempt-1",
+        );
+        assert!(matches!(invalid, Err(RelayError::InvalidIdentity(_))));
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(root.path(), root.path().join("task-1")).unwrap();
+            let lease =
+                RelayLease::new("task-1", RelayTaskType::Subagent, "owner-a", 1, "attempt-1")
+                    .unwrap();
+            assert!(matches!(
+                SubagentEventRelay::open(root.path(), lease),
+                Err(RelayError::ContainmentViolation)
+            ));
+        }
+    }
+}
