@@ -1864,3 +1864,935 @@ fn shell_effective_capability(
         ),
         ShellSandboxMode::ReadOnly { network_access, .. } => (
             CapabilityProcessClass::SandboxedTool,
+            CapabilitySet {
+                read: true,
+                // Read-only profiles can still carry an explicit write
+                // overlay. The platform builders grant writes only to the
+                // listed additional roots, never to the workspace cwd.
+                write: !command.additional_working_directories.is_empty(),
+                metadata_write: !metadata_writable_directories.is_empty(),
+                network: network_access,
+                shell: true,
+                agent: false,
+            },
+        ),
+    };
+    let mut request =
+        CapabilityRequest::new(request_id, process_class, capabilities, command.cwd.clone());
+    request.read_roots = command.additional_readable_directories.clone();
+    request.write_roots = command.additional_working_directories.clone();
+    request.metadata_roots = metadata_writable_directories.to_vec();
+    request.denied_roots = command.denied_working_directories.clone();
+    let resolved = if process_class == CapabilityProcessClass::UserTrustedIntegration {
+        EffectiveCapability::resolve_user_trusted(
+            request,
+            CapabilitySet::all(),
+            deepanvil_core::approval_types::ApprovalMode::FullAuto,
+        )
+    } else {
+        EffectiveCapability::resolve(
+            request,
+            CapabilitySet::all(),
+            deepanvil_core::approval_types::ApprovalMode::FullAuto,
+        )
+    };
+    resolved.map_err(|error| io::Error::other(format!("invalid shell capability: {error:?}")))
+}
+
+fn shell_capability_ceiling(
+    command: &ShellSessionCommand,
+    metadata_writable_directories: &[PathBuf],
+) -> deepanvil_core::capability::CapabilityCeiling {
+    let capabilities = match command.sandbox {
+        ShellSandboxMode::DangerFullAccess => CapabilitySet::all(),
+        ShellSandboxMode::WorkspaceWrite { network_access, .. } => CapabilitySet {
+            read: true,
+            write: true,
+            metadata_write: !metadata_writable_directories.is_empty(),
+            network: network_access,
+            shell: true,
+            agent: false,
+        },
+        ShellSandboxMode::ReadOnly { network_access, .. } => CapabilitySet {
+            read: true,
+            write: !command.additional_working_directories.is_empty(),
+            metadata_write: !metadata_writable_directories.is_empty(),
+            network: network_access,
+            shell: true,
+            agent: false,
+        },
+    };
+    let mut read_roots = vec![command.cwd.clone()];
+    read_roots.extend(command.additional_readable_directories.iter().cloned());
+    read_roots.extend(command.additional_working_directories.iter().cloned());
+    read_roots.extend(metadata_writable_directories.iter().cloned());
+    read_roots.extend(command.allowed_unix_socket_roots.iter().cloned());
+    read_roots.sort();
+    read_roots.dedup();
+
+    let write_roots = if capabilities.write {
+        let mut roots = match command.sandbox {
+            ShellSandboxMode::WorkspaceWrite { .. } => vec![command.cwd.clone()],
+            ShellSandboxMode::ReadOnly { .. } => Vec::new(),
+            ShellSandboxMode::DangerFullAccess => Vec::new(),
+        };
+        roots.extend(command.additional_working_directories.iter().cloned());
+        roots.sort();
+        roots.dedup();
+        Some(roots)
+    } else {
+        Some(Vec::new())
+    };
+    let metadata_roots = if capabilities.metadata_write {
+        Some(metadata_writable_directories.to_vec())
+    } else {
+        Some(Vec::new())
+    };
+    deepanvil_core::capability::CapabilityCeiling {
+        capabilities,
+        read_roots: Some(read_roots),
+        write_roots,
+        metadata_roots,
+        denied_roots: command.denied_working_directories.clone(),
+        // Network target enforcement is not implemented by the current OS
+        // adapters; an empty allow-list prevents a target-bearing request from
+        // being silently interpreted as unrestricted network access.
+        network_targets: Some(BTreeSet::new()),
+    }
+}
+
+fn spawn_configured_shell_with_broker(
+    process: std::process::Command,
+    stdio: ShellStdio,
+    broker: &ExecutionBroker,
+    capability: EffectiveCapability,
+    detached: bool,
+) -> io::Result<(
+    ShellChild,
+    ProcessJob,
+    ShellInput,
+    Box<dyn Read + Send>,
+    Option<Box<dyn Read + Send>>,
+    CapabilityReceipt,
+)> {
+    #[cfg(windows)]
+    if matches!(&stdio, ShellStdio::WindowsPty { .. }) {
+        let ShellStdio::WindowsPty { cols, rows } = stdio else {
+            unreachable!("matched ConPTY stdio")
+        };
+        let spawned = if detached {
+            spawn_windows_pty_detached(&process, cols, rows)
+        } else {
+            spawn_windows_pty(&process, cols, rows)
+        }?;
+        return Ok((
+            ShellChild::WindowsPty(spawned.child),
+            spawned.process_job,
+            ShellInput::WindowsPty(spawned.input),
+            spawned.reader,
+            None,
+            capability.receipt(broker.enforcement(), "windows-conpty"),
+        ));
+    }
+
+    #[cfg(windows)]
+    if detached {
+        use deepanvil_platform::process::ProcessStdio::Pipe;
+        let launched =
+            if capability.process_class == CapabilityProcessClass::UserTrustedIntegration {
+                broker.launch_user_trusted_detached(
+                    process,
+                    capability.request_id,
+                    capability.cwd,
+                    capability.capabilities,
+                    [Pipe, Pipe, Pipe],
+                )
+            } else {
+                broker.launch_detached(process, capability, [Pipe, Pipe, Pipe])
+            }
+            .map_err(shell_launch_error)?;
+        let mut child = launched.child;
+        let stdin = ShellInput::WindowsSandbox(child.stdin.take());
+        let stdout = Box::new(child.stdout.take().expect("native stdout pipe"));
+        let stderr = Box::new(child.stderr.take().expect("native stderr pipe"));
+        return Ok((
+            ShellChild::WindowsDetached(child),
+            launched.process_job,
+            stdin,
+            stdout,
+            Some(stderr),
+            launched.receipt,
+        ));
+    }
+
+    let launched = if capability.process_class == CapabilityProcessClass::UserTrustedIntegration {
+        #[cfg(not(windows))]
+        if detached {
+            broker.launch_user_trusted_detached(
+                process,
+                capability.request_id,
+                capability.cwd,
+                capability.capabilities,
+            )
+        } else {
+            broker.launch_user_trusted(
+                process,
+                capability.request_id,
+                capability.cwd,
+                capability.capabilities,
+            )
+        }
+        #[cfg(windows)]
+        broker.launch_user_trusted(
+            process,
+            capability.request_id,
+            capability.cwd,
+            capability.capabilities,
+        )
+    } else {
+        #[cfg(not(windows))]
+        if detached {
+            broker.launch_detached(process, capability)
+        } else {
+            broker.launch(process, capability)
+        }
+        #[cfg(windows)]
+        broker.launch(process, capability)
+    }
+    .map_err(shell_launch_error)?;
+    let receipt = launched.receipt.clone();
+    let (child, process_job) = (launched.child, launched.process_job);
+    let mut child = SpawnedShellChild::new(ShellChild::Process(child));
+    let (stdin, stdout_reader, stderr_reader) = stdio.finish(child.child_mut())?;
+    Ok((
+        child.into_child(),
+        process_job,
+        stdin,
+        stdout_reader,
+        stderr_reader,
+        receipt,
+    ))
+}
+
+fn shell_launch_error(error: LaunchError) -> io::Error {
+    match error {
+        LaunchError::EnforcementUnavailable { backend, evidence } => io::Error::other(format!(
+            "execution broker launch failed: {}",
+            deepanvil_tools::sandbox::enforcement_unavailable_message(&backend, &evidence)
+        )),
+        error => io::Error::other(format!("execution broker launch failed: {error:?}")),
+    }
+}
+
+fn resolve_terminal_support(
+    requested: ShellTerminalMode,
+    platform_supports_pty: bool,
+) -> io::Result<ShellTerminalMode> {
+    match requested {
+        ShellTerminalMode::Pty { .. } if !platform_supports_pty => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the requested PTY is unavailable on this host",
+        )),
+        other => Ok(other),
+    }
+}
+
+#[cfg(unix)]
+fn configure_pty_stdio(
+    process: &mut std::process::Command,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> io::Result<ShellStdio> {
+    let (master_fd, slave_fd) = open_pty(cols, rows)?;
+    let master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    process
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    process.process_group(0);
+    Ok(ShellStdio::Pty { master, cols, rows })
+}
+
+#[cfg(not(unix))]
+fn configure_pty_stdio(
+    _process: &mut std::process::Command,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> io::Result<ShellStdio> {
+    #[cfg(windows)]
+    {
+        Ok(ShellStdio::WindowsPty { cols, rows })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cols, rows);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native PTY support is unavailable on this platform",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn resize_pty(master: &File, cols: u16, rows: u16) -> io::Result<()> {
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const TIOCSWINSZ: u64 = 0x8008_7467;
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    const TIOCSWINSZ: u64 = 0x5414;
+
+    let winsize = Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let result = unsafe { ioctl(master.as_raw_fd(), TIOCSWINSZ, &winsize) };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+impl ShellStdio {
+    fn finish(
+        self,
+        child: &mut ShellChild,
+    ) -> io::Result<(
+        ShellInput,
+        Box<dyn Read + Send>,
+        Option<Box<dyn Read + Send>>,
+    )> {
+        match self {
+            Self::Pipe => {
+                let child = child.process_mut();
+                let stdin = child.stdin.take();
+                let stdout = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("child process has no stdout"))?;
+                let stderr = child.stderr.take();
+                #[cfg(unix)]
+                {
+                    set_nonblocking(&stdout)?;
+                    if let Some(stderr) = stderr.as_ref() {
+                        set_nonblocking(stderr)?;
+                    }
+                }
+                let stderr = stderr.map(|stderr| Box::new(stderr) as Box<dyn Read + Send>);
+                Ok((ShellInput::Pipe(stdin), Box::new(stdout), stderr))
+            }
+            #[cfg(unix)]
+            Self::Pty { master, .. } => {
+                let _ = child.process_mut();
+                set_nonblocking(&master)?;
+                let reader = master.try_clone()?;
+                Ok((ShellInput::UnixPty(master), Box::new(reader), None))
+            }
+            #[cfg(windows)]
+            Self::WindowsPty { .. } => unreachable!("ConPTY is finalized during spawn"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_pty(cols: Option<u16>, rows: Option<u16>) -> io::Result<(i32, i32)> {
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    unsafe extern "C" {
+        fn openpty(
+            amaster: *mut i32,
+            aslave: *mut i32,
+            name: *mut std::ffi::c_char,
+            termp: *const std::ffi::c_void,
+            winp: *const std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let mut master = -1;
+    let mut slave = -1;
+    let winsize = match (cols, rows) {
+        (Some(cols), Some(rows)) => Some(Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        _ => None,
+    };
+    let winsize_ptr = winsize
+        .as_ref()
+        .map(|winsize| winsize as *const Winsize as *const std::ffi::c_void)
+        .unwrap_or(std::ptr::null());
+    let result = unsafe {
+        openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            winsize_ptr,
+        )
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok((master, slave))
+    }
+}
+
+impl ShellSessionOutput {
+    fn stderr_or_stdout(&self) -> String {
+        if self.stderr.is_empty() {
+            self.stdout.clone()
+        } else if self.stdout.is_empty() {
+            self.stderr.clone()
+        } else {
+            format!("{}\n{}", self.stdout.trim_end(), self.stderr)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShellOutputStream {
+    Stdout,
+    Stderr,
+}
+
+fn spawn_output_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    output_store: TaskOutputStore,
+    task_id: String,
+    stream: ShellOutputStream,
+    stop: Arc<AtomicBool>,
+    zero_is_transient: bool,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buffer = [0_u8; SHELL_OUTPUT_READ_BUFFER_BYTES];
+        let mut pending = Vec::new();
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) if zero_is_transient && !stop.load(Ordering::Acquire) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(0) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&buffer[..n]);
+                    drain_valid_utf8_output(&output_store, &task_id, stream, &mut pending);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        flush_lossy_output(&output_store, &task_id, stream, &mut pending);
+    })
+}
+
+#[cfg(unix)]
+fn set_nonblocking(reader: &impl AsRawFd) -> io::Result<()> {
+    let fd = reader.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn wait_for_process_exit(
+    session: &mut ShellSession,
+    timeout: Duration,
+) -> io::Result<Option<ShellExitStatus>> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    loop {
+        if let Some(status) = session.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn child_status_without_reaping(pid: u32) -> io::Result<Option<ShellExitStatus>> {
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    let exited = info.si_code == libc::CLD_EXITED;
+    Ok(Some(ShellExitStatus {
+        success: exited && status == 0,
+        code: exited.then_some(status),
+    }))
+}
+
+fn drain_valid_utf8_output(
+    output_store: &TaskOutputStore,
+    task_id: &str,
+    stream: ShellOutputStream,
+    pending: &mut Vec<u8>,
+) {
+    loop {
+        match str::from_utf8(pending) {
+            Ok(text) => {
+                append_shell_output(output_store, task_id, stream, text);
+                pending.clear();
+                return;
+            }
+            Err(error) if error.valid_up_to() > 0 => {
+                let valid = error.valid_up_to();
+                let text = str::from_utf8(&pending[..valid]).unwrap_or_default();
+                append_shell_output(output_store, task_id, stream, text);
+                pending.drain(..valid);
+            }
+            Err(error) if error.error_len().is_some() => {
+                append_shell_output(output_store, task_id, stream, "\u{FFFD}");
+                pending.drain(..error.error_len().unwrap_or(1));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn flush_lossy_output(
+    output_store: &TaskOutputStore,
+    task_id: &str,
+    stream: ShellOutputStream,
+    pending: &mut Vec<u8>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(pending).into_owned();
+    append_shell_output(output_store, task_id, stream, &text);
+    pending.clear();
+}
+
+fn append_shell_output(
+    output_store: &TaskOutputStore,
+    task_id: &str,
+    stream: ShellOutputStream,
+    text: &str,
+) {
+    let _ = match stream {
+        ShellOutputStream::Stdout => output_store.append_stdout(task_id, text),
+        ShellOutputStream::Stderr => output_store.append_stderr(task_id, text),
+    };
+}
+
+fn shell_output_text_with_omitted_prefix(
+    mut stdout: String,
+    mut stderr: String,
+    omitted_prefix_bytes: usize,
+) -> (String, String) {
+    if omitted_prefix_bytes == 0 {
+        return (stdout, stderr);
+    }
+    let notice = format!("[{omitted_prefix_bytes} bytes of earlier output omitted]\n");
+    if stdout.is_empty() {
+        stderr = format!("{notice}{stderr}");
+    } else {
+        stdout = format!("{notice}{stdout}");
+    }
+    (stdout, stderr)
+}
+
+fn process_exit_code(status: ShellExitStatus) -> Option<i32> {
+    status.code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_spawn_surface_requires_execution_broker() {
+        let _ = spawn_configured_shell_with_broker;
+    }
+
+    #[test]
+    fn unavailable_shell_launch_error_keeps_probe_evidence() {
+        let error = shell_launch_error(LaunchError::EnforcementUnavailable {
+            backend: "seatbelt".to_string(),
+            evidence: vec![deepanvil_core::capability::SandboxProbeEvidence {
+                backend: "seatbelt".to_string(),
+                executable: Some("/usr/bin/sandbox-exec".into()),
+                status: deepanvil_core::capability::SandboxProbeStatus::ProbeDenied,
+                exit_code: None,
+                signal: Some(6),
+                stderr: None,
+                io_error: None,
+            }],
+        });
+
+        let message = error.to_string();
+        assert!(message.contains("execution broker launch failed"));
+        assert!(message.contains("backend=seatbelt"));
+        assert!(message.contains("signal 6"));
+    }
+
+    #[test]
+    fn read_only_profile_can_carry_only_explicit_write_roots() {
+        let cwd = std::env::current_dir()
+            .expect("current directory")
+            .join("deepanvil-shell-test-workspace");
+        let approved = cwd.join("approved-output");
+        let command = ShellSessionCommand {
+            command: "true".to_string(),
+            argv: None,
+            cwd: cwd.clone(),
+            additional_readable_directories: Vec::new(),
+            additional_working_directories: vec![approved.clone()],
+            denied_working_directories: Vec::new(),
+            allowed_unix_socket_roots: Vec::new(),
+            metadata_read_only_paths: Vec::new(),
+            env: BTreeMap::new(),
+            description: "explicit write root".to_string(),
+            terminal: ShellTerminalMode::pipe(),
+            sandbox: ShellSandboxMode::ReadOnly {
+                network_access: false,
+                allow_global_read: false,
+            },
+        };
+
+        let effective =
+            shell_effective_capability(&command, "explicit-write", &[]).expect("capability");
+        let ceiling = shell_capability_ceiling(&command, &[]);
+
+        assert!(effective.capabilities.write);
+        assert_eq!(effective.write_roots, vec![approved.clone()]);
+        assert_eq!(ceiling.write_roots.as_ref(), Some(&vec![approved]));
+        assert!(
+            !ceiling
+                .write_roots
+                .as_ref()
+                .expect("write roots ceiling")
+                .contains(&cwd)
+        );
+        effective
+            .ensure_subset_of(&shell_capability_ceiling(&command, &[]))
+            .expect("explicit root stays inside the broker ceiling");
+    }
+    #[cfg(windows)]
+    use deepanvil_platform::shell::{PowerShellEdition, ShellKind};
+
+    #[test]
+    fn native_pty_capabilities_match_supported_hosts() {
+        let capabilities = shell_runtime_capabilities();
+        assert_eq!(capabilities.supports_pty, native_pty_supported());
+        assert_eq!(capabilities.supports_pty_resize, native_pty_supported());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_shells_accept_capability_sandbox_modes() {
+        for kind in [
+            ShellKind::PowerShell(PowerShellEdition::Core),
+            ShellKind::PowerShell(PowerShellEdition::Windows),
+            ShellKind::Cmd,
+        ] {
+            assert!(
+                ensure_shell_sandbox_supported(
+                    kind,
+                    ShellSandboxMode::WorkspaceWrite {
+                        network_access: true,
+                        exclude_tmpdir_env_var: false,
+                        exclude_slash_tmp: false,
+                    }
+                )
+                .is_ok()
+            );
+            assert!(
+                ensure_shell_sandbox_supported(
+                    kind,
+                    ShellSandboxMode::ReadOnly {
+                        network_access: true,
+                        allow_global_read: true,
+                    }
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_5_rejects_appcontainer_sandbox_modes() {
+        let shell = ShellKind::PowerShell(PowerShellEdition::Windows);
+        for sandbox in [
+            ShellSandboxMode::WorkspaceWrite {
+                network_access: false,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+            },
+            ShellSandboxMode::ReadOnly {
+                network_access: false,
+                allow_global_read: false,
+            },
+        ] {
+            let error = ensure_shell_sandbox_supported(shell, sandbox).expect_err(
+                "Windows PowerShell 5.1 cannot satisfy the AppContainer shell contract",
+            );
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("ConstrainedLanguage"));
+        }
+        assert!(
+            ensure_shell_sandbox_supported(shell, ShellSandboxMode::DangerFullAccess).is_ok(),
+            "an explicit Windows PowerShell 5.1 override remains valid without AppContainer"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restricted_windows_pty_session_keeps_terminal_and_resizes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let tasks = TaskRegistry::new("restricted-windows-conpty".to_string());
+        let mut sessions = RuntimeShellSessionManager::new(tasks);
+        let script = "process.stdout.write('restricted-conpty-ready'); setTimeout(() => {}, 1500);";
+        let handle = sessions
+            .spawn(ShellSessionCommand {
+                command: script.to_string(),
+                argv: Some(vec![
+                    "node".to_string(),
+                    "-e".to_string(),
+                    script.to_string(),
+                ]),
+                cwd: temp.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env: BTreeMap::new(),
+                description: "restricted ConPTY".to_string(),
+                terminal: ShellTerminalMode::pty(Some(100), Some(30)),
+                sandbox: ShellSandboxMode::WorkspaceWrite {
+                    network_access: true,
+                    exclude_tmpdir_env_var: false,
+                    exclude_slash_tmp: false,
+                },
+            })
+            .expect("spawn restricted ConPTY session");
+        assert_eq!(
+            handle.effective_terminal,
+            ShellTerminalMode::pty(Some(100), Some(30))
+        );
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = sessions
+                .read(&handle.id, Duration::from_millis(50))
+                .expect("read restricted ConPTY startup");
+            if output.stdout.contains("restricted-conpty-ready") {
+                break;
+            }
+            assert_eq!(output.status, TaskStatus::Running, "{output:?}");
+            assert!(
+                Instant::now() < ready_deadline,
+                "restricted ConPTY did not enter the user script: {output:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        sessions
+            .close_stdin(&handle.id)
+            .expect("close ConPTY stdin without closing the terminal");
+        sessions
+            .resize(&handle.id, 120, 40)
+            .expect("resize ConPTY after closing stdin");
+        let output = sessions
+            .wait(&handle.id, Duration::from_secs(5))
+            .expect("wait for restricted ConPTY session");
+        assert_eq!(output.status, TaskStatus::Completed, "{output:?}");
+        assert_eq!(
+            output.effective_terminal,
+            ShellTerminalMode::pty(Some(100), Some(30))
+        );
+    }
+
+    #[test]
+    fn terminal_support_resolution_rejects_pty_without_support() {
+        let error = resolve_terminal_support(ShellTerminalMode::pty(Some(120), Some(33)), false)
+            .expect_err("unsupported PTY must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            resolve_terminal_support(ShellTerminalMode::pty(Some(120), Some(33)), true)
+                .expect("supported PTY"),
+            ShellTerminalMode::pty(Some(120), Some(33))
+        );
+        assert_eq!(
+            resolve_terminal_support(ShellTerminalMode::pipe(), false).expect("pipe"),
+            ShellTerminalMode::pipe()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_failure_reaps_spawned_shell_process_group() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let started_marker = temp.path().join("started");
+        let release_marker = temp.path().join("release");
+        let mut process = std::process::Command::new("sh");
+        process
+            .arg("-c")
+            .arg(
+                "(printf started > \"$STARTED\"; while [ ! -e \"$RELEASE\" ]; do sleep 0.05; done) & wait",
+            )
+            .env("STARTED", &started_marker)
+            .env("RELEASE", &release_marker)
+            .current_dir(temp.path());
+        let stdio = configure_shell_stdio(&mut process, ShellTerminalMode::pipe())
+            .expect("configure shell stdio");
+        let capability = EffectiveCapability::resolve(
+            CapabilityRequest::new(
+                "registration-failure",
+                CapabilityProcessClass::SandboxedTool,
+                CapabilitySet::workspace_write(),
+                temp.path().to_path_buf(),
+            ),
+            CapabilitySet::all(),
+            deepanvil_core::approval_types::ApprovalMode::FullAuto,
+        )
+        .expect("resolve shell capability");
+        let broker = ExecutionBroker::new(EnforcementState::Enforced);
+        let (child, process_job, stdin, stdout_reader, stderr_reader, _receipt) =
+            spawn_configured_shell_with_broker(process, stdio, &broker, capability, false)
+                .expect("spawn configured shell");
+        let output_store = TaskOutputStore::new();
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let stdout_handle = Some(spawn_output_reader(
+            stdout_reader,
+            output_store,
+            "registration-failure".to_string(),
+            ShellOutputStream::Stdout,
+            Arc::clone(&reader_stop),
+            false,
+        ));
+        let mut stderr = stderr_reader.expect("pipe mode has a nonblocking stderr reader");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started_marker.exists() {
+            assert!(Instant::now() < deadline, "shell child did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = io::Error::other("injected registration failure");
+        cleanup_failed_shell_start(child, process_job, stdin, reader_stop, stdout_handle, None);
+        assert_eq!(error.to_string(), "injected registration failure");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match stderr.read(&mut [0; 256]) {
+                Ok(0) => break,
+                Ok(_) if Instant::now() < deadline => continue,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                result => {
+                    std::fs::write(&release_marker, "release")
+                        .expect("release surviving descendant");
+                    panic!("registration failure left descendant pipe open: {result:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_session_descendant_cannot_block_terminal_shell_read() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let helper = std::env::current_exe().expect("resolve test executable");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "DEEPANVIL_SHELL_ESCAPE_HELPER".to_string(),
+            Some(helper.display().to_string()),
+        );
+        env.insert(
+            "DEEPANVIL_SHELL_ESCAPE_HOLDER".to_string(),
+            Some("1".to_string()),
+        );
+        env.insert("DEEPANVIL_HOME".to_string(), None);
+        let tasks = TaskRegistry::new("escaped-shell-session".to_string());
+        let mut sessions = RuntimeShellSessionManager::new(tasks);
+        let handle = sessions
+            .spawn(ShellSessionCommand {
+                command: "\"$DEEPANVIL_SHELL_ESCAPE_HELPER\" --exact shell_session::tests::escaped_shell_pipe_holder_helper --nocapture & printf parent-done".to_string(),
+                argv: None,
+                cwd: temp.path().to_path_buf(),
+                additional_readable_directories: Vec::new(),
+                additional_working_directories: Vec::new(),
+                denied_working_directories: Vec::new(),
+                allowed_unix_socket_roots: Vec::new(),
+                metadata_read_only_paths: Vec::new(),
+                env,
+                description: "escaped shell pipe holder".to_string(),
+                terminal: ShellTerminalMode::pipe(),
+                sandbox: ShellSandboxMode::DangerFullAccess,
+            })
+            .expect("spawn escaped shell fixture");
+        let started = Instant::now();
+
+        let output = sessions
+            .wait(&handle.id, Duration::from_millis(200))
+            .expect("terminal shell read should remain bounded");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "terminal shell reader join exceeded timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(output.stdout.contains("parent-done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_shell_pipe_holder_helper() {
+        if std::env::var_os("DEEPANVIL_SHELL_ESCAPE_HOLDER").is_none() {
+            return;
+        }
+        unsafe {
+            libc::setsid();
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}
