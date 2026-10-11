@@ -1702,3 +1702,855 @@ mod tests {
         });
     }
 
+    #[test]
+    fn revoked_trust_rebuilds_the_prompt_without_the_old_instructions() {
+        use deepanvil_core::config::folder_trust::{TrustLevel, set_trust};
+
+        with_deepanvil_home(|_| {
+            let cwd = tempdir().unwrap();
+            std::fs::create_dir(cwd.path().join(".git")).unwrap();
+            std::fs::write(cwd.path().join("AGENTS.md"), "Follow the deploy runbook.").unwrap();
+            set_trust(cwd.path(), TrustLevel::Trusted).unwrap();
+            let (_, prompt, transcript) = record_prompt_session(cwd.path());
+            assert!(prompt.contains("Follow the deploy runbook."));
+            set_trust(cwd.path(), TrustLevel::Untrusted).unwrap();
+
+            let id = transcript.meta.session_id.clone();
+            for mode in [
+                HistoryMode::Resume(id.clone()),
+                HistoryMode::Fork(id.clone()),
+            ] {
+                let session = reopen_prompt_session(cwd.path(), mode, transcript.clone());
+                assert!(prompt_section_notices(&session).is_empty());
+                assert!(session.conversation.messages.iter().all(|message| {
+                    !message
+                        .content_str()
+                        .unwrap_or_default()
+                        .contains("Follow the deploy runbook.")
+                }));
+            }
+        });
+    }
+
+    #[test]
+    fn revoked_nested_trust_rebuilds_the_prompt_without_the_delivered_instructions() {
+        use deepanvil_core::config::folder_trust::{TrustLevel, set_trust};
+
+        with_deepanvil_home(|home| {
+            let cwd = tempdir().unwrap();
+            let child = cwd.path().join("src");
+            std::fs::create_dir(&child).unwrap();
+            let touched = child.join("one.txt");
+            std::fs::write(&touched, "fixture").unwrap();
+            std::fs::write(child.join("AGENTS.md"), "Use the scoped runbook.").unwrap();
+            std::fs::write(home.join("AGENTS.md"), "Use the old global runbook.").unwrap();
+            set_trust(cwd.path(), TrustLevel::Trusted).unwrap();
+            let (path, _, transcript) = record_prompt_session(cwd.path());
+            let mut writer = SessionWriter::append_to_existing(path).unwrap();
+            let mut conversation = Conversation::new();
+            conversation
+                .nested_instructions
+                .pending_touches
+                .push((touched, false));
+            instructions::load_for_cwd(cwd.path())
+                .unwrap()
+                .append_nested_for_touches(&mut conversation, Some(&mut writer));
+            let batch = deepanvil_provider::context::pending_context_message(&conversation).unwrap();
+            assert!(
+                batch
+                    .content_str()
+                    .unwrap()
+                    .contains("Use the scoped runbook.")
+            );
+            writer.append_message(&batch).unwrap();
+            drop(writer);
+
+            let id = transcript.meta.session_id;
+            let transcript = history::load_session(&id).unwrap();
+            set_trust(&child, TrustLevel::Untrusted).unwrap();
+            std::fs::write(home.join("AGENTS.md"), "Use the live global runbook.").unwrap();
+            for mode in [
+                HistoryMode::Resume(id.clone()),
+                HistoryMode::Fork(id.clone()),
+            ] {
+                let session = reopen_prompt_session(cwd.path(), mode, transcript.clone());
+                assert!(
+                    session.conversation.messages[0]
+                        .content_str()
+                        .unwrap()
+                        .contains("Use the live global runbook.")
+                );
+                assert!(prompt_section_notices(&session).is_empty());
+                assert!(session.conversation.messages.iter().all(|message| {
+                    !message
+                        .content_str()
+                        .unwrap_or_default()
+                        .contains("Use the scoped runbook.")
+                }));
+            }
+        });
+    }
+
+    #[test]
+    fn redaction_does_not_change_the_sent_prompt_or_fragments() {
+        with_deepanvil_home(|home| {
+            let cwd = tempdir().unwrap();
+            std::fs::write(home.join("AGENTS.md"), "Token: required").unwrap();
+            let (path, prompt, transcript) = record_prompt_session(cwd.path());
+            let mut session = Conversation::new();
+            session.replace_runtime_context(Some("retained runtime hint".into()));
+            session.replace_memory_context(Some("Token: optional".into()));
+            let batch = deepanvil_provider::context::pending_context_message(&session).unwrap();
+            assert!(prompt.contains("Token: required"));
+            assert!(batch.content_str().unwrap().contains("Token: optional"));
+            let mut writer = SessionWriter::append_to_existing(path.clone()).unwrap();
+            writer.append_message(&batch).unwrap();
+            drop(writer);
+            let raw = std::fs::read_to_string(path).unwrap();
+            assert!(raw.contains("Token: <redacted>"));
+            assert!(!raw.contains("Token: required") && !raw.contains("Token: optional"));
+            let transcript = history::load_session(&transcript.meta.session_id).unwrap();
+            let Message::System {
+                context_fragments, ..
+            } = transcript.messages.last().unwrap()
+            else {
+                panic!("expected saved context batch")
+            };
+            assert!(
+                context_fragments
+                    .iter()
+                    .find(|change| change.id == "memory")
+                    .unwrap()
+                    .digest
+                    .is_none()
+            );
+            assert!(
+                context_fragments
+                    .iter()
+                    .find(|change| change.id == "runtime")
+                    .unwrap()
+                    .digest
+                    .is_some()
+            );
+            let mut resumed = history::resume_conversation(&transcript, prompt);
+            resumed.replace_runtime_context(Some("retained runtime hint".into()));
+            resumed.replace_memory_context(Some("Token: optional".into()));
+            let pending = deepanvil_provider::context::pending_context_message(&resumed).unwrap();
+            assert!(pending.content_str().unwrap().contains("Token: optional"));
+            assert!(
+                !pending
+                    .content_str()
+                    .unwrap()
+                    .contains("retained runtime hint")
+            );
+            assert!(resumed.messages.iter().all(|message| {
+                !message
+                    .content_str()
+                    .unwrap_or_default()
+                    .contains("Token: <redacted>")
+            }));
+            resumed.messages.push(pending);
+            assert!(deepanvil_provider::context::pending_context_message(&resumed).is_none());
+        });
+    }
+
+    #[test]
+    fn a_change_hidden_by_redaction_is_still_delivered() {
+        let mut conversation = Conversation::new();
+        conversation.replace_memory_context(Some("Token: required".into()));
+        conversation
+            .messages
+            .extend(deepanvil_provider::context::pending_context_message(
+                &conversation,
+            ));
+        conversation.replace_memory_context(Some("Token: optional".into()));
+        let update = deepanvil_provider::context::pending_context_message(&conversation)
+            .expect("changed fragment");
+        assert!(update.content_str().unwrap().contains("Token: optional"));
+        conversation.messages.push(update);
+        assert!(deepanvil_provider::context::pending_context_message(&conversation).is_none());
+    }
+
+    #[test]
+    fn a_redacted_section_resumes_by_rebuilding() {
+        with_deepanvil_home(|home| {
+            let cwd = tempdir().unwrap();
+            let source = home.join("AGENTS.md");
+            std::fs::write(&source, "Token: required").unwrap();
+            let (_, _, transcript) = record_prompt_session(cwd.path());
+            std::fs::write(source, "Token: optional").unwrap();
+            let id = transcript.meta.session_id.clone();
+            let session = reopen_prompt_session(cwd.path(), HistoryMode::Resume(id), transcript);
+            assert!(
+                session.conversation.messages[0]
+                    .content_str()
+                    .unwrap()
+                    .contains("Token: optional")
+            );
+            assert!(prompt_section_notices(&session).is_empty());
+        });
+    }
+
+    #[test]
+    fn resuming_twice_at_the_same_boundary_writes_one_notice() {
+        with_deepanvil_home(|home| {
+            let cwd = tempdir().unwrap();
+            let agents = home.join("AGENTS.md");
+            std::fs::write(&agents, "Use the original runbook.").unwrap();
+            let (path, _, transcript) = record_prompt_session(cwd.path());
+            let boundary = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                    (record["message"]["role"] == "user")
+                        .then(|| record["id"].as_str().unwrap().to_owned())
+                })
+                .unwrap();
+            let id = transcript.meta.session_id;
+            std::fs::write(&agents, "Use the replacement runbook.").unwrap();
+            for _ in 0..2 {
+                let resumed = reopen_prompt_session(
+                    cwd.path(),
+                    HistoryMode::ResumeAt {
+                        selector: id.clone(),
+                        resume_at: boundary.clone(),
+                    },
+                    history::load_session(&id).unwrap(),
+                );
+                assert_eq!(prompt_section_notices(&resumed).len(), 1);
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                raw.lines()
+                    .filter(|line| line.contains("Use the replacement runbook."))
+                    .count(),
+                1
+            );
+            let resumed = reopen_prompt_session(
+                cwd.path(),
+                HistoryMode::Resume(id.clone()),
+                history::load_session(&id).unwrap(),
+            );
+            assert_eq!(prompt_section_notices(&resumed).len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_removed_section_appends_the_no_longer_applies_note() {
+        with_deepanvil_home(|deepanvil_home| {
+            let cwd = tempdir().unwrap();
+            let agents = deepanvil_home.join("AGENTS.md");
+            std::fs::write(&agents, "Use the old local runbook.").unwrap();
+            let (_, _, transcript) = record_prompt_session(cwd.path());
+            std::fs::remove_file(&agents).unwrap();
+            let id = transcript.meta.session_id.clone();
+            let resumed = reopen_prompt_session(cwd.path(), HistoryMode::Resume(id), transcript);
+            assert_eq!(
+                prompt_section_notices(&resumed),
+                ["The \"project instructions\" instructions no longer apply."]
+            );
+        });
+    }
+
+    #[test]
+    fn fork_reports_the_cwd_and_project_instruction_paths() {
+        use deepanvil_core::config::folder_trust::{TrustLevel, set_trust};
+
+        with_deepanvil_home(|_| {
+            let fixture = tempdir().unwrap();
+            let parent = fixture.path().join("source");
+            let child = fixture.path().join("worktree");
+            std::fs::create_dir(&parent).unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .current_dir(&parent)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            git(&["init"]);
+            std::fs::write(parent.join("AGENTS.md"), "Use the repository runbook.").unwrap();
+            git(&["add", "AGENTS.md"]);
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Add fixture instructions",
+            ]);
+            git(&[
+                "worktree",
+                "add",
+                "--detach",
+                child.to_str().unwrap(),
+                "HEAD",
+            ]);
+            assert_eq!(
+                std::fs::read(parent.join("AGENTS.md")).unwrap(),
+                std::fs::read(child.join("AGENTS.md")).unwrap()
+            );
+            set_trust(&parent, TrustLevel::Trusted).unwrap();
+            set_trust(&child, TrustLevel::Trusted).unwrap();
+            let (_, prompt, transcript) = record_prompt_session(&parent);
+            let parent_id = transcript.meta.session_id.clone();
+            let fork = reopen_prompt_session(&child, HistoryMode::Fork(parent_id), transcript);
+            assert_eq!(
+                fork.conversation.messages[0].content_str(),
+                Some(prompt.as_str())
+            );
+            assert_eq!(
+                prompt_section_notices(&fork),
+                [
+                    format!(
+                        "The \"cwd\" instructions changed; they now read:\n- Working directory: {}",
+                        child.display()
+                    ),
+                    format!(
+                        "The \"project instructions\" instructions changed; they now read:\n<project-instructions>\n# {}\nUse the repository runbook.\n</project-instructions>",
+                        child.join("AGENTS.md").display()
+                    )
+                ]
+            );
+            let fork_id = fork.session_id().unwrap().to_owned();
+            let persisted = history::load_session(&fork_id).unwrap();
+            let resumed = reopen_prompt_session(&child, HistoryMode::Resume(fork_id), persisted);
+            assert_eq!(prompt_section_notices(&resumed).len(), 2);
+        });
+    }
+
+    fn resumes_with_a_rebuilt_prompt(edit: impl FnOnce(&mut serde_json::Value)) {
+        with_deepanvil_home(|home| {
+            let cwd = tempdir().unwrap();
+            let agents = home.join("AGENTS.md");
+            std::fs::write(&agents, "Use yesterday's runbook.").unwrap();
+            let (path, _, transcript) = record_prompt_session(cwd.path());
+            let original = prompt_wire_record(&path);
+            let mut record: serde_json::Value = serde_json::from_str(&original).unwrap();
+            edit(&mut record["message"]);
+            let raw =
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replacen(&original, &record.to_string(), 1);
+            std::fs::write(&path, raw).unwrap();
+            std::fs::write(&agents, "Use today's runbook.").unwrap();
+            let id = transcript.meta.session_id;
+            let loaded =
+                history::load_session(&id).expect("optional metadata must leave history readable");
+            let session = reopen_prompt_session(cwd.path(), HistoryMode::Resume(id), loaded);
+            let prompt = session.conversation.messages[0].content_str().unwrap();
+            assert!(prompt.contains("Use today's runbook."));
+            assert!(prompt_section_notices(&session).is_empty());
+        });
+    }
+
+    #[test]
+    fn duplicate_prompt_section_names_rebuild_the_prompt() {
+        resumes_with_a_rebuilt_prompt(|message| {
+            message["system_prompt"]["sections"][1]["name"] =
+                message["system_prompt"]["sections"][0]["name"].clone();
+        });
+    }
+
+    #[test]
+    fn prompt_sections_must_reconstruct_the_stored_content() {
+        resumes_with_a_rebuilt_prompt(|message| {
+            message["content"] = "A different prompt".into();
+        });
+    }
+
+    #[test]
+    fn malformed_prompt_sections_leave_the_transcript_readable() {
+        resumes_with_a_rebuilt_prompt(|message| {
+            message["system_prompt"]["sections"] = serde_json::json!({});
+        });
+    }
+
+    #[test]
+    fn an_unknown_prompt_metadata_version_rebuilds_without_notices() {
+        resumes_with_a_rebuilt_prompt(|message| {
+            message["system_prompt"]["version"] = 999.into();
+            message["system_prompt"]["sections"][0]["name"] = "future section".into();
+        });
+    }
+
+    #[test]
+    fn a_session_without_recorded_sections_resumes_as_before() {
+        with_deepanvil_home(|_| {
+            let cwd = tempdir().unwrap();
+            let (path, current, _) = record_prompt_session(cwd.path());
+            let fresh: serde_json::Value =
+                serde_json::from_str(&prompt_wire_record(&path)).unwrap();
+            assert!(fresh["message"]["system_prompt"]["sections"].is_array());
+            let mut writer = SessionWriter::start(cwd.path(), "mock", None, "legacy").unwrap();
+            writer
+                .append_message(&Message::system("old unsectioned prompt".into()))
+                .unwrap();
+            let transcript = history::load_session("latest").unwrap();
+            let id = transcript.meta.session_id.clone();
+            let resumed = reopen_prompt_session(cwd.path(), HistoryMode::Resume(id), transcript);
+            assert_eq!(
+                resumed.conversation.messages[0].content_str(),
+                Some(current.as_str())
+            );
+            assert!(prompt_section_notices(&resumed).is_empty());
+        });
+    }
+
+    #[test]
+    fn the_recorded_sections_are_readable_by_the_previous_release() {
+        // System-message arms from the v0.5.25 SessionRecord and StoredMessageWire.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type")]
+        enum PreviousSessionRecord {
+            #[serde(rename = "conversation.message")]
+            Message {
+                id: Option<deepanvil_core::thread_identity::ConversationItemId>,
+                turn_id: Option<TurnId>,
+                message: PreviousStoredMessage,
+            },
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case", tag = "role")]
+        enum PreviousStoredMessage {
+            System {
+                content: String,
+                #[serde(default)]
+                pinned: bool,
+            },
+        }
+        with_deepanvil_home(|_| {
+            let cwd = tempdir().unwrap();
+            let (path, prompt, _) = record_prompt_session(cwd.path());
+            let line = prompt_wire_record(&path);
+            let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(record["message"]["system_prompt"]["sections"].is_array());
+            let PreviousSessionRecord::Message {
+                id,
+                turn_id,
+                message: PreviousStoredMessage::System { content, pinned },
+            } = serde_json::from_str(&line).unwrap();
+            assert_eq!(content, prompt);
+            assert!(!pinned);
+            assert!(id.is_none());
+            assert!(turn_id.is_none());
+        });
+    }
+
+    #[test]
+    fn compaction_rebuilds_the_changed_system_prompt() {
+        with_deepanvil_home(|deepanvil_home| {
+            let cwd = tempdir().unwrap();
+            let agents = deepanvil_home.join("AGENTS.md");
+            std::fs::write(&agents, "Use the old local runbook.").unwrap();
+            let (_, _, transcript) = record_prompt_session(cwd.path());
+            std::fs::write(&agents, "Use the new local runbook.").unwrap();
+            let id = transcript.meta.session_id.clone();
+            let mut resumed =
+                reopen_prompt_session(cwd.path(), HistoryMode::Resume(id), transcript);
+            assert!(
+                resumed.conversation.messages[0]
+                    .content_str()
+                    .unwrap()
+                    .contains("Use the old local runbook.")
+            );
+            resumed
+                .conversation
+                .add_assistant(Some("old answer ".repeat(5000)), None, vec![]);
+            resumed.conversation.add_user("continue".into());
+            let compacted = deepanvil_provider::context::compact(
+                &resumed.conversation,
+                &deepanvil_provider::context::ContextConfig {
+                    max_tokens: 4000,
+                    compaction_threshold: 1.0,
+                    reserved_for_response: 0,
+                    auto_compact_token_limit: None,
+                    soft_compact_token_limit: None,
+                },
+            );
+            assert!(
+                compacted.messages[0]
+                    .content_str()
+                    .unwrap()
+                    .contains("Use the new local runbook.")
+            );
+            assert!(
+                !compacted
+                    .messages
+                    .iter()
+                    .any(|message| message.content_str().is_some_and(|text| text
+                        .starts_with("The \"project instructions\" instructions changed")))
+            );
+        });
+    }
+
+    #[test]
+    fn session_from_handmade_run_config_installs_user_price_overrides() {
+        crate::pricing::tests::with_isolated_user_overrides(|| {
+            use deepanvil_core::model::{ModelDefinition, ModelPriceOverride, UsdPerMillion};
+
+            let cwd = tempdir().unwrap();
+            let model = "handmade-session-user-price-probe";
+            let mut cfg = config(cwd.path().into(), HistoryMode::Disabled);
+            cfg.model = ModelSelection::parse_with_models(
+                Some(model.into()),
+                std::collections::BTreeMap::from([(
+                    model.into(),
+                    ModelDefinition {
+                        pricing: Some(ModelPriceOverride {
+                            input_cache_miss: UsdPerMillion::new(1.0).unwrap(),
+                            input_cache_hit: UsdPerMillion::new(0.5).unwrap(),
+                            output: UsdPerMillion::new(2.0).unwrap(),
+                        }),
+                        ..ModelDefinition::default()
+                    },
+                )]),
+            )
+            .unwrap();
+            assert!(!crate::pricing::book::user_overrides().contains_key(model));
+
+            let _session = InteractiveSession::new_with_preloaded(&cfg, "price probe", None)
+                .expect("session from a hand-made RunConfig");
+
+            assert_eq!(
+                crate::pricing::book::user_overrides().get(model),
+                Some(&crate::pricing::rates::Rates {
+                    input_cache_miss: 1.0,
+                    input_cache_hit: 0.5,
+                    output: 2.0,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn headless_main_session_prompt_does_not_advertise_computer() {
+        with_computer_prompt_home(|home| {
+            let mut cfg = config(home.to_path_buf(), HistoryMode::Disabled);
+            let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
+                &cfg,
+                "headless",
+                None,
+                McpRegistry::default(),
+            )
+            .expect("session");
+            let prompt = session.conversation.messages[0].content_str().unwrap();
+            assert!(prompt.contains("`read_file`, `glob`, and `grep`"));
+            assert!(!prompt.contains("### computer"));
+            cfg.computer_use.interactive = true;
+            let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
+                &cfg,
+                "interactive",
+                None,
+                McpRegistry::default(),
+            )
+            .expect("interactive session");
+            let prompt = session.conversation.messages[0].content_str().unwrap();
+            assert!(!prompt.contains("### computer"));
+        });
+    }
+
+    #[test]
+    fn denied_main_session_prompt_does_not_advertise_computer() {
+        with_computer_prompt_home(|home| {
+            let mut cfg = config(home.to_path_buf(), HistoryMode::Disabled);
+            cfg.computer_use.interactive = true;
+            cfg.permission_rules
+                .rules
+                .push(deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                    "computer",
+                    deepanvil_core::approval_types::Decision::Deny,
+                ));
+            let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
+                &cfg,
+                "denied",
+                None,
+                McpRegistry::default(),
+            )
+            .expect("session");
+            let prompt = session.conversation.messages[0].content_str().unwrap();
+            assert!(prompt.contains("`read_file`, `glob`, and `grep`"));
+            assert!(!prompt.contains("### computer"));
+        });
+    }
+
+    #[test]
+    fn custom_main_session_prompt_does_not_advertise_computer() {
+        with_computer_prompt_home(|home| {
+            let mut cfg = config(home.to_path_buf(), HistoryMode::Disabled);
+            cfg.computer_use.interactive = true;
+            cfg.subagents.effective_definition = Some(
+                deepanvil_core::subagent_types::agent_definition::EffectiveAgentDefinition {
+                    name: "desktop-audit".to_string(),
+                    description: "Audit source".to_string(),
+                    system_prompt: "Report source findings.".to_string(),
+                    allowed_tools: vec!["computer".to_string(), "read_file".to_string()],
+                    model: None,
+                    reasoning_effort: None,
+                },
+            );
+            let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
+                &cfg,
+                "custom",
+                None,
+                McpRegistry::default(),
+            )
+            .expect("session");
+            let prompt = session.conversation.messages[0].content_str().unwrap();
+            assert!(prompt.contains("`read_file`, `glob`, and `grep`"));
+            assert!(!prompt.contains("### computer"));
+            assert!(!prompt.contains("### bash"));
+            assert!(prompt.contains("Report source findings."));
+        });
+    }
+
+    fn with_computer_prompt_home(f: impl FnOnce(&Path)) {
+        with_deepanvil_home(f);
+    }
+
+    #[test]
+    fn automatic_memory_recovers_the_exact_turn_from_the_durable_ledger() {
+        with_deepanvil_home(|home| {
+            let mut cfg = config(home.to_path_buf(), HistoryMode::Record);
+            cfg.auto_memory = true;
+            let mut session = InteractiveSession::new_with_preloaded(&cfg, "first prompt", None)
+                .expect("session");
+            let earlier_turn = TurnId::new();
+            let current_turn = TurnId::new();
+            let writer = session.writer_mut().expect("writer");
+            writer.enter_turn(earlier_turn);
+            writer
+                .append_message(&Message::user("stale historical prompt".to_string()))
+                .expect("earlier prompt");
+            writer.enter_turn(current_turn.clone());
+            writer
+                .append_message(&Message::user("current durable prompt".to_string()))
+                .expect("current prompt");
+            writer
+                .append_message(&Message::Assistant {
+                    cut_short: None,
+                    content: Some("current durable response".to_string()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    pinned: false,
+                })
+                .expect("current response");
+
+            let messages = session.automatic_memory_turn_messages(
+                session.conversation.messages.len(),
+                current_turn.as_str(),
+            );
+            let contents = messages
+                .iter()
+                .filter_map(Message::content_str)
+                .collect::<Vec<_>>();
+
+            assert!(contents.contains(&"current durable prompt"));
+            assert!(contents.contains(&"current durable response"));
+            assert!(!contents.contains(&"stale historical prompt"));
+        });
+    }
+
+    #[test]
+    fn a_fork_keeps_its_own_copy_of_inherited_large_tool_results() {
+        use deepanvil_core::conversation::CutShort;
+
+        with_deepanvil_home(|home| {
+            let cwd = tempdir().unwrap();
+            let mut parent =
+                history::SessionWriter::start(cwd.path(), "deepseek", None, "parent").unwrap();
+            let parent_id = parent.session_id().unwrap();
+            let parent_dir = crate::thread_store::spill::directory(&parent_id).unwrap();
+            assert!(parent_dir.starts_with(home));
+            std::fs::create_dir_all(&parent_dir).unwrap();
+            let file = parent_dir.join("fetch.txt");
+            std::fs::write(&file, "full page").unwrap();
+            parent.enter_turn(TurnId::new());
+            parent
+                .append_message(&Message::Assistant {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+                        id: "fetch".into(),
+                        function_name: "web_fetch".into(),
+                        arguments: "{}".into(),
+                    }],
+                    cut_short: None,
+                    pinned: false,
+                })
+                .unwrap();
+            let request = deepanvil_core::tool_types::ToolRequest {
+                id: "fetch".into(),
+                name: deepanvil_core::tool_types::ToolName::WebFetch,
+                action: deepanvil_core::approval_types::ActionKind::Network,
+                target: None,
+                raw_arguments: None,
+            };
+            let mut result = ToolResult::completed(&request, "head\n\ntail".into(), true);
+            result.set_spill(
+                deepanvil_core::tool_types::ToolOutputSpill::new(parent_dir, request.id.clone(), 42)
+                    .unwrap(),
+            );
+            super::record_tool_result_for_agent(
+                &mut Conversation::new(),
+                Some(&mut parent),
+                &result,
+                true,
+            )
+            .unwrap();
+            // A result shown on the event stream may also be persisted in JSONL.
+            use deepanvil_core::event_schema::{
+                EVENT_SCHEMA_VERSION, EventEnvelope, EventFactory, EventPublicationStore,
+            };
+            result.output = Some(result.spill.as_ref().unwrap().render("head\n\ntail"));
+            let event = EventFactory::new("fork-spill".into()).tool_call_completed(&result);
+            parent
+                .append_semantic_event(&EventEnvelope {
+                    version: EVENT_SCHEMA_VERSION.into(),
+                    run_id: event.run_id,
+                    seq: 0,
+                    timestamp_ms: 0,
+                    event_type: event.event_type,
+                    payload: event.payload,
+                })
+                .unwrap();
+            parent
+                .append_message(&Message::Assistant {
+                    content: Some("kept reply".into()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    cut_short: Some(CutShort::Interrupted),
+                    pinned: false,
+                })
+                .unwrap();
+            drop(parent);
+            let store = crate::thread_store::JsonlThreadStore::new();
+            let exported = home.join("portable-spill.jsonl");
+            store.export_session(&parent_id, &exported).unwrap();
+            let portable = std::fs::read_to_string(&exported).unwrap();
+            assert!(!portable.contains(serde_json::to_string(&file).unwrap().trim_matches('"')));
+            assert!(portable.contains("The full result was not exported."));
+            let fork = InteractiveSession::new_with_preloaded(
+                &config(cwd.path().to_owned(), HistoryMode::Fork(parent_id.clone())),
+                "fork",
+                None,
+            )
+            .unwrap();
+            let fork_dir = fork.task_registry().spill_directory().unwrap();
+            let fork_file = fork_dir.join("fetch.txt");
+            assert!(fork.conversation().messages.iter().any(|message| {
+                message
+                    .content_str()
+                    .is_some_and(|text| text.contains(&fork_file.display().to_string()))
+            }));
+            assert!(fork.conversation().messages.iter().any(|message| matches!(
+                message,
+                Message::Assistant {
+                    content: Some(content),
+                    cut_short: Some(CutShort::Interrupted),
+                    ..
+                } if content == "kept reply"
+            )));
+            history::delete_session(&parent_id).unwrap();
+            assert_eq!(std::fs::read_to_string(fork_file).unwrap(), "full page");
+        });
+    }
+
+    #[test]
+    fn fork_refuses_a_later_schema_two_meta() {
+        use std::io::Write;
+
+        with_deepanvil_home(|home| {
+            let parent = history::SessionWriter::start(home, "mock", None, "parent").unwrap();
+            let mut newer: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(parent.path()).unwrap()).unwrap();
+            let parent_id = newer["session_id"].as_str().unwrap().to_owned();
+            newer["schema_version"] = serde_json::json!(2);
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(parent.path())
+                    .unwrap(),
+                "{newer}"
+            )
+            .unwrap();
+            let original = std::fs::read(parent.path()).unwrap();
+            let cfg = config(home.to_path_buf(), HistoryMode::Fork(parent_id));
+
+            let error = InteractiveSession::new_with_preloaded(&cfg, "child", None)
+                .err()
+                .expect("fork must reject the newer parent before creating a child");
+            assert!(error.to_string().contains("upgrade DeepAnvil"), "{error}");
+            let sessions = history::list_sessions_with_archived(usize::MAX, true).unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].path, parent.path());
+            assert_eq!(std::fs::read(parent.path()).unwrap(), original);
+        });
+    }
+
+    #[test]
+    fn a_fork_does_not_copy_skipped_records_and_the_parent_keeps_them() {
+        use std::io::Write;
+
+        with_deepanvil_home(|home| {
+            let mut parent = history::SessionWriter::start(home, "mock", None, "parent").unwrap();
+            parent.enter_turn(TurnId::new());
+            parent
+                .append_message(&Message::user("before skipped record".into()))
+                .unwrap();
+            let skipped =
+                b"{\"type\":\"future.note\",\"ignorable\":true,\"note\":\"parent only\"}\n";
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(parent.path())
+                .unwrap()
+                .write_all(skipped)
+                .unwrap();
+            parent
+                .append_message(&Message::user("after skipped record".into()))
+                .unwrap();
+            let original = std::fs::read(parent.path()).unwrap();
+            let parent_id = history::load_session("latest").unwrap().meta.session_id;
+            let cfg = config(home.to_path_buf(), HistoryMode::Fork(parent_id.clone()));
+
+            let mut child = InteractiveSession::new_with_preloaded(&cfg, "child", None).unwrap();
+            let child_id = child.session_id().unwrap().to_owned();
+            let child_path = child.writer_mut().unwrap().path();
+            assert_ne!(child_path, parent.path());
+            let child_jsonl = std::fs::read_to_string(child_path).unwrap();
+            assert!(!child_jsonl.contains("future.note"));
+            assert_eq!(std::fs::read(parent.path()).unwrap(), original);
+            let transcript = history::load_session(&child_id).unwrap();
+            assert_eq!(transcript.path, child_path);
+            assert_eq!(
+                transcript.meta.parent_id.as_deref(),
+                Some(parent_id.as_str())
+            );
+            let contents = transcript
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(contents, ["before skipped record", "after skipped record"]);
+        });
+    }
+
+    #[test]
+    fn fork_writer_does_not_copy_parent_prompt_cache_checkpoint() {
+        with_deepanvil_home(|home| {
+            let mut parent = history::SessionWriter::start(
+                home,
+                "deepseek",
+                Some("deepseek-flash".to_string()),
