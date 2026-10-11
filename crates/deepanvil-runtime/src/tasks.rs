@@ -1654,3 +1654,831 @@ struct OwnedWorker {
 
 enum TaskStopTarget {
     InProcess,
+    Owned {
+        worker: Arc<Mutex<Option<OwnedWorker>>>,
+        owned_worker: OwnedWorker,
+    },
+    Recovered {
+        pid: u32,
+        agent_id: String,
+    },
+}
+
+enum RecoveredWorkerState {
+    Missing,
+    Matches,
+    Replaced,
+}
+
+#[cfg(windows)]
+pub(crate) fn async_worker_job_name(agent_id: &str) -> String {
+    format!(r"Local\DeepAnvil.AsyncWorker.{agent_id}")
+}
+#[derive(Clone, Debug)]
+struct TaskPersistence {
+    root: PathBuf,
+    session_id: String,
+    owner: Option<Arc<crate::task_owner::RegistryOwner>>,
+    output: Arc<Mutex<Option<crate::task_output::SharedArchive>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryOpen {
+    Fresh,
+    Attach,
+    Resume,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedTaskRecord {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_owner: Option<crate::task_owner::OwnerStamp>,
+    #[serde(default)]
+    parent_task_id: Option<String>,
+    task_type: TaskType,
+    status: TaskStatus,
+    #[serde(default)]
+    is_backgrounded: bool,
+    description: String,
+    created_at_ms: i64,
+    started_at_ms: Option<i64>,
+    completed_at_ms: Option<i64>,
+    name: Option<String>,
+    agent_type: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    pending_tool_call: Option<PendingToolCallSummary>,
+    #[serde(default)]
+    pending_provider_response: Option<serde_json::Value>,
+    #[serde(default)]
+    pending_tool_approval_response: Option<bool>,
+    workflow_run_id: Option<String>,
+    phase_count: Option<usize>,
+    workflow_progress: Option<WorkflowTaskProgress>,
+    #[serde(default)]
+    workflow_phases: Vec<WorkflowPhaseTaskSummary>,
+    #[serde(default)]
+    workflow_agents: Vec<WorkflowAgentTaskSummary>,
+    #[serde(default)]
+    workflow_script_path: Option<String>,
+    #[serde(default)]
+    workflow_launch_input: Option<WorkflowInput>,
+    #[serde(default)]
+    workflow_final_summary: Option<String>,
+    #[serde(default)]
+    workflow_failure_count: u32,
+    usage: Option<UsageTotals>,
+    #[serde(default)]
+    applied_file_writes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_read: Option<String>,
+    #[serde(default)]
+    blocker: Option<deepanvil_core::goal_runtime::BlockerSummary>,
+    #[serde(default)]
+    subagent_current_activity: Option<String>,
+    #[serde(default)]
+    subagent_activity_history: Vec<SubagentActivityEntry>,
+    #[serde(default)]
+    subagent_child_thread_id: Option<String>,
+    #[serde(default)]
+    subagent_batch_id: Option<String>,
+    #[serde(default)]
+    subagent_batch_size: Option<u32>,
+    #[serde(default)]
+    subagent_turn: Option<u32>,
+    #[serde(default)]
+    last_activity_at_ms: Option<i64>,
+    #[serde(default)]
+    continuation_id: Option<AgentContinuationId>,
+    #[serde(default)]
+    continuation_attempt_id: Option<AgentAttemptId>,
+    #[serde(default)]
+    continuation_checkpoint_id: Option<AgentCheckpointId>,
+    #[serde(default)]
+    continuation_revision: Option<ContinuationRevision>,
+    #[serde(default)]
+    continuation_resumable: bool,
+    #[serde(default)]
+    continuation_indeterminate: bool,
+    result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person_stop_origin: Option<String>,
+    error: Option<String>,
+    #[serde(default)]
+    result_delivery: ResultDelivery,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended_on_resume: bool,
+    #[serde(default)]
+    result_revision: u64,
+    #[serde(default)]
+    delivery_claim_id: Option<String>,
+    #[serde(default)]
+    delivery_claimed_at_ms: Option<i64>,
+    #[serde(default)]
+    lifetime: TaskLifetime,
+    #[serde(default)]
+    sequence: u64,
+    #[serde(default)]
+    pending_child_messages: Vec<QueuedChildMessage>,
+    #[serde(default)]
+    pending_wait: Option<PendingTaskWait>,
+    #[serde(default)]
+    subagent_launch_intent: Option<QueuedSubagentLaunchIntent>,
+    #[serde(default)]
+    subagent_execution_started: bool,
+    #[serde(default)]
+    budget_reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+    #[serde(default)]
+    deadline_at_ms: Option<i64>,
+    #[serde(default)]
+    deadline_source: Option<String>,
+    #[serde(default)]
+    wait_reason: Option<crate::task_view::WaitReason>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    retry_count: u32,
+    #[serde(default)]
+    output_truncated: bool,
+    #[serde(default)]
+    worker_pid: Option<u32>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    lease_owner: Option<String>,
+    #[serde(default)]
+    lease_epoch: u64,
+    #[serde(default)]
+    lease_expires_at_ms: Option<i64>,
+    #[serde(default)]
+    stop_requested: bool,
+    #[serde(default)]
+    publication_revision: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DurableTypedProviderOutcome {
+    pub status: TaskStatus,
+    pub response: Option<RuntimeModelResponse>,
+    pub error: Option<String>,
+    pub usage: Option<UsageTotals>,
+    pub operation_terminal: Option<deepanvil_core::budget::OperationTerminal>,
+    pub completed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedTypedProviderOutcome {
+    status: TaskStatus,
+    #[serde(default)]
+    response: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    usage: Option<UsageTotals>,
+    #[serde(default)]
+    operation_terminal: Option<deepanvil_core::budget::OperationTerminal>,
+    completed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedProviderResponse {
+    #[serde(default)]
+    steps: Vec<PersistedProviderStep>,
+    assistant_content: Option<String>,
+    assistant_reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<RawToolCall>,
+    usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_usage: Option<PersistedAttemptUsage>,
+    #[serde(default)]
+    identity: Option<ModelResponseIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut_short: Option<deepanvil_core::conversation::CutShort>,
+    background_patch: Option<crate::model_response::BackgroundPatchContext>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PersistedAttemptUsage {
+    usage: Option<Usage>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+enum PersistedProviderStep {
+    ReasoningDelta(String),
+    MessageDelta(String),
+    ToolCallProgress(ToolCallProgress),
+    ToolCall(ToolRequest),
+    Error(PersistedProviderError),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum PersistedProviderError {
+    Legacy(String),
+    Classified(ProviderError),
+}
+
+impl TaskRegistry {
+    #[cfg(test)]
+    pub(crate) fn inject_task_index_write_failure(session_id: &str) {
+        TASK_INDEX_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned());
+    }
+
+    /// Injects `count` typed-provider-outcome persistence failures for
+    /// `session_id` only, so parallel tests never consume each other's
+    /// injection budget.
+    #[cfg(test)]
+    pub(crate) fn inject_typed_provider_outcome_write_failures(session_id: &str, count: usize) {
+        TYPED_PROVIDER_OUTCOME_WRITE_FAILURES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_string(), count);
+    }
+
+    pub fn new(session_id: String) -> Self {
+        let continuation_store = AgentContinuationStore::new(session_id.clone());
+        Self {
+            session_id,
+            spill_directory: None,
+            owner_id: new_task_lease_owner_id(std::process::id()),
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            cancelled_roots: Arc::new(Mutex::new(HashSet::new())),
+            typed_provider_outcomes: Arc::new(Mutex::new(HashMap::new())),
+            continuation_store,
+            #[cfg(test)]
+            continuation_lease_duration_ms: None,
+            detached_bindings: Arc::new(Mutex::new(HashMap::new())),
+            detached_permission_requests: Arc::new(Mutex::new(HashMap::new())),
+            detached_permission_signers: Arc::new(Mutex::new(HashMap::new())),
+            detached_binding_registration: Arc::new(Mutex::new(())),
+            persistence: None,
+            persistent_open_error: None,
+            recover_persisted_active_tasks: false,
+            artifact_storage: Arc::new(TaskArtifactStorage::ProcessLocal {
+                scratch: Mutex::new(None),
+            }),
+            next_sequence: Arc::new(AtomicU64::new(1)),
+            child_budgets: Arc::new(Mutex::new(HashMap::new())),
+            scope_arbiter: Arc::new(crate::execution_scope::ScopeArbiter::new()),
+        }
+    }
+
+    pub fn new_persistent(session_id: String, root: PathBuf) -> io::Result<Self> {
+        Self::open_persistent(session_id, root, RegistryOpen::Fresh)
+    }
+
+    #[cfg(test)]
+    fn new_persistent_attached(session_id: String, root: PathBuf) -> io::Result<Self> {
+        Self::open_persistent(session_id, root, RegistryOpen::Attach)
+    }
+
+    fn open_persistent(session_id: String, root: PathBuf, mode: RegistryOpen) -> io::Result<Self> {
+        let continuation_store =
+            AgentContinuationStore::new_persistent(session_id.clone(), root.clone())
+                .map_err(io::Error::other)?;
+        let mut persistence = TaskPersistence::new(root, session_id.clone());
+        let session_lock = ExclusiveFileLock::acquire(&persistence.session_lock_path(&session_id))
+            .map_err(io::Error::other)?;
+        match crate::task_owner::RegistryOwner::acquire(&persistence.root, &session_id) {
+            Ok(owner) => persistence.owner = Some(Arc::new(owner)),
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "task registry owner unavailable; continuing without owner stamps or shell archiving");
+            }
+        }
+        let persistence = Arc::new(persistence);
+        let typed_provider_outcomes =
+            persistence.load_typed_provider_outcomes_unlocked(&session_id)?;
+        let detached_bindings = persistence.load_detached_bindings_unlocked(&session_id)?;
+        validate_detached_subagent_binding_map(&detached_bindings).map_err(io::Error::other)?;
+        let detached_permission_requests =
+            persistence.load_detached_permission_requests_unlocked(&session_id)?;
+        validate_detached_permission_map(&detached_permission_requests)
+            .map_err(io::Error::other)?;
+        let load = || persistence.load_session_records_unlocked(&session_id);
+        let records = if mode == RegistryOpen::Attach {
+            load()?
+        } else {
+            let recover = || -> io::Result<_> {
+                let mut records = load()?;
+                persistence.recover_interrupted_tasks(
+                    mode,
+                    &session_lock,
+                    &continuation_store,
+                    &typed_provider_outcomes,
+                    &mut records,
+                )?;
+                Ok(records)
+            };
+            match recover() {
+                Err(error) if mode == RegistryOpen::Resume => {
+                    tracing::warn!(%session_id, %error, "task recovery on resume failed; attaching without recovery");
+                    load()?
+                }
+                result => result?,
+            }
+        };
+        if let Some(owner) = &persistence.owner {
+            owner.sweep_locks(&persistence.root);
+        }
+        drop(session_lock);
+        Ok(Self {
+            session_id,
+            spill_directory: None,
+            owner_id: new_task_lease_owner_id(std::process::id()),
+            inner: Arc::new(Mutex::new(records)),
+            cancelled_roots: Arc::new(Mutex::new(HashSet::new())),
+            typed_provider_outcomes: Arc::new(Mutex::new(typed_provider_outcomes)),
+            continuation_store,
+            #[cfg(test)]
+            continuation_lease_duration_ms: None,
+            detached_bindings: Arc::new(Mutex::new(detached_bindings)),
+            detached_permission_requests: Arc::new(Mutex::new(detached_permission_requests)),
+            detached_permission_signers: Arc::new(Mutex::new(HashMap::new())),
+            detached_binding_registration: Arc::new(Mutex::new(())),
+            persistence: Some(persistence),
+            persistent_open_error: None,
+            recover_persisted_active_tasks: mode == RegistryOpen::Fresh,
+            artifact_storage: TaskArtifactStorage::recorded(),
+            next_sequence: Arc::new(AtomicU64::new(1)),
+            child_budgets: Arc::new(Mutex::new(HashMap::new())),
+            scope_arbiter: Arc::new(crate::execution_scope::ScopeArbiter::new()),
+        })
+    }
+}
+
+impl TaskPersistence {
+    fn recover_interrupted_tasks(
+        &self,
+        mode: RegistryOpen,
+        session_lock: &ExclusiveFileLock,
+        continuation_store: &AgentContinuationStore,
+        typed_provider_outcomes: &HashMap<String, DurableTypedProviderOutcome>,
+        records: &mut HashMap<String, TaskRecord>,
+    ) -> io::Result<()> {
+        let fresh = mode == RegistryOpen::Fresh;
+        let mut changed = false;
+        let now = now_ms();
+        let interrupted: HashSet<_> = records
+            .values()
+            .filter(|record| {
+                !is_terminal(record.status)
+                    && (fresh
+                        || (record.registry_owner.is_some()
+                            && !(record.lease_owner.is_some()
+                                && record.lease_expires_at_ms.is_some_and(|end| end > now))))
+                    && !typed_provider_outcomes.contains_key(&record.id)
+                    && !self.has_live_owner(record)
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        if fresh || !interrupted.is_empty() {
+            let continuation_projections = continuation_store
+                .reconcile_expired_owners_under_session_lock(session_lock, |id| {
+                    fresh || interrupted.contains(id)
+                })
+                .map_err(io::Error::other)?;
+            let reconciled_task_ids = continuation_projections
+                .iter()
+                .map(|projection| projection.latest_task_id.clone())
+                .collect::<HashSet<_>>();
+            for projection in &continuation_projections {
+                let Some(record) = records.get_mut(&projection.latest_task_id) else {
+                    continue;
+                };
+                let task_projection = TaskContinuationProjection::from(projection);
+                if record.continuation_projection().as_ref() != Some(&task_projection) {
+                    record.set_continuation_projection(task_projection);
+                    record.publication_revision = record.publication_revision.saturating_add(1);
+                    changed = true;
+                }
+                if !is_terminal(record.status) && (projection.resumable || projection.indeterminate)
+                {
+                    record.blocker = None;
+                    record.status = TaskStatus::Failed;
+                    record.ended_on_resume = !fresh;
+                    record.completed_at_ms = Some(now_ms());
+                    record.worker_pid = None;
+                    record.lease_owner = None;
+                    record.lease_expires_at_ms = None;
+                    record.result = None;
+                    record.error = Some(if projection.indeterminate {
+                        "subagent continuation is indeterminate after owner expiry; inspect external state before retrying"
+                            .to_string()
+                    } else {
+                        format!(
+                            "subagent interrupted after a safe checkpoint; resume_from={}",
+                            projection.continuation_id
+                        )
+                    });
+                    record.publication_revision = record.publication_revision.saturating_add(1);
+                    changed = true;
+                }
+            }
+            for task_id in interrupted.difference(&reconciled_task_ids) {
+                if let Some(record) = records.get_mut(task_id)
+                    && mark_interrupted_if_active(record)
+                {
+                    record.ended_on_resume = !fresh && is_terminal(record.status);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.write_session_records_unlocked(&self.session_id, records)?;
+        }
+        Ok(())
+    }
+}
+
+impl TaskRegistry {
+    pub(crate) fn attach_for_cwd(session_id: String, cwd: &Path) -> Self {
+        Self::for_cwd(session_id, cwd, RegistryOpen::Attach)
+    }
+
+    pub(crate) fn resume_for_cwd(session_id: String, cwd: &Path) -> Self {
+        Self::for_cwd(session_id, cwd, RegistryOpen::Resume)
+    }
+
+    pub fn new_for_cwd(session_id: String, cwd: &Path) -> Self {
+        Self::for_cwd(session_id, cwd, RegistryOpen::Fresh)
+    }
+
+    fn for_cwd(session_id: String, cwd: &Path, mode: RegistryOpen) -> Self {
+        let Some(home) = deepanvil_core::home::deepanvil_home() else {
+            let mut registry = Self::new(session_id);
+            registry.artifact_storage = TaskArtifactStorage::recorded();
+            return registry;
+        };
+        let open = || {
+            let root = resolved_home(&home)?.join("task-sessions");
+            let legacy_root = legacy_project_task_sessions_root(cwd);
+            let _ = migrate_legacy_task_sessions(&legacy_root, &root);
+            Self::open_persistent(session_id.clone(), root, mode)
+        };
+        open().unwrap_or_else(|error| {
+            let mut registry = Self::new(session_id);
+            registry.persistent_open_error = Some(Arc::from(error.to_string()));
+            registry.artifact_storage = TaskArtifactStorage::recorded();
+            registry
+        })
+    }
+
+    pub(crate) fn with_spill_directory(mut self, directory: Option<PathBuf>) -> Self {
+        self.spill_directory = directory;
+        self
+    }
+
+    pub(crate) fn spill_directory(&self) -> Option<&Path> {
+        self.spill_directory.as_deref()
+    }
+
+    pub(crate) fn is_process_local(&self) -> bool {
+        matches!(
+            self.artifact_storage.as_ref(),
+            TaskArtifactStorage::ProcessLocal { .. }
+        )
+    }
+
+    /// Detached child relay frames exist only when this registry owns a
+    /// durable task-session root. Foreground/process-local children publish
+    /// activity directly through the actor ingress and must not be probed for
+    /// a relay that cannot exist.
+    pub(crate) fn supports_detached_subagent_relay(&self) -> bool {
+        self.persistence.is_some()
+    }
+
+    pub(crate) fn workflow_session_dir(&self, cwd: &Path) -> io::Result<PathBuf> {
+        match self.artifact_storage.as_ref() {
+            TaskArtifactStorage::Recorded { workflow_sessions } => {
+                let mut sessions = workflow_sessions
+                    .lock()
+                    .map_err(|_| io::Error::other("runtime artifact storage lock poisoned"))?;
+                Ok(sessions
+                    .entry(cwd.to_path_buf())
+                    .or_insert_with(|| crate::workflow::session_dir(cwd, self.session_id()))
+                    .clone())
+            }
+            TaskArtifactStorage::ProcessLocal { scratch } => {
+                let mut scratch = scratch
+                    .lock()
+                    .map_err(|_| io::Error::other("runtime artifact storage lock poisoned"))?;
+                if scratch.is_none() {
+                    *scratch = Some(WorkflowScratch::new()?);
+                }
+                Ok(scratch
+                    .as_ref()
+                    .expect("scratch initialized")
+                    .directory
+                    .path()
+                    .join("workflow-session"))
+            }
+        }
+    }
+
+    pub(crate) fn open_workflow_session(&self, cwd: &Path) -> io::Result<Arc<VerifiedDirectory>> {
+        self.workflow_session_handle(cwd, false)
+    }
+
+    pub(crate) fn ensure_workflow_session(&self, cwd: &Path) -> io::Result<Arc<VerifiedDirectory>> {
+        self.workflow_session_handle(cwd, true)
+    }
+
+    fn workflow_session_handle(
+        &self,
+        cwd: &Path,
+        create: bool,
+    ) -> io::Result<Arc<VerifiedDirectory>> {
+        match self.artifact_storage.as_ref() {
+            TaskArtifactStorage::Recorded { .. } => {
+                let mut directory = deepanvil_tools::open_workspace_root(cwd)?;
+                let path = self.workflow_session_dir(cwd)?;
+                let relative = path.strip_prefix(cwd).map_err(io::Error::other)?;
+                let state_name = relative
+                    .components()
+                    .next()
+                    .expect("project state directory has a name");
+                for name in [
+                    state_name.as_os_str(),
+                    "workflow-sessions".as_ref(),
+                    self.session_id().as_ref(),
+                ] {
+                    directory = match directory.child(name) {
+                        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                            match directory.create_directory(name) {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                                Err(error) => return Err(error),
+                            }
+                            directory.child(name)?
+                        }
+                        result => result?,
+                    };
+                }
+                Ok(Arc::new(directory))
+            }
+            TaskArtifactStorage::ProcessLocal { scratch } => {
+                let mut scratch = scratch
+                    .lock()
+                    .map_err(|_| io::Error::other("runtime artifact storage lock poisoned"))?;
+                if scratch.is_none() {
+                    *scratch = Some(WorkflowScratch::new()?);
+                }
+                Ok(Arc::clone(
+                    &scratch.as_ref().expect("scratch initialized").session,
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn release_process_local_artifacts(&self) {
+        if let TaskArtifactStorage::ProcessLocal { scratch } = self.artifact_storage.as_ref()
+            && let Ok(mut scratch) = scratch.lock()
+        {
+            *scratch = None;
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn owner_stamp(&self) -> Option<crate::task_owner::OwnerStamp> {
+        self.persistence
+            .as_ref()?
+            .owner
+            .as_ref()
+            .map(|owner| owner.stamp.clone())
+    }
+
+    /// Output is owned by this task session, never by a caller-supplied task path.
+    pub(crate) fn output_storage_root(&self) -> io::Result<Option<PathBuf>> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(io::Error::other(format!(
+                "persistent task output is unavailable: {error}"
+            )));
+        }
+        if safe_path_component(&self.session_id) != self.session_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "task output requires an unambiguous session id",
+            ));
+        }
+        match &self.persistence {
+            Some(persistence) => {
+                let owner = persistence
+                    .owner
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("shell archiving requires a registry owner"))?;
+                Ok(Some(
+                    persistence
+                        .root
+                        .join(&self.session_id)
+                        .join("output/owners")
+                        .join(&owner.stamp.id),
+                ))
+            }
+            None if self.is_process_local() => Ok(None),
+            None => Err(io::Error::other(
+                "persistent task output root is unavailable",
+            )),
+        }
+    }
+
+    pub(crate) fn continuation_store(&self) -> Result<AgentContinuationStore, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        Ok(self.continuation_store.clone())
+    }
+
+    fn output_persistence(&self) -> io::Result<&TaskPersistence> {
+        self.persistence
+            .as_deref()
+            .ok_or_else(|| io::Error::other("task registry has no persistent output route"))
+    }
+
+    pub(crate) fn own_archive(
+        &self,
+    ) -> io::Result<&Mutex<Option<crate::task_output::SharedArchive>>> {
+        Ok(&self.output_persistence()?.output)
+    }
+
+    pub(crate) fn output_session_lock(&self) -> io::Result<ExclusiveFileLock> {
+        let persistence = self.output_persistence()?;
+        ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+            .map_err(io::Error::other)
+    }
+
+    pub(crate) fn output_owner_alive(&self, id: &str) -> io::Result<bool> {
+        let persistence = self.output_persistence()?;
+        Ok(persistence.owner.as_ref().is_none_or(|owner| {
+            crate::task_owner::RegistryOwner::alive(
+                Some(owner),
+                &persistence.root,
+                &crate::task_owner::OwnerStamp {
+                    session: owner.stamp.session.clone(),
+                    id: id.into(),
+                },
+            )
+        }))
+    }
+
+    pub(crate) fn output_records_unlocked(&self) -> io::Result<HashMap<String, (u64, bool)>> {
+        let persistence = self.output_persistence()?;
+        let (records, _) = persistence.read_session_records(&self.session_id)?;
+        Ok(records
+            .into_iter()
+            .map(|(id, record)| (id, (record.sequence, is_terminal(record.status))))
+            .collect())
+    }
+
+    /// Registers an actor-issued capability for a detached subagent attempt.
+    /// The binding is persisted separately from the repairable task mirror so
+    /// a restarted actor can authorize relay frames even when the parent
+    /// generation is already terminal.
+    pub(crate) fn register_detached_subagent_binding(
+        &self,
+        task_id: &str,
+        subagent_id: &str,
+        attempt_id: AgentAttemptId,
+        task_revision: TaskRevision,
+        parent_fence: Option<SurfaceOperationFence>,
+    ) -> Result<DetachedSubagentBinding, String> {
+        if let Some(error) = self.persistent_open_error.as_deref() {
+            return Err(format!("persistent task registry is unavailable: {error}"));
+        }
+        let _registration_guard = self
+            .detached_binding_registration
+            .lock()
+            .map_err(|_| "detached binding registration lock poisoned".to_string())?;
+        if parent_fence.is_none() {
+            return Err(
+                "detached subagent binding requires an actor-owned parent operation fence"
+                    .to_string(),
+            );
+        }
+        let task = self
+            .get(task_id)
+            .ok_or_else(|| format!("detached subagent task '{task_id}' was not found"))?;
+        if task.task_type != TaskType::Subagent {
+            return Err(format!("task '{task_id}' is not a subagent"));
+        }
+        let continuation = self
+            .continuation_store
+            .list_parent_records()
+            .map_err(|error| format!("failed to inspect child continuation: {error}"))?
+            .into_iter()
+            .find(|record| {
+                record.latest_task_id == task_id && record.current_attempt.attempt_id == attempt_id
+            })
+            .ok_or_else(|| {
+                format!("detached subagent task '{task_id}' is not bound to attempt {attempt_id}")
+            })?;
+        if continuation.parent_task_id != task.parent_task_id {
+            return Err(format!(
+                "detached subagent task '{task_id}' parent binding is inconsistent"
+            ));
+        }
+        let key = task_id.to_string();
+        let existing = if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            persistence
+                .load_detached_bindings_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?
+                .remove(&key)
+        } else {
+            self.detached_bindings
+                .lock()
+                .map_err(|_| "detached binding lock poisoned".to_string())?
+                .get(&key)
+                .cloned()
+        };
+        if let Some(existing) = existing {
+            validate_detached_subagent_binding(Some(&key), &existing)?;
+            if existing.subagent_id == subagent_id
+                && existing.parent_task_id == task.parent_task_id
+                && existing.task_revision == task_revision
+                && existing.attempt_id == attempt_id
+                && existing.parent_fence == parent_fence
+            {
+                self.detached_bindings
+                    .lock()
+                    .map_err(|_| "detached binding lock poisoned".to_string())?
+                    .insert(key, existing.clone());
+                return Ok(existing);
+            }
+            return Err(format!(
+                "detached subagent task '{task_id}' already has a conflicting binding"
+            ));
+        }
+
+        let mut authority_material = Vec::new();
+        authority_material.extend_from_slice(b"deepanvil.detached-subagent.authority.v1\0");
+        authority_material.extend_from_slice(uuid::Uuid::now_v7().as_bytes());
+        authority_material.extend_from_slice(self.session_id.as_bytes());
+        authority_material.extend_from_slice(task_id.as_bytes());
+        authority_material.extend_from_slice(subagent_id.as_bytes());
+        authority_material.extend_from_slice(attempt_id.as_str().as_bytes());
+        let (permission_response_public_key, permission_response_signer) =
+            generate_detached_permission_signer()?;
+        let binding = DetachedSubagentBinding {
+            task_id: task_id.to_string(),
+            subagent_id: subagent_id.to_string(),
+            parent_task_id: task.parent_task_id.clone(),
+            task_revision,
+            attempt_id: attempt_id.clone(),
+            parent_fence: parent_fence.clone(),
+            authority_digest: Sha256Digest::digest(authority_material),
+            permission_response_public_key,
+        };
+        validate_detached_subagent_binding(Some(&key), &binding)?;
+        if let Some(persistence) = self.persistence.as_ref() {
+            let _lock =
+                ExclusiveFileLock::acquire(&persistence.session_lock_path(&self.session_id))
+                    .map_err(|error| error.to_string())?;
+            let mut bindings = persistence
+                .load_detached_bindings_unlocked(&self.session_id)
+                .map_err(|error| error.to_string())?;
+            // Another actor can register the same attempt after the first
+            // optimistic lookup above. Never use `insert` as a check here:
+            // it would overwrite the actor-issued binding before returning
+            // the conflict, invalidating the private response signer that
+            // belongs to the existing binding. Reuse an exact identity and
+            // leave the durable record untouched; reject all other races.
+            if let Some(existing) = bindings.get(&key).cloned() {
+                validate_detached_subagent_binding(Some(&key), &existing)?;
+                if existing.subagent_id == subagent_id
+                    && existing.parent_task_id == task.parent_task_id
+                    && existing.task_revision == task_revision
+                    && existing.attempt_id == attempt_id
+                    && existing.parent_fence == parent_fence
+                {
+                    self.detached_bindings
+                        .lock()
+                        .map_err(|_| "detached binding lock poisoned".to_string())?
+                        .insert(key.clone(), existing.clone());
+                    return Ok(existing);
+                }
+                return Err(format!(
+                    "detached subagent task '{task_id}' already has a conflicting binding"
+                ));
+            }
+            bindings.insert(key.clone(), binding.clone());
+            persistence
+                .write_detached_bindings_unlocked(&self.session_id, &bindings)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut detached_bindings = self
+            .detached_bindings
+            .lock()
