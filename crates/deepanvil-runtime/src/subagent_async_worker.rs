@@ -1568,3 +1568,788 @@ fn prepare_async_launch_worktree(
                     .to_string(),
             );
         }
+        let worker = match isolation {
+            SubagentIsolation::None => None,
+            SubagentIsolation::Worktree => {
+                let binding = source.compatibility.worktree.as_ref().ok_or_else(|| {
+                    "continuation_incompatible: worktree continuation has no durable binding"
+                        .to_string()
+                })?;
+                Some(AsyncSubagentWorktree {
+                    repo_root: PathBuf::from(&binding.repo_root),
+                    path: PathBuf::from(&binding.path),
+                })
+            }
+        };
+        return Ok(AsyncLaunchWorktree {
+            child_cwd,
+            worker,
+            fresh_guard: None,
+        });
+    }
+
+    match isolation {
+        SubagentIsolation::None => Ok(AsyncLaunchWorktree {
+            child_cwd: parent_cwd.to_path_buf(),
+            worker: None,
+            fresh_guard: None,
+        }),
+        SubagentIsolation::Worktree => {
+            let guard = WorktreeGuard::create(parent_cwd)
+                .map_err(|error| format!("failed to create subagent worktree: {error}"))?;
+            let child_cwd = guard.path().to_path_buf();
+            let worker = Some(AsyncSubagentWorktree {
+                repo_root: guard.repo_root().to_path_buf(),
+                path: child_cwd.clone(),
+            });
+            Ok(AsyncLaunchWorktree {
+                child_cwd,
+                worker,
+                fresh_guard: Some(guard),
+            })
+        }
+    }
+}
+
+fn wait_for_async_subagent_adoption(
+    task_session_id: &str,
+    cwd: &Path,
+    agent_id: &str,
+) -> Result<TaskRegistry, String> {
+    wait_for_adoption(
+        agent_id,
+        || TaskRegistry::attach_for_cwd(task_session_id.to_string(), cwd),
+        std::thread::sleep,
+    )
+}
+
+fn wait_for_adoption(
+    agent_id: &str,
+    attach: impl FnOnce() -> TaskRegistry,
+    mut wait: impl FnMut(Duration),
+) -> Result<TaskRegistry, String> {
+    let pid = std::process::id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let registry = attach();
+    loop {
+        let record = registry
+            .refresh_task_from_persistence(agent_id)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                format!("async subagent task '{agent_id}' disappeared before adoption")
+            })?;
+        if record.worker_pid == Some(pid) {
+            return Ok(registry);
+        }
+        #[cfg(windows)]
+        if record.worker_pid.is_some()
+            && ProcessJob::open_named(&crate::tasks::async_worker_job_name(agent_id))
+                .and_then(|job| job.contains_process(pid))
+                .unwrap_or(false)
+        {
+            return Ok(registry);
+        }
+        if matches!(
+            record.status,
+            deepanvil_core::task_types::TaskStatus::Stopped
+                | deepanvil_core::task_types::TaskStatus::Completed
+                | deepanvil_core::task_types::TaskStatus::Failed
+                | deepanvil_core::task_types::TaskStatus::Blocked
+                | deepanvil_core::task_types::TaskStatus::Cancelled
+        ) {
+            return Err(format!(
+                "async subagent task '{agent_id}' became terminal before worker adoption"
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "async subagent worker was not adopted before the startup deadline"
+            ));
+        }
+        wait(Duration::from_millis(10));
+    }
+}
+
+fn spawn_async_subagent_worker(
+    context: AsyncSubagentWorkerSpawnContext<'_>,
+) -> Result<(ScopedChild, ProcessJob), String> {
+    let AsyncSubagentWorkerSpawnContext {
+        config,
+        cwd,
+        child_cwd,
+        task_session_id,
+        agent_id,
+        request,
+        child_depth,
+        worktree,
+        permission_response_public_key,
+        child_turn_id,
+        activity_start_precommitted,
+    } = context;
+    let current_exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    // The worker loads its inherited history through the continuation.
+    let mut worker_request = request.clone();
+    worker_request.fork_prefix_ref = None;
+    let request_json = serde_json::to_string(&worker_request).map_err(|error| error.to_string())?;
+    let api_key = config.api_key.as_deref();
+    let mut worker_args = vec![
+        "subagent-worker".to_string(),
+        "--cwd".to_string(),
+        cwd.to_string_lossy().into_owned(),
+        "--child-cwd".to_string(),
+        child_cwd.to_string_lossy().into_owned(),
+        "--provider".to_string(),
+        config.provider.as_str().to_string(),
+        "--session-id".to_string(),
+        task_session_id.to_string(),
+        "--agent-id".to_string(),
+        agent_id.to_string(),
+        "--subagent-depth".to_string(),
+        child_depth.to_string(),
+        "--request-json".to_string(),
+        request_json,
+        "--permission-response-public-key".to_string(),
+        base64::engine::general_purpose::STANDARD.encode(permission_response_public_key),
+        "--child-turn-id".to_string(),
+        child_turn_id.to_string(),
+    ];
+    if activity_start_precommitted {
+        worker_args.push("--activity-start-precommitted".to_string());
+    }
+    if config.tools.headless_exec {
+        worker_args.push("--headless-exec".to_string());
+    }
+    if let Some(model) = config.model.as_history_value() {
+        worker_args.extend(["--model".to_string(), model.to_string()]);
+    }
+    if api_key.is_some() {
+        worker_args.push("--api-key-stdin".to_string());
+    }
+    if let Some(base_url) = config.base_url.as_deref() {
+        worker_args.extend(["--base-url".to_string(), base_url.to_string()]);
+    }
+    if let Some(worktree) = worktree {
+        worker_args.extend([
+            "--worktree-repo-root".to_string(),
+            worktree.repo_root.to_string_lossy().into_owned(),
+            "--worktree-path".to_string(),
+            worktree.path.to_string_lossy().into_owned(),
+        ]);
+    }
+    #[cfg(windows)]
+    {
+        return spawn_async_subagent_worker_via_runner(
+            &current_exe,
+            worker_args,
+            cwd,
+            agent_id,
+            api_key,
+            CapabilitySet::for_approval_mode(config.approval_mode),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = ProcessCommand::new(current_exe);
+        prepare_async_subagent_worker_command(&mut command, agent_id);
+        command
+            .current_dir(cwd)
+            .stdin(if api_key.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args(&worker_args)
+            .env_remove("DEEPANVIL_API_KEY")
+            .env_remove("DEEPANVIL_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY");
+        let broker = ExecutionBroker::with_backend(
+            deepanvil_core::capability::EnforcementState::Advisory,
+            "subagent-user-trusted",
+        );
+        let launched = broker
+            .launch_user_trusted(
+                command,
+                format!("subagent:{agent_id}"),
+                cwd,
+                CapabilitySet::for_approval_mode(config.approval_mode),
+            )
+            .map_err(|error| match error {
+                LaunchError::Spawn(error) => error.to_string(),
+                other => format!("{other:?}"),
+            })?;
+        let (mut child, process_job) = (launched.child, launched.process_job);
+        handoff_async_subagent_worker_api_key(&mut child, api_key)?;
+        Ok((child, process_job))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_helper_path(dir: &Path, stem: &str) -> Result<PathBuf, PathBuf> {
+    let [preferred, legacy] =
+        [COMMAND_NAME, LEGACY_COMMAND_NAME].map(|name| dir.join(format!("{name}-{stem}.exe")));
+    if preferred.is_file() {
+        Ok(preferred)
+    } else if legacy.is_file() {
+        Ok(legacy)
+    } else {
+        Err(preferred)
+    }
+}
+
+#[cfg(windows)]
+fn spawn_async_subagent_worker_via_runner(
+    current_exe: &Path,
+    worker_args: Vec<String>,
+    cwd: &Path,
+    agent_id: &str,
+    api_key: Option<&str>,
+    capabilities: CapabilitySet,
+) -> Result<(ScopedChild, ProcessJob), String> {
+    let executable_dir = current_exe
+        .parent()
+        .ok_or_else(|| "deepanvil executable has no installation directory".to_string())?;
+    let runner = windows_helper_path(executable_dir, "windows-runner").map_err(|expected| {
+        format!(
+            "Windows runner is missing beside the installed DeepAnvil executable: {}",
+            expected.display()
+        )
+    })?;
+    let request = WindowsRunnerLaunchRequest {
+        version: WINDOWS_RUNNER_PROTOCOL_VERSION,
+        program: current_exe.to_string_lossy().into_owned(),
+        args: worker_args,
+        cwd: cwd.to_string_lossy().into_owned(),
+        env: BTreeMap::new(),
+        job_name: Some(crate::tasks::async_worker_job_name(agent_id)),
+        forward_stdin: api_key.is_some(),
+    };
+    let mut command = ProcessCommand::new(runner);
+    command
+        .current_dir(cwd)
+        .env_remove("DEEPANVIL_API_KEY")
+        .env_remove("DEEPANVIL_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY");
+    let broker = ExecutionBroker::with_backend(
+        deepanvil_core::capability::EnforcementState::Advisory,
+        "subagent-windows-runner",
+    );
+    let launched = broker
+        .launch_user_trusted_worker(
+            command,
+            format!("subagent:{agent_id}"),
+            cwd,
+            capabilities,
+            [ProcessStdio::Pipe, ProcessStdio::Null, ProcessStdio::Null],
+            &crate::tasks::async_worker_job_name(agent_id),
+        )
+        .map_err(|error| format!("failed to spawn Windows runner: {error:?}"))?;
+    let (mut child, process_job) = (launched.child, launched.process_job);
+    let result = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Windows runner did not expose request stdin".to_string())
+        .and_then(|mut stdin| {
+            serde_json::to_writer(&mut stdin, &request)
+                .map_err(|error| format!("failed to encode Windows runner request: {error}"))?;
+            stdin
+                .write_all(b"\n")
+                .map_err(|error| format!("failed to terminate Windows runner request: {error}"))?;
+            if let Some(api_key) = api_key {
+                stdin.write_all(api_key.as_bytes()).map_err(|error| {
+                    format!("failed to hand off async subagent credential: {error}")
+                })?;
+            }
+            Ok(())
+        });
+    if let Err(error) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, process_job))
+}
+
+#[cfg(not(windows))]
+fn prepare_async_subagent_worker_command(command: &mut ProcessCommand, agent_id: &str) {
+    deepanvil_tools::process::prepare_non_interactive_command(command);
+    #[cfg(unix)]
+    command.arg0(crate::tasks::subagent_worker_process_name(agent_id));
+}
+
+#[cfg(not(windows))]
+fn handoff_async_subagent_worker_api_key(
+    child: &mut Child,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let Some(api_key) = api_key else {
+        return Ok(());
+    };
+    let result = child
+        .stdin
+        .take()
+        .ok_or_else(|| "async subagent worker did not expose credential stdin".to_string())
+        .and_then(|mut stdin| {
+            stdin
+                .write_all(api_key.as_bytes())
+                .map_err(|error| format!("failed to hand off async subagent credential: {error}"))
+        });
+    if result.is_err() {
+        deepanvil_tools::process::kill_child_tree(child);
+        let _ = child.wait();
+    }
+    result
+}
+
+pub(crate) fn usage_totals_if_non_empty(usage: UsageTotals) -> Option<UsageTotals> {
+    if usage.total_tokens() == 0 && usage.cache_tokens == 0 && usage.estimated_cost_usd == 0.0 {
+        None
+    } else {
+        Some(usage)
+    }
+}
+
+fn finish_async_worker_worktree(
+    worktree: Option<AsyncSubagentWorktree>,
+    owns_worktree: bool,
+) -> Option<crate::worktree::WorktreeOutcome> {
+    worktree.and_then(|worktree| {
+        if owns_worktree {
+            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path).ok()
+        } else {
+            Some(crate::worktree::WorktreeOutcome {
+                path: worktree.path,
+                preserved: true,
+            })
+        }
+    })
+}
+
+fn commit_async_terminal(
+    coordinator: &ChildAgentCoordinator,
+    lease: &ContinuationLease,
+    shared_revision: Option<&Arc<Mutex<ContinuationRevision>>>,
+    terminal: AgentTerminal,
+) -> Result<ContinuationProjection, crate::agent_continuation::AgentContinuationError> {
+    if let Some(shared_revision) = shared_revision {
+        let mut revision = shared_revision.lock().map_err(|_| {
+            crate::agent_continuation::AgentContinuationError::Persistence {
+                message: "async continuation revision lock is poisoned".to_string(),
+            }
+        })?;
+        let projection =
+            commit_continuation_write_with_retry(coordinator, lease, *revision, |revision| {
+                coordinator.commit_terminal(lease, revision, terminal.clone())
+            })?;
+        *revision = projection.revision;
+        return Ok(projection);
+    }
+    let revision = coordinator
+        .projection(lease.continuation_id.as_str())?
+        .revision;
+    commit_continuation_write_with_retry(coordinator, lease, revision, |revision| {
+        coordinator.commit_terminal(lease, revision, terminal.clone())
+    })
+}
+
+fn append_projection_footer(
+    mut output: String,
+    projection: Option<&ContinuationProjection>,
+) -> String {
+    if let Some(projection) = projection {
+        output.push_str("\n\n");
+        output.push_str(&continuation_footer(projection));
+    }
+    output
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+pub(crate) fn async_subagent_result_payload(
+    output: String,
+    task: Option<serde_json::Value>,
+) -> String {
+    serde_json::json!({
+        "output": output,
+        "task": task,
+    })
+    .to_string()
+}
+
+/// The text inside a result `async_subagent_result_payload` wrapped for the
+/// registry, or the value itself when it is not such a payload.
+pub(crate) fn async_subagent_result_text(result: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(result)
+        .ok()
+        .and_then(|payload| payload.get("output")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| result.to_string())
+}
+
+#[cfg(test)]
+mod result_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_wrapped_result_shows_its_output_and_anything_else_shows_as_is() {
+        let wrapped = async_subagent_result_payload(
+            "the report".to_string(),
+            Some(serde_json::json!({ "status": "completed" })),
+        );
+        assert_eq!(async_subagent_result_text(&wrapped), "the report");
+        assert_eq!(async_subagent_result_text("plain text"), "plain text");
+        assert_eq!(async_subagent_result_text("{\"other\":1}"), "{\"other\":1}");
+    }
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    #[test]
+    fn one_attachment_observes_adoption_after_multiple_polls() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let session = "delayed-adoption";
+        let parent = TaskRegistry::new_for_cwd(session.into(), cwd.path());
+        let task = parent.create_subagent("delayed worker".into(), None);
+        let mut opens = 0;
+        let mut waits = 0;
+        let worker = wait_for_adoption(
+            &task.id,
+            || {
+                opens += 1;
+                TaskRegistry::attach_for_cwd(session.into(), cwd.path())
+            },
+            |_| {
+                waits += 1;
+                assert!(waits <= 2, "worker did not refresh its cached record");
+                if waits == 2 {
+                    parent
+                        .mark_worker_spawned(&task.id, std::process::id())
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            worker.get(&task.id).unwrap().worker_pid,
+            Some(std::process::id())
+        );
+        assert_eq!(waits, 2);
+        assert_eq!(opens, 1);
+    }
+}
+
+#[cfg(test)]
+mod windows_helper_tests {
+    use super::windows_helper_path;
+
+    #[test]
+    fn windows_helpers_prefer_the_deepanvil_name_and_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = dir.path().join("deepanvil-windows-runner.exe");
+        let legacy = dir.path().join("deepanvil-windows-runner.exe");
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Err(preferred.clone())
+        );
+        std::fs::write(&legacy, b"").unwrap();
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Ok(legacy)
+        );
+        std::fs::write(&preferred, b"").unwrap();
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Ok(preferred)
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use deepanvil_core::approval_types::{ActionKind, ApprovalMode};
+    use deepanvil_core::config::{
+        HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, ReasoningEffort, RunConfig,
+        ThemeName, ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use deepanvil_core::tool_types::{ToolName, ToolRequest, ToolStatus};
+    use deepanvil_platform::fs::ExclusiveFileLock;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_worker_that_finds_damaged_history_leaves_the_child_resumable() {
+        use crate::child_agent_types::ChildAgentCheckpointObservation;
+        use crate::runtime_surface::{
+            Sha256Digest, SurfaceGenerationId, SurfaceOperationId, SurfaceThreadId,
+            ThreadOwnerEpoch,
+        };
+        use deepanvil_core::conversation::{Conversation, ProviderForkPrefix};
+        use deepanvil_core::task_types::TaskStatus;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let session = uuid::Uuid::now_v7();
+        let registry = TaskRegistry::new_for_cwd(session.to_string(), cwd.path());
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let store = registry.continuation_store().unwrap();
+        let prefix = ProviderForkPrefix {
+            model: deepanvil_core::model::PRO_MODEL.into(),
+            endpoint: "https://api.deepseek.com".into(),
+            reasoning_effort: ReasoningEffort::High,
+            messages: vec![r#"{"role":"user","content":"Earlier parent evidence"}"#.into()],
+            tools: vec![],
+            estimated_tokens: 10,
+            system_messages: vec![],
+            redacted: false,
+        };
+        let digest = store.store_fork_prefix(prefix.clone()).unwrap();
+        let initial_task = registry.create_subagent("Inspect".into(), Some("general".into()));
+        let child = coordinator
+            .create_with_fork(
+                CreateContinuationInput {
+                    continuation_id: None,
+                    parent_task_id: None,
+                    task_id: initial_task.id,
+                    prompt_id: AgentPromptId::new(),
+                    compatibility: ContinuationCompatibility {
+                        subagent_type: "general".into(),
+                        frozen_agent: None,
+                        reasoning_effort: None,
+                        model: Some(prefix.model.clone()),
+                        isolation: SubagentIsolation::None,
+                        effective_cwd: cwd.path().display().to_string(),
+                        worktree: None,
+                        compatibility_hash: Sha256Digest::new([5; 32]),
+                    },
+                },
+                Some(digest),
+            )
+            .unwrap();
+        let lease = coordinator.acquire(&child).unwrap();
+        let (observer, revision) =
+            build_checkpoint_observer(coordinator.clone(), lease.clone(), &child);
+        let mut conversation = Conversation::new();
+        conversation.add_user("Inspect the evidence.".into());
+        conversation.add_assistant(Some("Initial report.".into()), None, vec![]);
+        observer
+            .checkpoint(ChildAgentCheckpointObservation {
+                conversation: &conversation,
+                turn: 1,
+                usage: Default::default(),
+                last_tool_boundary: None,
+            })
+            .unwrap();
+        coordinator
+            .commit_terminal(
+                &lease,
+                *revision.lock().unwrap(),
+                AgentTerminal::Completed { result: None },
+            )
+            .unwrap();
+
+        let resume = || {
+            let task = registry.create_subagent("Continue".into(), Some("general".into()));
+            coordinator.prepare_resume(ResumeContinuationInput {
+                selector: child.continuation_id.to_string(),
+                parent_task_id: None,
+                task_id: task.id,
+                prompt_id: AgentPromptId::new(),
+                compatibility: child.compatibility.clone(),
+            })
+        };
+        let prepared = resume().unwrap();
+        let task_id = &prepared.latest_task_id;
+        let binding = registry
+            .register_detached_subagent_binding(
+                task_id,
+                task_id,
+                prepared.attempt_id.clone(),
+                TaskRevision::try_new(1).unwrap(),
+                Some(SurfaceOperationFence {
+                    thread_id: SurfaceThreadId::try_from_bytes(*session.as_bytes()).unwrap(),
+                    thread_owner_epoch: ThreadOwnerEpoch::new(1),
+                    operation_id: SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    generation_id: SurfaceGenerationId::new(1),
+                }),
+            )
+            .unwrap();
+        registry
+            .mark_worker_spawned(task_id, std::process::id())
+            .unwrap();
+        let prefix_dir = home
+            .path()
+            .join("task-sessions")
+            .join(session.to_string())
+            .join("fork-prefixes");
+        let mut entries = std::fs::read_dir(prefix_dir).unwrap();
+        std::fs::remove_file(entries.next().unwrap().unwrap().path()).unwrap();
+        assert!(entries.next().is_none());
+
+        let request = subagent::create_subagent_request(&ToolRequest {
+            id: "resume-damaged-fork".into(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({"resume_from": child.continuation_id}).to_string(),
+            ),
+        });
+        let code = run_async_subagent_worker_with_executor(AsyncSubagentWorkerContext {
+            input: AsyncSubagentWorkerInput {
+                config: async_test_config(cwd.path().to_path_buf()),
+                cwd: cwd.path().to_path_buf(),
+                child_cwd: cwd.path().to_path_buf(),
+                task_session_id: session.to_string(),
+                agent_id: task_id.clone(),
+                request,
+                child_depth: 1,
+                worktree: None,
+                permission_response_public_key: binding.permission_response_public_key,
+                child_turn_id: TurnId::new(),
+                activity_start_precommitted: true,
+            },
+            child_executor: |_, _, _, _| panic!("child ran without its saved history"),
+        });
+        assert_eq!(code, 1);
+        let task = registry.settled_subagent_record(task_id).unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(
+            task.error
+                .unwrap()
+                .contains("referenced fork prefix is missing")
+        );
+        assert_eq!(store.store_fork_prefix(prefix).unwrap(), digest);
+
+        let retried = resume().expect("the repaired fork can be resumed");
+        assert_ne!(retried.attempt_id, prepared.attempt_id);
+        assert_eq!(retried.checkpoint, prepared.checkpoint);
+        assert_eq!(retried.fork_prefix, prepared.fork_prefix);
+        coordinator.acquire(&retried).unwrap();
+    }
+
+    #[test]
+    fn custom_agent_detached_worker_process_entry() {
+        let Some(fixture) = std::env::var_os("DEEPANVIL_CUSTOM_AGENT_WORKER_FIXTURE") else {
+            return;
+        };
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+        let cwd = PathBuf::from(data["cwd"].as_str().unwrap());
+        let request = serde_json::from_value(data["request"].clone()).unwrap();
+        let key: [u8; 32] = serde_json::from_value(data["key"].clone()).unwrap();
+        let code = run_async_subagent_worker_with_executor(AsyncSubagentWorkerContext {
+            input: AsyncSubagentWorkerInput {
+                config: async_test_config(cwd.clone()),
+                cwd: cwd.clone(),
+                child_cwd: cwd,
+                task_session_id: data["session"].as_str().unwrap().to_string(),
+                agent_id: data["task"].as_str().unwrap().to_string(),
+                request,
+                child_depth: 1,
+                worktree: None,
+                permission_response_public_key: key,
+                child_turn_id: TurnId::new(),
+                activity_start_precommitted: false,
+            },
+            child_executor: inspect_frozen_worker,
+        });
+        assert_eq!(code, 0, "detached worker failed");
+    }
+
+    fn inspect_frozen_worker(
+        config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, io::Sink>,
+        _cost: &mut crate::cost::CostTracker,
+    ) -> io::Result<crate::agent_child::ChildAgentResult> {
+        let definition = config.subagents.effective_definition.as_ref().unwrap();
+        assert!(
+            definition
+                .system_prompt
+                .ends_with("Frozen worker instructions.")
+        );
+        assert!(definition.system_prompt.contains("## General Role"));
+        assert_eq!(
+            request.allowed_tools.as_ref().unwrap(),
+            &vec!["read_file".to_string()]
+        );
+        assert_eq!(config.model.as_deref(), Some("deepseek-flash"));
+        let mut setup = crate::child_agent_loop_setup::try_prepare_child_agent_loop(
+            config,
+            request,
+            runtime.cwd,
+            runtime.instructions,
+            runtime.memory,
+        )
+        .unwrap();
+        assert!(matches!(&setup.conversation.messages[0],
+            deepanvil_core::conversation::Message::System { content, .. }
+                if content.contains("Frozen worker instructions.")));
+        setup
+            .conversation
+            .add_assistant(Some("worker checkpoint".into()), None, Vec::new());
+        runtime
+            .checkpoint_observer
+            .unwrap()
+            .checkpoint(crate::child_agent_types::ChildAgentCheckpointObservation {
+                conversation: &setup.conversation,
+                turn: 1,
+                usage: Default::default(),
+                last_tool_boundary: None,
+            })
+            .unwrap();
+        Ok(crate::agent_child::ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("worker checkpoint".into()),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    #[test]
+    fn custom_agent_detached_process_uses_persisted_definition_after_file_deletion() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        std::fs::create_dir(home.path().join("agents")).unwrap();
+        let definition_path = home.path().join("agents/audit.md");
+        std::fs::write(&definition_path, "---\nname: audit\ndescription: Inspect files\ntools: [read_file]\nmodel: deepseek-flash\n---\nFrozen worker instructions.\n").unwrap();
+        let config = async_test_config(cwd.path().to_path_buf());
+        let mut request = subagent::create_subagent_request(&ToolRequest {
+            id: "custom-async".into(), name: ToolName::Subagent, action: ActionKind::Agent,
+            target: None, raw_arguments: Some(serde_json::json!({
+                "description": "Inspect", "prompt": "Inspect files", "subagent_type": "audit", "mode": "async"
+            }).to_string()),
+        });
+        subagent::freeze_agent_request(
+            None,
+            &config,
+            cwd.path(),
+            &deepanvil_mcp::McpRegistry::default(),
+            &mut request,
+        )
+        .unwrap();
+        let session = format!("custom-detached-{}", uuid::Uuid::now_v7());
+        let registry = TaskRegistry::new_for_cwd(session.clone(), cwd.path());
+        assert!(!registry.is_process_local());
+        let task = registry.create_subagent("Inspect".into(), Some("audit".into()));
