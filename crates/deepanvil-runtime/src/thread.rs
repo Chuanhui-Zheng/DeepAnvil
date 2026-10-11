@@ -667,3 +667,671 @@ impl RuntimeThread {
             evidence,
             config,
             verifier_cancel,
+        );
+        result.and_then(|status| settled.map(|()| status))
+    }
+
+    pub(crate) fn run_request_with_event_factory_and_cancel_outcome_unbound<W: io::Write>(
+        &mut self,
+        config: &RunConfig,
+        request: &ThreadTurnRequest,
+        writer: W,
+        events: &mut EventFactory,
+        cancel: CancelToken,
+    ) -> io::Result<ThreadTurnOutcome> {
+        let thread_extensions = self.thread_extensions_handle();
+        let turn_extension_id = self.next_turn_extension_id();
+        ThreadTurnExecutor::new_with_thread_extensions(
+            config,
+            &mut self.session,
+            &mut self.lifecycle,
+            thread_extensions,
+            turn_extension_id,
+        )
+        .run_request_with_event_factory_and_cancel_outcome(request, writer, events, cancel)
+    }
+
+    pub fn run_request_with_event_factory_and_cancel_outcome<W: io::Write>(
+        &mut self,
+        config: &RunConfig,
+        request: &ThreadTurnRequest,
+        writer: W,
+        events: &mut EventFactory,
+        cancel: CancelToken,
+    ) -> io::Result<ThreadTurnOutcome> {
+        let binding = self.begin_goal_turn(request)?;
+        let observer = request.event_observer().map(Arc::as_ref);
+        Self::emit_goal_turn_started(binding.as_ref(), events, observer);
+        let verifier_cancel = cancel.clone();
+        let usage_before = self.session.aggregate_usage_totals();
+        let progress_baseline = TurnProgressBaseline::capture(self.session.conversation());
+        let result = self.run_request_with_event_factory_and_cancel_outcome_unbound(
+            config, request, writer, events, cancel,
+        );
+        let evidence =
+            turn_progress_evidence_since(self.session.conversation(), &progress_baseline);
+        let settled = self.finish_goal_turn(
+            binding.as_ref(),
+            match &result {
+                Ok(ThreadTurnOutcome::Completed { status, .. }) => status.clone(),
+                Ok(ThreadTurnOutcome::ProviderSuspended { .. }) => RunStatus::ApprovalRequired,
+                Err(_) => RunStatus::Failed,
+            },
+            match &result {
+                Ok(ThreadTurnOutcome::Completed { end_reason, .. }) => *end_reason,
+                Ok(ThreadTurnOutcome::ProviderSuspended { .. }) => {
+                    crate::lifecycle::TurnEndReason::Unclassified
+                }
+                Err(_) => crate::lifecycle::TurnEndReason::Unclassified,
+            },
+            match &result {
+                Ok(ThreadTurnOutcome::Completed { terminal, .. }) => terminal.clone(),
+                _ => None,
+            },
+            goal_usage_delta(usage_before, self.session.aggregate_usage_totals()),
+            Some(events),
+            observer,
+            evidence,
+            config,
+            verifier_cancel,
+        );
+        result.and_then(|outcome| settled.map(|()| outcome))
+    }
+
+    fn next_turn_extension_id(&mut self) -> String {
+        self.next_extension_turn = self.next_extension_turn.saturating_add(1);
+        format!("{}:turn-{}", self.thread_id, self.next_extension_turn)
+    }
+}
+
+impl Drop for RuntimeThread {
+    fn drop(&mut self) {
+        if let Some(handle) = self.goal_runtime.as_ref() {
+            let _ = handle.shutdown();
+        }
+        if let Some(join) = self.goal_actor_join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn now_timestamp() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+pub(crate) fn goal_usage_delta(
+    before: UsageTotals,
+    after: UsageTotals,
+) -> deepanvil_core::goal_runtime::GoalUsage {
+    let cost_delta = (after.estimated_cost_usd - before.estimated_cost_usd).max(0.0);
+    let cost_micros = i64::try_from(crate::cost::usd_to_micros(cost_delta)).unwrap_or(i64::MAX);
+    deepanvil_core::goal_runtime::GoalUsage {
+        charged_input_tokens: after.input_tokens.saturating_sub(before.input_tokens) as i64,
+        output_tokens: after.output_tokens.saturating_sub(before.output_tokens) as i64,
+        cache_tokens: after.cache_tokens.saturating_sub(before.cache_tokens) as i64,
+        cost_micros,
+        ..deepanvil_core::goal_runtime::GoalUsage::default()
+    }
+}
+
+pub(crate) fn plan_snapshot(conversation: &deepanvil_core::conversation::Conversation) -> Option<&str> {
+    conversation
+        .internal_context
+        .get(deepanvil_core::conversation::PLAN_CONTEXT_FRAGMENT_ID)
+        .map(|fragment| fragment.content.as_str())
+}
+
+/// Measures activity added after the baseline and separates completed
+/// side-effecting tool calls / plan transitions from read-only exploration.
+/// Compaction can shrink the message log mid-turn; in that case message counts
+/// safely fall back to zero while an independently changed plan still counts.
+pub(crate) fn turn_progress_evidence_since(
+    conversation: &deepanvil_core::conversation::Conversation,
+    baseline: &TurnProgressBaseline,
+) -> TurnProgressEvidence {
+    use std::collections::HashSet;
+
+    use deepanvil_core::tool_types::{ToolName, ToolStatus};
+
+    let added = conversation
+        .messages
+        .get(baseline.message_count..)
+        .unwrap_or_default();
+    let completed_tool_calls = added
+        .iter()
+        .filter_map(|message| match message {
+            deepanvil_core::conversation::Message::Tool {
+                tool_call_id,
+                terminal: Some(terminal),
+                ..
+            } if terminal.status == ToolStatus::Completed => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let mut evidence = TurnProgressEvidence {
+        plan_changed: baseline.plan_snapshot.as_deref() != plan_snapshot(conversation),
+        ..TurnProgressEvidence::default()
+    };
+    for message in added {
+        match message {
+            deepanvil_core::conversation::Message::Assistant { tool_calls, .. } => {
+                evidence.model_response_count = evidence.model_response_count.saturating_add(1);
+                for tool_call in tool_calls {
+                    if completed_tool_calls.contains(tool_call.id.as_str())
+                        && ToolName::from_str(&tool_call.function_name)
+                            .is_none_or(|name| !name.is_read_only())
+                    {
+                        evidence.substantive_tool_count =
+                            evidence.substantive_tool_count.saturating_add(1);
+                    }
+                }
+            }
+            deepanvil_core::conversation::Message::Tool { .. } => {
+                evidence.tool_count = evidence.tool_count.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    evidence
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::CostTracker;
+    use crate::lifecycle::RuntimeTurnState;
+    use crate::tasks::TaskRegistry;
+    use deepanvil_core::approval_types::ApprovalMode;
+    use deepanvil_core::cancel::CancelToken;
+    use deepanvil_core::config::{
+        HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName,
+        ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn test_config(cwd: PathBuf) -> RunConfig {
+        // Every test resolves DEEPANVIL_HOME to the process-wide isolated home so
+        // parallel tests never contend with live `deepanvil` processes or each
+        // other's deleted temp dirs; an explicitly provided home (recovery
+        // child fixture) is preserved.
+        let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+        RunConfig {
+            app_version: "test".to_string(),
+            prompt: String::new(),
+            cwd: Some(cwd),
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::parse(None).unwrap(),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: HashMap::new(),
+            runtime_workspace_roots: None,
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+
+    #[test]
+    fn turn_progress_evidence_reports_activity() {
+        let empty = TurnProgressEvidence::default();
+        assert_eq!(empty.tool_count, 0);
+        assert_eq!(empty.model_response_count, 0);
+        assert_eq!(empty.substantive_tool_count, 0);
+        assert!(!empty.plan_changed);
+        assert!(!empty.has_activity());
+        assert!(!empty.has_substantive_progress());
+
+        let active = TurnProgressEvidence {
+            tool_count: 3,
+            model_response_count: 1,
+            substantive_tool_count: 1,
+            plan_changed: false,
+        };
+        assert!(active.has_activity());
+        assert!(active.has_substantive_progress());
+
+        let responses_only = TurnProgressEvidence {
+            tool_count: 0,
+            model_response_count: 2,
+            substantive_tool_count: 0,
+            plan_changed: false,
+        };
+        assert!(responses_only.has_activity());
+        assert!(!responses_only.has_substantive_progress());
+
+        let plan_only = TurnProgressEvidence {
+            plan_changed: true,
+            ..TurnProgressEvidence::default()
+        };
+        assert!(plan_only.has_substantive_progress());
+    }
+
+    #[test]
+    fn goal_usage_delta_rounds_cost_micros_like_surface_projection() {
+        let usage = goal_usage_delta(
+            UsageTotals::default(),
+            UsageTotals {
+                input_tokens: 7,
+                output_tokens: 3,
+                cache_tokens: 0,
+                estimated_cost_usd: 0.000_001_5,
+                service: Default::default(),
+            },
+        );
+
+        assert_eq!(usage.charged_input_tokens, 7);
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.cost_micros, 2);
+    }
+
+    #[test]
+    fn turn_progress_evidence_distinguishes_reads_from_completed_side_effects() {
+        use deepanvil_core::approval_types::ActionKind;
+        use deepanvil_core::conversation::{Conversation, RawToolCall};
+        use deepanvil_core::tool_types::{ToolName, ToolRequest, ToolResult};
+
+        let mut conversation = Conversation::new();
+        conversation
+            .messages
+            .push(deepanvil_core::conversation::Message::User {
+                content: "before".to_string(),
+                images: Vec::new(),
+                pinned: false,
+                origin: Default::default(),
+                typed: None,
+            });
+        let baseline = TurnProgressBaseline::capture(&conversation);
+        let read = ToolRequest {
+            id: "read-1".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("src/lib.rs".to_string()),
+            raw_arguments: None,
+        };
+        let edit = ToolRequest {
+            id: "edit-1".to_string(),
+            name: ToolName::Edit,
+            action: ActionKind::Write,
+            target: Some("src/lib.rs".to_string()),
+            raw_arguments: None,
+        };
+        conversation.add_assistant(
+            Some("inspect then edit".to_string()),
+            None,
+            vec![
+                RawToolCall {
+                    id: read.id.clone(),
+                    function_name: read.name.as_str().to_string(),
+                    arguments: "{}".to_string(),
+                },
+                RawToolCall {
+                    id: edit.id.clone(),
+                    function_name: edit.name.as_str().to_string(),
+                    arguments: "{}".to_string(),
+                },
+            ],
+        );
+        conversation.add_tool_result_with_terminal(
+            &ToolResult::completed(&read, "contents".to_string(), false),
+            "contents".to_string(),
+        );
+        conversation.add_tool_result_with_terminal(
+            &ToolResult::completed(&edit, "edited".to_string(), false),
+            "edited".to_string(),
+        );
+
+        let evidence = turn_progress_evidence_since(&conversation, &baseline);
+        assert_eq!(evidence.model_response_count, 1);
+        assert_eq!(evidence.tool_count, 2);
+        assert_eq!(evidence.substantive_tool_count, 1);
+        assert!(!evidence.plan_changed);
+        assert!(evidence.has_activity());
+        assert!(evidence.has_substantive_progress());
+
+        // A conversation shrunk by compaction must not panic or overcount.
+        let shrunk = turn_progress_evidence_since(
+            &conversation,
+            &TurnProgressBaseline {
+                message_count: 99,
+                plan_snapshot: None,
+            },
+        );
+        assert_eq!(shrunk, TurnProgressEvidence::default());
+    }
+
+    #[test]
+    fn turn_progress_evidence_treats_plan_change_as_progress() {
+        use deepanvil_core::conversation::Conversation;
+
+        let mut conversation = Conversation::new();
+        conversation.replace_plan_state("[pending] inspect runtime".to_string());
+        let baseline = TurnProgressBaseline::capture(&conversation);
+        conversation
+            .replace_plan_state("[completed] inspect runtime\n[in_progress] fix gate".to_string());
+
+        let evidence = turn_progress_evidence_since(&conversation, &baseline);
+        assert!(evidence.plan_changed);
+        assert!(evidence.has_substantive_progress());
+    }
+
+    #[test]
+    fn runtime_thread_starts_with_runtime_owned_session_and_lifecycle() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = test_config(cwd.path().to_path_buf());
+
+        let thread = RuntimeThread::start(&config, "inspect repo").unwrap();
+
+        assert!(thread.thread_id().starts_with("run-"));
+        assert_eq!(thread.session().conversation().messages.len(), 1);
+        assert_eq!(thread.lifecycle().run_id(), thread.thread_id());
+    }
+
+    #[test]
+    fn runtime_thread_exposes_session_mutation_through_boundary() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = test_config(cwd.path().to_path_buf());
+        let mut thread = RuntimeThread::start(&config, "inspect repo").unwrap();
+
+        thread
+            .session_mut()
+            .replace_skill_context(Some("thread skill marker".to_string()));
+
+        let skill_context = thread
+            .session()
+            .conversation()
+            .internal_context
+            .get(deepanvil_core::conversation::SKILL_CONTEXT_FRAGMENT_ID)
+            .map(|fragment| fragment.content.as_str())
+            .unwrap_or_default();
+        assert!(skill_context.contains("thread skill marker"));
+    }
+
+    #[derive(Debug)]
+    struct ThreadExtensionMarker(&'static str);
+
+    #[derive(Debug)]
+    struct TurnExtensionMarker(&'static str);
+
+    #[test]
+    fn runtime_thread_reuses_thread_extensions_across_turn_states() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = test_config(cwd.path().to_path_buf());
+        let mut thread = RuntimeThread::start(&config, "inspect repo").unwrap();
+        let cancel = CancelToken::new();
+        let task_registry = TaskRegistry::new(thread.thread_id().to_string());
+        let first_turn_id = thread.next_turn_extension_id();
+        let second_turn_id = thread.next_turn_extension_id();
+
+        assert_eq!(thread.thread_extensions().level_id(), thread.thread_id());
+        assert_eq!(first_turn_id, format!("{}:turn-1", thread.thread_id()));
+        assert_eq!(second_turn_id, format!("{}:turn-2", thread.thread_id()));
+        thread
+            .thread_extensions()
+            .insert(ThreadExtensionMarker("thread-scoped"));
+
+        {
+            let mut cost_tracker = CostTracker::new(None);
+            let first_turn_state = RuntimeTurnState::new_with_thread_extensions(
+                &mut cost_tracker,
+                &cancel,
+                &task_registry,
+                thread.thread_extensions_handle(),
+                first_turn_id,
+            );
+
+            first_turn_state
+                .turn_extensions()
+                .insert(TurnExtensionMarker("turn-scoped"));
+            assert_eq!(
+                first_turn_state
+                    .thread_extensions()
+                    .get::<ThreadExtensionMarker>()
+                    .expect("thread marker should persist")
+                    .0,
+                "thread-scoped"
+            );
+            assert_eq!(
+                first_turn_state
+                    .turn_extensions()
+                    .get::<TurnExtensionMarker>()
+                    .expect("turn marker should exist in first turn")
+                    .0,
+                "turn-scoped"
+            );
+        }
+
+        let mut cost_tracker = CostTracker::new(None);
+        let second_turn_state = RuntimeTurnState::new_with_thread_extensions(
+            &mut cost_tracker,
+            &cancel,
+            &task_registry,
+            thread.thread_extensions_handle(),
+            second_turn_id.clone(),
+        );
+
+        assert_eq!(
+            second_turn_state.turn_extensions().level_id(),
+            second_turn_id
+        );
+        assert_eq!(
+            second_turn_state
+                .thread_extensions()
+                .get::<ThreadExtensionMarker>()
+                .expect("thread marker should survive the next turn")
+                .0,
+            "thread-scoped"
+        );
+        assert!(
+            second_turn_state
+                .turn_extensions()
+                .get::<TurnExtensionMarker>()
+                .is_none(),
+            "turn-scoped marker must not leak into later turns"
+        );
+    }
+
+    fn with_deepanvil_home<T>(f: impl FnOnce() -> T) -> T {
+        // DEEPANVIL_HOME stays on the process-wide isolated home (never removed)
+        // so concurrent tests always resolve a live directory; the env lock
+        // serializes tests that deliberately share config/SQLite state.
+        let _guard = crate::history::lock_test_env();
+        let _ = crate::history::isolated_test_deepanvil_home();
+        f()
+    }
+
+    #[test]
+    fn finishing_a_goal_turn_surfaces_a_failed_settlement() {
+        with_deepanvil_home(|| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = test_config(cwd.path().to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let mut thread = RuntimeThread::start(&config, "settlement failure").unwrap();
+            let session_id = thread
+                .session()
+                .session_id()
+                .expect("recorded thread has a session")
+                .to_string();
+            let handle = thread.goal_runtime_handle().unwrap();
+            handle
+                .create(crate::goal_store::CreateGoalInput {
+                    session_id: session_id.clone(),
+                    objective: "surface settlement failures".to_string(),
+                    token_budget: None,
+                    now: 1,
+                })
+                .unwrap();
+            let turn = handle
+                .begin_outer_turn(
+                    &session_id,
+                    deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+                    "turn-1".to_string(),
+                    2,
+                )
+                .unwrap();
+            let binding = GoalRuntimeBinding {
+                handle,
+                turn: Some(turn),
+            };
+            let evidence = TurnProgressEvidence::default();
+
+            thread
+                .finish_goal_turn(
+                    Some(&binding),
+                    RunStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    deepanvil_core::goal_runtime::GoalUsage::default(),
+                    None,
+                    None,
+                    evidence,
+                    &config,
+                    CancelToken::new(),
+                )
+                .expect("first settlement succeeds");
+
+            // The turn is already settled, so the actor has no active outer turn
+            // left to finish. That failure must reach the caller rather than
+            // being dropped, which would strand the Goal as active in flight.
+            let error = thread
+                .finish_goal_turn(
+                    Some(&binding),
+                    RunStatus::Success,
+                    crate::lifecycle::TurnEndReason::Unclassified,
+                    None,
+                    deepanvil_core::goal_runtime::GoalUsage::default(),
+                    None,
+                    None,
+                    evidence,
+                    &config,
+                    CancelToken::new(),
+                )
+                .expect_err("a failed settlement must not be swallowed");
+            assert!(
+                error.to_string().contains("settlement failed"),
+                "unexpected settlement error: {error}"
+            );
+        });
+    }
+    #[test]
+    fn verifier_usage_write_failure_pauses_the_goal_before_returning_error() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+        use deepanvil_core::goal_runtime::{
+            EvidenceItem, GoalRequestedState, GoalState, GoalUpdateIntent, IntentId,
+        };
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let server = VerifierServer::new(
+            r#"{"outcome":"achieved","evidence":[{"kind":"observation","summary":"done"}]}"#.into(),
+            reported_usage(13, 17, 5),
+        );
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let mut thread = RuntimeThread::start(&config, "verifier usage failure").unwrap();
+        let session_id = thread.session().session_id().unwrap().to_string();
+        let handle = thread.goal_runtime_handle().unwrap();
+        handle
+            .create(crate::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "complete with evidence".into(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let turn = handle
+            .begin_outer_turn(
+                &session_id,
+                deepanvil_core::goal_runtime::GoalTurnOrigin::User,
+                "fixture",
+                2,
+            )
+            .unwrap();
+        handle
+            .submit_intent(
+                &session_id,
+                GoalUpdateIntent {
+                    intent_id: IntentId::new(),
+                    requested_state: GoalRequestedState::Complete,
+                    reason: "done".into(),
+                    evidence: vec![EvidenceItem::observation("done")],
+                    blocker: None,
+                },
+                3,
+            )
+            .unwrap();
+        let connection = rusqlite::Connection::open(home.path().join("goals.sqlite3")).unwrap();
+        connection.execute_batch("CREATE TRIGGER reject_verifier_usage BEFORE INSERT ON goal_usage_events
+            WHEN NEW.source = 'goal_verifier' BEGIN SELECT RAISE(FAIL, 'fixture verifier write failure'); END;").unwrap();
+        let binding = GoalRuntimeBinding {
+            handle: handle.clone(),
+            turn: Some(turn),
+        };
+        let error = thread
+            .finish_goal_turn(
+                Some(&binding),
+                RunStatus::Success,
+                crate::lifecycle::TurnEndReason::Unclassified,
+                None,
+                Default::default(),
+                None,
+                None,
+                TurnProgressEvidence::default(),
+                &config,
+                CancelToken::new(),
+            )
+            .expect_err("the accounting failure must reach the caller");
+        let record = handle.read(&session_id).unwrap().unwrap();
+        assert!(
+            matches!(record.state, GoalState::Paused {
+            reason: deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure, ref message,
+        } if message.contains("usage could not be saved")),
+            "a failed verifier usage write stranded the closed goal: {:?}",
+            record.state
+        );
+        assert!(error.to_string().contains("fixture verifier write failure"));
+        assert_eq!(
+            crate::goal_store::GoalStore::load_default()
+                .unwrap()
+                .audit_snapshot(&record.goal_id)
+                .unwrap()
+                .in_flight_runs,
+            0
+        );
+    }
+}
