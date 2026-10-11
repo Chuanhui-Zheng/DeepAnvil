@@ -843,3 +843,848 @@ fn run_terminal_supervisor(mut state: TerminalServiceState, receiver: Receiver<T
                 let description = shell_task_description(&command.description);
                 let result = state.manager.spawn_with_metadata_roots_and_lifetime(
                     *command,
+                    metadata_writable_directories,
+                    lifetime,
+                );
+                if let Ok(handle) = &result {
+                    if lifetime == crate::tasks::TaskLifetime::Workspace
+                        && !state.manager.mark_task_lifetime(&handle.task_id, lifetime)
+                    {
+                        // Ownership must be recorded before the caller is told
+                        // the service started; otherwise a later cancel could
+                        // sweep a service the user asked to keep running.
+                        let _ = state.manager.kill_preserving_output(&handle.id);
+                        let _ = response.send(Err(io::Error::other(
+                            "failed to record workspace ownership for the started service",
+                        )));
+                        continue;
+                    }
+                    let mut session = TerminalSessionState::from_handle(
+                        handle,
+                        description,
+                        network_proxy,
+                        network_block_receiver,
+                    );
+                    session.deadline = deadline;
+                    session.deadline_after = deadline_after;
+                    state.sessions.insert(handle.id.clone(), session);
+                }
+                let _ = response.send(result);
+            }
+            Ok(TerminalCommand::Write {
+                session_id,
+                chars,
+                response,
+            }) => {
+                let result = state.write(&session_id, &chars);
+                let _ = response.send(result);
+            }
+            Ok(TerminalCommand::Poll {
+                session_id,
+                max_output_bytes,
+                output_offset,
+                observe_completion,
+                response,
+            }) => {
+                let result = state.poll(
+                    &session_id,
+                    max_output_bytes,
+                    output_offset,
+                    observe_completion,
+                );
+                let _ = response.send(result);
+            }
+            Ok(TerminalCommand::MarkBackground { session_id }) => {
+                state.mark_background(&session_id);
+            }
+            Ok(TerminalCommand::ResolveTask {
+                task_id,
+                include_archive,
+                response,
+            }) => {
+                let live = state
+                    .sessions
+                    .iter()
+                    .find(|(_, session)| session.task_id == task_id)
+                    .map(|(session_id, _)| session_id.clone());
+                let resolved = match live {
+                    Some(session_id) => Ok(session_id),
+                    None if include_archive => {
+                        state.manager.output_store().archived_shell_id(&task_id)
+                    }
+                    None => Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unknown terminal task: {task_id}"),
+                    )),
+                };
+                let _ = response.send(resolved);
+            }
+            Ok(TerminalCommand::CloseInput {
+                session_id,
+                response,
+            }) => {
+                let result = state.close_input(&session_id);
+                let _ = response.send(result);
+            }
+            Ok(TerminalCommand::ResolveNetworkBlock {
+                session_id,
+                decision,
+                response,
+            }) => {
+                let result = state.resolve_network_permission(&session_id, decision);
+                let _ = response.send(result);
+            }
+            Ok(TerminalCommand::StopTask { task_id, response }) => {
+                let result = state.stop_task(&task_id);
+                let _ = response.send(result);
+            }
+            Ok(TerminalCommand::ListBackground { response }) => {
+                let _ = response.send(state.background_tasks());
+            }
+            Ok(TerminalCommand::StopForUser { task_id, response }) => {
+                let _ = response.send(state.stop_for_user(&task_id));
+            }
+            Ok(TerminalCommand::ObserveCompletions { task_ids }) => {
+                for session in state.sessions.values_mut() {
+                    if task_ids.contains(&session.task_id) {
+                        session.completion_observed = true;
+                    }
+                }
+                state
+                    .completions
+                    .retain(|completion| !task_ids.contains(&completion.task_id));
+            }
+            Ok(TerminalCommand::ReadCompletions { drain, response }) => {
+                let _ = state.enforce_deadlines();
+                let _ = state.reap();
+                let completions = if drain {
+                    state.completions.drain(..).collect()
+                } else {
+                    state.completions.iter().cloned().collect()
+                };
+                let _ = response.send(completions);
+            }
+            Ok(TerminalCommand::Shutdown { response }) => {
+                state.deny_pending_network_requests();
+                state.manager.terminate_task_owned();
+                let _ = response.send(());
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                state.deny_pending_network_requests();
+                state.manager.terminate_task_owned();
+                break;
+            }
+        }
+        let _ = state.enforce_deadlines();
+        let _ = state.reap();
+        state.cleanup_completed();
+    }
+}
+
+impl TerminalServiceState {
+    fn new(task_registry: TaskRegistry, end_sink: Option<ShellTaskEndSink>) -> Self {
+        Self {
+            manager: RuntimeShellSessionManager::new(task_registry),
+            sessions: HashMap::new(),
+            completions: VecDeque::new(),
+            end_sink,
+        }
+    }
+
+    fn write(&mut self, session_id: &str, chars: &str) -> io::Result<()> {
+        let session = self.sessions.get(session_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown terminal session: {session_id}"),
+            )
+        })?;
+        if session.terminal.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("terminal session has already completed: {session_id}"),
+            ));
+        }
+        self.manager.write_stdin(session_id, chars)
+    }
+
+    fn poll(
+        &mut self,
+        session_id: &str,
+        max_output_bytes: usize,
+        output_offset: Option<usize>,
+        observe_completion: bool,
+    ) -> io::Result<TerminalServiceOutput> {
+        self.reap()?;
+        if let Some(error) = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.finish_error.clone())
+        {
+            self.observe_completion(session_id);
+            return Err(io::Error::other(error));
+        }
+        let (task_id, cursor, requested_terminal, effective_terminal, terminal) =
+            if let Some(session) = self.sessions.get(session_id) {
+                (
+                    session.task_id.clone(),
+                    session.cursor,
+                    session.requested_terminal,
+                    session.effective_terminal,
+                    session.terminal,
+                )
+            } else {
+                let archived = self.manager.output_store().archived_shell(session_id)?;
+                let terminal = TerminalState::from_archive(&archived)?;
+                (
+                    archived.task_id,
+                    archived.cursor,
+                    if archived.requested_pty {
+                        ShellTerminalMode::pty(None, None)
+                    } else {
+                        ShellTerminalMode::pipe()
+                    },
+                    if archived.effective_pty {
+                        ShellTerminalMode::pty(None, None)
+                    } else {
+                        ShellTerminalMode::pipe()
+                    },
+                    Some(terminal),
+                )
+            };
+        let cursor = output_offset.unwrap_or(cursor);
+        let output =
+            self.manager
+                .output_store()
+                .read_delta(&task_id, cursor, max_output_bytes.max(1))?;
+        let terminal = terminal.unwrap_or_else(TerminalState::running);
+        if output_offset.is_none() {
+            if output.next_offset != cursor {
+                self.manager
+                    .output_store()
+                    .set_cursor(session_id, output.next_offset)?;
+            }
+            if let Some(session) = self.sessions.get_mut(session_id) {
+                session.cursor = output.next_offset;
+            }
+            if observe_completion && terminal.status != TaskStatus::Running {
+                self.observe_completion(session_id);
+            }
+            // A session that reached EOF stays addressable until the retention
+            // window expires. Dropping it here made a finished command
+            // unreadable by its task_id: the model could see the completion
+            // notification but could not page the output it referred to.
+            let _ = &task_id;
+        }
+        // A deadline stop is recorded on the session's terminal state, but the
+        // command may have been observed terminal before that stamp existed
+        // (the supervisor's next maintenance tick). The session's own deadline
+        // is the tiebreaker: a command recorded terminal at or after its
+        // deadline was ended by it, and one recorded before it ended on its
+        // own, however late it is read.
+        let deadline_expired = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.deadline.zip(session.completed_at))
+            .is_some_and(|((deadline, _source), completed_at)| completed_at >= deadline);
+        let deadline_reached = terminal.deadline_reached
+            || (deadline_expired && terminal.status != TaskStatus::Running);
+        let deadline_source = terminal.deadline_source.or_else(|| {
+            self.sessions
+                .get(session_id)
+                .and_then(|session| session.deadline)
+                .map(|(_deadline, source)| source)
+        });
+        let network_block = self.sessions.get_mut(session_id).and_then(|session| {
+            if session.pending_network_block.is_none() {
+                session.pending_network_block = session
+                    .network_block_receiver
+                    .as_ref()
+                    .and_then(|receiver| receiver.try_recv().ok());
+            }
+            session
+                .pending_network_block
+                .as_ref()
+                .map(|request| request.report.clone())
+        });
+        Ok(TerminalServiceOutput {
+            session_id: session_id.to_string(),
+            task_id,
+            status: if terminal.termination == "interrupted" {
+                "interrupted"
+            } else {
+                task_status_label(terminal.status)
+            },
+            termination: if deadline_reached {
+                "timed_out"
+            } else {
+                terminal.termination
+            },
+            output: output.combined,
+            exit_code: terminal.exit_code,
+            truncated: output.omitted_prefix_bytes > 0 || output.next_offset < output.bytes_total,
+            omitted_prefix_bytes: output.omitted_prefix_bytes,
+            output_offset: cursor,
+            next_output_offset: output.next_offset,
+            output_bytes_total: output.bytes_total,
+            eof: terminal.status != TaskStatus::Running && output.next_offset >= output.bytes_total,
+            requested_terminal: requested_terminal.as_str(),
+            effective_terminal: effective_terminal.as_str(),
+            deadline_reached,
+            deadline_source,
+            effective_deadline_ms: self
+                .sessions
+                .get(session_id)
+                .and_then(|session| session.deadline_after)
+                .map(|after| after.as_millis() as u64),
+            network_block,
+        })
+    }
+
+    /// Terminates every managed process whose caller deadline has expired.
+    ///
+    /// A deadline limits execution, not waiting: the process tree is stopped
+    /// and recorded as timed out, with partial output preserved.
+    fn enforce_deadlines(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        let expired = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.terminal.is_none()
+                    && session
+                        .deadline
+                        .is_some_and(|(deadline, _source)| now >= deadline)
+            })
+            .map(|(session_id, _)| session_id.clone())
+            .collect::<Vec<_>>();
+        for session_id in expired {
+            let source = self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| session.deadline)
+                .map(|(_deadline, source)| source);
+            let mut output = match self.manager.stop_for_deadline(&session_id) {
+                Ok(output) => output,
+                Err(error) => {
+                    if !self.record_finish_failure(&error, source) {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
+            output.status = TaskStatus::Failed;
+            // Stamp the terminal before it is recorded: the recorded state is
+            // what every later poll reports, and the first response the caller
+            // sees must already name the deadline that stopped the command.
+            self.record_terminal_with_deadline(&output, source);
+        }
+        Ok(())
+    }
+
+    fn close_input(&mut self, session_id: &str) -> io::Result<()> {
+        let session = self.sessions.get(session_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown terminal session: {session_id}"),
+            )
+        })?;
+        if session.terminal.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("terminal session has already completed: {session_id}"),
+            ));
+        }
+        self.manager.close_stdin(session_id)
+    }
+
+    fn resolve_network_permission(
+        &mut self,
+        session_id: &str,
+        decision: RuntimeNetworkBlockDecision,
+    ) -> io::Result<()> {
+        let session = self.sessions.get_mut(session_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown terminal session: {session_id}"),
+            )
+        })?;
+        if session.terminal.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("terminal session has already completed: {session_id}"),
+            ));
+        }
+        let request = session.pending_network_block.take().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("terminal session has no pending network permission: {session_id}"),
+            )
+        })?;
+        request.resolve(decision)
+    }
+
+    fn deny_pending_network_requests(&mut self) {
+        for session in self.sessions.values_mut() {
+            if let Some(request) = session.pending_network_block.take() {
+                let _ = request.resolve(RuntimeNetworkBlockDecision::Deny);
+            }
+        }
+    }
+
+    fn background_tasks(&mut self) -> io::Result<Vec<TerminalTaskSummary>> {
+        self.reap()?;
+        let mut tasks = Vec::new();
+        for session in self
+            .sessions
+            .values()
+            .filter(|session| session.background_notifiable)
+        {
+            let terminal = session.terminal.unwrap_or_else(TerminalState::running);
+            // As in `poll`: a command recorded terminal at or after its own
+            // deadline was ended by it.
+            let deadline_expired = session
+                .deadline
+                .zip(session.completed_at)
+                .is_some_and(|((deadline, _source), completed_at)| completed_at >= deadline);
+            tasks.push(TerminalTaskSummary {
+                task_id: session.task_id.clone(),
+                description: session.description.clone(),
+                started_at_ms: session.started_at_ms,
+                status: terminal.status,
+                exit_code: terminal.exit_code,
+                timed_out: terminal.status != TaskStatus::Running
+                    && (terminal.deadline_reached
+                        || terminal.termination == "timed_out"
+                        || deadline_expired),
+                // A command whose output can't be read is still listed; reading
+                // its output reports the error.
+                output_bytes_total: self
+                    .manager
+                    .output_store()
+                    .tail(&session.task_id, 0)
+                    .map_or(0, |read| read.bytes_total),
+            });
+        }
+        tasks.sort_by(|left, right| {
+            (left.started_at_ms, &left.task_id).cmp(&(right.started_at_ms, &right.task_id))
+        });
+        Ok(tasks)
+    }
+
+    /// The user's stop: the end is recorded like any other, so the model's
+    /// notice is queued, and nothing already queued is withdrawn.
+    fn stop_for_user(&mut self, task_id: &str) -> io::Result<bool> {
+        let session = self.sessions.iter().find_map(|(session_id, session)| {
+            (session.task_id == task_id).then(|| (session_id.clone(), session.terminal.is_some()))
+        });
+        let Some((session_id, already_ended)) = session else {
+            return Ok(false);
+        };
+        if already_ended {
+            return Ok(false);
+        }
+        let output = match self.manager.kill_preserving_output(&session_id) {
+            Ok(output) => output,
+            Err(error) => {
+                self.record_finish_failure(&error, None);
+                return Err(error);
+            }
+        };
+        self.record_terminal(&output);
+        Ok(true)
+    }
+
+    fn stop_task(&mut self, task_id: &str) -> io::Result<bool> {
+        let session = self.sessions.iter().find_map(|(session_id, session)| {
+            (session.task_id == task_id).then(|| (session_id.clone(), session.terminal.is_some()))
+        });
+        let Some((session_id, already_ended)) = session else {
+            return Ok(false);
+        };
+        if already_ended {
+            self.observe_completion(&session_id);
+            return Ok(false);
+        }
+        let output = match self.manager.kill_preserving_output(&session_id) {
+            Ok(output) => output,
+            Err(error) => {
+                if self.record_finish_failure(&error, None) {
+                    self.observe_completion(&session_id);
+                }
+                return Err(error);
+            }
+        };
+        self.observe_completion(&session_id);
+        self.record_terminal(&output);
+        Ok(true)
+    }
+
+    fn reap(&mut self) -> io::Result<()> {
+        let stopped = self.manager.reap_requested_stops_preserving_output();
+        let (completed, mut poll_error) = match self.manager.reap_completed_preserving_output() {
+            Ok(completed) => (completed, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let mut outputs = Vec::new();
+        for result in stopped.into_iter().chain(completed) {
+            match result {
+                Ok(output) => outputs.push(output),
+                Err(error) => {
+                    if !self.record_finish_failure(&error, None) {
+                        poll_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        let reaped_at = Instant::now();
+        outputs.sort_by(|left, right| {
+            (left.exited_at.unwrap_or(reaped_at), &left.task_id)
+                .cmp(&(right.exited_at.unwrap_or(reaped_at), &right.task_id))
+        });
+        for output in outputs {
+            self.record_terminal(&output);
+        }
+        poll_error.map_or(Ok(()), Err)
+    }
+
+    fn record_finish_failure(
+        &mut self,
+        error: &io::Error,
+        deadline_source: Option<&'static str>,
+    ) -> bool {
+        let Some(failure) = ShellSessionFinishError::from_io(error) else {
+            return false;
+        };
+        if let Some(session) = self.sessions.get_mut(&failure.session_id) {
+            session.finish_error = Some(error.to_string());
+            let terminal = TerminalState {
+                exit_code: None,
+                status: TaskStatus::Failed,
+                termination: "finish_failed",
+                deadline_reached: deadline_source.is_some(),
+                deadline_source,
+            };
+            self.record_terminal_state(&failure.session_id, terminal, Instant::now());
+        }
+        true
+    }
+
+    fn mark_background(&mut self, session_id: &str) {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.background_notifiable = true;
+        }
+        self.queue_completion(session_id);
+        self.report_end(session_id);
+    }
+
+    fn record_terminal(&mut self, output: &ShellSessionOutput) {
+        self.record_terminal_with_deadline(output, None);
+    }
+
+    fn record_terminal_with_deadline(
+        &mut self,
+        output: &ShellSessionOutput,
+        deadline_source: Option<&'static str>,
+    ) {
+        let mut terminal = TerminalState::from_output(output);
+        if let Some(source) = deadline_source {
+            terminal.deadline_reached = true;
+            terminal.deadline_source = Some(source);
+        }
+        self.record_terminal_state(
+            &output.id,
+            terminal,
+            output.exited_at.unwrap_or_else(Instant::now),
+        );
+    }
+
+    fn record_terminal_state(
+        &mut self,
+        session_id: &str,
+        terminal: TerminalState,
+        exited_at: Instant,
+    ) {
+        if let Some(session) = self.sessions.get_mut(session_id)
+            && session.terminal.is_none()
+        {
+            session.terminal = Some(terminal);
+            session.completed_at = Some(exited_at);
+            if let Some(request) = session.pending_network_block.take() {
+                let _ = request.resolve(RuntimeNetworkBlockDecision::Deny);
+            }
+            session.network_block_receiver.take();
+            session.network_proxy.take();
+        }
+        self.queue_completion(session_id);
+        self.report_end(session_id);
+    }
+
+    /// Leaves the end of a command that outlived its call in the end sink,
+    /// once. A command can end before its call marks it background, so this
+    /// runs at both. Unlike the model's notification it does not wait on
+    /// whether anyone read the end: the typed surface keeps it for good.
+    fn report_end(&mut self, session_id: &str) {
+        let Some(end_sink) = self.end_sink.as_ref() else {
+            return;
+        };
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        let Some(terminal) = session.terminal else {
+            return;
+        };
+        if !session.background_notifiable || session.end_reported {
+            return;
+        }
+        session.end_reported = true;
+        // The end may have been recorded a moment before the call yielded.
+        let ended_ago = session
+            .completed_at
+            .map_or(Duration::ZERO, |at| at.elapsed());
+        end_sink.leave(ShellTaskEnd {
+            task_id: session.task_id.clone(),
+            description: session.description.clone(),
+            started_at_ms: session.started_at_ms,
+            ended_at_ms: unix_now_ms()
+                .saturating_sub(i64::try_from(ended_ago.as_millis()).unwrap_or(i64::MAX)),
+            status: terminal.status,
+            exit_code: terminal.exit_code,
+            deadline_reached: terminal.deadline_reached,
+        });
+    }
+
+    fn queue_completion(&mut self, session_id: &str) {
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let Some(terminal) = session.terminal else {
+            return;
+        };
+        if !session.background_notifiable
+            || session.completion_observed
+            || session.completion_queued
+        {
+            return;
+        }
+        let task_id = session.task_id.clone();
+        let (output, omitted_bytes, first_retained_cursor) =
+            if let Some(error) = &session.finish_error {
+                (error.clone(), 0, 0)
+            } else {
+                let store = self.manager.output_store();
+                match store.read_delta(&task_id, 0, 0).and_then(|metadata| {
+                    let start = metadata
+                        .bytes_total
+                        .saturating_sub(COMPLETION_OUTPUT_MAX_BYTES);
+                    let page = store.read_delta(&task_id, start, COMPLETION_OUTPUT_MAX_BYTES)?;
+                    Ok((page, metadata.omitted_prefix_bytes))
+                }) {
+                    Ok((page, first_retained_cursor)) => {
+                        let start = page.next_offset - page.combined.len();
+                        (page.combined, start as u64, first_retained_cursor)
+                    }
+                    Err(error) => (format!("[task output archive unavailable: {error}]"), 0, 0),
+                }
+            };
+        let completion = TerminalCompletion {
+            session_id: session_id.to_string(),
+            task_id,
+            status: task_status_label(terminal.status),
+            output,
+            exit_code: terminal.exit_code,
+            omitted_bytes,
+            first_retained_cursor,
+        };
+        if self.completions.len() >= COMPLETION_QUEUE_CAPACITY {
+            self.completions.pop_front();
+        }
+        self.completions.push_back(completion);
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.completion_queued = true;
+        }
+    }
+
+    fn observe_completion(&mut self, session_id: &str) {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.completion_observed = true;
+        }
+        self.completions
+            .retain(|completion| completion.session_id != session_id);
+    }
+
+    fn cleanup_completed(&mut self) {
+        let mut completed = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, session)| {
+                session
+                    .completed_at
+                    .map(|at| (at, session_id.clone(), session.task_id.clone()))
+            })
+            .collect::<Vec<_>>();
+        completed.sort_by_key(|(at, _, _)| *at);
+        let excess = completed.len().saturating_sub(MAX_COMPLETED_SESSIONS);
+        for (index, (at, session_id, task_id)) in completed.into_iter().enumerate() {
+            if index < excess || at.elapsed() >= COMPLETED_SESSION_RETENTION {
+                self.sessions.remove(&session_id);
+                self.manager.remove_output(&task_id);
+            }
+        }
+    }
+}
+
+pub(crate) fn merge_terminal_output(
+    aggregate: &mut Option<TerminalServiceOutput>,
+    next: TerminalServiceOutput,
+) {
+    let Some(current) = aggregate.as_mut() else {
+        *aggregate = Some(next);
+        return;
+    };
+    current.status = next.status;
+    current.termination = next.termination;
+    current.exit_code = next.exit_code;
+    current.output.push_str(&next.output);
+    current.truncated |= next.truncated;
+    current.omitted_prefix_bytes = current
+        .omitted_prefix_bytes
+        .saturating_add(next.omitted_prefix_bytes);
+    current.next_output_offset = next.next_output_offset;
+    current.output_bytes_total = next.output_bytes_total;
+    current.eof = next.eof;
+    current.requested_terminal = next.requested_terminal;
+    current.effective_terminal = next.effective_terminal;
+    current.network_block = current.network_block.take().or(next.network_block);
+}
+
+impl TerminalSessionState {
+    fn from_handle(
+        handle: &ShellSessionHandle,
+        description: String,
+        network_proxy: Option<RuntimeNetworkProxy>,
+        network_block_receiver: Option<Receiver<RuntimeNetworkBlockRequest>>,
+    ) -> Self {
+        Self {
+            task_id: handle.task_id.clone(),
+            description,
+            started_at_ms: unix_now_ms(),
+            cursor: 0,
+            deadline: None,
+            deadline_after: None,
+            requested_terminal: handle.requested_terminal,
+            effective_terminal: handle.effective_terminal,
+            terminal: None,
+            finish_error: None,
+            background_notifiable: false,
+            completion_observed: false,
+            completion_queued: false,
+            end_reported: false,
+            completed_at: None,
+            network_proxy,
+            network_block_receiver,
+            pending_network_block: None,
+        }
+    }
+}
+
+impl TerminalState {
+    fn running() -> Self {
+        Self {
+            deadline_reached: false,
+            deadline_source: None,
+            status: TaskStatus::Running,
+            termination: "running",
+            exit_code: None,
+        }
+    }
+
+    fn from_output(output: &ShellSessionOutput) -> Self {
+        Self {
+            status: output.status,
+            termination: termination_label(output.termination),
+            exit_code: output.exit_code,
+            deadline_reached: output.termination == ShellSessionTermination::TimedOut,
+            deadline_source: None,
+        }
+    }
+
+    fn from_archive(output: &crate::task_output::ArchivedShell) -> io::Result<Self> {
+        let (status, termination) = match output.state.as_str() {
+            "running" => (TaskStatus::Running, "running"),
+            "exited" => (
+                if output.exit_code == Some(0) {
+                    TaskStatus::Completed
+                } else {
+                    TaskStatus::Failed
+                },
+                "exited",
+            ),
+            "cancelled" => (TaskStatus::Stopped, "cancelled"),
+            "timed_out" => (TaskStatus::Stopped, "timed_out"),
+            "interrupted" => (TaskStatus::Failed, "interrupted"),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid archived terminal state",
+                ));
+            }
+        };
+        Ok(Self {
+            status,
+            termination,
+            exit_code: output.exit_code,
+            // An archived record does not persist the deadline origin, so a
+            // recovered timeout reports the fact without inventing a source.
+            deadline_reached: termination == "timed_out",
+            deadline_source: None,
+        })
+    }
+}
+
+fn prepare_shell_command(
+    request: TerminalExecRequest<'_>,
+) -> io::Result<(
+    ShellSessionCommand,
+    Vec<PathBuf>,
+    Option<RuntimeNetworkProxy>,
+    Option<Receiver<RuntimeNetworkBlockRequest>>,
+)> {
+    let mut sandbox = crate::server::bash_sandbox_for_cwd(request.config, request.cwd)
+        .map_err(io::Error::other)?;
+    #[cfg(test)]
+    if let Some(sandbox_override) = request.sandbox_override {
+        sandbox.mode = sandbox_override;
+    }
+    for (domain, access) in request.permission_overlay.network_domain_permissions() {
+        match access {
+            PermissionProfileNetworkAccess::Deny => {
+                sandbox
+                    .network_policy_domains
+                    .insert(domain.clone(), *access);
+            }
+            PermissionProfileNetworkAccess::Allow => {
+                sandbox
+                    .network_policy_domains
+                    .entry(domain.clone())
+                    .or_insert(*access);
+            }
+        }
+    }
+    for root in request.permission_overlay.additional_working_directories() {
+        push_unique_path(&mut sandbox.additional_writable_roots, root.clone());
+    }
+    for root in request.permission_overlay.metadata_writable_directories() {
+        push_unique_path(&mut sandbox.metadata_writable_roots, root.clone());
+    }
+
+    // One command's `.git` grant: it opens `.git` for this launch only and
+    // never enters the turn's overlay. A grant is only ever narrowed in the
+    // workspace-write sandbox (shell_session.rs applies
+    // `metadata_read_only_paths` there); any other mode must not open `.git`
+    // at all, so a grant that outlives a folder-trust revocation into
+    // read-only or danger-full-access never widens that launch.
+    let metadata_read_only_paths = match request.git_metadata_grant {
+        Some(git_dir) if matches!(sandbox.mode, ShellSandboxMode::WorkspaceWrite { .. }) => {
+            push_unique_path(&mut sandbox.metadata_writable_roots, git_dir.to_path_buf());
