@@ -967,3 +967,972 @@ pub(crate) fn find_session_path(
         collect_matching_paths(&archive_dir(), selector, &mut candidates)?;
     }
 
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    candidates.sort_by(|a, b| b.cmp(a));
+    Ok(Some(candidates.into_iter().next().unwrap()))
+}
+
+pub(crate) fn resolve_session_path(
+    selector: &str,
+    include_archived: bool,
+) -> io::Result<Option<PathBuf>> {
+    if is_latest_selector(selector) {
+        return latest_session_path(include_archived);
+    }
+    find_session_path(selector, include_archived)
+}
+
+fn collect_matching_paths(
+    root: &Path,
+    selector: &str,
+    candidates: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    if is_latest_selector(selector) {
+        return Ok(());
+    }
+    if !root.exists() {
+        return Ok(());
+    }
+    collect_session_files(root, &mut |path| {
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        // A quarantined transcript may not have a trusted or parseable
+        // metadata session id. Its picker row therefore uses the
+        // storage-derived identity. Keep that selector usable even when the
+        // rebuildable SQLite catalog is unavailable or still backfilling.
+        if file_name.contains(selector) || storage_identity_for_path(path) == selector {
+            candidates.push(path.to_path_buf());
+        }
+    })
+}
+
+pub(crate) fn is_latest_selector(selector: &str) -> bool {
+    matches!(selector, "latest" | "last")
+}
+
+/// The most recently updated conversation, which is what `latest` and
+/// `last` name. The threads subagents and workflow children ran in are
+/// skipped: they are often written after the conversation that started them.
+fn latest_session_path(include_archived: bool) -> io::Result<Option<PathBuf>> {
+    let mut offset = 0;
+    loop {
+        let page = list_session_page(offset, 32, include_archived, None)?;
+        if let Some(session) = page
+            .sessions
+            .iter()
+            .find(|session| !session.is_child_thread())
+        {
+            return Ok(Some(session.path.clone()));
+        }
+        match page.next_offset {
+            Some(next) if next > offset => offset = next,
+            _ => return Ok(None),
+        }
+    }
+}
+
+pub(crate) fn collect_session_files(dir: &Path, on_file: &mut dyn FnMut(&Path)) -> io::Result<()> {
+    collect_history_files(dir, false, on_file)
+}
+
+pub(super) fn collect_pending_deletions(
+    dir: &Path,
+    on_file: &mut dyn FnMut(&Path),
+) -> io::Result<()> {
+    collect_history_files(dir, true, on_file)
+}
+
+fn collect_history_files(
+    dir: &Path,
+    pending: bool,
+    on_file: &mut dyn FnMut(&Path),
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir()
+            && !entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".jsonl.assets")
+        {
+            collect_history_files(&path, pending, on_file)?;
+        } else if file_type.is_file()
+            && if pending {
+                super::retention::original_path(&path).is_some_and(|path| is_history_file(&path))
+            } else {
+                is_history_file(&path)
+            }
+        {
+            on_file(&path);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_regular_history_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+        && is_history_file(path)
+}
+
+fn is_history_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+pub(crate) fn sessions_dir() -> PathBuf {
+    deepanvil_home().join("sessions")
+}
+
+pub(crate) fn archive_dir() -> PathBuf {
+    deepanvil_home().join("archive")
+}
+
+pub(crate) fn deepanvil_home() -> PathBuf {
+    deepanvil_core::home::deepanvil_home().unwrap_or_else(|| std::env::temp_dir().join("deepanvil"))
+}
+
+impl ThreadStore for JsonlThreadStore {
+    fn create_live_thread(
+        &self,
+        cwd: &Path,
+        provider: &str,
+        model: Option<String>,
+        prompt: &str,
+    ) -> io::Result<LiveThread> {
+        let meta = self.create_meta(cwd, provider, model, prompt);
+        let thread_id = meta.session_id.clone();
+        let writer = self.start_writer_from_meta(meta)?;
+        Ok(LiveThread { thread_id, writer })
+    }
+
+    fn create_live_thread_with_permissions(
+        &self,
+        cwd: &Path,
+        provider: &str,
+        model: Option<String>,
+        prompt: &str,
+        active_permission_profile: Option<ActivePermissionProfile>,
+        approval_mode: ApprovalMode,
+        permission_rules: PermissionRules,
+        additional_working_directories: Vec<AdditionalWorkingDirectory>,
+    ) -> io::Result<LiveThread> {
+        let meta = self.create_meta_with_permissions(
+            cwd,
+            provider,
+            model,
+            prompt,
+            active_permission_profile,
+            approval_mode,
+            permission_rules,
+            additional_working_directories,
+        );
+        let thread_id = meta.session_id.clone();
+        let writer = self.start_writer_from_meta(meta)?;
+        Ok(LiveThread { thread_id, writer })
+    }
+
+    fn update_thread_metadata(
+        &self,
+        thread_id: &str,
+        patch: ThreadMetadataPatch,
+    ) -> io::Result<SessionSummary> {
+        if patch.title.is_none()
+            && patch.approval_mode.is_none()
+            && patch.active_permission_profile.is_none()
+            && !patch.clear_active_permission_profile
+            && patch.runtime_workspace_roots.is_none()
+            && patch.permission_rules.is_none()
+            && patch.additional_working_directories.is_none()
+            && patch.metadata_writable_directories.is_none()
+            && patch.network_domain_permissions.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "thread metadata patch did not include any supported fields",
+            ));
+        }
+        let path = find_session_path(thread_id, true)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no saved session matches '{thread_id}'"),
+            )
+        })?;
+        let _lock = acquire_file_lock(&path)?;
+        let mut records = iter_records(&path, HydrateImages::None)?.require_metadata();
+        let current = loop {
+            match records.next().transpose()? {
+                Some(SessionRecord::Meta(meta)) => break meta,
+                Some(_) => {}
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing_session_meta",
+                    ));
+                }
+            }
+        };
+        let mut updated = current.clone();
+        if let Some(title) = patch.title {
+            updated.title = title;
+        }
+        if let Some(approval_mode) = patch.approval_mode {
+            updated.approval_mode = Some(approval_mode);
+        }
+        if patch.clear_active_permission_profile {
+            updated.active_permission_profile = None;
+        } else if let Some(profile) = patch.active_permission_profile {
+            updated.active_permission_profile = Some(profile);
+        }
+        if let Some(roots) = patch.runtime_workspace_roots {
+            updated.runtime_workspace_roots = roots;
+        }
+        if let Some(rules) = patch.permission_rules {
+            updated.permission_rules = rules;
+        }
+        if let Some(directories) = patch.additional_working_directories {
+            updated.additional_working_directories = directories;
+        }
+        if let Some(directories) = patch.metadata_writable_directories {
+            updated.metadata_writable_directories = directories;
+        }
+        if let Some(permissions) = patch.network_domain_permissions {
+            updated.network_domain_permissions = permissions;
+        }
+        // Validate the remaining records and image manifests on a no-op.
+        // A recoverable tail still needs repair, which loads image blobs.
+        let rewrite = updated != current || {
+            for record in records.by_ref() {
+                record?;
+            }
+            records.health == StoredSessionHealth::RecoverableTail
+        };
+        drop(records);
+        if rewrite {
+            let mut replacement = Some(SessionRecord::Meta(updated));
+            let records = iter_records(&path, HydrateImages::All)?
+                .require_metadata()
+                .preserve_whitespace()
+                .map(|record| {
+                    let record = record?;
+                    if matches!(record, SessionRecord::Meta(_)) {
+                        return Ok(replacement.take().unwrap_or(record));
+                    }
+                    Ok(record)
+                });
+            rewrite_records_unlocked(&path, records)?;
+        }
+        let summary = summarize_session_with_archive_flag(&path, path.starts_with(archive_dir()))?;
+        #[cfg(not(test))]
+        if rewrite {
+            let _ = session_index::upsert_summary(&summary);
+        }
+        Ok(summary)
+    }
+
+    fn read_thread(
+        &self,
+        thread_id: &str,
+        include_messages: bool,
+        include_turns: bool,
+    ) -> io::Result<StoredThreadProjection> {
+        let path = find_session_path(thread_id, true)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no saved session matches '{thread_id}'"),
+            )
+        })?;
+        // Project the same persisted health that catalog/search callers see.
+        // `load_thread_records` still rescans before reading the records, so a
+        // source that changes after this summary cannot be resumed silently.
+        let summary = summarize_session_with_archive_flag(&path, path.starts_with(archive_dir()))?;
+        let (meta, conversation_records) = load_thread_records(thread_id)?;
+        let stored_messages = normalized_stored_messages(&conversation_records);
+        let projected_messages = if include_messages {
+            stored_messages
+                .iter()
+                .map(stored_message_to_thread_json)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let turns = if include_turns {
+            conversation_records_to_thread_turns(
+                &meta.session_id,
+                &conversation_records,
+                usize::MAX,
+                TurnItemsView::Full,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(StoredThreadProjection {
+            thread_id: meta.session_id,
+            title: meta.title,
+            cwd: meta.cwd,
+            health: summary.health,
+            health_issue: summary.health_issue,
+            source_fingerprint: summary.source_fingerprint,
+            storage_identity: summary.storage_identity,
+            runtime_workspace_roots: meta.runtime_workspace_roots,
+            active_permission_profile: meta.active_permission_profile,
+            additional_working_directories: meta.additional_working_directories,
+            metadata_writable_directories: meta.metadata_writable_directories,
+            network_domain_permissions: meta.network_domain_permissions,
+            message_count: stored_messages.len(),
+            messages: projected_messages,
+            turns,
+        })
+    }
+
+    fn list_threads(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        filters: ThreadListFilters,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        search_term: Option<&str>,
+    ) -> io::Result<StoredThreadSummaryPage> {
+        let mut summaries = self
+            .list_sessions_with_archived(usize::MAX, filters.archived)?
+            .into_iter()
+            .map(StoredThreadSummary::from)
+            .collect::<Vec<_>>();
+        let all_summaries = summaries.clone();
+        summaries
+            .retain(|summary| thread_summary_matches_filters(summary, &filters, &all_summaries));
+        if let Some(search_term) = search_term.filter(|term| !term.is_empty()) {
+            summaries.retain(|summary| thread_summary_matches(summary, search_term));
+        }
+        sort_thread_summaries(&mut summaries, sort_key);
+        if sort_direction == SortDirection::Asc {
+            summaries.reverse();
+        }
+        let (data, next_cursor, backwards_cursor) = page_vec(summaries, cursor, limit);
+        Ok(StoredThreadSummaryPage {
+            data,
+            next_cursor,
+            backwards_cursor,
+        })
+    }
+
+    fn search_threads(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        include_archived: bool,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadSearchPage> {
+        // The catalog is the source of truth for health. Search backends may
+        // skip a corrupt file before they can construct a text hit, so collect
+        // diagnostics independently from matching snippets.
+        let catalog = self.list_sessions_with_archived(usize::MAX, include_archived)?;
+        let mut diagnostic_identities = HashSet::new();
+        let mut diagnostics = catalog
+            .iter()
+            .filter(|summary| summary.health != StoredSessionHealth::Healthy)
+            .filter_map(|summary| {
+                diagnostic_identities
+                    .insert(summary.storage_identity.clone())
+                    .then(|| StoredThreadSearchDiagnostic {
+                        storage_identity: summary.storage_identity.clone(),
+                        health: summary.health,
+                        issue: summary.health_issue.clone(),
+                    })
+            })
+            .collect::<Vec<_>>();
+        let mut hits = Vec::new();
+        // A search worker failure must not make one bad transcript erase
+        // healthy results or the catalog diagnostics already collected above.
+        let raw_hits = self
+            .search_sessions(query, include_archived)
+            .unwrap_or_default();
+        for hit in raw_hits {
+            let archived = hit.archived;
+            let snippet = hit.line.clone();
+            match summarize_session_with_archive_flag(&hit.path, archived) {
+                Ok(summary) => {
+                    if summary.health != StoredSessionHealth::Healthy
+                        && diagnostic_identities.insert(summary.storage_identity.clone())
+                    {
+                        diagnostics.push(StoredThreadSearchDiagnostic {
+                            storage_identity: summary.storage_identity.clone(),
+                            health: summary.health,
+                            issue: summary.health_issue.clone(),
+                        });
+                    }
+                    hits.push(StoredThreadSearchHit {
+                        thread: StoredThreadSummary::from(summary),
+                        snippet,
+                    });
+                }
+                Err(_) => {
+                    if diagnostic_identities.insert(hit.session_id.clone()) {
+                        diagnostics.push(StoredThreadSearchDiagnostic {
+                            storage_identity: hit.session_id.clone(),
+                            health: StoredSessionHealth::Quarantined,
+                            issue: None,
+                        });
+                    }
+                }
+            }
+        }
+        sort_thread_search_hits(&mut hits, sort_key);
+        if sort_direction == SortDirection::Asc {
+            hits.reverse();
+        }
+        let (data, next_cursor, backwards_cursor) = page_vec(hits, cursor, limit);
+        Ok(StoredThreadSearchPage {
+            data,
+            next_cursor,
+            backwards_cursor,
+            diagnostics,
+        })
+    }
+
+    fn list_thread_turns(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+    ) -> io::Result<StoredThreadTurnPage> {
+        let (meta, records) = load_thread_records(thread_id)?;
+        Ok(page_thread_turns(
+            conversation_records_to_thread_turns(
+                &meta.session_id,
+                &records,
+                usize::MAX,
+                items_view,
+            )?,
+            cursor,
+            limit,
+            sort_direction,
+        ))
+    }
+
+    fn list_thread_items(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadItemPage> {
+        let (meta, records) = load_thread_records(thread_id)?;
+        Ok(page_thread_items(
+            conversation_records_to_thread_items(&meta.session_id, &records, turn_id, usize::MAX)?,
+            cursor,
+            limit,
+            sort_direction,
+        ))
+    }
+}
+
+pub(crate) fn thread_summary_matches(summary: &StoredThreadSummary, search_term: &str) -> bool {
+    summary.title.contains(search_term)
+        || summary.cwd.contains(search_term)
+        || summary.provider.contains(search_term)
+        || summary
+            .model
+            .as_deref()
+            .is_some_and(|model| model.contains(search_term))
+}
+
+pub(crate) fn thread_summary_matches_filters(
+    summary: &StoredThreadSummary,
+    filters: &ThreadListFilters,
+    all_summaries: &[StoredThreadSummary],
+) -> bool {
+    if summary.archived != filters.archived {
+        return false;
+    }
+    if let Some(model_providers) = &filters.model_providers {
+        if !model_providers.is_empty()
+            && !model_providers
+                .iter()
+                .any(|provider| provider == &summary.provider)
+        {
+            return false;
+        }
+    }
+    if let Some(model_names) = &filters.model_names {
+        if !model_names.is_empty()
+            && !summary
+                .model
+                .as_ref()
+                .is_some_and(|model| model_names.iter().any(|expected| expected == model))
+        {
+            return false;
+        }
+    }
+    if !filters.cwd_filters.is_empty() && !filters.cwd_filters.iter().any(|cwd| cwd == &summary.cwd)
+    {
+        return false;
+    }
+    match &filters.relation {
+        Some(ThreadRelationFilter::DirectChildrenOf(parent_id)) => {
+            summary.parent_id.as_deref() == Some(parent_id.as_str())
+        }
+        Some(ThreadRelationFilter::DescendantsOf(ancestor_id)) => {
+            thread_descends_from(summary, ancestor_id, all_summaries)
+        }
+        None => true,
+    }
+}
+
+fn thread_descends_from(
+    summary: &StoredThreadSummary,
+    ancestor_id: &str,
+    all_summaries: &[StoredThreadSummary],
+) -> bool {
+    let mut next_parent = summary.parent_id.as_deref();
+    while let Some(parent_id) = next_parent {
+        if parent_id == ancestor_id {
+            return true;
+        }
+        next_parent = all_summaries
+            .iter()
+            .find(|candidate| candidate.thread_id == parent_id)
+            .and_then(|candidate| candidate.parent_id.as_deref());
+    }
+    false
+}
+
+pub(crate) fn sort_thread_summaries(
+    summaries: &mut [StoredThreadSummary],
+    sort_key: ThreadSortKey,
+) {
+    summaries.sort_by(|a, b| match sort_key {
+        ThreadSortKey::CreatedAt => b
+            .created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.updated_at.cmp(&a.updated_at)),
+        ThreadSortKey::UpdatedAt | ThreadSortKey::RecencyAt => b
+            .updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.created_at.cmp(&a.created_at)),
+    });
+}
+
+pub(crate) fn sort_thread_search_hits(hits: &mut [StoredThreadSearchHit], sort_key: ThreadSortKey) {
+    hits.sort_by(|a, b| match sort_key {
+        ThreadSortKey::CreatedAt => b
+            .thread
+            .created_at
+            .cmp(&a.thread.created_at)
+            .then_with(|| b.thread.updated_at.cmp(&a.thread.updated_at)),
+        ThreadSortKey::UpdatedAt | ThreadSortKey::RecencyAt => b
+            .thread
+            .updated_at
+            .cmp(&a.thread.updated_at)
+            .then_with(|| b.thread.created_at.cmp(&a.thread.created_at)),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_commit_loader_recovers_large_log_within_bounded_time() {
+        use std::io::{BufWriter, Write};
+        use std::time::{Duration, Instant};
+
+        const COMMIT_COUNT: usize = 25_000;
+        const MAX_RECOVERY_TIME: Duration = Duration::from_secs(5);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("surface.jsonl");
+        let file = File::create(&path).unwrap();
+        let mut writer = BufWriter::new(file);
+        let digest = vec![0_u8; 32];
+        let batch = serde_json::json!({
+            "version": 1,
+            "cursor_before": {
+                "thread_id": "00000000-0000-7000-8000-000000000001",
+                "incarnation": "00000000-0000-7000-8000-000000000002",
+                "next_seq": 0,
+                "source_revision": { "Recorded": { "durable_revision": 1 } }
+            },
+            "cursor_after": {
+                "thread_id": "00000000-0000-7000-8000-000000000001",
+                "incarnation": "00000000-0000-7000-8000-000000000002",
+                "next_seq": 1,
+                "source_revision": { "Recorded": { "durable_revision": 2 } }
+            },
+            "commit_class": {
+                "Recorded": {
+                    "thread_owner_epoch": 1,
+                    "durable_revision": 2,
+                    "commit_id": "00000000-0000-7000-8000-000000000003"
+                }
+            },
+            "event_count": 1,
+            "batch_digest": digest,
+            "events": []
+        });
+
+        for index in 0..COMMIT_COUNT {
+            let commit_id = format!("commit-{index:05}");
+            serde_json::to_writer(
+                &mut writer,
+                &serde_json::json!({
+                    "type": "runtime.surface_commit.prepared",
+                    "commit_id": commit_id,
+                    "event_count": 1,
+                    "batch_digest": digest,
+                    "cursor_before": index,
+                    "cursor_after": index + 1,
+                    "durable_revision": index + 1,
+                    "batch": &batch
+                }),
+            )
+            .unwrap();
+            writer.write_all(b"\n").unwrap();
+            serde_json::to_writer(
+                &mut writer,
+                &serde_json::json!({
+                    "type": "runtime.surface_commit.committed",
+                    "commit_id": commit_id,
+                    "event_count": 1,
+                    "batch_digest": digest,
+                    "cursor_after": index + 1,
+                    "durable_revision": index + 1
+                }),
+            )
+            .unwrap();
+            writer.write_all(b"\n").unwrap();
+        }
+        writer.flush().unwrap();
+
+        let started = Instant::now();
+        let recovered = JsonlThreadStore
+            .load_surface_commit_batches(&path)
+            .expect("load large surface commit log");
+        let elapsed = started.elapsed();
+
+        assert_eq!(recovered.len(), COMMIT_COUNT);
+        assert!(
+            elapsed <= MAX_RECOVERY_TIME,
+            "surface commit recovery took {elapsed:?}, expected at most {MAX_RECOVERY_TIME:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_discovery_ignores_non_regular_history_entries() {
+        use std::ffi::CString;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let regular = root.path().join("regular.jsonl");
+        fs::write(&regular, b"{}\n").unwrap();
+
+        let fifo = root.path().join("blocked.jsonl");
+        let fifo_path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+
+        let symlink_path = root.path().join("linked.jsonl");
+        symlink(&regular, &symlink_path).unwrap();
+
+        let mut discovered = Vec::new();
+        collect_session_files(root.path(), &mut |path| {
+            discovered.push(path.to_path_buf());
+        })
+        .unwrap();
+        discovered.sort();
+
+        assert_eq!(discovered, vec![regular]);
+    }
+
+    fn match_line(path: &Path, line_text: &str, line_number: usize) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "type": "match",
+            "data": {
+                "path": { "text": path.display().to_string() },
+                "line_number": line_number,
+                "lines": { "text": line_text },
+            }
+        }))
+        .expect("match json")
+    }
+
+    #[test]
+    fn an_empty_query_does_not_match_a_skipped_record() {
+        let home = tempfile::tempdir().unwrap();
+        crate::history::with_test_deepanvil_home(home.path(), |_| {
+            let root = sessions_dir();
+            fs::create_dir_all(&root).unwrap();
+            let path = root.join("compat.jsonl");
+            let meta = serde_json::to_string(&SessionRecord::Meta(crate::history::create_meta(
+                home.path(),
+                "mock",
+                None,
+                "searchable session",
+            )))
+            .unwrap();
+            let skipped = r#"{"type":"future.note","ignorable":true}"#;
+            let message = r#"{"type":"conversation.message","message":{"role":"user","content":"after skipped record"}}"#;
+            let lines = [meta.as_str(), "", skipped, message];
+            fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+            let mut hits = Vec::new();
+            search_root_in_process(&root, false, "", &mut hits, &mut HashSet::new()).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.line_number).collect::<Vec<_>>(),
+                [1, 2, 4]
+            );
+
+            let mut collector = RipgrepSearchCollector::new();
+            for (index, line) in lines.iter().enumerate() {
+                let frame = match_line(&path, line, index + 1);
+                collector.push(deepanvil_tools::process::BoundedLine {
+                    bytes: &frame,
+                    observed_bytes: frame.len(),
+                    omitted_bytes: 0,
+                });
+            }
+            assert_eq!(
+                collector
+                    .matches
+                    .iter()
+                    .map(|hit| hit.line_number)
+                    .collect::<Vec<_>>(),
+                [1, 2, 4]
+            );
+        });
+    }
+
+    #[test]
+    fn ripgrep_search_collector_bounds_snippets_and_hit_count() {
+        let path = sessions_dir().join("thread.jsonl");
+        let mut collector = RipgrepSearchCollector::new();
+        let large = match_line(&path, &format!("needle {}", "x".repeat(32 * 1024)), 1);
+        collector.push(deepanvil_tools::process::BoundedLine {
+            bytes: &large,
+            observed_bytes: large.len(),
+            omitted_bytes: 0,
+        });
+
+        assert_eq!(collector.matches.len(), 1);
+        assert!(collector.matches[0].line.len() <= THREAD_SEARCH_MAX_SNIPPET_BYTES);
+        assert!(
+            collector.matches[0]
+                .line
+                .contains("tool output micro-compacted")
+        );
+
+        let small = match_line(&path, "needle", 2);
+        for _ in 0..THREAD_SEARCH_MAX_PROCESS_HITS {
+            collector.push(deepanvil_tools::process::BoundedLine {
+                bytes: &small,
+                observed_bytes: small.len(),
+                omitted_bytes: 0,
+            });
+        }
+        assert_eq!(collector.matches.len(), THREAD_SEARCH_MAX_PROCESS_HITS);
+    }
+
+    #[test]
+    fn ripgrep_search_collector_rejects_truncated_json_frames() {
+        let mut collector = RipgrepSearchCollector::new();
+        collector.push(deepanvil_tools::process::BoundedLine {
+            bytes: br#"{"type":"match""#,
+            observed_bytes: THREAD_SEARCH_MAX_JSON_LINE_BYTES + 1,
+            omitted_bytes: 1,
+        });
+
+        assert!(collector.matches.is_empty());
+    }
+
+    fn record_searchable_session(workspace: &Path, text: &str) -> String {
+        let store = JsonlThreadStore::new();
+        let mut session = store
+            .create_live_thread(workspace, "mock", None, "search transcript")
+            .expect("create transcript");
+        let session_id = session.thread_id().to_string();
+        session
+            .writer_mut()
+            .enter_turn(deepanvil_core::thread_identity::TurnId::new());
+        session
+            .writer_mut()
+            .append_message(&deepanvil_core::conversation::Message::user(text.to_string()))
+            .expect("write searchable message");
+        session.complete("success").expect("complete transcript");
+        session_id
+    }
+
+    #[test]
+    fn session_search_passes_the_query_and_roots_as_values() {
+        let roots = [PathBuf::from("sessions"), PathBuf::from("archived")];
+        let command = ripgrep_search_command("-> Result", &roots);
+
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "--no-config",
+                "--json",
+                "--fixed-strings",
+                "--glob",
+                "*.jsonl",
+                "--regexp=-> Result",
+                "--",
+                "sessions",
+                "archived",
+            ]
+            .map(std::ffi::OsStr::new),
+        );
+    }
+
+    #[test]
+    fn a_session_search_for_text_starting_with_a_dash_finds_it() {
+        let home = tempfile::tempdir().expect("temporary DeepAnvil home");
+        crate::history::with_test_deepanvil_home(home.path(), |home| {
+            let session_id = record_searchable_session(home, "-> Result");
+
+            let hits = search_sessions("-> Result", false).expect("search for text");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].session_id, session_id);
+        });
+    }
+
+    #[test]
+    fn a_session_search_for_an_rg_option_name_is_literal() {
+        let home = tempfile::tempdir().expect("temporary DeepAnvil home");
+        crate::history::with_test_deepanvil_home(home.path(), |home| {
+            let session_id = record_searchable_session(home, "see --help for details");
+            record_searchable_session(home, "see the help page for details");
+
+            let hits = search_sessions("--help", false).expect("search for text");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].session_id, session_id);
+        });
+    }
+
+    #[test]
+    fn thread_search_returns_healthy_hits_and_quarantine_diagnostics_together() {
+        let home = tempfile::tempdir().expect("temporary DeepAnvil home");
+        crate::history::with_test_deepanvil_home(home.path(), |home| {
+            let store = JsonlThreadStore::new();
+            let mut healthy = store
+                .create_live_thread(home, "mock", None, "healthy search transcript")
+                .expect("create healthy transcript");
+            let healthy_id = healthy.thread_id().to_string();
+            healthy
+                .writer_mut()
+                .enter_turn(deepanvil_core::thread_identity::TurnId::new());
+            healthy
+                .writer_mut()
+                .append_message(&deepanvil_core::conversation::Message::user(
+                    "needle in healthy transcript".to_string(),
+                ))
+                .expect("write searchable message");
+            healthy
+                .complete("success")
+                .expect("complete healthy transcript");
+
+            let corrupt_path = sessions_dir()
+                .join("2026")
+                .join("01")
+                .join("01")
+                .join("corrupt.jsonl");
+            fs::create_dir_all(corrupt_path.parent().expect("corrupt parent"))
+                .expect("create corrupt parent");
+            fs::write(
+                &corrupt_path,
+                b"{\"type\":\"session.meta\",\"title\":\"needle\",bad}\n",
+            )
+            .expect("write corrupt transcript");
+
+            let page = store
+                .search_threads(
+                    "needle",
+                    None,
+                    20,
+                    false,
+                    ThreadSortKey::UpdatedAt,
+                    SortDirection::Desc,
+                )
+                .expect("search must isolate corrupt session");
+            assert!(
+                page.data
+                    .iter()
+                    .any(|hit| hit.thread.thread_id == healthy_id)
+            );
+            assert!(page.diagnostics.iter().any(|diagnostic| {
+                diagnostic.health == StoredSessionHealth::Quarantined
+                    && diagnostic.storage_identity.starts_with("storage-")
+            }));
+        });
+    }
+
+    #[test]
+    fn storage_identity_fallback_keeps_quarantined_sessions_manageable_without_index() {
+        let home = tempfile::tempdir().expect("temporary DeepAnvil home");
+        crate::history::with_test_deepanvil_home(home.path(), |_| {
+            let corrupt_path = sessions_dir()
+                .join("2026")
+                .join("01")
+                .join("01")
+                .join("corrupt.jsonl");
+            fs::create_dir_all(corrupt_path.parent().expect("corrupt parent"))
+                .expect("create corrupt parent");
+            fs::write(&corrupt_path, b"{\"type\":\"session.meta\",bad}\n")
+                .expect("write corrupt transcript");
+
+            let storage_identity = storage_identity_for_path(&corrupt_path);
+            assert_eq!(
+                find_session_path(&storage_identity, false).expect("resolve storage selector"),
+                Some(corrupt_path.clone())
+            );
+            assert!(
+                load_session(&storage_identity).is_err(),
+                "resume/fork's shared transcript loader must reject quarantine"
+            );
+            assert!(
+                rename_session(&storage_identity, "should not rename").is_err(),
+                "metadata rewrites must reject quarantine"
+            );
+            assert_eq!(
+                fs::read(&corrupt_path).expect("read untouched source"),
+                b"{\"type\":\"session.meta\",bad}\n"
+            );
+
+            let archived = archive_session(&storage_identity).expect("archive corrupt source");
+            let archived_identity = storage_identity_for_path(&archived);
+            assert_eq!(unarchive_session(&archived_identity).unwrap(), corrupt_path);
+            assert!(!archived.exists());
+            assert_eq!(
+                fs::read(&corrupt_path).unwrap(),
+                b"{\"type\":\"session.meta\",bad}\n"
+            );
+            let archived = archive_session(&storage_identity).unwrap();
+            assert_eq!(
+                delete_session(&archived_identity).expect("delete corrupt source"),
+                archived
+            );
+        });
+    }
+
+    #[test]
+    fn the_storage_identity_of_a_path_is_stable() {
+        // Selectors name a session by this identity, so it must not change
+        // from one release to the next.
+        assert_eq!(
+            storage_identity_for_path(Path::new("/deepanvil/pin/workspace")),
+            "storage-791c488b9fb032cf020e1261bd3b0de10f6a36d201332f3b90f4cd8011c24a10"
+        );
+    }
+}
