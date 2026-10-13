@@ -1446,3 +1446,726 @@ mod tests {
         let session = summarize_session_with_archive_flag(&path, false).unwrap();
         assert_eq!(session.title, "İstanbul");
         upsert_summary_with_connection(&connection, &session).unwrap();
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let page = history::with_test_deepanvil_home(home, |_| {
+            list_page_with_parent_context(0, 1, Some("i")).unwrap()
+        });
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>(),
+            ["İstanbul"]
+        );
+    }
+
+    #[test]
+    fn parent_search_shows_an_unarchived_saved_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let connection = open_index(home).unwrap();
+        let parent = write_legacy_session(home, 0);
+        let child = write_session_fixture(home, 1, home, Some(&parent.session_id));
+        let archived_path = home.join("archive").join(child.path.file_name().unwrap());
+        fs::create_dir_all(archived_path.parent().unwrap()).unwrap();
+        fs::rename(&child.path, &archived_path).unwrap();
+        let archived = summarize_session_with_archive_flag(&archived_path, true).unwrap();
+        upsert_summary_with_connection(&connection, &parent).unwrap();
+        upsert_summary_with_connection(&connection, &archived).unwrap();
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let search = || list_page_with_parent_context(0, 1, Some(&parent.title)).unwrap();
+        history::with_test_deepanvil_home(home, |_| {
+            assert_eq!(search().sessions.len(), 1);
+            fs::rename(&archived_path, &child.path).unwrap();
+            move_path(&archived_path, &child.path, false).unwrap();
+
+            let page = search();
+            let restored = &page.sessions[1];
+            assert_eq!(restored.session_id, child.session_id);
+            assert_eq!(restored.path, child.path);
+            assert!(!restored.archived);
+        });
+    }
+
+    #[test]
+    fn search_keeps_a_matching_child_when_its_parent_lookup_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let connection = open_index(home).unwrap();
+        let parent = write_legacy_session(home, 0);
+        let child = write_session_fixture(home, 1, home, Some(&parent.session_id));
+        upsert_summary_with_connection(&connection, &parent).unwrap();
+        upsert_summary_with_connection(&connection, &child).unwrap();
+
+        fs::remove_file(&parent.path).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1');
+                 CREATE TRIGGER fail_stale_parent_removal BEFORE DELETE ON sessions
+                 WHEN OLD.session_id = 'session-00'
+                 BEGIN SELECT RAISE(ABORT, 'could not remove stale parent'); END;",
+            )
+            .unwrap();
+
+        let page = history::with_test_deepanvil_home(home, |_| {
+            list_page_with_parent_context(0, 1, Some(&child.title))
+        })
+        .expect("search should return the matching child despite the parent lookup failure");
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, child.session_id);
+        assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
+    fn a_filtered_page_does_not_reread_already_refreshed_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let session = write_legacy_session(home.path(), 0);
+        fs::write(&session.path, "not a session\n").unwrap();
+        let quarantined = summarize_session_with_archive_flag(&session.path, false).unwrap();
+        assert_eq!(quarantined.health, StoredSessionHealth::Quarantined);
+        let connection = open_index(home.path()).unwrap();
+        upsert_summary_with_connection(&connection, &quarantined).unwrap();
+        connection
+            .execute_batch(
+                "UPDATE sessions SET summary_version = 5;
+                 INSERT INTO index_meta VALUES('backfill_complete', '1');",
+            )
+            .unwrap();
+
+        REFRESH_READS.with(|reads| reads.set(0));
+        let page = list_page_at(home.path(), 0, 20, false, Some("different title")).unwrap();
+        assert!(page.sessions.is_empty());
+        assert_eq!(REFRESH_READS.with(|reads| reads.replace(0)), 1);
+
+        let page = list_page_at(home.path(), 0, 20, false, Some("another title")).unwrap();
+        assert!(page.sessions.is_empty());
+        assert_eq!(REFRESH_READS.with(|reads| reads.get()), 0);
+    }
+
+    #[test]
+    fn a_filtered_page_refreshes_a_bounded_batch_of_in_scope_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let connection = open_index(home.path()).unwrap();
+        for index in 0..10 {
+            let mut cached = write_legacy_session(home.path(), index);
+            cached.title.clear();
+            cached.health = StoredSessionHealth::Quarantined;
+            cached.archived = index == 0;
+            cached.updated_at = DateTime::from_timestamp_millis(index as i64).unwrap();
+            upsert_summary_with_connection(&connection, &cached).unwrap();
+        }
+        connection
+            .execute_batch(
+                "UPDATE sessions SET summary_version = 5;
+                 INSERT INTO index_meta VALUES('backfill_complete', '1');",
+            )
+            .unwrap();
+
+        REFRESH_READS.with(|reads| reads.set(0));
+        let search = Some("indexed session 09");
+        let first = list_page_at(home.path(), 0, 20, false, search).unwrap();
+        assert_eq!(REFRESH_READS.with(|reads| reads.replace(0)), 8);
+        assert!(first.sessions.is_empty());
+        assert_eq!(first.next_offset, Some(0));
+
+        let second =
+            list_page_at(home.path(), first.next_offset.unwrap(), 20, false, search).unwrap();
+        assert_eq!(REFRESH_READS.with(|reads| reads.replace(0)), 1);
+        assert_eq!(second.sessions.len(), 1);
+        assert_eq!(second.sessions[0].session_id, "session-09");
+        assert_eq!(second.next_offset, None);
+
+        let archived = list_page_at(home.path(), 0, 20, true, Some("indexed session 00")).unwrap();
+        assert_eq!(REFRESH_READS.with(|reads| reads.get()), 1);
+        assert_eq!(archived.sessions.len(), 1);
+        assert!(archived.sessions[0].archived);
+    }
+
+    #[test]
+    fn an_upgraded_index_lists_a_session_the_old_reader_quarantined() {
+        let home = tempfile::tempdir().unwrap();
+        let original = write_legacy_session(home.path(), 0);
+        let metadata = fs::read_to_string(&original.path).unwrap();
+        fs::write(
+            &original.path,
+            format!("{{\"type\":\"future.note\",\"ignorable\":true}}\n{metadata}"),
+        )
+        .unwrap();
+
+        let connection = Connection::open(home.path().join(DATABASE_FILENAME)).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO index_meta VALUES('schema_version', '4'), ('backfill_complete', '1');
+                 CREATE TABLE sessions (
+                     path TEXT PRIMARY KEY, session_id TEXT NOT NULL, archived INTEGER NOT NULL,
+                     title TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                     summary_json TEXT NOT NULL, health TEXT NOT NULL DEFAULT 'healthy',
+                     health_issue_json TEXT, source_fingerprint TEXT, storage_identity TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .unwrap();
+        let current = summarize_session_with_archive_flag(&original.path, false).unwrap();
+        let mut old =
+            unreadable_summary(&original.path, false, current.updated_at.timestamp_millis());
+        old.health_issue = Some(StoredSessionHealthIssue {
+            code: "malformed_record".to_owned(),
+            line: Some(1),
+            offset: Some(0),
+            record_type: None,
+        });
+        old.source_fingerprint = current.source_fingerprint;
+        let mut summary_json = serde_json::to_value(&old).unwrap();
+        summary_json["health_issue"]
+            .as_object_mut()
+            .unwrap()
+            .remove("record_type");
+        connection
+            .execute(
+                "INSERT INTO sessions VALUES(?1, ?2, 0, ?3, ?4, ?4, ?5, 'quarantined', ?6, ?7, ?2)",
+                params![
+                    original.path.to_string_lossy(),
+                    old.storage_identity,
+                    old.title,
+                    old.updated_at.timestamp_millis(),
+                    summary_json.to_string(),
+                    summary_json["health_issue"].to_string(),
+                    old.source_fingerprint,
+                ],
+            )
+            .unwrap();
+
+        let cwd = home.path().to_str().unwrap();
+        let page = list_page_filtered(home.path(), 0, 20, false, None, Some(cwd)).unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, original.session_id);
+        assert_eq!(page.sessions[0].health, StoredSessionHealth::Healthy);
+
+        // Version 5 could record a quarantine without a searchable title.
+        upsert_summary_with_connection(&connection, &old).unwrap();
+        connection
+            .execute_batch(
+                "UPDATE index_meta SET value = '5' WHERE key = 'schema_version';
+                 UPDATE sessions SET summary_version = 5;",
+            )
+            .unwrap();
+        let page = list_page_at(home.path(), 0, 20, false, Some(&original.title)).unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, original.session_id);
+        assert_eq!(page.sessions[0].health, StoredSessionHealth::Healthy);
+    }
+
+    #[test]
+    fn index_pages_searches_and_tracks_session_lifecycle() {
+        let home = tempfile::tempdir().unwrap();
+        let connection = open_index(home.path()).unwrap();
+        for index in 0..45 {
+            let summary = write_legacy_session(home.path(), index);
+            upsert_summary_with_connection(&connection, &summary).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let first = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(first.sessions.len(), 20);
+        assert_eq!(first.next_offset, Some(20));
+        let second = list_page_at(home.path(), 20, 20, false, None).unwrap();
+        assert_eq!(second.sessions.len(), 20);
+        assert_eq!(second.next_offset, Some(40));
+        let third = list_page_at(home.path(), 40, 20, false, None).unwrap();
+        assert_eq!(third.sessions.len(), 5);
+        assert_eq!(third.next_offset, None);
+
+        let target = first.sessions[0].session_id.clone();
+        let mut renamed = first.sessions[0].clone();
+        renamed.title = "unique searchable title".to_string();
+        renamed.updated_at += chrono::Duration::seconds(1);
+        upsert_summary_with_connection(&connection, &renamed).unwrap();
+        let search = list_page_at(home.path(), 0, 20, false, Some("searchable")).unwrap();
+        assert_eq!(search.sessions.len(), 1);
+        assert_eq!(search.sessions[0].session_id, target);
+
+        let archived_path = home.path().join("archive").join(
+            renamed
+                .path
+                .strip_prefix(home.path().join("sessions"))
+                .unwrap(),
+        );
+        fs::create_dir_all(archived_path.parent().unwrap()).unwrap();
+        fs::rename(&renamed.path, &archived_path).unwrap();
+        move_path(&renamed.path, &archived_path, true).unwrap();
+        assert!(
+            list_page_at(home.path(), 0, 100, false, None)
+                .unwrap()
+                .sessions
+                .iter()
+                .all(|session| session.session_id != target)
+        );
+        assert!(
+            list_page_at(home.path(), 0, 100, true, None)
+                .unwrap()
+                .sessions
+                .iter()
+                .any(|session| session.session_id == target && session.archived)
+        );
+
+        fs::remove_file(&archived_path).unwrap();
+        remove_path(&archived_path).unwrap();
+        assert!(
+            list_page_at(home.path(), 0, 100, true, None)
+                .unwrap()
+                .sessions
+                .iter()
+                .all(|session| session.session_id != target)
+        );
+    }
+
+    #[test]
+    fn a_cwd_page_counts_only_sessions_in_that_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let connection = open_index(home.path()).unwrap();
+        let mine = home.path().join("mine");
+        // Another workspace's sessions are the most recent ones.
+        for index in 0..30 {
+            let cwd = if index < 3 { &mine } else { home.path() };
+            let summary = write_legacy_session_in(home.path(), index, cwd);
+            upsert_summary_with_connection(&connection, &summary).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        let ids = |page: &SessionSummaryPage| {
+            page.sessions
+                .iter()
+                .map(|session| session.session_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let mine = mine.to_str().unwrap();
+        let first = list_page_filtered(home.path(), 0, 2, false, None, Some(mine)).unwrap();
+        assert_eq!(ids(&first), ["session-02", "session-01"]);
+        assert_eq!(first.next_offset, Some(2));
+        let second = list_page_filtered(home.path(), 2, 2, false, None, Some(mine)).unwrap();
+        assert_eq!(ids(&second), ["session-00"]);
+        assert_eq!(second.next_offset, None);
+    }
+
+    /// Session files deleted outside DeepAnvil leave rows behind until a page
+    /// meets them. A page whose rows are all such leftovers neither comes
+    /// back short nor ends the list: it goes on to the sessions after them.
+    #[test]
+    fn deleted_session_files_do_not_cut_a_page_short() {
+        let home = tempfile::tempdir().unwrap();
+        let connection = open_index(home.path()).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..6 {
+            let summary = write_legacy_session(home.path(), index);
+            paths.push(summary.path.clone());
+            upsert_summary_with_connection(&connection, &summary).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        // The three most recent are gone.
+        for path in &paths[3..] {
+            fs::remove_file(path).unwrap();
+        }
+        let ids = |page: &SessionSummaryPage| {
+            page.sessions
+                .iter()
+                .map(|session| session.session_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = list_page_at(home.path(), 0, 2, false, None).unwrap();
+        assert_eq!(ids(&first), ["session-02", "session-01"]);
+        assert_eq!(first.next_offset, Some(2));
+        let second = list_page_at(home.path(), 2, 2, false, None).unwrap();
+        assert_eq!(ids(&second), ["session-00"]);
+        assert_eq!(second.next_offset, None);
+    }
+
+    #[test]
+    fn a_cwd_page_skips_a_cached_summary_that_is_not_json() {
+        let home = tempfile::tempdir().unwrap();
+        let connection = open_index(home.path()).unwrap();
+        for index in 0..2 {
+            let summary = write_legacy_session(home.path(), index);
+            upsert_summary_with_connection(&connection, &summary).unwrap();
+        }
+        connection
+            .execute(
+                "UPDATE sessions SET summary_json = 'not json'
+                 WHERE session_id = 'session-00'",
+                [],
+            )
+            .unwrap();
+        // A backfill would repair the row before the page is read.
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let cwd = home.path().to_str().unwrap();
+        let page = list_page_filtered(home.path(), 0, 20, false, None, Some(cwd)).unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, "session-01");
+    }
+
+    #[test]
+    fn project_page_sees_rows_committed_after_sampling_backfill_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        let summary = write_legacy_session_in(home.path(), 0, &project);
+        let other = write_legacy_session_in(home.path(), 1, home.path());
+        let connection = open_index(home.path()).unwrap();
+        upsert_summary_with_connection(&connection, &other).unwrap();
+        assert!(!backfill_complete(&connection).unwrap());
+
+        let cwd = summary.cwd.as_str();
+        let page = list_page_filtered_with(home.path(), 0, 20, false, None, Some(cwd), || {
+            backfill(home.path(), true)
+        })
+        .unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, summary.session_id);
+        assert!(
+            !page.backfill_complete,
+            "the page reports the flag sampled before the backfill"
+        );
+        assert_eq!(page.next_offset, Some(1));
+
+        let complete = list_page_filtered(home.path(), 0, 20, false, None, Some(cwd)).unwrap();
+        assert!(complete.backfill_complete);
+        assert_eq!(complete.sessions[0].session_id, summary.session_id);
+    }
+
+    #[test]
+    fn corrupt_index_rebuilds_and_legacy_sessions_backfill() {
+        let home = tempfile::tempdir().unwrap();
+
+        fs::write(
+            home.path().join(DATABASE_FILENAME),
+            b"not a sqlite database",
+        )
+        .unwrap();
+        for index in 0..25 {
+            write_legacy_session(home.path(), index);
+        }
+
+        let first = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(first.sessions.len(), 20);
+        ensure_backfill_complete_at(home.path()).unwrap();
+        let second = list_page_at(home.path(), 20, 20, false, None).unwrap();
+        assert_eq!(second.sessions.len(), 5);
+        assert!(second.backfill_complete);
+    }
+
+    #[test]
+    fn malformed_session_remains_visible_as_a_quarantined_catalog_row() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("01")
+            .join("01")
+            .join("unreadable.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = b"{\"type\":\"session.meta\",bad}\n";
+        fs::write(&path, source).unwrap();
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        let summary = &page.sessions[0];
+        assert_eq!(summary.health, StoredSessionHealth::Quarantined);
+        assert_eq!(summary.path, path);
+        assert!(summary.session_id.starts_with("storage-"));
+        assert_eq!(summary.session_id, summary.storage_identity);
+        assert_eq!(fs::read(&summary.path).unwrap(), source);
+
+        let connection = open_index(home.path()).unwrap();
+        let health: String = connection
+            .query_row(
+                "SELECT health FROM sessions WHERE path = ?1",
+                [path.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(health, "quarantined");
+    }
+
+    #[test]
+    fn duplicate_metadata_ids_do_not_hide_each_other_in_the_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let first = write_legacy_session(home.path(), 1);
+        let second_path = home
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("01")
+            .join("02")
+            .join("duplicate.jsonl");
+        fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+        let mut second_meta = history::create_meta(home.path(), "mock", None, "duplicate id");
+        second_meta.session_id = first.session_id.clone();
+        fs::write(
+            &second_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&SessionRecord::Meta(second_meta)).unwrap()
+            ),
+        )
+        .unwrap();
+        let second = summarize_session_with_archive_flag(&second_path, false).unwrap();
+
+        let connection = open_index(home.path()).unwrap();
+        upsert_summary_with_connection(&connection, &first).unwrap();
+        upsert_summary_with_connection(&connection, &second).unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(
+            page.sessions
+                .iter()
+                .filter(|summary| summary.session_id == first.session_id)
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_path_replaced_by_symlink_is_evicted() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        let connection = open_index(home.path()).unwrap();
+        upsert_summary_with_connection(&connection, &summary).unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+
+        let replacement = home.path().join("replacement.jsonl");
+        fs::rename(&summary.path, &replacement).unwrap();
+        symlink(&replacement, &summary.path).unwrap();
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert!(page.sessions.is_empty());
+        let indexed_count = connection
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(indexed_count, 0);
+    }
+
+    #[test]
+    fn a_v0_5_7_session_index_database_still_reads_and_writes() {
+        // Written by DeepAnvil 0.5.7 (rusqlite 0.32, SQLite 3.46) through
+        // `open_index` and `upsert_summary_with_connection`: two sessions, one
+        // with a Chinese title. The paths are opaque test keys, not files.
+        const FIXTURE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sqlite-v0.5.7/sessions-index.sqlite3"
+        );
+        type Row = (String, String, String, bool, i64, i64, String);
+        fn rows(connection: &Connection) -> Vec<Row> {
+            connection
+                .prepare(
+                    "SELECT session_id, title, path, archived, created_at_ms, updated_at_ms, health
+                     FROM sessions ORDER BY created_at_ms",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        }
+        let english: Row = (
+            "fixture-session-english".to_string(),
+            "Fix the parser regression".to_string(),
+            "/deepanvil-fixture/sessions/2026/01/02/fixture-session-english.jsonl".to_string(),
+            false,
+            1_767_323_045_000,
+            1_767_323_345_000,
+            "healthy".to_string(),
+        );
+        let chinese: Row = (
+            "fixture-session-chinese".to_string(),
+            "整理发布说明".to_string(),
+            "/deepanvil-fixture/sessions/2026/01/03/fixture-session-chinese.jsonl".to_string(),
+            false,
+            1_767_413_106_000,
+            1_767_413_406_000,
+            "healthy".to_string(),
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        fs::copy(FIXTURE, home.path().join(DATABASE_FILENAME)).unwrap();
+        let connection = open_index(home.path()).unwrap();
+
+        assert_eq!(rows(&connection), vec![english.clone(), chinese.clone()]);
+        let index_meta = connection
+            .prepare("SELECT key, value FROM index_meta ORDER BY key")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            index_meta,
+            vec![
+                ("backfill_complete".to_string(), "1".to_string()),
+                ("schema_version".to_string(), "6".to_string()),
+            ]
+        );
+        let cached: SessionSummary = serde_json::from_str(
+            &connection
+                .query_row(
+                    "SELECT summary_json FROM sessions WHERE session_id = ?1",
+                    [&chinese.0],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cached.title, "整理发布说明");
+        assert_eq!(cached.cwd, "/deepanvil-fixture/project");
+        assert_eq!(cached.model.as_deref(), Some("fixture-model"));
+        assert_eq!(cached.path, Path::new(&chinese.2));
+        assert_eq!(cached.health, StoredSessionHealth::Healthy);
+
+        let mut meta = history::create_meta(
+            Path::new("/deepanvil-fixture/project"),
+            "mock",
+            Some("fixture-model".to_string()),
+            "Review the upgraded index",
+        );
+        meta.session_id = "fixture-session-new".to_string();
+        meta.created_at = DateTime::parse_from_rfc3339("2026-01-04T05:06:07Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut added = summary_from_meta(
+            Path::new("/deepanvil-fixture/sessions/2026/01/04/fixture-session-new.jsonl"),
+            meta,
+            false,
+        )
+        .unwrap();
+        added.updated_at = added.created_at + chrono::Duration::minutes(5);
+        upsert_summary_with_connection(&connection, &added).unwrap();
+        drop(connection);
+
+        let reopened = open_index(home.path()).unwrap();
+        assert_eq!(
+            rows(&reopened),
+            vec![
+                english,
+                chinese,
+                (
+                    "fixture-session-new".to_string(),
+                    "Review the upgraded index".to_string(),
+                    "/deepanvil-fixture/sessions/2026/01/04/fixture-session-new.jsonl".to_string(),
+                    false,
+                    added.created_at.timestamp_millis(),
+                    added.updated_at.timestamp_millis(),
+                    "healthy".to_string(),
+                ),
+            ]
+        );
+    }
+
+    fn write_legacy_session(home: &Path, index: usize) -> SessionSummary {
+        write_legacy_session_in(home, index, home)
+    }
+
+    fn write_legacy_session_in(home: &Path, index: usize, cwd: &Path) -> SessionSummary {
+        write_session_fixture(home, index, cwd, None)
+    }
+
+    fn write_session_fixture(
+        home: &Path,
+        index: usize,
+        cwd: &Path,
+        parent_id: Option<&str>,
+    ) -> SessionSummary {
+        let mut meta = history::create_meta(
+            cwd,
+            "mock",
+            Some("model".to_string()),
+            &format!("indexed session {index:02}"),
+        );
+        meta.session_id = format!("session-{index:02}");
+        meta.parent_id = parent_id.map(str::to_owned);
+        meta.created_at += chrono::Duration::milliseconds(index as i64);
+        let path = home
+            .join("sessions")
+            .join("2026")
+            .join("01")
+            .join("01")
+            .join(format!("session-{index:02}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&SessionRecord::Meta(meta)).unwrap()
+            ),
+        )
+        .unwrap();
+        let mut summary = summarize_session_with_archive_flag(&path, false).unwrap();
+        summary.updated_at = summary.created_at;
+        summary
+    }
+}
