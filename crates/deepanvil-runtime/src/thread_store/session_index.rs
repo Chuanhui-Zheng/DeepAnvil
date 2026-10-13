@@ -722,3 +722,727 @@ pub(crate) fn initialize_index(mut connection: Connection) -> rusqlite::Result<C
 #[cfg(test)]
 pub(crate) fn open_and_initialize_for_test(path: &Path) -> rusqlite::Result<Connection> {
     open_and_initialize(path)
+}
+
+fn read_schema_version(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT value FROM index_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+fn initialize_sessions_table(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions (
+                 path TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 archived INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 summary_json TEXT NOT NULL,
+                 health TEXT NOT NULL DEFAULT 'healthy',
+                 health_issue_json TEXT,
+                 source_fingerprint TEXT,
+                 storage_identity TEXT NOT NULL DEFAULT '',
+                 summary_version INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS sessions_recency
+                 ON sessions(archived, updated_at_ms DESC, created_at_ms DESC, session_id DESC);
+             CREATE INDEX IF NOT EXISTS sessions_session_id
+                 ON sessions(session_id, archived, updated_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS sessions_summary_version
+                 ON sessions(summary_version, updated_at_ms, path);",
+    )
+}
+
+// Returns whether a checkpoint deferred seeding, so the page stays provisional.
+fn seed_recent_if_empty(
+    connection: &Connection,
+    home: &Path,
+    include_archived: bool,
+) -> io::Result<bool> {
+    let count = connection
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(io::Error::other)?;
+    if count > 0 {
+        return Ok(false);
+    }
+
+    let mut candidates = Vec::new();
+    collect_recent_by_path_date(
+        &home.join("sessions"),
+        false,
+        RECENT_SEED_LIMIT,
+        &mut candidates,
+    );
+    if include_archived && candidates.len() < RECENT_SEED_LIMIT {
+        collect_recent_by_path_date(
+            &home.join("archive"),
+            true,
+            RECENT_SEED_LIMIT - candidates.len(),
+            &mut candidates,
+        );
+    }
+    let summaries = candidates
+        .into_iter()
+        .filter_map(|(path, archived)| summarize_session_with_archive_flag(&path, archived).ok())
+        .collect::<Vec<_>>();
+    let Some(transaction) = begin_index_refresh(connection, home)? else {
+        return Ok(true);
+    };
+    for summary in summaries {
+        upsert_summary_with_connection(&transaction, &summary)?;
+    }
+    transaction.commit().map_err(io::Error::other)?;
+    Ok(false)
+}
+
+fn spawn_backfill_if_needed(home: PathBuf) {
+    let backfills = BACKFILLS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut active = backfills
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if active.contains(&home) {
+        return;
+    }
+    let complete = open_index(&home)
+        .and_then(|connection| backfill_complete(&connection))
+        .unwrap_or(false);
+    if complete {
+        return;
+    }
+    active.insert(home.clone());
+    drop(active);
+
+    let _ = thread::Builder::new()
+        .name("deepanvil-session-index-backfill".to_string())
+        .spawn(move || {
+            let _ = backfill(&home, true);
+            BACKFILLS
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&home);
+        });
+}
+
+pub(crate) fn backfill(home: &Path, follow_session_root_links: bool) -> io::Result<()> {
+    let connection = open_index(home)?;
+    let mut candidates = Vec::new();
+    for (directory, archived) in [("sessions", false), ("archive", true)] {
+        let root = home.join(directory);
+        let is_directory = if follow_session_root_links {
+            root.exists()
+        } else {
+            root.symlink_metadata().is_ok_and(|entry| entry.is_dir())
+        };
+        if is_directory {
+            collect_session_files(&root, &mut |path| {
+                candidates.push((path.to_path_buf(), archived));
+            })?;
+        }
+    }
+
+    let summaries = candidates
+        .into_iter()
+        .filter_map(|(path, archived)| summarize_session_with_archive_flag(&path, archived).ok())
+        .collect::<Vec<_>>();
+    let Some(transaction) = begin_index_refresh(&connection, home)? else {
+        return Ok(());
+    };
+    for summary in summaries {
+        upsert_summary_with_connection(&transaction, &summary)?;
+    }
+    transaction
+        .execute(
+            "INSERT OR REPLACE INTO index_meta(key, value) VALUES('backfill_complete', '1')",
+            [],
+        )
+        .map_err(io::Error::other)?;
+    transaction.commit().map_err(io::Error::other)
+}
+
+fn backfill_complete(connection: &Connection) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT value FROM index_meta WHERE key = 'backfill_complete'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|value| value.as_deref() == Some("1"))
+        .map_err(io::Error::other)
+}
+
+fn write_index_summary(
+    connection: &Connection,
+    home: &Path,
+    summary: &SessionSummary,
+) -> io::Result<()> {
+    let transaction = begin_index_write(connection, home)?;
+    upsert_summary_with_connection(&transaction, summary)?;
+    transaction.commit().map_err(io::Error::other)
+}
+
+fn upsert_summary_with_connection(
+    connection: &Connection,
+    summary: &SessionSummary,
+) -> io::Result<()> {
+    let summary_json = serde_json::to_string(summary).map_err(io::Error::other)?;
+    connection
+        .execute(
+            "INSERT INTO sessions(
+                 path, session_id, archived, title, created_at_ms, updated_at_ms, summary_json,
+                 health, health_issue_json, source_fingerprint, storage_identity, summary_version
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(path) DO UPDATE SET
+                 session_id = excluded.session_id,
+                 archived = excluded.archived,
+                 title = excluded.title,
+                 created_at_ms = excluded.created_at_ms,
+                 updated_at_ms = excluded.updated_at_ms,
+                 summary_json = excluded.summary_json,
+                 health = excluded.health,
+                 health_issue_json = excluded.health_issue_json,
+                 source_fingerprint = excluded.source_fingerprint,
+                 storage_identity = excluded.storage_identity,
+                 summary_version = excluded.summary_version",
+            params![
+                summary.path.to_string_lossy(),
+                summary.session_id,
+                summary.archived,
+                summary.title,
+                summary.created_at.timestamp_millis(),
+                summary.updated_at.timestamp_millis(),
+                summary_json,
+                summary.health.as_str(),
+                summary
+                    .health_issue
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(io::Error::other)?,
+                summary.source_fingerprint,
+                summary.storage_identity,
+                SCHEMA_VERSION,
+            ],
+        )
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Drops the row of `path`, and says how many rows went.
+fn remove_index_entry(connection: &Connection, home: &Path, path: &Path) -> io::Result<usize> {
+    let transaction = begin_index_write(connection, home)?;
+    let removed = remove_path_with_connection(&transaction, path)?;
+    transaction.commit().map_err(io::Error::other)?;
+    Ok(removed)
+}
+
+fn remove_path_with_connection(connection: &Connection, path: &Path) -> io::Result<usize> {
+    connection
+        .execute(
+            "DELETE FROM sessions WHERE path = ?1",
+            [path.to_string_lossy()],
+        )
+        .map_err(io::Error::other)
+}
+
+fn summary_from_meta(path: &Path, meta: SessionMeta, archived: bool) -> io::Result<SessionSummary> {
+    let updated_at = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(DateTime::<Utc>::from)
+        .unwrap_or(meta.created_at);
+    let storage_identity = storage_identity_for_path(path);
+    Ok(SessionSummary {
+        session_id: meta.session_id,
+        title: meta.title,
+        cwd: meta.cwd,
+        provider: meta.provider,
+        model: meta.model,
+        created_at: meta.created_at,
+        updated_at,
+        path: path.to_path_buf(),
+        archived,
+        parent_id: meta.parent_id,
+        forked: meta.forked,
+        approval_mode: meta.approval_mode,
+        active_permission_profile: meta.active_permission_profile,
+        runtime_workspace_roots: meta.runtime_workspace_roots,
+        permission_rule_count: meta.permission_rules.rules.len(),
+        additional_working_directories: meta.additional_working_directories,
+        network_domain_permissions: meta.network_domain_permissions,
+        health: StoredSessionHealth::Healthy,
+        health_issue: None,
+        source_fingerprint: None,
+        storage_identity,
+    })
+}
+
+fn unreadable_summary(path: &Path, archived: bool, updated_at_ms: i64) -> SessionSummary {
+    let updated_at = DateTime::<Utc>::from_timestamp_millis(updated_at_ms).unwrap_or_else(Utc::now);
+    let storage_identity = storage_identity_for_path(path);
+    SessionSummary {
+        session_id: storage_identity.clone(),
+        title: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Unreadable session")
+            .to_string(),
+        cwd: String::new(),
+        provider: "unknown".to_string(),
+        model: None,
+        created_at: updated_at,
+        updated_at,
+        path: path.to_path_buf(),
+        archived,
+        parent_id: None,
+        forked: false,
+        approval_mode: None,
+        active_permission_profile: None,
+        runtime_workspace_roots: Vec::new(),
+        permission_rule_count: 0,
+        additional_working_directories: Vec::new(),
+        network_domain_permissions: HashMap::new(),
+        health: StoredSessionHealth::Quarantined,
+        health_issue: Some(StoredSessionHealthIssue {
+            code: "scan_failed".to_string(),
+            line: None,
+            offset: None,
+            record_type: None,
+        }),
+        source_fingerprint: None,
+        storage_identity,
+    }
+}
+
+fn modified_millis(path: &Path) -> Option<i64> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(system_time_millis)
+}
+
+fn system_time_millis(time: SystemTime) -> Option<i64> {
+    let millis = time.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    i64::try_from(millis).ok()
+}
+
+fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn collect_recent_by_path_date(
+    root: &Path,
+    archived: bool,
+    limit: usize,
+    out: &mut Vec<(PathBuf, bool)>,
+) {
+    if !root.exists() || limit == 0 {
+        return;
+    }
+    let years = sorted_subdirs(root);
+    if years.is_empty() {
+        let _ = collect_session_files(root, &mut |path| {
+            if out.len() < limit {
+                out.push((path.to_path_buf(), archived));
+            }
+        });
+        return;
+    }
+    for year in years {
+        for month in sorted_subdirs(&year) {
+            for day in sorted_subdirs(&month) {
+                let _ = collect_leaf_files(&day, archived, limit, out);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut directories = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .file_type()
+                .ok()
+                .filter(|file_type| file_type.is_dir())
+                .map(|_| entry.path())
+        })
+        .collect::<Vec<_>>();
+    directories.sort_by(|left, right| right.cmp(left));
+    directories
+}
+
+fn collect_leaf_files(
+    dir: &Path,
+    archived: bool,
+    limit: usize,
+    out: &mut Vec<(PathBuf, bool)>,
+) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .file_type()
+                .ok()
+                .map(|file_type| (entry.path(), file_type))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|(left, _), (right, _)| right.cmp(left));
+    for (path, file_type) in entries {
+        if out.len() >= limit {
+            break;
+        }
+        if file_type.is_dir() {
+            collect_leaf_files(&path, archived, limit, out)?;
+        } else if file_type.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+        {
+            out.push((path, archived));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history;
+    use crate::thread_store::types::SessionRecord;
+
+    thread_local! {
+        pub(super) static REFRESH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn pin_index_wal<'a>(
+        reader: &'a mut Connection,
+        path: &Path,
+        wal: &Path,
+    ) -> (Transaction<'a>, u64) {
+        let snapshot = reader.transaction().unwrap();
+        snapshot
+            .query_row("SELECT count(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let source = fs::OpenOptions::new().write(true).open(path).unwrap();
+        for touch in 0..250 {
+            if fs::metadata(wal).unwrap().len() >= WAL_CHECKPOINT_BYTES {
+                break;
+            }
+            source
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + touch))
+                .unwrap();
+            touch_path_force(path).unwrap();
+        }
+        let len = fs::metadata(wal).unwrap().len();
+        assert!(len >= WAL_CHECKPOINT_BYTES);
+        (snapshot, len)
+    }
+
+    #[test]
+    fn session_index_touch_does_not_checkpoint_on_close() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let index_path = home.path().join(DATABASE_FILENAME);
+        let wal = index_path.with_extension("sqlite3-wal");
+        // Start from a checkpointed database with no old WAL frames.
+        let connection = open_index(home.path()).unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        drop(connection);
+
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&summary.path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        touch_path_force(&summary.path).unwrap();
+
+        assert!(
+            fs::metadata(wal).is_ok_and(|metadata| metadata.len() > 0),
+            "closing the touch connection should leave its committed WAL frames"
+        );
+        let connection = open_index(home.path()).unwrap();
+        let indexed_millis: i64 = connection
+            .query_row(
+                "SELECT updated_at_ms FROM sessions WHERE path = ?1",
+                [summary.path.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_millis, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn short_touches_bound_wal_without_checkpointing_each_commit() {
+        const TOUCHES: u64 = 2_000;
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let index = home.path().join(DATABASE_FILENAME);
+        let wal = index.with_extension("sqlite3-wal");
+        let mut previous = fs::read(&index).unwrap();
+        let mut database_writes = 0;
+        let mut largest_wal = 0;
+
+        for touch in 0..TOUCHES {
+            let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + touch);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&summary.path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            touch_path_force(&summary.path).unwrap();
+            let current = fs::read(&index).unwrap();
+            database_writes += u64::from(current != previous);
+            previous = current;
+            largest_wal = largest_wal.max(fs::metadata(&wal).unwrap().len());
+        }
+
+        eprintln!(
+            "{TOUCHES} touches, peak WAL {largest_wal} bytes, {database_writes} main database writes"
+        );
+        // The WAL can overshoot the 1 MiB checkpoint threshold by one touch.
+        assert!(largest_wal <= 1_200_000, "WAL grew to {largest_wal} bytes");
+        assert!(
+            (1..=TOUCHES / 10).contains(&database_writes),
+            "{database_writes} of {TOUCHES} touches wrote the main database"
+        );
+        let connection = open_index(home.path()).unwrap();
+        let indexed_millis: u64 = connection
+            .query_row("SELECT updated_at_ms FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed_millis, (1_700_000_000 + TOUCHES - 1) * 1_000);
+    }
+
+    #[test]
+    fn a_reader_pinning_the_index_wal_defers_touches_at_the_bound() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, pinned) = pin_index_wal(&mut reader, &summary.path, &wal);
+        let source = fs::OpenOptions::new()
+            .write(true)
+            .open(&summary.path)
+            .unwrap();
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_001_000);
+        source.set_modified(modified).unwrap();
+        assert_eq!(
+            touch_path_force(&summary.path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        touch_path_force(&summary.path).unwrap();
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+        let indexed_millis: u64 = reader
+            .query_row("SELECT updated_at_ms FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed_millis, 1_700_001_000_000);
+    }
+
+    #[test]
+    fn listing_uses_cached_rows_when_index_checkpoint_is_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let connection = open_index(home.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE sessions SET summary_version = 0 WHERE path = ?1",
+                [summary.path.to_string_lossy()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, pinned) = pin_index_wal(&mut reader, &summary.path, &wal);
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, summary.session_id);
+        assert!(!page.backfill_complete);
+        assert_eq!(page.next_offset, Some(1));
+        let connection = open_index(home.path()).unwrap();
+        let version: i64 = connection
+            .query_row("SELECT summary_version FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        let refreshed = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(refreshed.sessions[0].session_id, summary.session_id);
+        assert!(refreshed.backfill_complete);
+        let version: i64 = connection
+            .query_row("SELECT summary_version FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+    }
+
+    #[test]
+    fn listing_defers_seeding_when_index_checkpoint_is_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let connection = open_index(home.path()).unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, _) = pin_index_wal(&mut reader, &summary.path, &wal);
+        // Model an empty cache with a transcript that seeding can rediscover.
+        connection.execute("DELETE FROM sessions", []).unwrap();
+        let pinned = fs::metadata(&wal).unwrap().len();
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert!(page.sessions.is_empty());
+        assert!(!page.backfill_complete);
+        assert_eq!(page.next_offset, Some(0));
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        let seeded = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(seeded.sessions.len(), 1);
+        assert_eq!(seeded.sessions[0].session_id, summary.session_id);
+        assert!(seeded.backfill_complete);
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+    }
+
+    #[test]
+    fn backfill_stays_pending_when_index_checkpoint_is_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let cached = write_legacy_session(home.path(), 0);
+        upsert_summary(&cached).unwrap();
+        write_legacy_session(home.path(), 1);
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, pinned) = pin_index_wal(&mut reader, &cached.path, &wal);
+
+        ensure_backfill_complete_at(home.path()).unwrap();
+        let sessions = history::with_test_deepanvil_home(home.path(), |_| {
+            history::list_sessions_with_archived(usize::MAX, false)
+        })
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, cached.session_id);
+        let connection = open_index(home.path()).unwrap();
+        assert!(!backfill_complete(&connection).unwrap());
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        ensure_backfill_complete_at(home.path()).unwrap();
+        assert!(backfill_complete(&connection).unwrap());
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+    }
+
+    #[test]
+    fn parent_search_includes_its_saved_agent_for_the_overview() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let connection = open_index(workspace).unwrap();
+        let parent = write_legacy_session(workspace, 0);
+        let child = write_session_fixture(workspace, 1, workspace, Some(&parent.session_id));
+        let unrelated = write_session_fixture(workspace, 2, workspace, Some("another-parent"));
+        for summary in [&parent, &child, &unrelated] {
+            upsert_summary_with_connection(&connection, summary).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        let page = history::with_test_deepanvil_home(workspace, |_| {
+            list_page_with_parent_context(0, 1, Some(&parent.title))
+        })
+        .unwrap();
+        assert_eq!(
+            page.sessions
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            [parent.session_id.as_str(), child.session_id.as_str()]
+        );
+        assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
+    fn threads_search_finds_a_saved_title_with_a_partial_lowercase_match() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let connection = open_index(home).unwrap();
+        let path = home.join("istanbul.jsonl");
+        let mut meta = history::create_meta(home, "mock", None, "İstanbul");
+        meta.session_id = "istanbul".into();
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&SessionRecord::Meta(meta)).unwrap()
+            ),
+        )
+        .unwrap();
+        let session = summarize_session_with_archive_flag(&path, false).unwrap();
+        assert_eq!(session.title, "İstanbul");
+        upsert_summary_with_connection(&connection, &session).unwrap();
