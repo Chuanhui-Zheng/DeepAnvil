@@ -825,3 +825,829 @@ fn spawn_workflow_worker(
             return 1;
         }
         Err(error) => {
+            eprintln!("deepanvil: workflow worker broker rejected launch: {error:?}");
+            return 1;
+        }
+    };
+    let mut child = launched.child;
+    if let Err(error) = handoff_workflow_worker_api_key(&mut child, api_key.as_deref()) {
+        eprintln!("deepanvil: {error}");
+        return 1;
+    }
+
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            eprintln!("deepanvil: workflow worker did not expose stdout");
+            return 1;
+        }
+    };
+    match deepanvil_platform::process::read_child_pipe_line(&mut stdout, || {
+        Ok(child.try_wait()?.is_some())
+    }) {
+        Ok(line) if line.is_empty() => {
+            let status = child.wait().ok();
+            // The worker's own stderr is the only place the real cause appears (missing
+            // script, unreadable config, no node, …); quote it instead of a bare message.
+            let cause = worker_log
+                .exists()
+                .then(|| std::fs::read_to_string(&worker_log).unwrap_or_default())
+                .unwrap_or_default();
+            let cause = cause
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("no diagnostic output")
+                .trim()
+                .to_string();
+            let status = status
+                .map(|status| status.to_string())
+                .unwrap_or_else(|| "unknown status".to_string());
+            eprintln!(
+                "deepanvil: workflow worker exited before reporting launch output ({status}): {cause} \
+                 (log: {})",
+                worker_log.display()
+            );
+            1
+        }
+        Ok(first_line) => {
+            print!("{}", first_line);
+            0
+        }
+        Err(error) => {
+            let _ = child.wait();
+            eprintln!("deepanvil: failed to read workflow worker launch output: {error}");
+            1
+        }
+    }
+}
+
+fn handoff_workflow_worker_api_key(
+    #[cfg(not(windows))] child: &mut std::process::Child,
+    #[cfg(windows)] child: &mut deepanvil_platform::process::ScopedChild,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let Some(api_key) = api_key else {
+        return Ok(());
+    };
+    let result = child
+        .stdin
+        .take()
+        .ok_or_else(|| "workflow worker did not expose credential stdin".to_string())
+        .and_then(|mut stdin| {
+            stdin
+                .write_all(api_key.as_bytes())
+                .map_err(|error| format!("failed to hand off workflow credential: {error}"))
+        });
+    if result.is_err() {
+        #[cfg(not(windows))]
+        deepanvil_tools::process::kill_child_tree(child);
+        #[cfg(windows)]
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn resolve_worker_api_key(
+    api_key_arg: Option<String>,
+    api_key_stdin: bool,
+) -> Result<Option<String>, String> {
+    resolve_worker_api_key_from_reader(api_key_arg, api_key_stdin, std::io::stdin())
+}
+
+fn resolve_worker_api_key_from_reader(
+    api_key_arg: Option<String>,
+    api_key_stdin: bool,
+    reader: impl Read,
+) -> Result<Option<String>, String> {
+    if !api_key_stdin {
+        return Ok(api_key_arg);
+    }
+    if api_key_arg.is_some() {
+        return Err("--api-key and --api-key-stdin cannot be used together".to_string());
+    }
+    let mut api_key = String::new();
+    reader
+        .take(MAX_WORKER_API_KEY_BYTES + 1)
+        .read_to_string(&mut api_key)
+        .map_err(|error| format!("failed to read worker credential from stdin: {error}"))?;
+    if api_key.len() as u64 > MAX_WORKER_API_KEY_BYTES {
+        return Err("worker credential from stdin exceeds 64 KiB".to_string());
+    }
+    Ok(Some(api_key))
+}
+
+fn workflow_input_for_launch(
+    cwd: &Path,
+    script_or_name: &str,
+    args: Option<Value>,
+    resume_from_run_id: Option<String>,
+) -> WorkflowInput {
+    // Hand over an absolute path: a relative one was resolved by the *worker*, whose cwd is
+    // the launch directory, so `deepanvil --cwd <project> workflow run scripts/x.js` from anywhere
+    // else failed with the generic "worker exited before reporting launch output" (issue #82).
+    let script_path = PathBuf::from(script_or_name);
+    let resolved_script = if script_path.is_absolute() {
+        Some(script_path)
+    } else {
+        let joined = cwd.join(&script_path);
+        joined.exists().then_some(joined)
+    };
+    WorkflowInput {
+        draft_id: None,
+        script_path: resolved_script
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        name: if resolved_script.is_some() {
+            None
+        } else {
+            Some(script_or_name.to_string())
+        },
+        description: None,
+        title: None,
+        script: None,
+        args,
+        token_budget: None,
+        resume_from_run_id,
+        restart_phase: None,
+    }
+}
+
+fn workflow_session_root(cwd: &Path) -> PathBuf {
+    deepanvil_core::project_dirs::project_state_dir(cwd).join("workflow-sessions")
+}
+
+fn workflow_status_matches(
+    status: deepanvil_core::workflow_types::WorkflowRunStatus,
+    expected: &str,
+) -> bool {
+    let label = match status {
+        deepanvil_core::workflow_types::WorkflowRunStatus::Queued => "queued",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Running => "running",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Paused => "paused",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Stopping => "stopping",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Stopped => "stopped",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Completed => "completed",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Failed => "failed",
+        deepanvil_core::workflow_types::WorkflowRunStatus::Cancelled => "cancelled",
+        deepanvil_core::workflow_types::WorkflowRunStatus::AsyncLaunched => "async_launched",
+    };
+    label == expected.trim()
+}
+
+fn workflow_worker_session_dir(
+    args: &WorkflowWorkerRequest,
+    input: &WorkflowInput,
+) -> Result<PathBuf, String> {
+    if !super::script::single_workflow_component(&args.session_id) {
+        return Err("invalid workflow session id".to_string());
+    }
+    if let Some(path) = &args.session_dir {
+        let valid = deepanvil_core::project_dirs::PROJECT_DIR_NAMES
+            .iter()
+            .any(|name| {
+                path.ends_with(
+                    Path::new(name)
+                        .join("workflow-sessions")
+                        .join(&args.session_id),
+                )
+            });
+        if path.is_absolute() && valid {
+            return Ok(path.clone());
+        }
+        return Err("invalid workflow worker session directory".to_string());
+    }
+    if let Some(run_id) = &input.resume_from_run_id {
+        return find_workflow_by_run_id(&args.cwd, run_id)?
+            .filter(|run| run.session_id == args.session_id)
+            .map(|run| run.session_dir().to_path_buf())
+            .ok_or_else(|| format!("workflow run '{run_id}' not found"));
+    }
+    Ok(super::session_dir(&args.cwd, &args.session_id))
+}
+
+fn load_persisted_workflow_runs(cwd: &Path) -> Result<Vec<PersistedWorkflowRun>, String> {
+    load_persisted_workflow_runs_inner(cwd, None)
+}
+
+fn load_persisted_workflow_runs_inner(
+    cwd: &Path,
+    capture_legacy_key_for_run_id: Option<&str>,
+) -> Result<Vec<PersistedWorkflowRun>, String> {
+    let mut runs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for directory in deepanvil_core::project_dirs::project_state_dirs_for_read(cwd) {
+        collect_persisted_workflow_runs(
+            &directory.join("workflow-sessions"),
+            capture_legacy_key_for_run_id,
+            &mut seen,
+            &mut runs,
+        )?;
+    }
+    Ok(runs)
+}
+
+fn collect_persisted_workflow_runs(
+    root: &Path,
+    capture_legacy_key_for_run_id: Option<&str>,
+    seen: &mut std::collections::HashSet<(String, std::ffi::OsString)>,
+    runs: &mut Vec<PersistedWorkflowRun>,
+) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    for session_entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+        let session_entry = session_entry.map_err(|error| error.to_string())?;
+        if !session_entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            continue;
+        }
+        let session_id = session_entry.file_name().to_string_lossy().to_string();
+        let runs_dir = session_entry.path().join("workflow-runs");
+        if !runs_dir.exists() {
+            continue;
+        }
+        for run_entry in fs::read_dir(&runs_dir).map_err(|error| error.to_string())? {
+            let run_entry = run_entry.map_err(|error| error.to_string())?;
+            if !run_entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                continue;
+            }
+            if seen.contains(&(session_id.clone(), run_entry.file_name())) {
+                continue;
+            }
+            let migrated_api_key = migrate_legacy_workflow_cli_launch_record(&run_entry.path())?;
+            let state_path = run_entry.path().join("state.json");
+            let state = match read_workflow_run_state(&state_path) {
+                Ok(state) => state,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Err(format!(
+                        "invalid workflow state at {}: {error}",
+                        state_path.display()
+                    ));
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            let legacy_api_key = capture_legacy_key_for_run_id
+                .is_some_and(|run_id| run_id == state.run_id)
+                .then_some(migrated_api_key)
+                .flatten();
+            let state_mtime = fs::metadata(&state_path)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok());
+            seen.insert((session_id.clone(), run_entry.file_name()));
+            runs.push(PersistedWorkflowRun {
+                session_id: session_id.clone(),
+                state,
+                run_dir: run_entry.path(),
+                state_mtime,
+                legacy_api_key,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn find_workflow_by_task_id(
+    cwd: &Path,
+    task_id: &str,
+) -> Result<Option<PersistedWorkflowRun>, String> {
+    Ok(load_persisted_workflow_runs(cwd)?
+        .into_iter()
+        .find(|run| run.state.task_id == task_id))
+}
+
+fn find_workflow_by_run_id(
+    cwd: &Path,
+    run_id: &str,
+) -> Result<Option<PersistedWorkflowRun>, String> {
+    Ok(load_persisted_workflow_runs(cwd)?
+        .into_iter()
+        .find(|run| run.state.run_id == run_id))
+}
+
+fn find_workflow_by_run_id_for_restart(
+    cwd: &Path,
+    run_id: &str,
+) -> Result<Option<PersistedWorkflowRun>, String> {
+    Ok(load_persisted_workflow_runs_inner(cwd, Some(run_id))?
+        .into_iter()
+        .find(|run| run.state.run_id == run_id))
+}
+
+fn print_json_stdout(value: &impl Serialize) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value).map_err(|error| error.to_string())?;
+    stdout.write_all(b"\n").map_err(|error| error.to_string())?;
+    stdout.flush().map_err(|error| error.to_string())
+}
+
+fn write_workflow_cli_launch_record(
+    run_dir: &Path,
+    record: &WorkflowCliLaunchRecord,
+) -> Result<(), String> {
+    fs::create_dir_all(run_dir).map_err(|error| error.to_string())?;
+    let path = workflow_cli_launch_record_path(run_dir);
+    let content = serde_json::to_string_pretty(record).map_err(|error| error.to_string())?;
+    fs::write(path, content).map_err(|error| error.to_string())
+}
+
+fn read_workflow_cli_launch_record(run_dir: &Path) -> Result<WorkflowCliLaunchRecord, String> {
+    let path = workflow_cli_launch_record_path(run_dir);
+    let content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    serde_json::from_str(&content).map_err(|error| {
+        format!(
+            "invalid workflow launch record at {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn migrate_legacy_workflow_cli_launch_record(run_dir: &Path) -> Result<Option<String>, String> {
+    let path = workflow_cli_launch_record_path(run_dir);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "failed to inspect workflow launch record at {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "workflow launch record at {} is not a regular file",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_WORKFLOW_LAUNCH_RECORD_BYTES {
+        return Err(format!(
+            "workflow launch record at {} exceeds {} bytes",
+            path.display(),
+            MAX_WORKFLOW_LAUNCH_RECORD_BYTES
+        ));
+    }
+
+    let mut open_options = fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        open_options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let mut file = open_options.open(&path).map_err(|error| {
+        format!(
+            "failed to read workflow launch record at {}: {error}",
+            path.display()
+        )
+    })?;
+    let opened_metadata = file.metadata().map_err(|error| {
+        format!(
+            "failed to inspect workflow launch record at {}: {error}",
+            path.display()
+        )
+    })?;
+    if !opened_metadata.is_file() {
+        return Err(format!(
+            "workflow launch record at {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if metadata.dev() != opened_metadata.dev() || metadata.ino() != opened_metadata.ino() {
+            return Err(format!(
+                "workflow launch record at {} changed while it was opened",
+                path.display()
+            ));
+        }
+    }
+    let mut content =
+        Vec::with_capacity(opened_metadata.len().min(MAX_WORKFLOW_LAUNCH_RECORD_BYTES) as usize);
+    Read::by_ref(&mut file)
+        .take(MAX_WORKFLOW_LAUNCH_RECORD_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|error| {
+            format!(
+                "failed to read workflow launch record at {}: {error}",
+                path.display()
+            )
+        })?;
+    if content.len() as u64 > MAX_WORKFLOW_LAUNCH_RECORD_BYTES {
+        return Err(format!(
+            "workflow launch record at {} exceeds {} bytes",
+            path.display(),
+            MAX_WORKFLOW_LAUNCH_RECORD_BYTES
+        ));
+    }
+    let mut value: Value = serde_json::from_slice(&content).map_err(|error| {
+        format!(
+            "invalid workflow launch record at {}: {error}",
+            path.display()
+        )
+    })?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        format!(
+            "invalid workflow launch record at {}: expected a JSON object",
+            path.display()
+        )
+    })?;
+    let camel_case_key = object.remove("apiKey");
+    let snake_case_key = object.remove("api_key");
+    if camel_case_key.is_none() && snake_case_key.is_none() {
+        return Ok(None);
+    }
+    let legacy_api_key = camel_case_key
+        .as_ref()
+        .and_then(Value::as_str)
+        .or_else(|| snake_case_key.as_ref().and_then(Value::as_str))
+        .map(ToString::to_string);
+
+    let replacement = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
+    if let Err(error) = atomic_write(&path, &replacement, AtomicWritePolicy::NoFollow) {
+        return Err(format!(
+            "failed to sanitize workflow launch record at {}: {error}",
+            path.display()
+        ));
+    }
+
+    Ok(legacy_api_key)
+}
+
+fn workflow_cli_launch_record_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("cli-launch.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn workflow_restart_worker_reuses_legacy_cache_and_task_lists_in_a_mixed_workspace() {
+        const WORKSPACE: &str = "DEEPANVIL_TEST_WORKFLOW_RESTART_WORKSPACE";
+        const RUN_ID: &str = "DEEPANVIL_TEST_WORKFLOW_RESTART_RUN_ID";
+        const SESSION_DIR: &str = "DEEPANVIL_TEST_WORKFLOW_RESTART_SESSION_DIR";
+        let input = |cwd: &Path| {
+            workflow_input_for_launch(cwd, "restartable.js", None, std::env::var(RUN_ID).ok())
+        };
+        if let Some(cwd) = std::env::var_os(WORKSPACE).map(PathBuf::from) {
+            let status = run_workflow_worker(WorkflowWorkerRequest {
+                app_version: "0.0.0-test".into(),
+                provider: ProviderKind::Mock,
+                model: None,
+                api_key: None,
+                api_key_stdin: false,
+                base_url: None,
+                session_id: "restart-session".into(),
+                session_dir: std::env::var_os(SESSION_DIR).map(PathBuf::from),
+                input_json: serde_json::to_string(&input(&cwd)).unwrap(),
+                cwd,
+            });
+            assert_eq!(status, 0);
+            return;
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().canonicalize().unwrap();
+        fs::write(cwd.join("restartable.js"),
+            "export const meta = { name: 'restartable', description: 'Restart workflow', phases: [] };
+             createTaskList('audit', ['inspect project']);
+             claimTask('audit', { by: 'original' });
+             export default await agent('inspect project');",
+        ).unwrap();
+        let session_dir = cwd.join(".deepanvil/workflow-sessions/restart-session");
+        let config =
+            build_workflow_run_config("0.0.0-test", &cwd, ProviderKind::Mock, None, None, None)
+                .unwrap();
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("restart-session".into()),
+            session_dir.clone(),
+        );
+        let original = runner
+            .launch(WorkflowLaunchRequest::from(input(&cwd)))
+            .unwrap();
+        let run_id = original.output.run_id.unwrap();
+        let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+        let read_task_status = || {
+            let path = store.task_lists_path(&run_id);
+            let state: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            state["lists"]["audit"][0]["status"].clone()
+        };
+        assert_eq!(read_task_status(), "running");
+        fs::create_dir(cwd.join(".deepanvil")).unwrap();
+        let found = find_workflow_by_run_id_for_restart(&cwd, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.session_dir(), session_dir);
+
+        let output = ProcessCommand::new(std::env::current_exe().unwrap())
+            .env_remove("DEEPANVIL_HOME")
+            .args(["--exact", "workflow::command::tests::workflow_restart_worker_reuses_legacy_cache_and_task_lists_in_a_mixed_workspace", "--nocapture"])
+            .env(WORKSPACE, &cwd)
+            .env(RUN_ID, &run_id)
+            .env(SESSION_DIR, found.session_dir())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let runs = load_persisted_workflow_runs(&cwd).unwrap();
+        assert_eq!(runs.len(), 2);
+        let restarted = runs.iter().find(|run| run.state.run_id != run_id).unwrap();
+        assert_eq!(restarted.session_dir(), session_dir);
+        assert!(workflow_cli_launch_record_path(&restarted.run_dir).is_file());
+        assert_eq!(
+            restarted.state.final_summary.as_deref(),
+            Some(format!("{} (cached 1 agent)", original.summary).as_str())
+        );
+        assert_eq!(read_task_status(), "pending");
+        assert!(!cwd.join(".deepanvil/workflow-sessions").exists());
+    }
+
+    #[test]
+    fn persisted_workflow_runs_prefer_deepanvil_with_deepanvil_fallback() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = WorkflowRunState {
+            run_id: "shared".into(),
+            task_id: "task".into(),
+            session_id: "session".into(),
+            cwd: workspace.path().display().to_string(),
+            workflow_name: "review".into(),
+            meta: deepanvil_core::workflow_types::WorkflowMeta {
+                name: "review".into(),
+                description: "check precedence".into(),
+                phases: Vec::new(),
+                tags: Vec::new(),
+                version: None,
+            },
+            script_digest: "script".into(),
+            args_digest: "args".into(),
+            status: deepanvil_core::workflow_types::WorkflowRunStatus::Running,
+            phases: Vec::new(),
+            total_agent_count: 0,
+            final_summary: None,
+            error: None,
+        };
+        for (directory, run_id) in [
+            (".deepanvil", "legacy"),
+            (".deepanvil", "shared"),
+            (".deepanvil", "shared"),
+        ] {
+            let run_dir = workspace
+                .path()
+                .join(directory)
+                .join("workflow-sessions/session/workflow-runs")
+                .join(run_id);
+            fs::create_dir_all(&run_dir).unwrap();
+            let mut state = state.clone();
+            state.run_id = run_id.into();
+            fs::write(
+                run_dir.join("state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+        }
+        let runs = load_persisted_workflow_runs(workspace.path()).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().any(|run| run.state.run_id == "legacy"
+            && run.run_dir.starts_with(workspace.path().join(".deepanvil"))));
+        assert!(runs.iter().any(|run| run.state.run_id == "shared"
+            && run.run_dir.starts_with(workspace.path().join(".deepanvil"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workflow_run_scan_waits_for_a_transient_atomic_replace_gap() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_dir = workflow_session_root(temp.path())
+            .join("session-retry")
+            .join("workflow-runs")
+            .join("run-retry");
+        fs::create_dir_all(&run_dir).unwrap();
+        let path = run_dir.join("state.json");
+        let state = serde_json::to_string(&WorkflowRunState {
+            run_id: "run-retry".to_string(),
+            task_id: "task-retry".to_string(),
+            session_id: "session-retry".to_string(),
+            cwd: "/tmp/workspace".to_string(),
+            workflow_name: "retry".to_string(),
+            meta: deepanvil_core::workflow_types::WorkflowMeta {
+                name: "retry".to_string(),
+                description: "retry a transient read".to_string(),
+                phases: Vec::new(),
+                tags: Vec::new(),
+                version: None,
+            },
+            script_digest: "script".to_string(),
+            args_digest: "args".to_string(),
+            status: deepanvil_core::workflow_types::WorkflowRunStatus::Running,
+            phases: Vec::new(),
+            total_agent_count: 0,
+            final_summary: None,
+            error: None,
+        })
+        .unwrap();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(writer_path, state).unwrap();
+        });
+
+        let runs = load_persisted_workflow_runs(temp.path()).unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state.task_id, "task-retry");
+    }
+
+    #[test]
+    fn workflow_launch_record_never_serializes_api_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = WorkflowCliLaunchRecord {
+            cwd: "/tmp/workspace".to_string(),
+            provider: ProviderKind::DeepSeek,
+            model: Some("deepseek-v4-pro".to_string()),
+            base_url: None,
+            capabilities: CapabilitySet::read_only(),
+            input: workflow_input_for_launch(Path::new("/tmp/workspace"), "workflow", None, None),
+        };
+
+        let json = serde_json::to_string(&record).unwrap();
+        write_workflow_cli_launch_record(temp.path(), &record).unwrap();
+        let persisted = fs::read_to_string(workflow_cli_launch_record_path(temp.path())).unwrap();
+
+        assert!(!json.contains("apiKey"));
+        assert!(!json.contains("api_key"));
+        assert!(!persisted.contains("apiKey"));
+        assert!(!persisted.contains("api_key"));
+        read_workflow_cli_launch_record(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn legacy_workflow_launch_record_api_key_is_ignored_by_typed_reader() {
+        let record: WorkflowCliLaunchRecord = serde_json::from_value(serde_json::json!({
+            "cwd": "/tmp/workspace",
+            "provider": "deep-seek",
+            "model": null,
+            "apiKey": "legacy-secret",
+            "baseUrl": null,
+            "capabilities": {"read": true, "write": false, "metadata_write": false, "network": false, "shell": false, "agent": false},
+            "input": { "name": "workflow" }
+        }))
+        .unwrap();
+
+        assert_eq!(record.cwd, "/tmp/workspace");
+    }
+
+    #[test]
+    fn workflow_launch_record_migration_rejects_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_dir = temp.path().join("oversized");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            workflow_cli_launch_record_path(&run_dir),
+            vec![b'x'; MAX_WORKFLOW_LAUNCH_RECORD_BYTES as usize + 1],
+        )
+        .unwrap();
+
+        let error = migrate_legacy_workflow_cli_launch_record(&run_dir).unwrap_err();
+
+        assert!(error.contains("exceeds"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workflow_launch_record_migration_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let run_dir = temp.path().join("symlinked");
+        let target = temp.path().join("target.json");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(&target, r#"{"apiKey":"must-not-change"}"#).unwrap();
+        symlink(&target, workflow_cli_launch_record_path(&run_dir)).unwrap();
+
+        let error = migrate_legacy_workflow_cli_launch_record(&run_dir).unwrap_err();
+
+        assert!(error.contains("not a regular file"));
+        assert_eq!(
+            fs::read_to_string(target).unwrap(),
+            r#"{"apiKey":"must-not-change"}"#
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workflow_launch_record_migration_is_atomic_and_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let run_dir = temp.path().join("run-a");
+        fs::create_dir_all(&run_dir).unwrap();
+        let path = workflow_cli_launch_record_path(&run_dir);
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "cwd": temp.path(),
+                "provider": "deepseek",
+                "model": null,
+                "apiKey": "legacy-first",
+                "baseUrl": null,
+                "input": { "name": "workflow-a" },
+                "futureField": { "preserved": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key = migrate_legacy_workflow_cli_launch_record(&run_dir).unwrap();
+
+        assert_eq!(key.as_deref(), Some("legacy-first"));
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(value.get("apiKey").is_none());
+        assert_eq!(value["futureField"]["preserved"], true);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::read_dir(&run_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workflow_worker_receives_key_without_exposing_it_in_argv() {
+        let sentinel = "deepanvil-secret-sentinel-workflow-argv";
+        let temp = tempfile::tempdir().unwrap();
+        let key_file = temp.path().join("key");
+        let mut command = ProcessCommand::new("sh");
+        deepanvil_tools::process::prepare_non_interactive_command(&mut command);
+        command
+            .env("DEEPANVIL_TEST_KEY_FILE", &key_file)
+            .stdin(Stdio::piped())
+            .arg("-c")
+            .arg("cat > \"$DEEPANVIL_TEST_KEY_FILE\"; sleep 30");
+        let mut child = command.spawn().unwrap();
+
+        handoff_workflow_worker_api_key(&mut child, Some(sentinel)).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while fs::read_to_string(&key_file).ok().as_deref() != Some(sentinel)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(key_file.exists(), "workflow worker fixture did not start");
+        let pid = child.id().to_string();
+        let output = ProcessCommand::new("/bin/ps")
+            .args(["-ww", "-p", pid.as_str(), "-o", "command="])
+            .output()
+            .unwrap();
+        let command_line = String::from_utf8_lossy(&output.stdout);
+        assert!(!command_line.contains(sentinel));
+        assert!(!command_line.contains("--api-key"));
+        assert_eq!(fs::read_to_string(&key_file).unwrap(), sentinel);
+        deepanvil_tools::process::kill_child_tree(&mut child);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn worker_key_stdin_handoff_is_bounded_and_exclusive() {
+        assert_eq!(
+            resolve_worker_api_key_from_reader(None, true, io::Cursor::new(b"private-key"))
+                .unwrap(),
+            Some("private-key".to_string())
+        );
+        assert!(
+            resolve_worker_api_key_from_reader(Some("key".to_string()), true, io::empty()).is_err()
+        );
+        let oversized = vec![b'x'; 64 * 1024 + 1];
+        assert!(
+            resolve_worker_api_key_from_reader(None, true, io::Cursor::new(oversized)).is_err()
+        );
+    }
+}
