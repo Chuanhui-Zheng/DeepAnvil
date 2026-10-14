@@ -1634,3 +1634,820 @@ process.exit(7);
         let previous_node = env::var_os("DEEPANVIL_NODE");
         let previous_package_root = env::var_os("DEEPANVIL_MANAGED_PACKAGE_ROOT");
         let temp = tempfile::tempdir().expect("tempdir");
+        let node = write_fake_node(temp.path());
+
+        unsafe {
+            env::set_var("PATH", "");
+            env::set_var("DEEPANVIL_NODE_PATH", &node);
+            env::remove_var("DEEPANVIL_NODE");
+            env::remove_var("DEEPANVIL_MANAGED_PACKAGE_ROOT");
+        }
+
+        assert!(WorkflowHost::node_available());
+
+        unsafe {
+            if let Some(previous) = previous_path {
+                env::set_var("PATH", previous);
+            } else {
+                env::remove_var("PATH");
+            }
+            if let Some(previous) = previous_node_path {
+                env::set_var("DEEPANVIL_NODE_PATH", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE_PATH");
+            }
+            if let Some(previous) = previous_node {
+                env::set_var("DEEPANVIL_NODE", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE");
+            }
+            if let Some(previous) = previous_package_root {
+                env::set_var("DEEPANVIL_MANAGED_PACKAGE_ROOT", previous);
+            } else {
+                env::remove_var("DEEPANVIL_MANAGED_PACKAGE_ROOT");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn node_available_accepts_sibling_node_bin_from_path_layout() {
+        let _guard = crate::history::lock_test_env();
+        let previous_path = env::var_os("PATH");
+        let previous_node_path = env::var_os("DEEPANVIL_NODE_PATH");
+        let previous_node = env::var_os("DEEPANVIL_NODE");
+        let previous_package_root = env::var_os("DEEPANVIL_MANAGED_PACKAGE_ROOT");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bin = temp.path().join("dependencies").join("bin");
+        let node_bin = temp.path().join("dependencies").join("node").join("bin");
+        std::fs::create_dir_all(&bin).expect("create fake bin");
+        std::fs::create_dir_all(&node_bin).expect("create fake node bin");
+        write_fake_node(&node_bin);
+
+        unsafe {
+            env::set_var("PATH", &bin);
+            env::remove_var("DEEPANVIL_NODE_PATH");
+            env::remove_var("DEEPANVIL_NODE");
+            env::remove_var("DEEPANVIL_MANAGED_PACKAGE_ROOT");
+        }
+
+        assert!(WorkflowHost::node_available());
+
+        unsafe {
+            if let Some(previous) = previous_path {
+                env::set_var("PATH", previous);
+            } else {
+                env::remove_var("PATH");
+            }
+            if let Some(previous) = previous_node_path {
+                env::set_var("DEEPANVIL_NODE_PATH", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE_PATH");
+            }
+            if let Some(previous) = previous_node {
+                env::set_var("DEEPANVIL_NODE", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE");
+            }
+            if let Some(previous) = previous_package_root {
+                env::set_var("DEEPANVIL_MANAGED_PACKAGE_ROOT", previous);
+            } else {
+                env::remove_var("DEEPANVIL_MANAGED_PACKAGE_ROOT");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn event_callback_error_reaps_workflow_process_group() {
+        use std::ffi::CString;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let survivor_marker = temp.path().join("workflow-survivor");
+        let gate = temp.path().join("descendant-gate");
+        let gate_path = CString::new(gate.as_os_str().as_encoded_bytes()).expect("FIFO path");
+        assert_eq!(unsafe { libc::mkfifo(gate_path.as_ptr(), 0o600) }, 0);
+        let gate_keeper = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gate)
+            .expect("open descendant gate");
+        let gate_writer = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&gate)
+            .expect("keep descendant waiting for release");
+        let node = write_fake_node_script(
+            temp.path(),
+            r#"#!/bin/sh
+(
+  exec 3< "$DEEPANVIL_WORKFLOW_TEST_GATE"
+  printf '{"type":"phase_started","name":"scan"}\n'
+  exec >/dev/null 2>&1
+  read -r release <&3
+  : > "$DEEPANVIL_WORKFLOW_TEST_MARKER"
+) &
+wait
+"#,
+        );
+        let mut command = Command::new(&node);
+        command
+            .env("DEEPANVIL_WORKFLOW_TEST_GATE", &gate)
+            .env("DEEPANVIL_WORKFLOW_TEST_MARKER", &survivor_marker);
+
+        let script = temp.path().join("unused-workflow.js");
+        fs::write(&script, "").unwrap();
+        let error = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
+            command,
+            &script,
+            serde_json::json!(null),
+            None,
+            WorkflowHostRunPolicy::collecting(),
+            |_| unreachable!("fixture does not emit agent calls"),
+            |_| Err(io::Error::other("event callback failed")),
+            || Ok(false),
+            || {},
+        )
+        .expect_err("event callback should fail");
+
+        assert_eq!(error.to_string(), "event callback failed");
+        drop(gate_keeper);
+        // Keep a writer open so a surviving descendant cannot exit on EOF.
+        // Wait for signal delivery to close its read end; reaping the parent
+        // does not synchronize descendant exit.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let gate_error = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&gate)
+            {
+                Err(error) => break error,
+                Ok(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "workflow descendant continued after callback error"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert_eq!(gate_error.raw_os_error(), Some(libc::ENXIO));
+        drop(gate_writer);
+        assert!(
+            !survivor_marker.exists(),
+            "workflow descendant continued after callback error"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workflow_host_drains_stderr_while_reading_events() {
+        let _guard = crate::history::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pid_path = temp.path().join("workflow-host.pid");
+        let node = write_fake_node_script(
+            temp.path(),
+            r#"#!/bin/sh
+printf '%s' "$$" > "$DEEPANVIL_WORKFLOW_TEST_PID"
+i=0
+while [ "$i" -lt 20000 ]; do
+  printf 'workflow stderr padding 0123456789012345678901234567890123456789\n' >&2
+  i=$((i + 1))
+done
+printf '{"type":"workflow_completed","result":{"ok":true}}\n'
+"#,
+        );
+        let _node_path = TestEnvVar::set("DEEPANVIL_NODE_PATH", &node);
+        let _pid_path = TestEnvVar::set("DEEPANVIL_WORKFLOW_TEST_PID", &pid_path);
+        let script = temp.path().join("unused-workflow.js");
+        fs::write(&script, "").unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let result = WorkflowHost::run_collecting_events(&script, serde_json::json!(null));
+            let _ = sender.send(result);
+        });
+
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(8));
+        if result.is_err() {
+            terminate_fixture_process(&pid_path);
+            let _ = receiver.recv_timeout(std::time::Duration::from_secs(8));
+        }
+        worker.join().expect("workflow host worker");
+
+        let events = result
+            .expect("workflow host blocked on its stderr pipe")
+            .expect("workflow host result");
+        assert!(events.iter().any(|event| {
+            matches!(event, HostEvent::WorkflowCompleted { result } if result["ok"] == true)
+        }));
+    }
+
+    #[test]
+    fn workflow_stderr_reader_bounds_retained_output() {
+        let observed_bytes = MAX_WORKFLOW_HOST_STDERR_BYTES + 4096;
+        let stderr = std::io::Cursor::new(vec![b'x'; observed_bytes]);
+
+        let retained = join_host_thread(
+            spawn_retained_reader(stderr, MAX_WORKFLOW_HOST_STDERR_BYTES, "stderr"),
+            "stderr reader",
+        )
+        .expect("read stderr");
+
+        assert_eq!(retained.observed_bytes, observed_bytes);
+        assert_eq!(retained.bytes.len(), MAX_WORKFLOW_HOST_STDERR_BYTES);
+        assert_eq!(retained.omitted_bytes, 4096);
+        assert!(format_stderr(retained).ends_with("[4096 workflow stderr bytes omitted]"));
+    }
+
+    #[cfg(unix)]
+    fn terminate_fixture_process(pid_path: &Path) {
+        let Ok(pid) = std::fs::read_to_string(pid_path) else {
+            return;
+        };
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", pid.trim()])
+            .status();
+    }
+
+    #[test]
+    fn host_control_cancels_silent_workflow_promptly() {
+        // The Node-discovery tests temporarily replace DEEPANVIL_NODE_PATH/PATH.
+        // Keep discovery and launch in the same environment scope so this
+        // test cannot run a fake Node that exits instead of staying silent.
+        let _guard = crate::history::lock_test_env();
+        if !WorkflowHost::node_available() {
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("silent.js");
+        std::fs::write(
+            &script,
+            "export const meta = { name: 'silent', description: 'Silent host', phases: [] };\nwhile (true) {}\nexport default 'unreachable';",
+        )
+        .expect("write silent workflow");
+        // The stop predicate waits 100ms so the child is genuinely spinning in
+        // its busy-loop before we ask the host to stop. It records the instant
+        // it first requests the stop, so the deadline below measures only the
+        // stop-to-return propagation — not the Node process cold start, which is
+        // unrelated to how promptly the host tears a running child down.
+        let started = Instant::now();
+        let stop_requested_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let predicate_stop_at = Arc::clone(&stop_requested_at);
+
+        let result = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
+            Command::new(WorkflowHost::node_executable()),
+            &script,
+            serde_json::Value::Null,
+            None,
+            WorkflowHostRunPolicy::callback_only(1, None, None),
+            |call| {
+                Ok(HostCommand::AgentResult {
+                    call_id: call.call_id,
+                    result: serde_json::Value::Null,
+                })
+            },
+            |_| Ok(()),
+            || {
+                if started.elapsed() >= Duration::from_millis(100) {
+                    predicate_stop_at
+                        .lock()
+                        .expect("stop instant")
+                        .get_or_insert_with(Instant::now);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+            || {},
+        );
+        let returned_at = Instant::now();
+
+        let error = result.expect_err("silent workflow should be cancelled");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        let stop_requested_at = stop_requested_at
+            .lock()
+            .expect("stop instant")
+            .expect("stop predicate never requested a stop");
+        let stop_latency = returned_at.saturating_duration_since(stop_requested_at);
+        assert!(
+            stop_latency < Duration::from_secs(2),
+            "silent workflow host did not stop promptly: {stop_latency:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_kills_child_that_stays_alive_after_terminal_event() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::history::lock_test_env();
+        let previous_node_path = env::var_os("DEEPANVIL_NODE_PATH");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node = temp.path().join("lingering-node");
+        std::fs::write(
+            &node,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"workflow_completed\",\"result\":null}'\nsleep 10\n",
+        )
+        .expect("write lingering node");
+        let mut permissions = std::fs::metadata(&node)
+            .expect("lingering node metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&node, permissions).expect("chmod lingering node");
+        let script = temp.path().join("unused.js");
+        std::fs::write(&script, " ".repeat(2 * 1024 * 1024)).expect("write workflow");
+
+        unsafe {
+            env::set_var("DEEPANVIL_NODE_PATH", &node);
+        }
+        let started = Instant::now();
+        let result = WorkflowHost::run_collecting_events(&script, serde_json::Value::Null);
+
+        let error = result.expect_err("lingering host should be killed");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "lingering workflow host exceeded cleanup deadline: {:?}",
+            started.elapsed()
+        );
+
+        unsafe {
+            if let Some(previous) = previous_node_path {
+                env::set_var("DEEPANVIL_NODE_PATH", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE_PATH");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_cleans_pipe_holding_descendants_after_parent_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::history::lock_test_env();
+        let previous_node_path = env::var_os("DEEPANVIL_NODE_PATH");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node = temp.path().join("background-node");
+        std::fs::write(
+            &node,
+            "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' '{\"type\":\"workflow_completed\",\"result\":null}'\nexit 0\n",
+        )
+        .expect("write background node");
+        let mut permissions = std::fs::metadata(&node)
+            .expect("background node metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&node, permissions).expect("chmod background node");
+        let script = temp.path().join("unused.js");
+        std::fs::write(&script, "export default null;").expect("write workflow");
+
+        unsafe {
+            env::set_var("DEEPANVIL_NODE_PATH", &node);
+        }
+        let started = Instant::now();
+        let events = WorkflowHost::run_collecting_events(&script, serde_json::Value::Null)
+            .expect("clean parent exit should complete");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "pipe-holding descendant exceeded cleanup deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            events.last(),
+            Some(HostEvent::WorkflowCompleted { .. })
+        ));
+
+        unsafe {
+            if let Some(previous) = previous_node_path {
+                env::set_var("DEEPANVIL_NODE_PATH", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE_PATH");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_failure_stderr_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::history::lock_test_env();
+        let previous_node_path = env::var_os("DEEPANVIL_NODE_PATH");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node = temp.path().join("noisy-node");
+        std::fs::write(
+            &node,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"workflow_completed\",\"result\":null}'\ndd if=/dev/zero bs=2097152 count=1 2>/dev/null | tr '\\000' x >&2\nexit 7\n",
+        )
+        .expect("write noisy node");
+        let mut permissions = std::fs::metadata(&node)
+            .expect("noisy node metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&node, permissions).expect("chmod noisy node");
+        let script = temp.path().join("unused.js");
+        std::fs::write(&script, "export default null;").expect("write workflow");
+
+        unsafe {
+            env::set_var("DEEPANVIL_NODE_PATH", &node);
+        }
+        let error = WorkflowHost::run_collecting_events(&script, serde_json::Value::Null)
+            .expect_err("noisy host should fail");
+
+        assert!(error.to_string().len() < 100_000);
+        assert!(error.to_string().contains("bytes omitted"));
+
+        unsafe {
+            if let Some(previous) = previous_node_path {
+                env::set_var("DEEPANVIL_NODE_PATH", previous);
+            } else {
+                env::remove_var("DEEPANVIL_NODE_PATH");
+            }
+        }
+    }
+
+    #[test]
+    fn host_command_json_is_bounded_before_pipe_write() {
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let command = HostCommand::AgentResult {
+            call_id: "call-large".to_string(),
+            result: serde_json::Value::String("x".repeat(MAX_WORKFLOW_HOST_FRAME_BYTES * 2)),
+        };
+
+        let error = write_host_command(&writer, &command)
+            .expect_err("oversized host command should fail closed");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("command frame"));
+        assert!(writer.lock().expect("writer").is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_workflow_host_does_not_inherit_deepanvils_credentials() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let seen = temp.path().join("environment");
+        let node = write_fake_node_script(
+            temp.path(),
+            "#!/bin/sh\nenv > \"$DEEPANVIL_WORKFLOW_TEST_ENV\"\n",
+        );
+        let mut command = Command::new(&node);
+        command
+            .env("DEEPANVIL_WORKFLOW_TEST_ENV", &seen)
+            .env("DEEPSEEK_API_KEY", "sk-workflow-test")
+            .env("DEEPANVIL_API_KEY", "sk-workflow-test")
+            .env("BRAVE_SEARCH_API_KEY", "sk-workflow-test");
+
+        let script = temp.path().join("unused-workflow.js");
+        fs::write(&script, "").unwrap();
+        let _ = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
+            command,
+            &script,
+            serde_json::json!(null),
+            None,
+            WorkflowHostRunPolicy::collecting(),
+            |_| unreachable!("fixture does not emit agent calls"),
+            |_| Ok(()),
+            || Ok(false),
+            || {},
+        );
+
+        let environment = fs::read_to_string(&seen).expect("the fake node ran");
+        assert!(environment.contains("DEEPANVIL_WORKFLOW_TEST_ENV="));
+        assert!(
+            !environment.contains("sk-workflow-test"),
+            "the workflow host was started with a credential:\n{environment}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn workflow_mailbox_and_reply_arguments_match_their_windows_grants() {
+        let ipc = NodeIpcPaths::new(
+            Some(Path::new(r"\\?\C:\session\mailbox.json")),
+            Some(Path::new(r"\\?\UNC\server\share\task-list.json")),
+            node_windows_path,
+        )
+        .unwrap();
+        let grants = permission_model_args(&[], &ipc);
+        assert!(grants.contains(&OsString::from(r"--allow-fs-read=C:\session\mailbox.json")));
+        assert!(grants.contains(&OsString::from(r"--allow-fs-write=C:\session\mailbox.json")));
+        assert!(grants.contains(&OsString::from(
+            r"--allow-fs-write=C:\session\mailbox.json.host-tmp"
+        )));
+        assert!(grants.contains(&OsString::from(
+            r"--allow-fs-read=\\server\share\task-list.json"
+        )));
+        let mut command = Command::new("node");
+        ipc.append_host_args(&mut command);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [r"C:\session\mailbox.json", r"\\server\share\task-list.json"]
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn workflow_refuses_a_mailbox_whose_replacement_exceeds_max_path() {
+        let mailbox = format!(
+            r"\\?\C:\{}\{}\mailbox.json",
+            "a".repeat(120),
+            "b".repeat(120)
+        );
+        assert!(node_windows_path(Path::new(&mailbox)).is_ok());
+        let error =
+            NodeIpcPaths::new(Some(Path::new(&mailbox)), None, node_windows_path).unwrap_err();
+        assert!(error.to_string().contains("MAX_PATH"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_node_without_the_permission_model_is_not_given_its_flags() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let node = write_fake_node(temp.path());
+
+        let args = node_confinement_args(
+            &node,
+            &[Path::new("/host.mjs"), Path::new("/workflow.js")],
+            &NodeIpcPaths::default(),
+        );
+
+        assert_eq!(args, ["--disallow-code-generation-from-strings"]);
+    }
+
+    /// `node --version`, as (major, minor).
+    #[cfg(unix)]
+    fn node_version(node: &Path) -> Option<(u32, u32)> {
+        let output = Command::new(node).arg("--version").output().ok()?;
+        let version = String::from_utf8(output.stdout).ok()?;
+        let mut parts = version.trim().strip_prefix('v')?.split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_node_that_has_the_permission_model_is_started_with_it() {
+        // See `run_confined`: the node found must be the real one.
+        let _env = crate::history::lock_test_env();
+        let node = WorkflowHost::node_executable();
+        // `--permission` is in Node 22 from 22.13, in 23 from 23.5, and in
+        // every later line.
+        let has_flag = match node_version(&node) {
+            Some((22, minor)) => minor >= 13,
+            Some((23, minor)) => minor >= 5,
+            Some((major, _)) => major >= 24,
+            None => false,
+        };
+        if !has_flag {
+            return;
+        }
+
+        assert!(
+            node_has_permission_model(&node),
+            "the workflow host would run on this Node without the permission model"
+        );
+    }
+
+    /// Runs `module` as the workflow host would be run, with `readable` as the
+    /// workflow script, and returns what it printed.
+    fn run_confined(module: &str, readable: &Path, ipc: Option<&WorkflowHostIpcPaths>) -> String {
+        // The node lookup tests point `PATH` at a fake node in a temporary
+        // directory, under this lock, and delete it when they end. Held
+        // until node has run, so the node found here is the real one and
+        // still exists when it is started.
+        let _env = crate::history::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let entry = temp.path().join("entry.mjs");
+        fs::write(&entry, module).expect("write entry module");
+        let entry = node_path(&node_entry_path(entry)).unwrap();
+        let readable = node_path(readable).unwrap();
+        let ipc =
+            NodeIpcPaths::new(ipc.map(|ipc| ipc.mailbox_path.as_path()), None, node_path).unwrap();
+        let node = WorkflowHost::node_executable();
+        let output = Command::new(&node)
+            .args(node_confinement_args(&node, &[&entry, &readable], &ipc))
+            .arg(&entry)
+            .arg(&readable)
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf8 output")
+    }
+
+    #[test]
+    fn the_workflow_host_process_reads_its_script_and_nothing_else() {
+        let node = WorkflowHost::node_executable();
+        if !WorkflowHost::node_available() || !node_has_permission_model(&node) {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("workflow.js");
+        let private = temp.path().join("private.txt");
+        fs::write(&script, "script").expect("write script");
+        fs::write(&private, "private").expect("write private file");
+
+        let seen = run_confined(
+            r#"
+import { readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+const script = process.argv[2];
+const attempt = (action) => { try { action(); return "allowed"; } catch (error) { return error.code; } };
+console.log(JSON.stringify({
+  script: attempt(() => readFileSync(script)),
+  neighbour: attempt(() => readFileSync(join(dirname(script), "private.txt"))),
+  write: attempt(() => writeFileSync(join(dirname(script), "made.txt"), "x")),
+  command: attempt(() => execFileSync(process.execPath, ["--version"])),
+  code: attempt(() => Function("return 1")()),
+}));
+"#,
+            &script,
+            None,
+        );
+
+        let seen: Value = serde_json::from_str(seen.trim()).expect("json report");
+        assert_eq!(seen["script"], "allowed");
+        assert_eq!(seen["neighbour"], "ERR_ACCESS_DENIED");
+        assert_eq!(seen["write"], "ERR_ACCESS_DENIED");
+        assert_eq!(seen["command"], "ERR_ACCESS_DENIED");
+        assert_ne!(seen["code"], "allowed");
+        assert!(!temp.path().join("made.txt").exists());
+    }
+
+    #[test]
+    fn workflow_task_list_call_waits_for_the_reply_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("workflow.js");
+        fs::write(
+            &script,
+            "export const meta = { name: 'retry', description: 'Wait for task list reply', phases: [] };
+             export default createTaskList('audit', ['check'])[0].status;",
+        )
+        .unwrap();
+        let preload = temp.path().join("reply-reads.cjs");
+        fs::write(
+            &preload,
+            r#"const fs = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const readFileSync = fs.readFileSync;
+const codes = ['EBUSY', 'EBUSY', 'EPERM', 'EPERM', 'EACCES', 'EACCES'];
+fs.readFileSync = (path, ...options) => {
+  if (path === process.argv[5] && codes.length > 0) {
+    const code = codes.shift();
+    throw Object.assign(new Error(`Reply read failed with ${code}`), { code });
+  }
+  return readFileSync(path, ...options);
+};
+syncBuiltinESMExports();
+"#,
+        )
+        .unwrap();
+
+        let mut command = Command::new(WorkflowHost::node_executable());
+        command
+            .arg("--require")
+            .arg(node_path(&node_entry_path(preload)).unwrap());
+        let events = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
+            command,
+            &script,
+            Value::Null,
+            None,
+            WorkflowHostRunPolicy::collecting(),
+            |_| unreachable!("script makes no agent calls"),
+            |_| Ok(()),
+            || Ok(false),
+            || {},
+        )
+        .unwrap();
+        assert!(
+            matches!(events.last(), Some(HostEvent::WorkflowCompleted { result }) if result == "pending"),
+            "last host event: {:?}",
+            events.last()
+        );
+    }
+
+    #[test]
+    fn workflow_task_list_reports_oversized_requests_to_the_script() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("workflow.js");
+        fs::write(
+            &script,
+            "export const meta = { name: 'limit', description: 'Task list limit', phases: [] };
+             let error;
+             try { createTaskList('oversized', ['界'.repeat(350_000)]); }
+             catch (e) { error = e.message; }
+             export default [error, listTasks('oversized').length, createTaskList('small', ['ok']).length];",
+        )
+        .unwrap();
+        let events = WorkflowHost::run_collecting_events_with_agent(&script, Value::Null, |_| {
+            unreachable!("script makes no agent calls")
+        })
+        .unwrap();
+        assert!(
+            matches!(events.last(), Some(HostEvent::WorkflowCompleted { result })
+            if *result == serde_json::json!(["Workflow task list request exceeds 1048576 bytes", 0, 1]))
+        );
+    }
+
+    #[test]
+    fn workflow_task_list_call_completes_with_an_agent_backlog() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("workflow.js");
+        fs::write(
+            &script,
+            "export const meta = { name: 'backlog', description: 'Task list with agents', phases: [] };
+             const agents = Array.from({ length: 64 }, () => agent('work'));
+             const tasks = createTaskList('audit', ['check']);
+             await Promise.all(agents);
+             export default tasks[0].status;",
+        )
+        .unwrap();
+
+        let output = WorkflowHost::run_collecting_events_with_agent(&script, Value::Null, |call| {
+            Ok(HostCommand::AgentResult {
+                call_id: call.call_id,
+                result: Value::String("x".repeat(256 * 1024)),
+            })
+        })
+        .unwrap();
+        assert!(
+            matches!(
+                output.last(),
+                Some(HostEvent::WorkflowCompleted { result }) if result == "pending"
+            ),
+            "last host event: {:?}",
+            output.last()
+        );
+    }
+
+    #[test]
+    fn the_workflow_host_process_writes_only_its_mailbox() {
+        let node = WorkflowHost::node_executable();
+        if !WorkflowHost::node_available() || !node_has_permission_model(&node) {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("workflow.js");
+        fs::write(&script, "script").expect("write script");
+        fs::write(temp.path().join("state.json"), "{}").expect("write run state");
+        let ipc = WorkflowHostIpcPaths {
+            mailbox_path: temp.path().join("mailbox.json"),
+            task_lists_path: temp.path().join("task-lists.json"),
+        };
+
+        let seen = run_confined(
+            r#"
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+const run = dirname(process.argv[2]);
+const attempt = (action) => { try { action(); return "allowed"; } catch (error) { return error.code; } };
+console.log(JSON.stringify({
+  mailbox: attempt(() => writeFileSync(join(run, "mailbox.json"), "{}")),
+  tasks: attempt(() => writeFileSync(join(run, "task-lists.json"), "{}")),
+  readBack: attempt(() => readFileSync(join(run, "mailbox.json"))),
+  state: attempt(() => writeFileSync(join(run, "state.json"), "tampered")),
+}));
+"#,
+            &script,
+            Some(&ipc),
+        );
+
+        let seen: Value = serde_json::from_str(seen.trim()).expect("json report");
+        assert_eq!(seen["mailbox"], "allowed");
+        assert_eq!(seen["tasks"], "ERR_ACCESS_DENIED");
+        assert_eq!(seen["readBack"], "allowed");
+        assert_eq!(seen["state"], "ERR_ACCESS_DENIED");
+        assert_eq!(
+            fs::read_to_string(temp.path().join("state.json")).expect("read run state"),
+            "{}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_fake_node(dir: &Path) -> PathBuf {
+        write_fake_node_script(dir, "#!/bin/sh\nexit 0\n")
+    }
+
+    #[cfg(unix)]
+    fn write_fake_node_script(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let node = dir.join("node");
+        std::fs::write(&node, script).expect("write fake node");
+        let mut permissions = std::fs::metadata(&node)
+            .expect("fake node metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&node, permissions).expect("chmod fake node");
+        node
+    }
+}
