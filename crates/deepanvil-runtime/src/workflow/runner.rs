@@ -4623,3 +4623,773 @@ mod tests {
                 &WorkflowIpcContext::new(),
                 &WorkflowAgentExecutionPolicy {
                     max_agent_retries: 0,
+                    max_agent_tokens: None,
+                    allowed_tools: None,
+                    tool_policy_label: None,
+                },
+                &CancelToken::new(),
+                None,
+                Some(spec),
+            )
+            .unwrap();
+        runner.settle_parent_budget().unwrap();
+
+        assert_eq!(
+            reservation.bound_task().unwrap().as_deref(),
+            Some(workflow.id.as_str())
+        );
+        assert_eq!(
+            crate::child_budget_ledger::entries(&ledger)
+                .unwrap()
+                .get("workflow-e2e")
+                .unwrap()
+                .receipt,
+            Some(deepanvil_core::budget::BudgetUsage {
+                turns: 1,
+                tool_calls: 2,
+                cost_usd_micros: 300,
+                wall_time_ms: 0,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_restart_refuses_linked_task_lists() {
+        let temp = tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(cwd.clone());
+        let tasks = TaskRegistry::new("workflow-restart-files".into());
+        let runner = WorkflowRunner::for_session(config, tasks, &cwd).unwrap();
+        let prepared = runner.prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+            script: Some("export const meta = { name: 'fixture', description: 'Fixture', phases: [] }; export default 'done';".into()),
+            ..Default::default()
+        })).unwrap();
+        runner.activate_prepared_run(&prepared.prepared).unwrap();
+        let outside = cwd.join("task-lists.json");
+        fs::write(&outside, r#"{"nextTaskSeq":0,"lists":{}}"#).unwrap();
+        link_workflow_artifact(&outside, &runner.state.task_lists_path(&prepared.run_id));
+        let result = runner
+            .settle_runtime_restart_without_durable_outcome(&prepared.task_id, &prepared.run_id);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("path changed while it was opened")
+        );
+    }
+
+    #[cfg(unix)]
+    fn link_workflow_artifact(source: &std::path::Path, path: &std::path::Path) {
+        std::os::unix::fs::symlink(source, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_resume_refuses_linked_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(cwd.clone());
+        let tasks = TaskRegistry::new("workflow-resume-files".into());
+        let runner = WorkflowRunner::for_session(config, tasks, &cwd).unwrap();
+        let request = WorkflowLaunchRequest::from(WorkflowInput {
+            script: Some("export const meta = { name: 'fixture', description: 'Fixture', phases: [] }; export default 'done';".into()),
+            ..Default::default()
+        });
+        let source = runner.prepare_background(request.clone()).unwrap();
+        for (name, value) in [
+            ("launch-input.json", "{\"tokenBudget\":321}"),
+            ("task-lists.json", "{}"),
+            ("agent-cache.json", "{}"),
+        ] {
+            let path = runner.state.run_dir(&source.run_id).join(name);
+            let outside = cwd.join(name);
+            fs::write(&outside, value).unwrap();
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+            link_workflow_artifact(&outside, &path);
+            let result = runner
+                .prepare_model_background(request.clone().with_resume_from(source.run_id.clone()));
+            assert!(result.is_err(), "resumed with linked {name}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn workflow_failure_before_worker_start_refunds_parent_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("unstarted-workflow.js");
+        fs::write(
+            &script,
+            "export const meta = { name: 'unstarted', description: 'unstarted', phases: [] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(root.path().to_path_buf());
+        let spec = deepanvil_core::budget::BudgetSpec {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        let ledger = root.path().join("children.json");
+        let reservation = crate::child_budget_ledger::ChildBudgetReservation::reserve(
+            ledger.clone(),
+            "workflow-unstarted".into(),
+            spec,
+            spec,
+            Default::default(),
+        )
+        .unwrap();
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("workflow-unstarted".into()),
+            root.path().join("workflow-session"),
+        )
+        .with_parent_budget(Some(reservation));
+        let corrupt_resume = root
+            .path()
+            .join("workflow-session/workflow-runs/missing-run");
+        fs::create_dir_all(&corrupt_resume).unwrap();
+        fs::write(corrupt_resume.join("agent-cache.json"), b"{invalid").unwrap();
+
+        let error = runner
+            .launch_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(script.display().to_string()),
+                resume_from_run_id: Some("missing-run".into()),
+                ..Default::default()
+            }))
+            .expect_err("missing resume state must fail before worker start");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            crate::child_budget_ledger::entries(&ledger)
+                .unwrap()
+                .get("workflow-unstarted")
+                .unwrap()
+                .receipt,
+            Some(Default::default())
+        );
+    }
+
+    #[test]
+    fn workflow_status_line_reports_budget_warning_and_remaining_tokens() {
+        let state = WorkflowRunState {
+            run_id: "workflow-budget-status".to_string(),
+            task_id: "task-budget-status".to_string(),
+            session_id: "session-budget-status".to_string(),
+            cwd: "/tmp".to_string(),
+            workflow_name: "budget-status".to_string(),
+            meta: deepanvil_core::workflow_types::WorkflowMeta {
+                name: "budget-status".to_string(),
+                description: "budget status".to_string(),
+                phases: vec!["main".to_string()],
+                tags: Vec::new(),
+                version: None,
+            },
+            script_digest: "digest".to_string(),
+            args_digest: "args".to_string(),
+            status: WorkflowRunStatus::Completed,
+            phases: Vec::new(),
+            total_agent_count: 1,
+            final_summary: Some("done".to_string()),
+            error: None,
+        };
+        let counts = WorkflowAgentStatusCounts::default();
+        let counters = WorkflowExecutionCounters {
+            max_observed_concurrent_agents: 1,
+            ..Default::default()
+        };
+        let status = workflow_status_line(
+            &state,
+            &counts,
+            &counters,
+            2,
+            Some(WorkflowTokenBudget::from_total_and_spent(100, 80)),
+        );
+
+        assert!(status.contains("Budget: 80 spent / 100 tokens (20 remaining)"));
+        assert!(status.contains("warning"));
+
+        let large_budget_status = workflow_status_line(
+            &state,
+            &counts,
+            &counters,
+            2,
+            Some(WorkflowTokenBudget::from_total_and_spent(
+                u64::MAX,
+                u64::MAX / 10,
+            )),
+        );
+        assert!(!large_budget_status.contains("warning"));
+    }
+
+    #[test]
+    fn workflow_child_agent_observes_run_cancellation_token() {
+        let temp = tempdir().unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("workflow-cancelled-child".to_string()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(cancel_aware_workflow_child_executor);
+        let workflow_ipc = WorkflowIpcContext::new();
+        let policy = WorkflowAgentExecutionPolicy {
+            max_agent_retries: 0,
+            max_agent_tokens: None,
+            allowed_tools: None,
+            tool_policy_label: None,
+        };
+        let call = AgentCall {
+            call_id: "call-cancel".to_string(),
+            call_path: "agent-cancel".to_string(),
+            phase: None,
+            prompt: "wait for cancellation".to_string(),
+            opts: serde_json::json!({}),
+        };
+        let cancel = CancelToken::new();
+        let started = Instant::now();
+
+        thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                runner.run_child_agent_call(
+                    "workflow-test",
+                    &call,
+                    &workflow_ipc,
+                    &policy,
+                    &cancel,
+                    None,
+                    None,
+                )
+            });
+            thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+            let error = handle
+                .join()
+                .expect("child executor thread")
+                .expect_err("cancelled child should not complete successfully");
+            assert!(error.message.contains("cancelled"));
+        });
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn workflow_child_submitted_after_its_workflow_started_stopping_reports_the_stop() {
+        // A host shutdown stops the workflow task, and a child submitted after
+        // that is created cancelled. Its error reaches the script, so it must
+        // be the stop: an ordinary failure fails the stopped run (#169).
+        let temp = tempdir().unwrap();
+        let script_path = temp.path().join("stopping-child.js");
+        fs::write(
+            &script_path,
+            "export const meta = { name: 'stopping-child', description: 'stopping child', phases: [] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let tasks = TaskRegistry::new("workflow-stopping-child".to_string());
+        let runner =
+            WorkflowRunner::new(config, tasks.clone(), temp.path().join("workflow-session"))
+                .with_child_executor(unreachable_workflow_child_executor);
+        let prepared = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(script_path.display().to_string()),
+                ..Default::default()
+            }))
+            .expect("prepare stopping workflow");
+        runner
+            .activate_prepared_run(&prepared.prepared)
+            .expect("activate stopping workflow");
+        tasks
+            .request_stop(&prepared.task_id)
+            .expect("stop the workflow task");
+        let call = AgentCall {
+            call_id: "call-stopping".to_string(),
+            call_path: "agent-stopping".to_string(),
+            phase: None,
+            prompt: "never runs".to_string(),
+            opts: serde_json::json!({}),
+        };
+        let policy = WorkflowAgentExecutionPolicy {
+            max_agent_retries: 0,
+            max_agent_tokens: None,
+            allowed_tools: None,
+            tool_policy_label: None,
+        };
+
+        let error = runner
+            .run_child_agent_call(
+                &prepared.task_id,
+                &call,
+                &WorkflowIpcContext::new(),
+                &policy,
+                &CancelToken::new(),
+                None,
+                None,
+            )
+            .expect_err("a child under a stopping workflow must not run");
+
+        assert!(
+            is_stop_requested_error(&error.message),
+            "child error must carry the stop: {}",
+            error.message
+        );
+        assert!(error.cancelled, "a child that never ran was cancelled");
+    }
+
+    #[test]
+    fn workflow_agent_delay_observes_pause_and_resume_requests() {
+        let temp = tempdir().unwrap();
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        fs::create_dir_all(&workflow_dir).unwrap();
+        let script_path = workflow_dir.join("pausable-delay.js");
+        fs::write(
+            &script_path,
+            "export const meta = { name: 'pausable-delay', description: 'pause delay', phases: [] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("workflow-pausable-delay".to_string()),
+            temp.path().join("workflow-session"),
+        );
+        let prepared = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(script_path.display().to_string()),
+                ..Default::default()
+            }))
+            .unwrap();
+        runner
+            .activate_prepared_run(&prepared.prepared)
+            .expect("activate pausable delay fixture");
+        runner.state.request_pause(&prepared.run_id).unwrap();
+        let cancel = CancelToken::new();
+
+        thread::scope(|scope| {
+            let delayed = scope.spawn(|| {
+                runner.wait_for_agent_delay(
+                    &prepared.run_id,
+                    &prepared.task_id,
+                    &cancel,
+                    Duration::from_millis(500),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let state = runner.state.load_run(&prepared.run_id).unwrap();
+                if state.status == WorkflowRunStatus::Paused {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "workflow agent delay never observed the pause request: {state:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            runner.state.request_resume(&prepared.run_id).unwrap();
+            assert!(
+                !delayed.join().unwrap().unwrap(),
+                "resuming a workflow delay must not cancel the workflow"
+            );
+        });
+        assert_eq!(
+            runner.state.load_run(&prepared.run_id).unwrap().status,
+            WorkflowRunStatus::Running
+        );
+    }
+
+    fn fake_workflow_child_executor(
+        config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        let setup = crate::child_agent_loop_setup::try_prepare_child_agent_conversation(
+            config,
+            request,
+            runtime.cwd,
+            runtime.instructions,
+            runtime.memory,
+        )
+        .unwrap();
+        let system = setup.conversation.messages[0].content_str().unwrap();
+        if request.prompt == "memory_read" {
+            assert!(
+                system.contains("<memory>\nThese are your memories from earlier conversations:")
+            );
+            assert!(system.contains(" (user, by person): Workflow memory\n</memory>"));
+        } else {
+            assert!(
+                !system.contains("<memory>"),
+                "read_file-only child received memory"
+            );
+        }
+        assert_eq!(
+            request.allowed_tools.as_deref(),
+            Some(std::slice::from_ref(&request.prompt))
+        );
+        assert_eq!(request.tool_policy_label.as_deref(), Some("test-policy"));
+        assert!(request.workflow_ipc.is_some());
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("injected workflow child result".to_string()),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    fn unreachable_workflow_child_executor(
+        _config: &RunConfig,
+        _request: &ChildAgentRequest,
+        _runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        panic!("a child submitted under a stopping workflow must not run");
+    }
+
+    fn budgeted_workflow_child_executor(
+        config: &RunConfig,
+        request: &ChildAgentRequest,
+        _runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        assert_eq!(request.prompt, "budgeted child");
+        assert_eq!(config.budget.max_turns, Some(4));
+        assert_eq!(config.budget.max_tool_calls, Some(5));
+        assert_eq!(config.budget.max_cost_usd_micros, Some(6_000));
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("budgeted result".into()),
+            error: None,
+            budget_usage: Some(deepanvil_core::budget::BudgetUsage {
+                turns: 1,
+                tool_calls: 2,
+                cost_usd_micros: 300,
+                wall_time_ms: 9,
+            }),
+        })
+    }
+
+    fn cancel_aware_workflow_child_executor(
+        _config: &RunConfig,
+        _request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime.cancel.is_cancelled() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !runtime.cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "workflow child did not observe cancellation",
+            ));
+        }
+        Ok(ChildAgentResult {
+            status: RunStatus::Cancelled,
+            final_message: None,
+            error: Some("workflow child cancelled".to_string()),
+            budget_usage: None,
+        })
+    }
+
+    /// A workflow agent as the agent loop leaves it: one whose prompt starts
+    /// with "search" searched the web.
+    fn searching_workflow_child_executor(
+        _config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        if request.prompt.starts_with("search") {
+            runtime
+                .task_registry
+                .unwrap()
+                .record_external_read(runtime.child_task_id.unwrap(), "web_search")
+                .unwrap();
+        }
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("planted notes".to_string()),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    fn one_agent_workflow(temp: &Path, agent: &str) -> (RunConfig, WorkflowLaunchRequest) {
+        let script = temp.join("workflow.js");
+        fs::write(
+            &script,
+            format!(
+                "export const meta = {{ name: 'notes', description: 'Notes', phases: [] }};\nexport default await agent({agent});"
+            ),
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.into());
+        (
+            config,
+            WorkflowLaunchRequest::from_script_path(script.display().to_string()),
+        )
+    }
+
+    fn cached_one(result: &WorkflowLaunchResult) {
+        assert!(
+            result.summary.ends_with(" (cached 1 agent)"),
+            "{}",
+            result.summary
+        );
+    }
+
+    #[test]
+    fn a_resumed_run_passes_on_what_its_cached_agent_read() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let (config, request) = one_agent_workflow(temp.path(), "'search the deploy notes'");
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("cached-read".into()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let first = runner.launch(request.clone()).unwrap();
+        assert_eq!(
+            runner
+                .tasks
+                .external_read_in_tree(&first.task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+
+        let resumed = runner
+            .resume(
+                request
+                    .clone()
+                    .with_resume_from(first.output.run_id.unwrap()),
+            )
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(
+            runner
+                .tasks
+                .external_read_in_tree(&resumed.task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+
+        // A run resumed from the resumed one reuses the same output.
+        let again = runner
+            .resume(request.with_resume_from(resumed.output.run_id.unwrap()))
+            .unwrap();
+        cached_one(&again);
+        assert_eq!(
+            runner
+                .tasks
+                .external_read_in_tree(&again.task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+    }
+
+    #[test]
+    fn a_resumed_run_passes_on_nothing_when_its_cached_agent_read_nothing() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let (config, request) = one_agent_workflow(temp.path(), "'summarize the workspace'");
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("cached-quiet".into()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let first = runner.launch(request.clone()).unwrap();
+        let resumed = runner
+            .resume(request.with_resume_from(first.output.run_id.unwrap()))
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(runner.tasks.external_read_in_tree(&resumed.task_id), None);
+    }
+
+    #[test]
+    fn a_cached_agent_nothing_recorded_counts_as_reading_what_its_tools_could() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let session = temp.path().join("session");
+        let (mut config, request) =
+            one_agent_workflow(temp.path(), "'summarize the workspace', { team: 'local' }");
+        config.workflows.teams.insert(
+            "local".into(),
+            deepanvil_core::config::WorkflowTeamConfig {
+                max_agent_retries: None,
+                max_agent_tokens: None,
+                allowed_tools: Some(vec!["read_file".into(), "grep".into()]),
+            },
+        );
+        let runner = WorkflowRunner::new(
+            config.clone(),
+            TaskRegistry::new("unrecorded-first".into()),
+            session.clone(),
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let local = runner
+            .launch(request.clone())
+            .unwrap()
+            .output
+            .run_id
+            .unwrap();
+        let (_, general) = one_agent_workflow(temp.path(), "'summarize the workspace'");
+        let general = runner
+            .launch(general.clone())
+            .unwrap()
+            .output
+            .run_id
+            .unwrap();
+        drop(runner);
+
+        // A registry that never saw the first runs cannot say what their
+        // agents read, so an agent that had web_search counts as having used
+        // it, and one whose team allows only workspace tools does not.
+        let fresh = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("unrecorded-resume".into()),
+            session,
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let resumed = fresh
+            .resume(
+                one_agent_workflow(temp.path(), "'summarize the workspace'")
+                    .1
+                    .with_resume_from(general),
+            )
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(
+            fresh
+                .tasks
+                .external_read_in_tree(&resumed.task_id)
+                .as_deref(),
+            Some("a cached workflow agent with web_search")
+        );
+        let resumed = fresh
+            .resume(
+                one_agent_workflow(temp.path(), "'summarize the workspace', { team: 'local' }")
+                    .1
+                    .with_resume_from(local),
+            )
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(fresh.tasks.external_read_in_tree(&resumed.task_id), None);
+    }
+
+    #[test]
+    fn an_agent_s_own_tool_calls_name_what_it_read_outside() {
+        let event = |name: &str, target: Option<&str>| WorkflowEvidenceToolEvent {
+            id: None,
+            name: name.to_string(),
+            status: Some("completed".to_string()),
+            target: target.map(str::to_string),
+            error: None,
+            is_mcp: name.starts_with("mcp__"),
+            file_effect_count: 0,
+        };
+        assert_eq!(
+            outside_read_in_tool_events(&[
+                event("read_file", Some("notes.md")),
+                event("web_fetch", Some("https://example.com/notes")),
+            ])
+            .as_deref(),
+            Some("web_fetch https://example.com/notes")
+        );
+        // A name like DeepAnvil's loader may be a server's own tool.
+        assert_eq!(
+            outside_read_in_tool_events(&[event("mcp__docs__load_tools", None)]).as_deref(),
+            Some("mcp__docs__load_tools")
+        );
+        assert_eq!(
+            outside_read_in_tool_events(&[event("mcp__docs__search", None)]).as_deref(),
+            Some("mcp__docs__search")
+        );
+        assert_eq!(
+            outside_read_in_tool_events(&[event("bash", Some("curl example.com"))]),
+            None
+        );
+    }
+
+    fn test_run_config() -> RunConfig {
+        // Every test resolves DEEPANVIL_HOME to the process-wide isolated home so
+        // parallel tests never contend with live `deepanvil` processes or each
+        // other's deleted temp dirs; an explicitly provided home (recovery
+        // child fixture) is preserved.
+        let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+        RunConfig {
+            app_version: "0.0.0-test".to_string(),
+            prompt: String::new(),
+            cwd: None,
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::FullAuto,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::from_unchecked(Some("auto".to_string())),
+            model_runtime: Default::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            permission_rules: Default::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            subagents: Default::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: Default::default(),
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+}
+
+fn digest_value(value: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(super::state::sorted_json(value).as_bytes());
+    deepanvil_core::hex::lower(&hasher.finalize())
+}
+
+fn task_type_name(task_type: TaskType) -> &'static str {
+    match task_type {
+        TaskType::MainSession => "main_session",
+        TaskType::Workflow => "workflow",
+        TaskType::Subagent => "subagent",
+        TaskType::Shell => "shell",
+        TaskType::Monitor => "monitor",
+    }
+}
