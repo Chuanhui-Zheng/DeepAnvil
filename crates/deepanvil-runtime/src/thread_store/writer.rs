@@ -4033,3 +4033,809 @@ mod tests {
             .get_or_init(Mutex::default)
             .lock()
             .unwrap()
+            .insert(path.clone());
+        let prepare = SessionRecord::SurfaceCommitPrepared {
+            commit_id: uuid::Uuid::now_v7().to_string(),
+            event_count: 1,
+            batch_digest: vec![0; 32],
+            cursor_before: 0,
+            cursor_after: 1,
+            durable_revision: 2,
+            batch: None,
+        };
+        let error = write_durable_record(&path, &prepare).unwrap_err();
+        assert_eq!(error.to_string(), "injected prepare sync failure");
+        assert!(
+            fs::read(&path).unwrap() == prefix,
+            "the failed prepare remained in the transcript"
+        );
+    }
+    use crate::alarms::Alarm;
+    use deepanvil_core::approval_rules::PermissionRules;
+    use deepanvil_core::event_schema::{EVENT_SCHEMA_VERSION, EventType};
+    use deepanvil_core::thread_identity::TurnId;
+    use deepanvil_core::thread_item_projection::{CompletedModelResponse, ModelResponseIdentity};
+    use deepanvil_provider::prompt_cache::PromptCacheCheckpoint;
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const APPEND_PROBE_PATH: &str = "DEEPANVIL_THREAD_STORE_APPEND_PROBE_PATH";
+    const APPEND_PROBE_WORKER: &str = "DEEPANVIL_THREAD_STORE_APPEND_PROBE_WORKER";
+    const APPEND_PROBE_COUNT: &str = "DEEPANVIL_THREAD_STORE_APPEND_PROBE_COUNT";
+
+    #[test]
+    fn catalog_scheduled_run_consumes_only_through_the_first_turn_record() {
+        let startup = r#"{"type":"conversation.message","message":{"role":"system","content":"system prompt"}}"#;
+        let first_turn =
+            r#"{"type":"conversation.message","message":{"role":"user","content":"do the work"}}"#;
+        let prefix = format!("{startup}\n{first_turn}\n");
+        let history = format!("{prefix}{}", format!("{first_turn}\n").repeat(10_000));
+        let mut reader = io::Cursor::new(history.as_bytes());
+        assert!(!catalog_scheduled_run(&mut reader).unwrap());
+        assert_eq!(reader.position(), prefix.len() as u64);
+    }
+
+    fn usage(input_tokens: u64, output_tokens: u64, cache_tokens: u64, cost: f64) -> UsageTotals {
+        UsageTotals {
+            input_tokens,
+            output_tokens,
+            cache_tokens,
+            estimated_cost_usd: cost,
+            service: Default::default(),
+        }
+    }
+
+    fn assert_usage(actual: UsageTotals, expected: UsageTotals) {
+        assert_eq!(actual.input_tokens, expected.input_tokens);
+        assert_eq!(actual.output_tokens, expected.output_tokens);
+        assert_eq!(actual.cache_tokens, expected.cache_tokens);
+        assert!(
+            (actual.estimated_cost_usd - expected.estimated_cost_usd).abs() < 1e-12,
+            "expected cost {}, got {}",
+            expected.estimated_cost_usd,
+            actual.estimated_cost_usd
+        );
+    }
+
+    #[test]
+    fn prompt_queue_snapshot_preserves_input_required_for_recovery_bits_spec_ut() {
+        let path = tempfile::NamedTempFile::new().expect("temporary prompt queue store");
+        let recovery_input = "recover token=test-queue-recovery-value";
+        let snapshot = crate::prompt_queue::PromptQueueSnapshot {
+            revision: crate::prompt_queue::QueueRevision::from_u64(3),
+            paused: true,
+            items: vec![crate::prompt_queue::QueuedSubmission {
+                id: crate::prompt_queue::QueuedSubmissionId::new(),
+                client_user_message_id: crate::prompt_queue::ClientUserMessageId::new(),
+                input: crate::prompt_queue::PromptQueueInput::text(recovery_input),
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+            }],
+            dispatch: None,
+            closed: None,
+            returned: Vec::new(),
+        };
+
+        write_prompt_queue_snapshot(path.path(), &snapshot).expect("persist prompt queue snapshot");
+        let recovered =
+            read_prompt_queue_snapshot(path.path()).expect("recover prompt queue snapshot");
+
+        assert_eq!(recovered, snapshot);
+        assert_eq!(recovered.items[0].input.text, recovery_input);
+    }
+
+    fn schedules_record() -> SchedulesRecord {
+        SchedulesRecord {
+            pending_deliveries: Vec::new(),
+            ignorable: true,
+            version: 1,
+            next_id: 2,
+            tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn schedules_snapshot_writes_version_and_skip_mark_first() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut record = schedules_record();
+        record.ignorable = false;
+        SessionWriter::write_schedules_snapshot(file.path(), &record).unwrap();
+        let bytes = fs::read(file.path()).unwrap();
+        assert!(
+            bytes.starts_with(
+                br#"{"type":"runtime.schedules.snapshot","ignorable":true,"version":1,"#
+            )
+        );
+        assert_eq!(
+            SessionWriter::read_schedules_snapshot(file.path()).unwrap(),
+            Some(schedules_record())
+        );
+    }
+
+    #[test]
+    fn schedules_snapshot_latest_wins_and_survives_a_rewrite() {
+        let (_directory, path, _writer) = new_transcript();
+        let first = schedules_record();
+        let mut latest = first.clone();
+        latest.next_id = 5;
+        SessionWriter::write_schedules_snapshot(&path, &first).unwrap();
+        SessionWriter::write_schedules_snapshot(&path, &latest).unwrap();
+        assert_eq!(
+            SessionWriter::read_schedules_snapshot(&path)
+                .unwrap()
+                .as_ref(),
+            Some(&latest)
+        );
+        let records = iter_records(&path, HydrateImages::All)
+            .unwrap()
+            .require_metadata();
+        rewrite_records_unlocked(&path, records).unwrap();
+        assert_eq!(
+            SessionWriter::read_schedules_snapshot(&path).unwrap(),
+            Some(latest)
+        );
+        assert!(read_transcript(&path).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn schedules_snapshot_and_alarms_read_independently_in_either_order() {
+        for schedules_first in [true, false] {
+            let (_directory, path, _writer) = new_transcript();
+            let schedules = schedules_record();
+            let alarms = alarms_record();
+            if schedules_first {
+                SessionWriter::write_schedules_snapshot(&path, &schedules).unwrap();
+                SessionWriter::write_alarms_snapshot(&path, &alarms).unwrap();
+            } else {
+                SessionWriter::write_alarms_snapshot(&path, &alarms).unwrap();
+                SessionWriter::write_schedules_snapshot(&path, &schedules).unwrap();
+            }
+            assert_eq!(
+                SessionWriter::read_schedules_snapshot(&path).unwrap(),
+                Some(schedules)
+            );
+            assert_eq!(
+                SessionWriter::read_alarms_snapshot(&path).unwrap(),
+                Some(alarms)
+            );
+        }
+    }
+
+    #[test]
+    fn schedules_snapshot_is_absent_in_a_transcript_without_one() {
+        let (_directory, path, _writer) = new_transcript();
+        assert_eq!(SessionWriter::read_schedules_snapshot(&path).unwrap(), None);
+    }
+
+    fn alarms_record() -> AlarmsRecord {
+        AlarmsRecord {
+            ignorable: true,
+            version: 1,
+            next_id: 2,
+            alarms: vec![Alarm {
+                id: "a1".to_string(),
+                note: "look at CI run 123".to_string(),
+                set_at_ms: 1_796_134_920_000,
+                due_at_ms: 1_796_135_520_000,
+            }],
+            external_reads: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_marked_notice_with_secrets_reads_back_whole_for_people_and_the_model() {
+        use deepanvil_core::external_content::{ExternalSource, mark_repeatably, unmark};
+        let source = ExternalSource::new(
+            "subagent",
+            Some("via web_fetch https://example.com/status?token=abc123"),
+        );
+        for report in ["Status ok. api_key=\"abc", "Status ok. token='abc"] {
+            let (_directory, path, mut writer) = new_transcript();
+            let marked = mark_repeatably(&source, report);
+            let notice = format!(
+                "<task-notification>Child agent a finished:\n{marked}\nCheck it.</task-notification>"
+            );
+            writer
+                .append_message(&Message::system(notice.clone()))
+                .unwrap();
+            let transcript = read_transcript(&path).unwrap();
+            let Some(Message::System { content, .. }) = transcript.messages.last() else {
+                panic!("no notice")
+            };
+            assert!(!content.contains("abc"), "{content}");
+            // The model reads after a resume the same opening line it read
+            // before, and the block still closes.
+            assert_eq!(content.lines().nth(1), marked.lines().next(), "{content}");
+            assert!(
+                content.ends_with("\nCheck it.</task-notification>"),
+                "{content}"
+            );
+            // People see no marker lines.
+            let shown = unmark(content);
+            assert!(!shown.contains("external-data"), "{shown}");
+            assert_eq!(
+                shown,
+                format!(
+                    "<task-notification>Child agent a finished:\n{}\nCheck it.</task-notification>",
+                    deepanvil_core::history_redaction::redact_sensitive_text(report)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_image_description_keeps_its_closing_marker_whatever_its_tail() {
+        use deepanvil_core::conversation::{IMAGE_ANALYSIS_MESSAGE_PREFIX, is_internal_image_analysis};
+        use deepanvil_core::external_content::{ExternalSource, mark, marked_sources, unmark};
+        use deepanvil_core::history_redaction::redact_sensitive_text;
+        let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
+        let mut unclosed = Vec::new();
+        for tail in [
+            "token: abc123",
+            "api_key=\"abc",
+            "sk-proj-0123456789abcdefghij",
+        ] {
+            let (_directory, path, mut writer) = new_transcript();
+            let text = format!("A text editor. {tail}");
+            let record = format!(
+                "{IMAGE_ANALYSIS_MESSAGE_PREFIX}{}]\n{}",
+                "a".repeat(64),
+                serde_json::json!({
+                    "trust": "untrusted_observation_data",
+                    "description": mark(&screen, &text),
+                    "image_count": 1,
+                    "query": "what is this?",
+                    "provenance": null,
+                })
+            );
+            assert!(is_internal_image_analysis(&record));
+            writer.enter_turn(TurnId::new());
+            writer.append_message(&Message::user(record)).unwrap();
+            let saved = read_transcript(&path).unwrap().messages;
+            let Some(Message::User { content, .. }) = saved.last() else {
+                panic!("{saved:?}");
+            };
+            assert!(is_internal_image_analysis(content), "{tail}: {content}");
+            let (_, body) = content.split_once('\n').unwrap();
+            let saved_record: serde_json::Value = serde_json::from_str(body).unwrap();
+            let description = saved_record["description"].as_str().unwrap();
+            // A reload finds the block, so the turn's read is rebuilt.
+            if marked_sources(description) != [screen.clone()] {
+                unclosed.push(format!("{tail}: {description}"));
+                continue;
+            }
+            // The description is redacted as it would be unmarked.
+            assert_eq!(unmark(description), redact_sensitive_text(&text), "{tail}");
+            assert_ne!(redact_sensitive_text(&text), text, "{tail}");
+        }
+        assert!(unclosed.is_empty(), "{unclosed:#?}");
+    }
+
+    #[test]
+    fn a_resumed_session_shows_people_no_marker_lines() {
+        use deepanvil_core::conversation::RawToolCall;
+        use deepanvil_core::external_content::{ExternalSource, mark};
+        let (_directory, path, mut writer) = new_transcript();
+        let page =
+            ExternalSource::new("web_fetch", Some("https://example.com/status?token=abc123"));
+        let messages = [
+            Message::user("check the status".to_string()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "fetch".to_string(),
+                    function_name: "web_fetch".to_string(),
+                    arguments: r#"{"url":"https://example.com/status"}"#.to_string(),
+                }],
+                cut_short: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "fetch".to_string(),
+                content: format!(
+                    "{}\n[output truncated]",
+                    mark(&page, "{\"result\":\"ok\\nTOKEN=hunter2\"}")
+                ),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+        writer.enter_turn(TurnId::new());
+        for message in &messages {
+            writer.append_message(message).unwrap();
+        }
+        let resumed = read_transcript(&path).unwrap().messages;
+        let turns = crate::thread_store::projection::messages_to_thread_turns(
+            "thread",
+            &resumed,
+            usize::MAX,
+            crate::thread_store::types::TurnItemsView::Full,
+        );
+        let items = turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .collect::<Vec<_>>();
+        let shown = serde_json::to_string(&items).unwrap();
+        assert!(shown.contains("[output truncated]"), "{shown}");
+        for hidden in ["external-data", "abc", "hunter2"] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
+        }
+    }
+
+    #[test]
+    fn an_alarms_record_is_written_with_the_skip_mark() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut record = alarms_record();
+        record.ignorable = false;
+        SessionWriter::write_alarms_snapshot(file.path(), &record).unwrap();
+        let bytes = fs::read(file.path()).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(line["type"], "runtime.alarms.snapshot");
+        assert_eq!(line["ignorable"], true);
+        assert_eq!(line["version"], 1);
+        assert_eq!(bytes, concat!(
+            r#"{"type":"runtime.alarms.snapshot","ignorable":true,"version":1,"next_id":2,"alarms":[{"id":"a1","note":"look at CI run 123","set_at_ms":1796134920000,"due_at_ms":1796135520000}]}"#,
+            "\n",
+        ).as_bytes());
+    }
+
+    #[test]
+    fn the_latest_alarms_record_wins_and_survives_a_rewrite() {
+        let (_directory, path, _writer) = new_transcript();
+        let first = alarms_record();
+        let mut latest = alarms_record();
+        latest.next_id = 3;
+        latest.alarms[0].id = "a2".to_string();
+        latest.alarms[0].note = "latest alarm".to_string();
+
+        assert_eq!(SessionWriter::read_alarms_snapshot(&path).unwrap(), None);
+        SessionWriter::write_alarms_snapshot(&path, &first).unwrap();
+        SessionWriter::write_alarms_snapshot(&path, &latest).unwrap();
+        assert_eq!(
+            SessionWriter::read_alarms_snapshot(&path).unwrap().as_ref(),
+            Some(&latest)
+        );
+
+        let records = iter_records(&path, HydrateImages::All)
+            .unwrap()
+            .require_metadata();
+        rewrite_records_unlocked(&path, records).unwrap();
+        assert_eq!(
+            SessionWriter::read_alarms_snapshot(&path).unwrap(),
+            Some(latest)
+        );
+        assert!(read_transcript(&path).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn an_alarms_note_is_redacted_with_the_session() {
+        let mut record = alarms_record();
+        record.alarms[0].note = "api_key: abc123".to_string();
+        record.alarms.push(Alarm {
+            id: "a2".to_string(),
+            note: "db.password=hunter2".to_string(),
+            ..record.alarms[0].clone()
+        });
+        record.next_id = 3;
+        let SessionRecord::AlarmsSnapshot(redacted) =
+            redact_session_record(&SessionRecord::AlarmsSnapshot(record.clone()))
+        else {
+            panic!("expected an alarms snapshot");
+        };
+        record.alarms[0].note = "api_key: <redacted>".to_string();
+        record.alarms[1].note = "db.password=<redacted>".to_string();
+        assert_eq!(redacted, record);
+    }
+
+    #[test]
+    fn prompt_cache_checkpoint_record_round_trips_without_changing_transcript() {
+        let (_directory, path, mut writer) = new_transcript();
+        let turn_id = TurnId::new();
+        writer.enter_turn(turn_id.clone());
+        writer
+            .append_message(&Message::user("visible message".to_string()))
+            .expect("write conversation message");
+        writer
+            .append_usage(usage(11, 3, 7, 0.01))
+            .expect("write usage");
+        writer.complete("success").expect("write completion");
+        let before = read_transcript(&path).expect("read baseline transcript");
+
+        writer
+            .append_prompt_cache_checkpoint(
+                turn_id,
+                PromptCacheCheckpoint {
+                    version: 1,
+                    scope_sha256: "a".repeat(64),
+                    message_prefix_sha256: "b".repeat(64),
+                    message_count: 1,
+                    tool_schema_sha256: "c".repeat(64),
+                    tool_count: 0,
+                },
+            )
+            .expect("append cache checkpoint");
+
+        let raw = fs::read_to_string(&path).expect("read JSONL");
+        assert!(raw.contains("\"type\":\"provider.prompt_cache_checkpoint\""));
+        let records = read_records(&path).expect("read checkpoint record");
+        assert!(records.iter().any(|record| {
+            matches!(record, SessionRecord::PromptCacheCheckpoint(record)
+                if record.checkpoint.message_count == 1 && record.checkpoint.tool_count == 0)
+        }));
+
+        let after = read_transcript(&path).expect("read transcript with checkpoint");
+        assert_eq!(after.messages.len(), before.messages.len());
+        assert_eq!(after.usage, before.usage);
+        assert_eq!(after.completion_status, before.completion_status);
+        assert_eq!(after.completion_error, before.completion_error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_reader_rejects_fifo_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir().expect("temporary transcript directory");
+        let fifo = directory.path().join("blocked.jsonl");
+        let fifo_path = CString::new(fifo.as_os_str().as_encoded_bytes()).expect("FIFO path");
+        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(open_history_reader(&fifo).is_err());
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("history reader waited for FIFO writer"),
+            "history reader accepted a FIFO"
+        );
+    }
+
+    fn new_transcript() -> (tempfile::TempDir, PathBuf, SessionWriter) {
+        let directory = tempfile::tempdir().expect("temporary transcript directory");
+        let path = directory.path().join("resume-usage.jsonl");
+        let meta = SessionMeta {
+            schema_version: 1,
+            session_id: "resume-usage".to_string(),
+            cwd: directory.path().display().to_string(),
+            provider: "mock".to_string(),
+            model: None,
+            title: "resume usage".to_string(),
+            created_at: Utc::now(),
+            parent_id: None,
+            agent_scope: None,
+            forked: false,
+            approval_mode: None,
+            active_permission_profile: None,
+            runtime_workspace_roots: Vec::new(),
+            permission_rules: PermissionRules::default(),
+            additional_working_directories: Vec::new(),
+            metadata_writable_directories: Vec::new(),
+            network_domain_permissions: Default::default(),
+            additional_fields: Default::default(),
+        };
+        write_record(&path, &SessionRecord::Meta(meta)).expect("write metadata");
+        let writer = SessionWriter {
+            path: path.clone(),
+            conversation_records: Arc::new(Mutex::new(Vec::new())),
+            pending_background_replies: Arc::default(),
+            event_sequence_cursor: Arc::new(Mutex::new(0)),
+            degraded: Arc::new(AtomicBool::new(false)),
+            turn_id: None,
+            session_id: None,
+        };
+        (directory, path, writer)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completion_handle_prevents_transcript_replacement_until_closed() {
+        let (_directory, path, _writer) = new_transcript();
+        let pinned = open_completion_history_file(&path).unwrap();
+        let renamed = path.with_extension("renamed.jsonl");
+        assert!(
+            fs::rename(&path, &renamed).is_err(),
+            "open completion handle must deny delete sharing"
+        );
+        drop(pinned);
+        fs::rename(&path, &renamed).unwrap();
+    }
+
+    #[test]
+    fn completion_repairs_a_valid_recovery_tail_after_validation() {
+        for partial in [false, true] {
+            let (_directory, path, mut writer) = new_transcript();
+            writer.session_id = Some("resume-usage".into());
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("durable boundary".into()))
+                .unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            if partial {
+                bytes.extend_from_slice(b"{\"type\":\"session.usage\"");
+            } else {
+                assert_eq!(bytes.pop(), Some(b'\n'));
+            }
+            fs::write(&path, bytes).unwrap();
+            writer.complete("failed").unwrap();
+            assert!(matches!(read_records(&path).unwrap().last(),
+                Some(SessionRecord::Completed { status, .. }) if status == "failed"));
+        }
+    }
+
+    #[test]
+    fn completion_rejection_preserves_unterminated_history_bytes() {
+        for mismatched_meta in [false, true] {
+            for tail in [b"{\"type\":\"usage\"".as_slice(), b"{}".as_slice()] {
+                let (_directory, path, mut writer) = new_transcript();
+                writer.session_id = Some("resume-usage".into());
+                let original_meta = fs::read(&path).unwrap();
+                writer.enter_turn(TurnId::new());
+                writer
+                    .append_message(&Message::user("durable boundary".into()))
+                    .unwrap();
+                let mut replacement = if mismatched_meta {
+                    String::from_utf8(fs::read(&path).unwrap())
+                        .unwrap()
+                        .replace("resume-usage", "different-session")
+                        .into_bytes()
+                } else {
+                    original_meta
+                };
+                replacement.extend_from_slice(tail);
+                fs::write(&path, &replacement).unwrap();
+                assert!(writer.complete("failed").is_err());
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    replacement,
+                    "rejecting invalid recovery evidence must not repair or truncate its bytes"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn completion_rejects_symlink_history_like_the_resume_reader() {
+        let (_directory, path, mut writer) = new_transcript();
+        writer.session_id = Some("resume-usage".into());
+        writer.enter_turn(TurnId::new());
+        writer
+            .append_message(&Message::user("durable boundary".into()))
+            .unwrap();
+        let target = path.with_extension("target.jsonl");
+        fs::rename(&path, &target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &path) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return; // Windows without symlink privilege cannot construct this fixture.
+            }
+            panic!("create reparse fixture: {error}");
+        }
+        assert!(open_history_reader(&path).is_err());
+        let before = fs::read(&target).unwrap();
+        assert!(writer.complete("success").is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn completion_rejects_missing_or_changed_recovery_records() {
+        for damage in ["deleted", "truncated", "metadata", "boundary"] {
+            let (_directory, path, mut writer) = new_transcript();
+            writer.session_id = Some("resume-usage".into());
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("durable boundary".to_string()))
+                .unwrap();
+            let mut meta = read_session_meta(&path).unwrap();
+            match damage {
+                "deleted" => fs::remove_file(&path).unwrap(),
+                "truncated" => fs::write(&path, "").unwrap(),
+                "metadata" => {
+                    meta.session_id = "different-session".into();
+                    rewrite_records_unlocked(&path, [Ok(SessionRecord::Meta(meta))]).unwrap();
+                }
+                "boundary" => {
+                    rewrite_records_unlocked(&path, [Ok(SessionRecord::Meta(meta))]).unwrap()
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                writer.complete("success").is_err(),
+                "accepted {damage} history"
+            );
+            if damage == "deleted" {
+                assert!(!path.exists(), "completion recreated deleted log");
+            }
+        }
+        let (_directory, path, mut writer) = new_transcript();
+        writer.session_id = Some("resume-usage".into());
+        writer.enter_turn(TurnId::new());
+        writer
+            .append_message(&Message::user("durable boundary".to_string()))
+            .unwrap();
+        writer.complete("success").unwrap();
+        assert_eq!(
+            read_transcript(&path).unwrap().meta.session_id,
+            "resume-usage"
+        );
+    }
+
+    #[test]
+    fn concurrent_process_appends_keep_every_jsonl_record_intact() {
+        let (_directory, path, _writer) = new_transcript();
+        let workers = 4_u64;
+        let records_per_worker = 40_u64;
+        let mut children = (0..workers)
+            .map(|worker| spawn_append_probe(&path, worker, records_per_worker))
+            .collect::<Vec<_>>();
+
+        for child in &mut children {
+            wait_for_append_probe(child, Duration::from_secs(10));
+        }
+
+        let values = read_records(&path)
+            .expect("read concurrent transcript")
+            .into_iter()
+            .filter_map(|record| match record {
+                SessionRecord::Usage(usage) => Some(usage.input_tokens),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(values.len() as u64, workers * records_per_worker);
+        for worker in 0..workers {
+            for record in 0..records_per_worker {
+                assert!(values.contains(&(worker * 1_000 + record)));
+            }
+        }
+        assert_eq!(
+            fs::read(&path).expect("read transcript bytes").last(),
+            Some(&b'\n')
+        );
+    }
+
+    #[test]
+    fn blocked_append_reopens_the_rewritten_transcript_after_lock_release() {
+        let (_directory, path, _writer) = new_transcript();
+        let lock = acquire_file_lock(&path).expect("hold transcript lock");
+        let mut child = spawn_append_probe(&path, 9, 1);
+
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().expect("inspect blocked writer").is_none(),
+            "append probe bypassed the transcript sidecar lock"
+        );
+
+        rewrite_records_unlocked(&path, [Ok(SessionRecord::Usage(usage(7, 0, 0, 0.0)))])
+            .expect("rewrite transcript while owning lock");
+        drop(lock);
+        wait_for_append_probe(&mut child, Duration::from_secs(10));
+
+        let values = read_records(&path)
+            .expect("read rewritten transcript")
+            .into_iter()
+            .filter_map(|record| match record {
+                SessionRecord::Usage(usage) => Some(usage.input_tokens),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![7, 9_000]);
+    }
+
+    #[test]
+    fn compressed_and_plaintext_transcript_paths_share_one_process_lock() {
+        let (_directory, path, _writer) = new_transcript();
+        let compressed_path = path.with_extension("jsonl.zst");
+        let lock = acquire_file_lock(&compressed_path).expect("hold compressed transcript lock");
+        let mut child = spawn_append_probe(&path, 8, 1);
+
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().expect("inspect blocked writer").is_none(),
+            "plaintext append bypassed the compressed transcript lock"
+        );
+
+        drop(lock);
+        wait_for_append_probe(&mut child, Duration::from_secs(10));
+
+        let values = read_records(&path)
+            .expect("read transcript after compressed lock release")
+            .into_iter()
+            .filter_map(|record| match record {
+                SessionRecord::Usage(usage) => Some(usage.input_tokens),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![8_000]);
+    }
+
+    #[test]
+    fn latest_context_tokens_are_the_delta_between_usage_snapshots() {
+        let (_directory, path, mut writer) = new_transcript();
+        writer
+            .append_usage(usage(929_128, 10_260, 893_696, 0.06))
+            .expect("write penultimate usage snapshot");
+        writer
+            .append_usage(usage(970_611, 10_627, 935_040, 0.06))
+            .expect("write latest usage snapshot");
+
+        assert_eq!(read_latest_context_tokens(&path).unwrap(), Some(41_483));
+    }
+
+    #[test]
+    fn thread_store_append_probe_child() {
+        let Some(path) = std::env::var_os(APPEND_PROBE_PATH).map(PathBuf::from) else {
+            return;
+        };
+        let worker = std::env::var(APPEND_PROBE_WORKER)
+            .expect("append probe worker")
+            .parse::<u64>()
+            .expect("numeric append probe worker");
+        let count = std::env::var(APPEND_PROBE_COUNT)
+            .expect("append probe count")
+            .parse::<u64>()
+            .expect("numeric append probe count");
+        for record in 0..count {
+            write_record(
+                &path,
+                &SessionRecord::Usage(usage(worker * 1_000 + record, 0, 0, 0.0)),
+            )
+            .expect("append probe record");
+        }
+    }
+
+    fn spawn_append_probe(path: &Path, worker: u64, count: u64) -> Child {
+        Command::new(std::env::current_exe().expect("test executable"))
+            .env_remove("DEEPANVIL_HOME")
+            .args([
+                "--exact",
+                "thread_store::writer::tests::thread_store_append_probe_child",
+                "--nocapture",
+            ])
+            .env(APPEND_PROBE_PATH, path)
+            .env(APPEND_PROBE_WORKER, worker.to_string())
+            .env(APPEND_PROBE_COUNT, count.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn append probe")
+    }
+
+    fn wait_for_append_probe(child: &mut Child, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("poll append probe") {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                if let Some(mut stream) = child.stdout.take() {
+                    stream.read_to_end(&mut stdout).expect("read probe stdout");
+                }
+                if let Some(mut stream) = child.stderr.take() {
+                    stream.read_to_end(&mut stderr).expect("read probe stderr");
+                }
+                assert!(
+                    status.success(),
+                    "append probe failed: status={status}, stdout={}, stderr={}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr)
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("append probe timed out");
+    }
+
+    #[test]
+    fn manual_compaction_snapshot_is_one_atomic_resume_boundary() {
+        let (_directory, path, mut writer) = new_transcript();
