@@ -769,3 +769,774 @@ impl WorkflowAgentPermit {
     fn settle_usage(
         &mut self,
         tokens: u64,
+        budget_usage: Option<deepanvil_core::budget::BudgetUsage>,
+    ) -> io::Result<()> {
+        if !self.settled {
+            self.gate.settle_agent(self.reservation_tokens, tokens)?;
+            self.gate
+                .settle_agent_budget(self.budget_spec, budget_usage.unwrap_or_default())?;
+            self.settled = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WorkflowAgentPermit {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = self.gate.settle_agent(self.reservation_tokens, 0);
+            let _ = self
+                .gate
+                .settle_agent_budget(self.budget_spec, Default::default());
+        }
+        self.gate.finish_agent();
+    }
+}
+
+impl WorkflowRunner {
+    pub fn new(config: RunConfig, tasks: TaskRegistry, session_dir: PathBuf) -> Self {
+        let state = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+        let delegation = DelegationSnapshot::from_config(&config);
+        Self {
+            config,
+            delegation,
+            tasks,
+            session_dir,
+            state,
+            child_executor: execute_child_agent_loop,
+            progress_ingress: None,
+            provider_retries: None,
+            parent_budget: None,
+            parent_budget_receipt: Arc::new(Mutex::new(WorkflowParentBudgetReceipt {
+                usage: deepanvil_core::budget::BudgetUsage::default(),
+                complete: true,
+            })),
+        }
+    }
+
+    pub(crate) fn for_session(
+        config: RunConfig,
+        tasks: TaskRegistry,
+        cwd: &Path,
+    ) -> io::Result<Self> {
+        let workspace = config
+            .tools
+            .workspace_read_root
+            .clone()
+            .map_or_else(|| cwd.canonicalize(), Ok)?;
+        let session_dir = tasks.workflow_session_dir(&workspace)?;
+        let mut config = config;
+        config.tools.workspace_read_root = Some(workspace.clone());
+        let mut runner = Self::new(config, tasks.clone(), session_dir);
+        runner.state = runner.state.with_session(tasks, workspace);
+        Ok(runner)
+    }
+
+    pub(crate) fn with_parent_budget(
+        mut self,
+        reservation: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+    ) -> Self {
+        self.parent_budget = reservation;
+        self
+    }
+
+    fn record_parent_budget_usage(&self, usage: Option<deepanvil_core::budget::BudgetUsage>) {
+        let mut receipt = self
+            .parent_budget_receipt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match usage {
+            Some(usage) => receipt.usage.merge(usage),
+            None => receipt.complete = false,
+        }
+    }
+
+    fn settle_parent_budget(&self) -> io::Result<()> {
+        let Some(reservation) = self.parent_budget.as_ref() else {
+            return Ok(());
+        };
+        let receipt = *self
+            .parent_budget_receipt
+            .lock()
+            .map_err(|_| io::Error::other("workflow parent budget receipt poisoned"))?;
+        if receipt.complete {
+            reservation.settle(receipt.usage)?;
+        }
+        Ok(())
+    }
+
+    fn fail_before_workflow_start(&self, error: io::Error) -> io::Error {
+        match self.settle_parent_budget() {
+            Ok(()) => error,
+            Err(settlement) => io::Error::other(format!(
+                "{error}; failed to release the unstarted workflow budget: {settlement}"
+            )),
+        }
+    }
+
+    pub(crate) fn with_child_executor(
+        mut self,
+        child_executor: ChildAgentExecutor<SharedEventBuffer>,
+    ) -> Self {
+        self.child_executor = child_executor;
+        self
+    }
+
+    pub(crate) fn with_progress_ingress(
+        mut self,
+        progress_ingress: Option<Arc<dyn RuntimeWorkflowProgressIngress>>,
+    ) -> Self {
+        self.progress_ingress = progress_ingress;
+        self
+    }
+
+    pub(crate) fn with_provider_retries(
+        mut self,
+        hub: SurfaceHub,
+        operation_id: SurfaceOperationId,
+    ) -> Self {
+        self.provider_retries = Some(Arc::new(WorkflowProviderRetries {
+            hub,
+            operation_id,
+            waiting: Mutex::new(Vec::new()),
+        }));
+        self
+    }
+
+    pub fn launch(&self, request: WorkflowLaunchRequest) -> io::Result<WorkflowLaunchResult> {
+        let prepared = self.prepare_launch(request, ScriptPathAccess::User)?;
+        self.activate_prepared_run(&prepared)?;
+        self.execute_prepared(prepared)
+    }
+
+    pub fn resume(&self, request: WorkflowLaunchRequest) -> io::Result<WorkflowLaunchResult> {
+        let prepared = self.prepare_launch(request, ScriptPathAccess::User)?;
+        self.activate_prepared_run(&prepared)?;
+        self.execute_prepared(prepared)
+    }
+
+    pub fn launch_background(
+        &self,
+        request: WorkflowLaunchRequest,
+    ) -> io::Result<WorkflowBackgroundLaunch> {
+        let prepared = self.prepare_background(request)?;
+        self.activate_background(prepared)
+    }
+
+    pub(crate) fn prepare_background(
+        &self,
+        request: WorkflowLaunchRequest,
+    ) -> io::Result<PreparedWorkflowBackgroundLaunch> {
+        self.prepare_background_with_access(request, ScriptPathAccess::User)
+    }
+
+    pub(crate) fn prepare_model_background(
+        &self,
+        request: WorkflowLaunchRequest,
+    ) -> io::Result<PreparedWorkflowBackgroundLaunch> {
+        self.prepare_background_with_access(request, ScriptPathAccess::Model)
+    }
+
+    fn prepare_background_with_access(
+        &self,
+        request: WorkflowLaunchRequest,
+        access: ScriptPathAccess<'_>,
+    ) -> io::Result<PreparedWorkflowBackgroundLaunch> {
+        let prepared = self.prepare_launch(request, access)?;
+        let task_id = prepared.task_id.clone();
+        let run_id = prepared.run_id.clone();
+        let workflow_name = prepared.resolved.meta.name.clone();
+        let workflow_description = prepared.resolved.meta.description.clone();
+        let phases = prepared.resolved.meta.phases.clone();
+        let created_at_ms = prepared.created_at_ms;
+        Ok(PreparedWorkflowBackgroundLaunch {
+            task_id,
+            run_id,
+            workflow_name,
+            workflow_description,
+            phases,
+            created_at_ms,
+            prepared,
+        })
+    }
+
+    pub(crate) fn activate_background(
+        &self,
+        launch: PreparedWorkflowBackgroundLaunch,
+    ) -> io::Result<WorkflowBackgroundLaunch> {
+        let PreparedWorkflowBackgroundLaunch {
+            task_id,
+            run_id,
+            workflow_name,
+            workflow_description: _,
+            phases,
+            created_at_ms: _,
+            prepared,
+        } = launch;
+        let resumed_spent = self
+            .resumed_spent_tokens(prepared.request.input.resume_from_run_id.as_deref())
+            .map_err(|error| self.fail_before_workflow_start(error))?;
+        self.activate_prepared_run(&prepared)
+            .map_err(|error| self.fail_before_workflow_start(error))?;
+        if let Some(reservation) = &self.parent_budget {
+            reservation
+                .bind_task(&task_id)
+                .map_err(|error| self.fail_before_workflow_start(error))?;
+            self.tasks
+                .bind_child_budget(&task_id, reservation.clone())
+                .map_err(io::Error::other)
+                .map_err(|error| self.fail_before_workflow_start(error))?;
+        }
+        let output = WorkflowOutput {
+            status: "async_launched".to_string(),
+            task_id: task_id.clone(),
+            task_type: Some("local_workflow".to_string()),
+            workflow_name: Some(workflow_name.clone()),
+            run_id: Some(run_id.clone()),
+            summary: Some("Workflow launched".to_string()),
+            transcript_dir: Some(prepared.transcript_dir.display().to_string()),
+            script_path: Some(prepared.resolved.persisted_path.display().to_string()),
+            session_url: None,
+            budget: prepared
+                .request
+                .input
+                .token_budget
+                .map(|total| WorkflowTokenBudget::from_total_and_spent(total, resumed_spent)),
+        };
+        self.state
+            .write_worker_record(
+                &run_id,
+                &WorkflowWorkerRecord {
+                    pid: std::process::id(),
+                    active: true,
+                    started_at_ms: now_ms(),
+                    completed_at_ms: None,
+                },
+            )
+            .map_err(|error| self.fail_before_workflow_start(error))?;
+        let runner = self.clone();
+        let worker_task_id = task_id.clone();
+        let handle = thread::Builder::new()
+            .name(format!("deepanvil-workflow-{run_id}"))
+            .spawn(move || {
+                let result = runner.execute_prepared(prepared);
+                if let Err(error) = runner.settle_parent_budget() {
+                    let _ = runner.tasks.fail(
+                        &worker_task_id,
+                        format!("workflow parent budget settlement failed: {error}"),
+                    );
+                    return Err(error);
+                }
+                result
+            })
+            .map_err(|error| {
+                let _ = self.state.mark_worker_exited(&run_id);
+                self.fail_before_workflow_start(error)
+            })?;
+
+        Ok(WorkflowBackgroundLaunch {
+            task_id,
+            run_id,
+            workflow_name,
+            phases,
+            output,
+            handle,
+        })
+    }
+
+    pub(crate) fn abort_prepared_background(
+        &self,
+        launch: PreparedWorkflowBackgroundLaunch,
+        message: String,
+    ) {
+        if let Ok(mut state) = self.state.load_run(&launch.run_id) {
+            state.status = WorkflowRunStatus::Failed;
+            state.error = Some(message.clone());
+            let _ = self.state.write_state(&state);
+        }
+        let _ = self.tasks.fail(&launch.task_id, message);
+    }
+
+    pub(crate) fn reconcile_durable_terminal_outcome(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> io::Result<Option<TaskRecord>> {
+        let Some(mut task) = self.tasks.get(task_id) else {
+            return Ok(None);
+        };
+        if task.task_type != TaskType::Workflow || task.workflow_run_id.as_deref() != Some(run_id) {
+            return Ok(None);
+        }
+        let interrupted_task = task.status == TaskStatus::Failed
+            && task.error.as_deref().is_some_and(|error| {
+                error.contains(
+                    "interrupted before completion; async task execution is process-local",
+                )
+            });
+        let active_task = task.status.is_active();
+        let mut state = match self.state.load_run(run_id) {
+            Ok(state) => state,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if self.state.worker_path(run_id).exists() {
+                    self.state.mark_worker_exited(run_id)?;
+                }
+                return if !interrupted_task
+                    && matches!(
+                        task.status,
+                        TaskStatus::Completed
+                            | TaskStatus::Failed
+                            | TaskStatus::Blocked
+                            | TaskStatus::Stopped
+                            | TaskStatus::Cancelled
+                    ) {
+                    Ok(Some(task))
+                } else {
+                    Ok(None)
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        if state.run_id != run_id
+            || state.task_id != task_id
+            || state.session_id != self.tasks.session_id()
+        {
+            return Ok(None);
+        }
+
+        let state_terminal = matches!(
+            state.status,
+            WorkflowRunStatus::Completed
+                | WorkflowRunStatus::Failed
+                | WorkflowRunStatus::Stopped
+                | WorkflowRunStatus::Cancelled
+        );
+        if state_terminal && (interrupted_task || active_task) {
+            match state.status {
+                WorkflowRunStatus::Completed => self
+                    .tasks
+                    .complete(
+                        task_id,
+                        state
+                            .final_summary
+                            .clone()
+                            .unwrap_or_else(|| "Workflow completed".to_string()),
+                    )
+                    .map_err(io::Error::other)?,
+                WorkflowRunStatus::Failed => self
+                    .tasks
+                    .fail(
+                        task_id,
+                        state
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Workflow failed".to_string()),
+                    )
+                    .map_err(io::Error::other)?,
+                WorkflowRunStatus::Stopped | WorkflowRunStatus::Cancelled => self
+                    .tasks
+                    .stop(
+                        task_id,
+                        state
+                            .final_summary
+                            .clone()
+                            .unwrap_or_else(|| STOPPED_SUMMARY.to_string()),
+                    )
+                    .map_err(io::Error::other)?,
+                _ => unreachable!("state terminal was checked"),
+            }
+            task = self
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| io::Error::other("repaired workflow task disappeared"))?;
+        } else {
+            match task.status {
+                TaskStatus::Completed => {
+                    state.status = WorkflowRunStatus::Completed;
+                    state.final_summary = task.result.clone();
+                    state.error = None;
+                }
+                TaskStatus::Failed if !interrupted_task => {
+                    state.status = WorkflowRunStatus::Failed;
+                    state.final_summary = None;
+                    state.error = task.error.clone();
+                }
+                TaskStatus::Stopped => {
+                    state.status = WorkflowRunStatus::Stopped;
+                    state.final_summary = task.result.clone();
+                    state.error = None;
+                }
+                TaskStatus::Cancelled => {
+                    state.status = WorkflowRunStatus::Cancelled;
+                    state.final_summary = task.result.clone();
+                    state.error = None;
+                }
+                _ => return Ok(None),
+            }
+            self.state.write_state(&state)?;
+        }
+        if self.state.worker_path(run_id).exists() {
+            self.state.mark_worker_exited(run_id)?;
+        }
+        Ok(Some(task))
+    }
+
+    pub(crate) fn settle_runtime_restart_without_durable_outcome(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> io::Result<()> {
+        let mut state = match self.state.load_run(run_id) {
+            Ok(state) => state,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if state.run_id != run_id
+            || state.task_id != task_id
+            || state.session_id != self.tasks.session_id()
+        {
+            return Ok(());
+        }
+        self.reconcile_task_list_claims(run_id)?;
+        state.status = WorkflowRunStatus::Failed;
+        state.final_summary = None;
+        state.error = Some("Workflow interrupted by runtime restart".to_string());
+        self.state.write_state(&state)?;
+        if self.state.worker_path(run_id).exists() {
+            self.state.mark_worker_exited(run_id)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_launch(
+        &self,
+        request: WorkflowLaunchRequest,
+        access: ScriptPathAccess<'_>,
+    ) -> io::Result<PreparedWorkflowRun> {
+        let mut request = request;
+        let cwd = match &self.config.tools.workspace_read_root {
+            Some(cwd) => cwd.clone(),
+            None => self
+                .config
+                .cwd
+                .clone()
+                .map_or_else(std::env::current_dir, Ok)?
+                .canonicalize()?,
+        };
+        let draft_session;
+        let access = if let Some(draft) = request.input.draft_id.as_deref() {
+            super::draft::validate_draft_id(draft)?;
+            if matches!(access, ScriptPathAccess::Model) {
+                deepanvil_tools::open_workspace_root(&cwd)?;
+            }
+            draft_session = self.state.open_session()?;
+            ScriptPathAccess::Draft(&self.session_dir, &draft_session)
+        } else {
+            access
+        };
+
+        if let Some(source) = request.input.resume_from_run_id.as_deref() {
+            let launch = match self.state.load_launch_input(source) {
+                Ok(input) => Some(input),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if request.input.token_budget.is_none() {
+                request.input.token_budget = launch.and_then(|input| input.token_budget);
+            }
+            for name in ["task-lists.json", "agent-cache.json"] {
+                match self.state.open_artifact(source, name) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if request.input.token_budget == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tokenBudget must be at least 1",
+            ));
+        }
+
+        let run_id = format!("workflow-run-{}", uuid::Uuid::new_v4());
+        let persisted_script_path = self.state.run_dir(&run_id).join("script.js");
+        let resolved_input = self.resolve_launch_input(&request.input)?;
+        let _session = self.state.ensure_session()?;
+        let resolved = resolve_workflow_script_for_launch(
+            &resolved_input,
+            &cwd,
+            &persisted_script_path,
+            self.config.workflows.user_directory.as_deref(),
+            access,
+        )?;
+        let normalized_args =
+            validate_workflow_args(resolved_input.args.clone(), &resolved.args_schema)?;
+        request.input.args = Some(normalized_args);
+        let task_id = format!("task-{}", uuid::Uuid::new_v4());
+        let state = WorkflowRunState {
+            run_id: run_id.clone(),
+            task_id: task_id.clone(),
+            session_id: self.tasks.session_id().to_string(),
+            cwd: cwd.display().to_string(),
+            workflow_name: resolved.meta.name.clone(),
+            meta: resolved.meta.clone(),
+            script_digest: resolved.script_digest.clone(),
+            args_digest: digest_value(request.input.args.as_ref().unwrap_or(&Value::Null)),
+            status: WorkflowRunStatus::Queued,
+            phases: Vec::new(),
+            total_agent_count: 0,
+            final_summary: None,
+            error: None,
+        };
+
+        let transcript_dir = self.state.transcript_dir(&run_id);
+
+        Ok(PreparedWorkflowRun {
+            request,
+            resolved,
+            task_id,
+            run_id,
+            transcript_dir,
+            state,
+            created_at_ms: now_ms(),
+        })
+    }
+
+    fn activate_prepared_run(&self, prepared: &PreparedWorkflowRun) -> io::Result<()> {
+        self.tasks
+            .activate_prepared_workflow(
+                prepared.task_id.clone(),
+                prepared.run_id.clone(),
+                prepared.resolved.meta.name.clone(),
+                prepared.resolved.meta.description.clone(),
+                prepared.resolved.meta.phases.len(),
+                prepared.created_at_ms,
+            )
+            .map_err(io::Error::other)?;
+        self.state.create_run(&prepared.state)?;
+        self.state
+            .write_launch_input(&prepared.run_id, &prepared.request.input)?;
+        self.tasks
+            .update_workflow_artifacts(
+                &prepared.task_id,
+                prepared.resolved.persisted_path.display().to_string(),
+                prepared.request.input.clone(),
+            )
+            .map_err(io::Error::other)?;
+        self.tasks
+            .mark_running(&prepared.task_id)
+            .map_err(io::Error::other)?;
+        let mut state = prepared.state.clone();
+        state.status = WorkflowRunStatus::Running;
+        self.state.write_state(&state)
+    }
+
+    fn resolve_launch_input(&self, input: &WorkflowInput) -> io::Result<WorkflowInput> {
+        let Some(draft_id) = input.draft_id.as_deref() else {
+            return Ok(input.clone());
+        };
+        super::draft::validate_draft_id(draft_id)?;
+
+        if input.script.is_some() || input.script_path.is_some() || input.name.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow draftId cannot be combined with script, scriptPath, or name",
+            ));
+        }
+
+        let script_path = self
+            .session_dir
+            .join("workflow-drafts")
+            .join(draft_id)
+            .join("script.js");
+        Ok(WorkflowInput {
+            draft_id: None,
+            script_path: Some(script_path.display().to_string()),
+            args: input.args.clone(),
+            token_budget: input.token_budget,
+            resume_from_run_id: input.resume_from_run_id.clone(),
+            restart_phase: input.restart_phase.clone(),
+            ..Default::default()
+        })
+    }
+
+    fn execute_prepared(&self, prepared: PreparedWorkflowRun) -> io::Result<WorkflowLaunchResult> {
+        let PreparedWorkflowRun {
+            request,
+            resolved,
+            task_id,
+            run_id,
+            transcript_dir,
+            state: _,
+            created_at_ms: _,
+        } = prepared;
+        let mut state = self.state.load_run(&run_id)?;
+        let args = request.input.args.clone().unwrap_or(Value::Null);
+        let resume_from = request.input.resume_from_run_id.clone();
+        let restart_phase = request.input.restart_phase.clone();
+        if let Some(source) = &resume_from {
+            self.reconcile_task_list_claims(source)?;
+        }
+        let cached_agents = Arc::new(AtomicU32::new(0));
+        let mut failed_error = None;
+        let mut completed_result = None;
+        let resumed_spent = self.resumed_spent_tokens(resume_from.as_deref())?;
+        let gate = Arc::new(
+            (match request.input.token_budget {
+                Some(token_budget) => {
+                    WorkflowExecutionGate::with_token_budget_and_spent(token_budget, resumed_spent)
+                }
+                None => WorkflowExecutionGate::new(),
+            })
+            .with_parent_budget(self.parent_budget.as_ref().map(|budget| budget.spec)),
+        );
+        let ipc_paths = WorkflowHostIpcPaths {
+            mailbox_path: self.state.mailbox_path(&run_id),
+            task_lists_path: self.state.task_lists_path(&run_id),
+        };
+        let workflow_ipc = WorkflowIpcContext::new_durable(
+            ipc_paths.mailbox_path.clone(),
+            ipc_paths.task_lists_path.clone(),
+        )?;
+        let workflow_limits = self.config.workflows.clone();
+        let workflow_cancel = CancelToken::new();
+
+        if self.state.stop_requested(&run_id)? {
+            return self.finish_stopped_run(
+                state,
+                resolved.meta.name,
+                resolved.persisted_path,
+                transcript_dir,
+                task_id,
+                run_id,
+                gate.snapshot()?,
+            );
+        }
+
+        let mut phase_agent_baselines = std::collections::HashMap::new();
+        let mut agent_events_seen = 0u32;
+        match WorkflowHost::run_with_agent_event_control_and_ipc_paths(
+            (
+                &resolved.persisted_path,
+                &resolved.script,
+                &resolved.script_digest,
+            ),
+            args,
+            (&ipc_paths, &workflow_ipc),
+            workflow_limits.max_concurrent_agents,
+            |call| {
+                self.answer_agent_call(
+                    &run_id,
+                    &task_id,
+                    resume_from.as_deref(),
+                    restart_phase.as_deref(),
+                    &transcript_dir,
+                    call,
+                    Arc::clone(&cached_agents),
+                    &gate,
+                    &workflow_ipc,
+                    &workflow_limits,
+                    &workflow_cancel,
+                )
+            },
+            |event| {
+                apply_host_event_to_state(
+                    event,
+                    &mut state,
+                    &mut phase_agent_baselines,
+                    &mut agent_events_seen,
+                    &mut completed_result,
+                    &mut failed_error,
+                );
+                self.state.write_state(&state)?;
+                self.refresh_task_progress(&task_id, &state)
+            },
+            || {
+                let stopped =
+                    self.state.stop_requested(&run_id)? || self.tasks.is_cancelled(&task_id);
+                if stopped {
+                    workflow_cancel.cancel();
+                }
+                Ok(stopped)
+            },
+            || workflow_cancel.cancel(),
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                let message = error.to_string();
+                if error.kind() == io::ErrorKind::Interrupted
+                    && (self.state.stop_requested(&run_id)? || self.tasks.is_cancelled(&task_id))
+                {
+                    return self.finish_stopped_run(
+                        state,
+                        resolved.meta.name,
+                        resolved.persisted_path,
+                        transcript_dir,
+                        task_id,
+                        run_id,
+                        gate.snapshot()?,
+                    );
+                }
+                let counts = self.state.agent_status_counts(&run_id)?;
+                let counters = gate.snapshot()?;
+                state.total_agent_count = counters.total_agents.max(terminal_agent_count(&counts));
+                state.status = WorkflowRunStatus::Failed;
+                state.error = Some(message.clone());
+                self.state.write_state(&state)?;
+                self.write_evidence_for_state(&state, Some(&counters))?;
+                self.tasks
+                    .fail(&task_id, message.clone())
+                    .map_err(io::Error::other)?;
+                let _ = self.state.mark_worker_exited(&run_id);
+                return Err(error);
+            }
+        }
+
+        let counts = self.state.agent_status_counts(&run_id)?;
+        state.total_agent_count = gate
+            .snapshot()?
+            .total_agents
+            .max(terminal_agent_count(&counts));
+        if let Some(error) = failed_error {
+            if is_stop_requested_error(&error) {
+                return self.finish_stopped_run(
+                    state,
+                    resolved.meta.name,
+                    resolved.persisted_path,
+                    transcript_dir,
+                    task_id,
+                    run_id,
+                    gate.snapshot()?,
+                );
+            }
+            state.status = WorkflowRunStatus::Failed;
+            state.error = Some(error.clone());
+            self.state.write_state(&state)?;
+            let counters = gate.snapshot()?;
+            self.write_evidence_for_state(&state, Some(&counters))?;
+            self.tasks
+                .fail(&task_id, error.clone())
+                .map_err(io::Error::other)?;
+            let _ = self.state.mark_worker_exited(&run_id);
+            return Err(io::Error::other(error));
+        }
+
+        if self.state.stop_requested(&run_id)? {
+            return self.finish_stopped_run(
+                state,
+                resolved.meta.name,
+                resolved.persisted_path,
+                transcript_dir,
+                task_id,
+                run_id,
+                gate.snapshot()?,
+            );
+        }
+
+        let result = completed_result.unwrap_or_default();
+        let cached_agents = cached_agents.load(Ordering::Relaxed);
+        let cache_summary = if cached_agents == 1 {
+            "cached 1 agent".to_string()
+        } else {
+            format!("cached {cached_agents} agents")
