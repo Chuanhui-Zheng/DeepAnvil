@@ -803,3 +803,808 @@ fn unsupported_workflow_export<T>(kind: &str) -> io::Result<T> {
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
+            "unsupported workflow export `{kind}`; workflow scripts may export only `const meta`, `const phases`, `const args`, or `default`"
+        ),
+    ))
+}
+
+fn skip_ignorable(script: &str, mut index: usize) -> io::Result<usize> {
+    while index < script.len() {
+        let rest = &script[index..];
+        if rest.starts_with("//") {
+            index = skip_line_comment(script, index + 2);
+            continue;
+        }
+        if rest.starts_with("/*") {
+            index = skip_block_comment(script, index + 2)?;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        index += ch.len_utf8();
+    }
+    Ok(index)
+}
+
+fn skip_line_comment(script: &str, mut index: usize) -> usize {
+    while index < script.len() {
+        let Some(ch) = script[index..].chars().next() else {
+            break;
+        };
+        index += ch.len_utf8();
+        if ch == '\n' {
+            break;
+        }
+    }
+    index
+}
+
+fn skip_block_comment(script: &str, mut index: usize) -> io::Result<usize> {
+    while index + 1 < script.len() {
+        if script[index..].starts_with("*/") {
+            return Ok(index + 2);
+        }
+        let Some(ch) = script[index..].chars().next() else {
+            break;
+        };
+        index += ch.len_utf8();
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unterminated block comment",
+    ))
+}
+
+fn skip_quoted_or_template(script: &str, start: usize, quote: char) -> io::Result<usize> {
+    let mut index = start + quote.len_utf8();
+    let mut escaped = false;
+    while index < script.len() {
+        let Some(ch) = script[index..].chars().next() else {
+            break;
+        };
+        index += ch.len_utf8();
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Ok(index);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unterminated string literal",
+    ))
+}
+
+fn read_identifier_end(script: &str, mut index: usize) -> usize {
+    while index < script.len() {
+        let Some(ch) = script[index..].chars().next() else {
+            break;
+        };
+        if !is_identifier_part(ch) {
+            break;
+        }
+        index += ch.len_utf8();
+    }
+    index
+}
+
+fn is_identifier_start(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_ascii_alphabetic()
+}
+
+fn is_identifier_part(ch: char) -> bool {
+    is_identifier_start(ch) || ch.is_ascii_digit()
+}
+
+fn has_identifier_neighbor(script: &str, start: usize, end: usize) -> bool {
+    let before = script[..start].chars().next_back();
+    let after = script[end..].chars().next();
+    before.is_some_and(is_identifier_part) || after.is_some_and(is_identifier_part)
+}
+
+fn parse_exported_phases(script: &str) -> io::Result<Option<Vec<String>>> {
+    let Some(export_index) = script.find("export const phases") else {
+        return Ok(None);
+    };
+    let Some(equals_offset) = script[export_index..].find('=') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing phases assignment",
+        ));
+    };
+    let value_start = export_index + equals_offset + 1;
+    let array_start = script[value_start..]
+        .find('[')
+        .map(|offset| value_start + offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing phases array"))?;
+    let array_end = find_matching_bracket(script, array_start)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated phases array"))?;
+    parse_phase_names(&script[array_start..=array_end]).map(Some)
+}
+
+fn find_matching_brace(script: &str, object_start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, ch) in script[object_start..].char_indices() {
+        let absolute = object_start + index;
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(absolute);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn find_matching_bracket(script: &str, array_start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, ch) in script[array_start..].char_indices() {
+        let absolute = array_start + index;
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(absolute);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, ch) in input.char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            _ if ch == delimiter && bracket_depth == 0 && brace_depth == 0 => {
+                parts.push(&input[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn split_key_value(input: &str) -> Option<(&str, &str)> {
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, ch) in input.char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ':' if bracket_depth == 0 && brace_depth == 0 => {
+                return Some((&input[..index], &input[index + 1..]));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn parse_quoted_string(input: &str) -> io::Result<String> {
+    let trimmed = input.trim();
+    if trimmed.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected quoted string",
+        ));
+    }
+
+    let quote = trimmed
+        .chars()
+        .next()
+        .filter(|ch| *ch == '\'' || *ch == '"')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected quoted string"))?;
+    if !trimmed.ends_with(quote) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated quoted string",
+        ));
+    }
+
+    Ok(trimmed[1..trimmed.len() - 1].to_string())
+}
+
+fn parse_phases(input: &str) -> io::Result<Vec<String>> {
+    parse_phase_names(input)
+}
+
+fn parse_string_array(input: &str) -> io::Result<Vec<String>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected string array",
+        ));
+    }
+
+    let body = &trimmed[1..trimmed.len() - 1];
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    split_top_level(body, ',')
+        .into_iter()
+        .map(parse_quoted_string)
+        .collect()
+}
+
+fn parse_phase_names(input: &str) -> io::Result<Vec<String>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected phases array",
+        ));
+    }
+
+    let body = &trimmed[1..trimmed.len() - 1];
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    split_top_level(body, ',')
+        .into_iter()
+        .map(parse_phase_name)
+        .collect()
+}
+
+fn parse_phase_name(input: &str) -> io::Result<String> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return parse_quoted_string(trimmed);
+    }
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected quoted string or phase object",
+        ));
+    }
+
+    let body = &trimmed[1..trimmed.len() - 1];
+    let mut name = None;
+    for field in split_top_level(body, ',') {
+        let Some((key, value)) = split_key_value(field.trim()) else {
+            continue;
+        };
+        match key.trim() {
+            "name" => name = Some(parse_quoted_string(value)?),
+            "tasks" => validate_phase_tasks(value)?,
+            _ => {}
+        }
+    }
+
+    name.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "workflow phase object missing `name`",
+        )
+    })
+}
+
+fn validate_phase_tasks(input: &str) -> io::Result<()> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "workflow phase `tasks` must be an array",
+        ));
+    }
+
+    let body = &trimmed[1..trimmed.len() - 1];
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+
+    for task in split_top_level(body, ',') {
+        validate_phase_task(task.trim())?;
+    }
+
+    Ok(())
+}
+
+fn validate_phase_task(input: &str) -> io::Result<()> {
+    if !input.starts_with('{') || !input.ends_with('}') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "workflow phase task must be an object with `prompt`",
+        ));
+    }
+
+    let body = &input[1..input.len() - 1];
+    for field in split_top_level(body, ',') {
+        let Some((key, value)) = split_key_value(field.trim()) else {
+            continue;
+        };
+        if key.trim() == "prompt" {
+            let prompt = parse_quoted_string(value)?;
+            if prompt.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "workflow phase task `prompt` cannot be empty",
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "workflow phase task must be an object with `prompt`",
+    ))
+}
+
+fn missing_meta_field(field: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("workflow meta missing `{field}`"),
+    )
+}
+
+pub(super) fn sha256_hex(input: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    deepanvil_core::hex::lower(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    use deepanvil_core::config::WorkflowConfig;
+
+    use super::{
+        contains_workflow_keyword, find_saved_workflow_with_config_dir, parse_workflow_meta,
+        sha256_hex,
+    };
+
+    const FILE_WORKFLOW: &str = "export const meta = { name: 'file', description: 'Fixture', phases: ['main'] }; export default await phase('main', async () => 'done');";
+
+    #[test]
+    fn a_workflow_name_with_path_parts_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let user = fixture.path().join("workflows");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::write(fixture.path().join("file.js"), FILE_WORKFLOW).unwrap();
+        for name in ["../file", r"..\file", "projects/file", ".", ".."] {
+            let error =
+                find_saved_workflow_with_config_dir(fixture.path(), name, &user, fixture.path())
+                    .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("workflow name must be a saved workflow name, not a path: {name}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_script_path_in_a_workflows_directory_runs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let cwd = base.join("project/src");
+        let project = cwd.parent().unwrap();
+        let workflows = project.join(".deepanvil/workflows");
+        let config = base.join("config");
+        let user = config.join("workflows");
+        for path in [&cwd, &workflows, &user] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            project,
+            &config,
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        for workflows in [&workflows, &user] {
+            let path = workflows.join("file.js");
+            std::fs::write(&path, FILE_WORKFLOW).unwrap();
+            let input = super::WorkflowInput {
+                script_path: Some(path.display().to_string()),
+                ..Default::default()
+            };
+            let persisted_path = cwd.join("persisted.js");
+            let resolved = super::resolve_workflow_script_with_dirs_to_path(
+                &input,
+                &cwd,
+                &user,
+                Some(&config),
+                &persisted_path,
+                super::ScriptPathAccess::Model,
+            )
+            .unwrap();
+            assert_eq!(resolved.original_path, Some(path));
+            assert_eq!(
+                std::fs::read_to_string(persisted_path).unwrap(),
+                FILE_WORKFLOW
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_workflow_root_swapped_for_a_link_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let cwd = base.join("workspace");
+        let user = base.join("workflows");
+        let neighbor = base.join("neighbor");
+        for path in [&cwd, &user, &neighbor] {
+            std::fs::create_dir(path).unwrap();
+        }
+        for dir in [&user, &neighbor] {
+            std::fs::write(dir.join("file.js"), FILE_WORKFLOW).unwrap();
+        }
+        let input = super::WorkflowInput {
+            name: Some("file".into()),
+            ..Default::default()
+        };
+        let prepare = || {
+            super::resolve_workflow_script_with_dirs_to_path(
+                &input,
+                &cwd,
+                &user,
+                None,
+                &cwd.join("persisted.js"),
+                super::ScriptPathAccess::Model,
+            )
+        };
+        std::fs::rename(&user, base.join("previous")).unwrap();
+        symlink(&neighbor, &user).unwrap();
+        assert_eq!(
+            prepare().unwrap_err().to_string(),
+            format!(
+                "workspace path changed while DeepAnvil was running: {}",
+                user.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_user_typed_script_path_still_runs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let script = fixture.path().join("file.js");
+        std::fs::write(&script, FILE_WORKFLOW).unwrap();
+        let input = super::WorkflowInput {
+            script_path: Some("../file.js".into()),
+            ..Default::default()
+        };
+        let resolved = super::resolve_workflow_script_with_user_dir_to_path(
+            &input,
+            &cwd,
+            &fixture.path().join("workflows"),
+            &cwd.join("persisted.js"),
+        )
+        .unwrap();
+        assert_eq!(resolved.script, FILE_WORKFLOW);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_path_swapped_for_a_link_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let path = cwd.join("file.js");
+        let other = fixture.path().join("file.js");
+        std::fs::write(&path, FILE_WORKFLOW).unwrap();
+        std::fs::write(&other, FILE_WORKFLOW).unwrap();
+        let resolved = path.canonicalize().unwrap();
+        std::fs::rename(&path, cwd.join("previous.js")).unwrap();
+        symlink(other, &path).unwrap();
+        let error = super::read_resolved_workflow_script(&cwd, &resolved).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("path changed while it was opened: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn parser_accepts_double_quotes() {
+        let meta = parse_workflow_meta(
+            "export const meta = { name: \"audit\", description: \"Audit code\", phases: [] };",
+        )
+        .unwrap();
+        assert_eq!(meta.name, "audit");
+        assert!(meta.phases.is_empty());
+    }
+
+    #[test]
+    fn parser_accepts_phases_exported_separately_from_meta() {
+        let meta = parse_workflow_meta(
+            "export const meta = { name: \"audit\", description: \"Audit code\" };\nexport const phases = [\"scan\", \"review\"];",
+        )
+        .unwrap();
+        assert_eq!(meta.name, "audit");
+        assert_eq!(meta.phases, vec!["scan", "review"]);
+    }
+
+    #[test]
+    fn parser_rejects_unsupported_workflow_export() {
+        let error = parse_workflow_meta(
+            "export const meta = { name: \"audit\", description: \"Audit code\", phases: [\"scan\"] };\nexport async function run() {}",
+        )
+        .expect_err("unsupported export should be rejected before launch");
+
+        assert!(
+            error.to_string().contains("unsupported workflow export"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn parser_rejects_phase_task_strings_in_auto_mode() {
+        let error = parse_workflow_meta(
+            "export const meta = { name: \"audit\", description: \"Audit code\", phases: [{ name: \"scan\", tasks: [\"inspect\"] }] };",
+        )
+        .expect_err("auto workflow tasks must be prompt objects");
+
+        assert!(
+            error
+                .to_string()
+                .contains("workflow phase task must be an object with `prompt`"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn workflow_keyword_requires_exact_word_and_enabled_switch() {
+        let enabled = WorkflowConfig::default();
+        assert!(contains_workflow_keyword(
+            "please run ultracode now",
+            &enabled
+        ));
+        assert!(!contains_workflow_keyword(
+            "please run ultracode-now",
+            &enabled
+        ));
+
+        let disabled = WorkflowConfig {
+            keyword_trigger_enabled: false,
+            ..WorkflowConfig::default()
+        };
+        assert!(!contains_workflow_keyword(
+            "please run ultracode now",
+            &disabled
+        ));
+    }
+
+    #[test]
+    fn project_workflows_prefer_deepanvil_with_deepanvil_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let legacy = project.path().join(".deepanvil/workflows");
+        let current = project.path().join(".deepanvil/workflows");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        for path in [
+            legacy.join("review.js"),
+            legacy.join("audit.js"),
+            current.join("review.js"),
+        ] {
+            std::fs::write(path, "export const meta = {}; ").unwrap();
+        }
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let find = |name| {
+            find_saved_workflow_with_config_dir(
+                project.path(),
+                name,
+                &home.path().join("workflows"),
+                home.path(),
+            )
+            .unwrap()
+        };
+        assert_eq!(find("review"), current.join("review.js"));
+        assert_eq!(find("audit"), legacy.join("audit.js"));
+
+        let nested = project.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let workspace = nested.canonicalize().unwrap();
+        for path in [current.join("review.js"), legacy.join("audit.js")] {
+            assert_eq!(
+                super::read_model_script_path(
+                    &path,
+                    "fixture",
+                    &workspace,
+                    None,
+                    Some(home.path())
+                )
+                .unwrap(),
+                "export const meta = {}; "
+            );
+        }
+    }
+
+    #[test]
+    fn named_project_workflows_require_folder_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_workflows = project.path().join(".deepanvil/workflows");
+        let user_workflows = home.path().join("workflows");
+        std::fs::create_dir_all(&project_workflows).unwrap();
+        std::fs::create_dir_all(&user_workflows).unwrap();
+        let project_script = project_workflows.join("audit.js");
+        let user_script = user_workflows.join("audit.js");
+        std::fs::write(&project_script, "project").unwrap();
+        std::fs::write(&user_script, "user").unwrap();
+
+        assert_eq!(
+            find_saved_workflow_with_config_dir(
+                project.path(),
+                "audit",
+                &user_workflows,
+                home.path(),
+            )
+            .unwrap(),
+            user_script
+        );
+
+        deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        assert_eq!(
+            find_saved_workflow_with_config_dir(
+                project.path(),
+                "audit",
+                &user_workflows,
+                home.path(),
+            )
+            .unwrap(),
+            project_script
+        );
+    }
+
+    #[test]
+    fn untrusted_project_workflow_explains_the_trust_gate() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_workflows = project.path().join(".deepanvil/workflows");
+        std::fs::create_dir_all(&project_workflows).unwrap();
+        let project_script = project_workflows.join("audit.js");
+        std::fs::write(&project_script, "project").unwrap();
+        // No user-level workflow: the project one is the only candidate and it is gated.
+        let user_workflows = home.path().join("workflows");
+
+        let error = super::find_saved_workflow_in(
+            project.path(),
+            "audit",
+            &user_workflows,
+            Some(home.path()),
+            "deepanvil",
+        )
+        .expect_err("an untrusted project workflow must not resolve");
+        let message = error.to_string();
+        assert!(
+            message.contains("is not trusted") && message.contains("deepanvil trust add"),
+            "unhelpful error: {message}"
+        );
+        assert!(
+            message.contains(&project.path().display().to_string()),
+            "error should name the workspace: {message}"
+        );
+    }
+
+    #[test]
+    fn sha256_hex_is_the_lowercase_digest() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
