@@ -2419,3 +2419,810 @@ fn completion_history_write_failure_never_advertises_resume() {
     let home = tempfile::tempdir().unwrap();
     let _home = crate::history::redirect_test_deepanvil_home(home.path());
     let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.history_mode = HistoryMode::Record;
+    let mut session =
+        InteractiveSession::new_with_preloaded(&config, "history failure", None).unwrap();
+    let path = session.runtime_parts().writer.unwrap().path().to_path_buf();
+    // An actual persistence failure, not a mocked durability flag.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let committed = session.complete_with_error_durable("success", None);
+    assert!(!committed);
+    let completion = ThreadTurnCompletion {
+        cwd: cwd.path().into(),
+        workspace_observation: serde_json::Value::Null,
+        memory_start: 0,
+        status: RunStatus::Success,
+        end_reason: crate::lifecycle::TurnEndReason::Unclassified,
+        error: None,
+        usage: UsageTotals::default(),
+        main_session_task: None,
+        background_workflows: RuntimeBackgroundWorkflows::from_vec(vec![]),
+        terminal: None,
+        verification: None,
+        writes_applied: false,
+    };
+    let mut events = EventFactory::new("failure".into());
+    let mut draft = events.session_completed(RunStatus::Success, session.session_id(), false);
+    completion
+        .add_completion_context(
+            &mut draft,
+            &session,
+            &ThreadTurnRequest::new("hello"),
+            committed,
+        )
+        .unwrap();
+    assert_eq!(draft.payload["resumable"], false);
+    assert_eq!(
+        draft.payload["resume_unavailable_reason"],
+        "history_write_failed"
+    );
+    assert!(draft.payload["resume"].is_null());
+}
+
+#[test]
+fn completion_history_append_failure_retains_recording_intent() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.history_mode = HistoryMode::Record;
+    let mut session =
+        InteractiveSession::new_with_preloaded(&config, "history failure", None).unwrap();
+    let path = session.runtime_parts().writer.unwrap().path().to_path_buf();
+    // An actual persistence failure, not a mocked durability flag.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    session.append_message(&deepanvil_core::conversation::Message::user(
+        "append after file failure".to_string(),
+    ));
+    assert!(
+        !session.history_recording(),
+        "failed writer must be dropped"
+    );
+    assert!(session.history_requested());
+    let committed = session.complete_with_error_durable("success", None);
+    assert!(!committed);
+    let completion = ThreadTurnCompletion {
+        cwd: cwd.path().into(),
+        workspace_observation: serde_json::Value::Null,
+        memory_start: 0,
+        status: RunStatus::Success,
+        end_reason: crate::lifecycle::TurnEndReason::Unclassified,
+        error: None,
+        usage: UsageTotals::default(),
+        main_session_task: None,
+        background_workflows: RuntimeBackgroundWorkflows::from_vec(vec![]),
+        terminal: None,
+        verification: None,
+        writes_applied: false,
+    };
+    let mut events = EventFactory::new("failure".into());
+    let mut draft = events.session_completed(RunStatus::Success, session.session_id(), false);
+    completion
+        .add_completion_context(
+            &mut draft,
+            &session,
+            &ThreadTurnRequest::new("hello"),
+            committed,
+        )
+        .unwrap();
+    assert_eq!(draft.payload["resumable"], false);
+    assert_eq!(
+        draft.payload["resume_unavailable_reason"],
+        "history_write_failed"
+    );
+    assert!(draft.payload["resume"].is_null());
+}
+
+#[test]
+fn public_session_turns_keep_the_first_advertised_agent_catalog() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("agents")).unwrap();
+    let agent = home.path().join("agents/audit.md");
+    let write_agent = |description| {
+        std::fs::write(&agent, format!(
+        "---\nname: audit\ndescription: {description}\ntools: [read_file]\n---\nReview.\n"
+    )).unwrap()
+    };
+    write_agent("Before edit");
+    let config = RunConfig {
+        cwd: Some(cwd.path().to_path_buf()),
+        ..RunConfig::default()
+    };
+    let mut session = InteractiveSession::new_with_preloaded(&config, "catalog", None).unwrap();
+    let mut lifecycle = RuntimeSessionLifecycle::new("public-session");
+    for description in ["Before edit", "After edit"] {
+        write_agent(description);
+        let mut executor = ThreadTurnExecutor::new(&config, &mut session, &mut lifecycle);
+        assert_eq!(
+            executor.run("hello", Vec::new()).unwrap(),
+            RunStatus::Success
+        );
+        let catalog = executor
+            .thread_extensions
+            .as_ref()
+            .expect("session turns own a persistent tool catalog")
+            .get::<deepanvil_core::subagent_types::agent_definition::AgentCatalog>()
+            .expect("the real agent loop advertised a catalog");
+        assert_eq!(catalog.agents["audit"].description, "Before edit");
+    }
+}
+
+#[test]
+fn exec_jsonl_delta_coalescing_is_explicit_and_preserves_observer_deltas() {
+    use deepanvil_core::event_schema::EventEnvelope;
+    use deepanvil_core::thread_item_projection::ModelResponseIdentity;
+    for enabled in [false, true] {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let record = observed.clone();
+        let request = ThreadTurnRequest::new("test")
+            .with_jsonl_delta_coalescing(enabled)
+            .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+                record.lock().unwrap().push(event.clone());
+                Ok(())
+            }));
+        let mut output = Vec::new();
+        let mut sink = request.event_sink(&mut output, OutputFormat::Jsonl);
+        let mut events = EventFactory::new("test".into());
+        let identity = ModelResponseIdentity::new(TurnId::new());
+        sink.emit(events.assistant_reasoning_delta(&identity, "a"))
+            .unwrap();
+        sink.emit(events.assistant_reasoning_delta(&identity, "b"))
+            .unwrap();
+        sink.finish().unwrap();
+        drop(sink);
+        let written: Vec<serde_json::Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(written.len(), if enabled { 1 } else { 2 });
+        let text: String = written
+            .iter()
+            .map(|event| event["payload"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, "ab");
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].payload["text"], "a");
+        assert_eq!(observed[1].payload["text"], "b");
+    }
+}
+
+fn start_shell_for_notice(
+    thread: &RuntimeThread,
+    config: &RunConfig,
+    cwd: &Path,
+) -> (Arc<TerminalService>, String) {
+    let extensions = thread.thread_extensions_handle();
+    let service = extensions
+        .get_or_init(|| TerminalService::new(thread.session().task_registry().clone()));
+    let overlay = crate::lifecycle::TurnPermissionOverlay::default();
+    let started = service
+        .exec(
+            crate::terminal_service::TerminalExecRequest {
+                lifetime: crate::tasks::TaskLifetime::Task,
+                command: &command_after_release("release-notice", "notified"),
+                cwd,
+                additional_roots: &[],
+                config,
+                permission_overlay: &overlay,
+                terminal: crate::shell_session::ShellTerminalMode::pipe(),
+                execution_deadline: None,
+                git_metadata_grant: None,
+                sandbox_override: Some(
+                    crate::shell_session::ShellSandboxMode::DangerFullAccess,
+                ),
+            },
+            Duration::from_millis(10),
+            8 * 1024,
+            || false,
+            &mut |_chunk: &str| {},
+        )
+        .expect("start background terminal");
+    assert_eq!(started.status, "running", "{started:?}");
+    (service, started.task_id)
+}
+
+fn release_shell_for_notice(service: &TerminalService, cwd: &Path, task_id: &str) {
+    std::fs::write(cwd.join("release-notice"), "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !service
+        .pending_completions()
+        .iter()
+        .any(|notice| notice.task_id == task_id)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "command did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn queue_shell_completion(thread: &RuntimeThread, config: &RunConfig, cwd: &Path) -> String {
+    let (service, task_id) = start_shell_for_notice(thread, config, cwd);
+    release_shell_for_notice(&service, cwd, &task_id);
+    task_id
+}
+
+#[test]
+fn terminal_completion_is_injected_once_before_the_next_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(temp.path().to_path_buf());
+    let mut thread = RuntimeThread::start(&config, "terminal notification").unwrap();
+    let task_id = queue_shell_completion(&thread, &config, temp.path());
+    let extensions = thread.thread_extensions_handle();
+    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
+    let message_count = thread.session().conversation().messages.len();
+    assert!(matches!(
+        thread.session().conversation().messages.last(),
+        Some(Message::System { content, pinned: false, .. })
+            if content.contains("<task-notification>")
+                && content.contains("notified")
+                && content.contains(&task_id)
+    ));
+
+    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
+    assert_eq!(
+        thread.session().conversation().messages.len(),
+        message_count
+    );
+}
+
+#[test]
+fn turn_start_does_not_deliver_while_a_tool_call_is_open() {
+    use deepanvil_core::conversation::RawToolCall;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    let mut thread = RuntimeThread::start(&config, "open tool call").unwrap();
+    let id = queue_shell_completion(&thread, &config, cwd.path());
+    let extensions = thread.thread_extensions_handle();
+    let conversation = thread.session_mut().conversation_mut();
+    conversation.add_assistant(
+        None,
+        None,
+        vec![RawToolCall {
+            id: "still-open".into(),
+            function_name: "bash".into(),
+            arguments: "{}".into(),
+        }],
+    );
+    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
+    assert_eq!(
+        shell_completion_messages(thread.session().conversation()).count(),
+        0
+    );
+    let service = extensions.get::<TerminalService>().unwrap();
+    assert_eq!(service.pending_completions()[0].task_id, id);
+}
+
+fn finish_child(registry: &crate::tasks::TaskRegistry) -> String {
+    let child = registry.create_subagent("child notice".into(), None);
+    registry.mark_subagent_result_pending(&child.id);
+    registry.complete(&child.id, "child-result".into()).unwrap();
+    child.id
+}
+
+#[test]
+fn turn_keeps_notices_pending_when_a_recorded_session_loses_its_writer() {
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(cwd.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.history_mode = HistoryMode::Record;
+    let mut thread = RuntimeThread::start(&config, "keep pending notices").unwrap();
+    let session = thread.session_mut();
+    let path = session.writer_mut().unwrap().path().to_path_buf();
+    let backup = path.with_extension("backup");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    session.append_message(&Message::pinned_system("test write".into()));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    assert!(session.session_id().is_some());
+    assert!(session.writer_mut().is_none());
+
+    let registry = session.task_registry().clone();
+    let child = finish_child(&registry);
+    let shell = queue_shell_completion(&thread, &config, cwd.path());
+    let service = thread
+        .thread_extensions_handle()
+        .get::<TerminalService>()
+        .unwrap();
+    assert_eq!(
+        thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("mock_system_echo"),
+                io::sink()
+            )
+            .unwrap(),
+        RunStatus::Success
+    );
+
+    let pending = service.pending_completions();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].task_id, shell);
+    assert_eq!(
+        registry.get(&child).unwrap().result_delivery,
+        crate::tasks::ResultDelivery::Pending
+    );
+    assert_eq!(
+        shell_completion_messages(thread.session().conversation()).count(),
+        0
+    );
+}
+
+#[test]
+fn child_results_come_before_shell_completions_at_both_boundaries() {
+    for at_start in [true, false] {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().into());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut thread = RuntimeThread::start(&config, "notice order").unwrap();
+        let registry = thread.session().task_registry().clone();
+        let shell = if at_start {
+            let shell = queue_shell_completion(&thread, &config, cwd.path());
+            finish_child(&registry);
+            let request = ThreadTurnRequest::new("mock_system_echo");
+            assert_eq!(
+                thread.run_request(&config, &request, io::sink()).unwrap(),
+                RunStatus::Success
+            );
+            shell
+        } else {
+            let (result, tasks) = run_turn_with_shell_completions(
+                &mut thread,
+                &config,
+                cwd.path(),
+                false,
+                move || {
+                    finish_child(&registry);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap(), RunStatus::Success);
+            tasks[0].clone()
+        };
+        let messages = &thread.session().conversation().messages;
+        let notices =
+            shell_completion_messages(thread.session().conversation()).collect::<Vec<_>>();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].contains("child-result"), "{notices:?}");
+        assert!(notices[1].contains(&shell), "{notices:?}");
+        if at_start {
+            let index = messages.iter().position(|message| matches!(message, Message::System {content, ..} if content == notices[1])).unwrap();
+            assert!(
+                matches!(&messages[index + 1], Message::User { content, .. } if content == "mock_system_echo")
+            );
+        }
+    }
+}
+
+fn command_after_release(marker: &str, output: &str) -> String {
+    use deepanvil_platform::shell::{ShellKind, ShellResolver};
+
+    match ShellResolver::for_current_host()
+        .resolve_from_environment()
+        .unwrap()
+        .kind()
+    {
+        ShellKind::Posix | ShellKind::GitBash => {
+            format!("while [ ! -f {marker} ]; do sleep 0.01; done; printf {output}")
+        }
+        ShellKind::PowerShell(_) => format!(
+            "while (!(Test-Path '{marker}')) {{ Start-Sleep -Milliseconds 10 }}; [Console]::Out.Write('{output}')"
+        ),
+        ShellKind::Cmd => format!(
+            "for /l %i in (1,1,10000000) do @if exist {marker} (echo {output} & exit /b 0)"
+        ),
+    }
+}
+
+fn run_turn_with_shell_completions(
+    thread: &mut RuntimeThread,
+    config: &RunConfig,
+    cwd: &Path,
+    additional_completion: bool,
+    after_completion: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> (io::Result<RunStatus>, Vec<String>) {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+    use deepanvil_core::task_types::{TaskStatus, TaskType};
+
+    let registry = thread.session().task_registry().clone();
+    let first = command_after_release("release-first", "first-output");
+    let mut commands = vec![("release-first", first.clone())];
+    if additional_completion {
+        let second = command_after_release("release-second", "second-output");
+        let service = thread
+            .thread_extensions_handle()
+            .get_or_init(|| TerminalService::new(registry.clone()));
+        let started = service
+            .exec(
+                crate::terminal_service::TerminalExecRequest {
+                    lifetime: crate::tasks::TaskLifetime::Task,
+                    command: &second,
+                    cwd,
+                    additional_roots: &[],
+                    config,
+                    permission_overlay: &Default::default(),
+                    terminal: crate::shell_session::ShellTerminalMode::pipe(),
+                    execution_deadline: None,
+                    git_metadata_grant: None,
+                    sandbox_override: Some(
+                        crate::shell_session::ShellSandboxMode::DangerFullAccess,
+                    ),
+                },
+                Duration::from_millis(10),
+                8 * 1024,
+                || false,
+                &mut |_| {},
+            )
+            .expect("start the second command before the first");
+        assert_eq!(started.status, "running");
+        commands.push(("release-second", second));
+    }
+    let cwd = cwd.to_path_buf();
+    let task_ids = Arc::new(Mutex::new(Vec::new()));
+    let completed = Arc::clone(&task_ids);
+    let request = ThreadTurnRequest::new(format!("bash_wait 10 :: {first}"))
+        .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+            if event.event_type == EventType::ToolCallCompleted {
+                for (marker, command) in &commands {
+                    let task = registry
+                        .list()
+                        .into_iter()
+                        .find(|task| {
+                            task.task_type == TaskType::Shell
+                                && task.command.as_deref() == Some(command)
+                        })
+                        .expect("the background shell task");
+                    assert_eq!(task.status, TaskStatus::Running);
+                    std::fs::write(cwd.join(marker), "")?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let status = registry.get(&task.id).map(|task| task.status);
+                        if status == Some(TaskStatus::Completed) {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < deadline, "{task:?}: {status:?}");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    completed.lock().unwrap().push(task.id);
+                }
+                after_completion()?;
+            }
+            Ok(())
+        }));
+    let result = thread.run_request(config, &request, io::sink());
+    (result, task_ids.lock().unwrap().clone())
+}
+
+fn shell_completion_messages(conversation: &Conversation) -> impl Iterator<Item = &str> {
+    conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System { content, .. } if content.starts_with("<task-notification>") => {
+                Some(content.as_str())
+            }
+            _ => None,
+        })
+}
+
+fn assert_shell_completions_before_reply(thread: &RuntimeThread, tasks: &[String]) {
+    assert!(!tasks.is_empty());
+    let conversation = thread.session().conversation();
+    let notices = shell_completion_messages(conversation).collect::<Vec<_>>();
+    assert_eq!(notices.len(), tasks.len(), "{notices:?}");
+    for (notice, id) in notices.into_iter().zip(tasks) {
+        assert!(notice.contains(id), "{notice}");
+    }
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .filter(|message| matches!(
+                message,
+                Message::Assistant { content: Some(content), .. }
+                    if content == "Mock completed after tool execution."
+            ))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        conversation.messages.last(),
+        Some(Message::Assistant { content: Some(content), .. })
+            if content == "Mock completed after tool execution."
+    ));
+}
+
+fn scripted_tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"choices": [{
+        "delta": {"reasoning_content": "Call the tool.", "tool_calls": [{ "index": 0, "id": "shell-test", "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()}}]},
+        "finish_reason": "tool_calls"
+    }]})
+}
+
+fn scripted_reply() -> serde_json::Value {
+    serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})
+}
+
+#[test]
+fn an_in_band_child_cannot_call_alarm_from_the_parent_config() {
+    use crate::agent_child::{ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext};
+    use deepanvil_core::subagent_types::SubagentType;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.alarms.interactive = true;
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            scripted_tool_call("alarm", serde_json::json!({"action": "list"})),
+            scripted_reply(),
+        ],
+    );
+    let request =
+        ChildAgentRequest::new("inspect".into(), SubagentType::General, None, 1, false);
+    let mut events = EventFactory::new("in-band-alarm".into());
+    let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let cancel = CancelToken::new();
+    let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
+        cwd: cwd.path(),
+        events: &mut events,
+        sink: &mut sink,
+        instructions: &instructions,
+        memory: &memory,
+        mcp_registry: &mcp_registry,
+        hooks: &hooks,
+        cancel: &cancel,
+        lifecycle: None,
+        task_registry: None,
+        root_task_id: None,
+        child_task_id: Some("in-band-child"),
+        checkpoint_observer: None,
+        permission_handler: None,
+        turn_id: None,
+        executor: execute_child_agent_loop,
+    });
+    let child =
+        execute_child_agent_loop(&config, &request, &mut runtime, &mut CostTracker::new(None))
+            .expect("child loop");
+    assert_eq!(child.status, RunStatus::Success);
+    let requests = provider.join().unwrap();
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["function"]["name"] != "alarm")
+    );
+    let reply = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("alarm tool result");
+    assert!(
+        reply["content"]
+            .as_str()
+            .unwrap()
+            .contains("Alarms are available only in the main conversation of the terminal UI.")
+    );
+}
+
+#[test]
+fn a_redacted_prompt_is_sent_without_a_saved_cache_digest() {
+    let cwd = tempfile::tempdir().unwrap();
+    let home = crate::history::isolated_test_deepanvil_home_subdir("redacted-cache-digest");
+    let _home = crate::history::redirect_test_deepanvil_home(&home);
+    std::fs::write(home.join("AGENTS.md"), "Token: required").unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.history_mode = HistoryMode::Record;
+    config.pricing_refresh = false;
+    let provider = serve_scripted_provider(&mut config, [scripted_reply()]);
+    let mut thread = RuntimeThread::start(&config, "read the policy").unwrap();
+    assert_eq!(
+        thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("read the policy"),
+                io::sink()
+            )
+            .unwrap(),
+        RunStatus::Success
+    );
+    let requests = provider.join().unwrap();
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Token: required")
+    );
+    let raw =
+        std::fs::read_to_string(thread.session_mut().writer_mut().unwrap().path()).unwrap();
+    assert!(raw.contains("Token: <redacted>"));
+    assert!(!raw.contains("provider.prompt_cache_checkpoint"));
+}
+
+#[test]
+fn runtime_capture_preserves_tool_groups_and_restores_current_fragments() {
+    use deepanvil_core::config::folder_trust::{TrustLevel, set_trust};
+    use deepanvil_core::conversation::REPEAT_TOOL_REMINDER_PREFIX;
+    use serde_json::{Value, json};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(
+        &crate::history::isolated_test_deepanvil_home_subdir("runtime-cache-capture"),
+    );
+    set_trust(cwd.path(), TrustLevel::Trusted).unwrap();
+    let src = cwd.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("sample.txt"), "fixture output").unwrap();
+    let source = src.join("AGENTS.md");
+    let initial = "Use the first scoped runbook.";
+    let current = "Use the current scoped runbook.";
+    std::fs::write(&source, initial).unwrap();
+
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Record;
+    config.auto_memory = false;
+    config.pricing_refresh = false;
+    let call = |index: usize, id: &str| {
+        json!({"index": index, "id": id, "type": "function", "function": {
+            "name": "read_file", "arguments": r#"{"path":"src/sample.txt"}"#
+        }})
+    };
+    let calls = |calls: Vec<Value>| {
+        json!({"choices": [{
+            "delta": {"reasoning_content": "Inspect the fixture.", "tool_calls": calls},
+            "finish_reason": "tool_calls"
+        }]})
+    };
+    let (capture, captures) = std::sync::mpsc::channel();
+    let capture_turn = capture.clone();
+    let provider = serve_scripted_provider_with(
+        &mut config,
+        Duration::from_secs(10),
+        [
+            calls(vec![call(0, "parallel-a"), call(1, "parallel-b")]),
+            calls(vec![call(0, "repeat-c")]),
+            scripted_reply(),
+        ],
+        move |index, body| {
+            capture_turn.send(body.to_vec()).unwrap();
+            if index == 1 {
+                std::fs::write(&source, current).unwrap();
+            }
+        },
+    );
+    let mut thread = RuntimeThread::start(&config, "inspect scoped instructions").unwrap();
+    let prompt = format!(
+        "Inspect the fixture. {}",
+        "Old context for compaction. ".repeat(2400)
+    );
+    assert_eq!(
+        thread
+            .run_request(&config, &ThreadTurnRequest::new(&prompt), io::sink())
+            .unwrap(),
+        RunStatus::Success
+    );
+    let requests = provider.join().unwrap();
+    let session = thread.session_mut();
+    let id = session.session_id().unwrap().to_owned();
+    let path = session.writer_mut().unwrap().path().to_owned();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let raw_messages = raw
+        .lines()
+        .filter_map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            (record["type"] == "conversation.message").then(|| record["message"].clone())
+        })
+        .collect::<Vec<_>>();
+
+    let assert_group = |messages: &[Value], ids: &[&str]| {
+        let index = messages
+            .iter()
+            .position(|message| message["tool_calls"][0]["id"] == ids[0])
+            .expect("recorded tool-call assistant");
+        assert_eq!(messages[index]["role"], "assistant");
+        assert_eq!(messages[index]["reasoning_content"], "Inspect the fixture.");
+        assert_eq!(
+            messages[index]["tool_calls"].as_array().unwrap().len(),
+            ids.len()
+        );
+        for (result, id) in messages[index + 1..].iter().zip(ids) {
+            assert_eq!(result["role"], "tool");
+            assert_eq!(result["tool_call_id"], *id);
+        }
+        assert!(messages.len() > index + ids.len());
+    };
+    let assert_notice_order = |messages: &[Value]| {
+        let repeat = messages
+            .iter()
+            .position(|message| message["tool_call_id"] == "repeat-c")
+            .unwrap();
+        let reminder = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "system"
+                    && message["content"].as_str().is_some_and(|text| {
+                        text.starts_with(REPEAT_TOOL_REMINDER_PREFIX)
+                            && text.contains("3 times in a row")
+                    })
+            })
+            .expect("repeat-call reminder");
+        let update = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "system"
+                    && message["content"].as_str().is_some_and(|text| {
+                        text.starts_with("Current nested-project-instructions context")
+                            && text.contains(current)
+                    })
+            })
+            .expect("updated fragment batch");
+        assert!(repeat < reminder && reminder < update);
+    };
+    let second = requests[1]["messages"].as_array().unwrap();
+    let third = requests[2]["messages"].as_array().unwrap();
+    assert!(second.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(initial))
+    }));
+    for messages in [&raw_messages, third] {
+        assert_group(messages, &["parallel-a", "parallel-b"]);
+        assert_group(messages, &["repeat-c"]);
+        assert_notice_order(messages);
+    }
+    assert_group(second, &["parallel-a", "parallel-b"]);
+
+    let mut compact_config = config.clone();
+    compact_config.provider = ProviderKind::Mock;
+    compact_config.model_runtime.soft_compact_token_limit = Some(16_000);
+    let outcome = session
+        .compact(
+            &compact_config,
+            cwd.path(),
+            &crate::extension::ExtensionData::new(&id),
+            &deepanvil_core::cancel::CancelToken::new(),
+            |_| {
+                Ok(crate::session::ManualCompactionPersistenceIdentity {
+                    operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                        *uuid::Uuid::now_v7().as_bytes(),
+                    )
+                    .unwrap(),
+                    snapshot_id: uuid::Uuid::now_v7().to_string(),
+                })
+            },
+        )
+        .unwrap();
+    assert!(outcome.after.messages.len() < outcome.before.messages.len());
+    drop(thread);
+
+    config.history_mode = HistoryMode::Resume(id);
+    let provider = serve_scripted_provider_with(
+        &mut config,
+        Duration::from_secs(10),
+        [scripted_reply()],
