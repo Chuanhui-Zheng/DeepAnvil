@@ -2419,3 +2419,810 @@ fn redact_stored_message(message: &mut StoredMessage) {
             reasoning_content,
             tool_calls,
             ..
+        } => {
+            if let Some(content) = content {
+                redact_string_in_place(content);
+            }
+            if let Some(reasoning_content) = reasoning_content {
+                redact_string_in_place(reasoning_content);
+            }
+            for tool_call in tool_calls {
+                redact_string_in_place(&mut tool_call.arguments);
+            }
+        }
+    }
+}
+
+pub(crate) fn redact_prompt_record(
+    record: &mut deepanvil_core::conversation::SystemPromptRecord,
+    content_changed: bool,
+) {
+    record.redacted |= content_changed;
+    for section in &mut record.sections {
+        if let Some(text) = &mut section.text {
+            record.redacted |= redact_string_in_place(text);
+        }
+    }
+}
+
+pub(crate) fn redact_fragment_metadata(
+    original: &str,
+    redacted: &str,
+    changes: &mut [deepanvil_core::conversation::ContextFragmentChange],
+) {
+    let mut reconstructed = String::new();
+    let mut cursor = 0;
+    for change in changes.iter_mut() {
+        let Some(span) = change.span.clone() else {
+            break;
+        };
+        let Some(separator) = original.get(cursor..span.start) else {
+            break;
+        };
+        let Some(text) = original.get(span.clone()) else {
+            break;
+        };
+        reconstructed.push_str(separator);
+        let start = reconstructed.len();
+        let stored = redact_sensitive_text(text);
+        reconstructed.push_str(&stored);
+        change.span = Some(start..reconstructed.len());
+        if stored != text {
+            change.redacted = true;
+            change.digest = None;
+        }
+        cursor = span.end;
+    }
+    // A redaction can extend across fragments, invalidating individual spans.
+    if cursor != original.len() || reconstructed != redacted {
+        for change in changes {
+            change.span = None;
+            change.redacted = true;
+            change.digest = None;
+        }
+    }
+}
+
+pub(crate) fn redact_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            redact_string_in_place(text);
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                redact_json_value(value);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                redact_json_value(value);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Where the typed parts of `content` lie in `redacted`, its redacted
+/// text: each typed part and each part between is redacted on its own, and
+/// the record is kept when that gives the same text. A secret that runs
+/// across a part's edge drops the record, and the saved prompt comes back
+/// whole.
+fn redact_typed_parts(content: &str, typed: &TypedParts, redacted: &str) -> Option<TypedParts> {
+    typed.parts(content)?;
+    let mut edges = vec![0, content.len()];
+    edges.extend(typed.ranges().flat_map(|range| [range.start, range.end]));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut moved = std::collections::HashMap::from([(0, 0)]);
+    let mut text = String::with_capacity(redacted.len());
+    for pair in edges.windows(2) {
+        text.push_str(&redact_sensitive_text(&content[pair[0]..pair[1]]));
+        moved.insert(pair[1], text.len());
+    }
+    (text == redacted).then(|| {
+        TypedParts::new(
+            typed
+                .ranges()
+                .map(|range| moved[&range.start]..moved[&range.end]),
+        )
+    })
+}
+
+fn redact_string_in_place(value: &mut String) -> bool {
+    let redacted = redact_sensitive_text(value);
+    if redacted == *value {
+        return false;
+    }
+    *value = redacted;
+    true
+}
+
+pub(crate) fn acquire_file_lock(path: &Path) -> io::Result<ExclusiveFileLock> {
+    let logical_path = SessionWriter::append_path(path);
+    let mut lock_path = logical_path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    ExclusiveFileLock::acquire(Path::new(&lock_path)).map_err(io::Error::other)
+}
+
+pub(crate) struct Delivered {
+    pub item: String,
+    pub content: String,
+    pub surface_seq: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct LiveBackgroundReply {
+    index: usize,
+    response: CompletedModelResponse,
+    context: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionWriter {
+    path: PathBuf,
+    conversation_records: Arc<Mutex<Vec<StoredConversationRecord>>>,
+    pending_background_replies: Arc<Mutex<Vec<LiveBackgroundReply>>>,
+    event_sequence_cursor: Arc<Mutex<u64>>,
+    degraded: Arc<AtomicBool>,
+    turn_id: Option<TurnId>,
+    session_id: Option<String>,
+}
+
+pub(super) fn select_transcript_sibling(path: &Path) -> io::Result<Option<PathBuf>> {
+    let plain_path = SessionWriter::append_path(path);
+    if plain_path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        return Ok(None);
+    }
+    let compressed_path = plain_path.with_extension("jsonl.zst");
+    for candidate in [&plain_path, &compressed_path] {
+        match candidate.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(sibling_error(&plain_path, &compressed_path, error)),
+        }
+    }
+    let keep_plain = compare_transcript_siblings(&plain_path, &compressed_path)
+        .map_err(|error| sibling_error(&plain_path, &compressed_path, error))?;
+    Ok(Some(if keep_plain {
+        plain_path
+    } else {
+        compressed_path
+    }))
+}
+
+fn sibling_error(plain: &Path, compressed: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "cannot reconcile '{}' and '{}': {error}",
+            plain.display(),
+            compressed.display()
+        ),
+    )
+}
+
+// Reports whether plaintext contains all the recoverable bytes. The compressed
+// copy wins only after a matching plaintext prefix and a successful full decode.
+fn compare_transcript_siblings(plain: &Path, compressed: &Path) -> io::Result<bool> {
+    let mut plain = BufReader::new(open_regular_history_file(plain)?);
+    let mut encoded = BufReader::new(open_regular_history_file(compressed)?);
+    let header = encoded.fill_buf()?;
+    if header.is_empty() {
+        return Ok(true);
+    }
+    let magic = [0x28, 0xb5, 0x2f, 0xfd];
+    let has_zstd_header = header.starts_with(&magic) || magic.starts_with(header);
+    let mut decoded = BufReader::new(zstd::stream::read::Decoder::with_buffer(encoded)?);
+    let mut matched_bytes = false;
+    loop {
+        let decoded_bytes = match decoded.fill_buf() {
+            Ok([]) => return Ok(true),
+            Ok(bytes) => bytes,
+            Err(error)
+                if error.kind() == io::ErrorKind::UnexpectedEof
+                    && (matched_bytes || has_zstd_header) =>
+            {
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let plain_bytes = plain.fill_buf()?;
+        if plain_bytes.is_empty() {
+            io::copy(&mut decoded, &mut io::sink())?;
+            return Ok(false);
+        }
+        let count = plain_bytes.len().min(decoded_bytes.len());
+        if plain_bytes[..count] != decoded_bytes[..count] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transcript contents differ",
+            ));
+        }
+        plain.consume(count);
+        decoded.consume(count);
+        matched_bytes = true;
+    }
+}
+
+fn restore_plaintext_transcript(path: PathBuf) -> io::Result<PathBuf> {
+    let _lock = acquire_file_lock(&path)?;
+    let plain_path = SessionWriter::append_path(&path);
+    if let Some(survivor) = select_transcript_sibling(&path)? {
+        let compressed_path = plain_path.with_extension("jsonl.zst");
+        let reconcile = || {
+            let mut records = iter_records(&survivor, HydrateImages::NotToolMessages)?;
+            for record in records.by_ref() {
+                record?;
+            }
+            // Ordinary append can trim a recoverable tail. In a pair, keep all
+            // source bytes if the survivor cannot be appended without trimming.
+            if records.health != StoredSessionHealth::Healthy {
+                return Err(session_health_error(
+                    &survivor,
+                    records.health,
+                    records.issue.as_ref(),
+                ));
+            }
+            if survivor == compressed_path {
+                atomic_write_with(&plain_path, AtomicWritePolicy::NoFollow, |output| {
+                    zstd::stream::copy_decode(open_regular_history_file(&compressed_path)?, output)
+                })
+                .map_err(io::Error::other)?;
+            } else {
+                // FlushFileBuffers on Windows requires a write handle.
+                OpenOptions::new()
+                    .write(true)
+                    .open(&plain_path)?
+                    .sync_all()?;
+                #[cfg(unix)]
+                if let Some(parent) = plain_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    File::open(parent)?.sync_all()?;
+                }
+            }
+            fs::remove_file(&compressed_path)?;
+            #[cfg(not(test))]
+            let _ = session_index::remove_path(&compressed_path);
+            Ok(())
+        };
+        reconcile().map_err(|error| sibling_error(&plain_path, &compressed_path, error))?;
+        return Ok(plain_path);
+    }
+
+    // Classify the original bytes before restoring or repairing an incomplete tail.
+    for record in iter_records(&path, HydrateImages::NotToolMessages)? {
+        record?;
+    }
+    if plain_path == path {
+        return Ok(path);
+    }
+    publish_restored_transcript(&path, &plain_path, |output| {
+        zstd::stream::copy_decode(open_regular_history_file(&path)?, output)
+    })?;
+    Ok(plain_path)
+}
+
+fn publish_restored_transcript(
+    path: &Path,
+    plain_path: &Path,
+    write_plaintext: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = plain_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(deepanvil_platform::fs::extended_length_path(parent))?;
+    write_plaintext(temporary.as_file_mut())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(deepanvil_platform::fs::extended_length_path(plain_path))
+        .map_err(|error| error.error)?;
+    let remove_source = || {
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        fs::remove_file(path)
+    };
+    if let Err(error) = remove_source() {
+        fs::remove_file(plain_path).map_err(|cleanup| {
+            io::Error::other(format!(
+                "compressed transcript cleanup failed: {error}; plaintext rollback failed: {cleanup}"
+            ))
+        })?;
+        return Err(error);
+    }
+    #[cfg(not(test))]
+    {
+        let archived = plain_path.starts_with(super::local::archive_dir());
+        let _ = session_index::move_path(path, plain_path, archived);
+    }
+    Ok(())
+}
+
+impl SessionWriter {
+    pub(crate) fn append_path(path: &Path) -> PathBuf {
+        if path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
+            path.with_extension("")
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_manual_compaction_snapshot_failure_once(path: impl Into<PathBuf>) {
+        MANUAL_COMPACTION_SNAPSHOT_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_manual_compaction_snapshot_post_write_failure_once(
+        path: impl Into<PathBuf>,
+    ) {
+        MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into());
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Marks this transcript as no longer durably recording new items.
+    ///
+    /// The live conversation keeps running; only future persistence attempts
+    /// are known to be unreliable. Marking is idempotent and shared by every
+    /// clone of this writer.
+    pub fn mark_degraded(&self) {
+        self.degraded.store(true, Ordering::Release);
+    }
+
+    /// Whether a persistence failure has degraded this transcript.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
+    }
+
+    /// The session id of this transcript, when known (from the session meta
+    /// record). `None` for transcripts without one.
+    pub(crate) fn session_id(&self) -> Option<String> {
+        self.session_id.clone()
+    }
+
+    /// The last committed conversation item id (the durable resume boundary)
+    /// written to this transcript, when one exists. Message records are
+    /// appended with their item id before any checkpoint references them.
+    pub(crate) fn last_committed_message_id(&self) -> Option<String> {
+        self.conversation_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .rev()
+            .find_map(|record| record.item_id.as_ref().map(|id| id.as_str().to_string()))
+    }
+
+    pub fn start(
+        cwd: &Path,
+        provider: &str,
+        model: Option<String>,
+        prompt: &str,
+    ) -> io::Result<Self> {
+        Self::start_from_meta(history::create_meta(cwd, provider, model, prompt))
+    }
+
+    pub fn start_from_meta(meta: SessionMeta) -> io::Result<Self> {
+        let session_id = meta.session_id.clone();
+        let path = history::session_path(&meta.session_id, meta.created_at)?;
+        write_record(&path, &SessionRecord::Meta(meta))?;
+        Ok(Self {
+            path,
+            conversation_records: Arc::new(Mutex::new(Vec::new())),
+            pending_background_replies: Arc::default(),
+            event_sequence_cursor: Arc::new(Mutex::new(0)),
+            degraded: Arc::new(AtomicBool::new(false)),
+            turn_id: None,
+            session_id: Some(session_id),
+        })
+    }
+
+    pub fn append_to_existing(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, true)
+    }
+
+    pub(crate) fn open_for_runtime_resume(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, false)
+    }
+
+    fn open_existing(path: PathBuf, append_baseline: bool) -> io::Result<Self> {
+        if !path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("history file not found: {}", path.display()),
+            ));
+        }
+        // Appends write plaintext JSONL; raw bytes after a zstd frame would
+        // make the whole transcript undecodable, so a compressed session must
+        // be restored to plaintext before it can be continued.
+        let path = restore_plaintext_transcript(path)?;
+        #[cfg(not(test))]
+        if let Ok(meta) = read_session_meta(&path) {
+            let archived = path.starts_with(super::local::archive_dir());
+            let _ = session_index::upsert_meta(&path, &meta, archived);
+        }
+        if append_baseline {
+            append_usage_baseline(&path)?;
+        }
+        let mut event_sequence_cursor = 0;
+        let mut conversation_records = Vec::new();
+        let mut session_id = None;
+        for record in iter_records(&path, HydrateImages::NotToolMessages)? {
+            match record? {
+                SessionRecord::Meta(meta) => session_id = Some(meta.session_id),
+                SessionRecord::EventSequenceReserved { next_seq } => {
+                    event_sequence_cursor = event_sequence_cursor.max(next_seq);
+                }
+                SessionRecord::Message {
+                    id,
+                    turn_id,
+                    message,
+                } => conversation_records.push(StoredConversationRecord {
+                    item_id: id,
+                    turn_id,
+                    message,
+                    completed_model_items: None,
+                }),
+                SessionRecord::SemanticEvent { event } => {
+                    if let Some(record) = conversation_record_from_semantic_event(&event)? {
+                        conversation_records.push(record);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            path,
+            conversation_records: Arc::new(Mutex::new(conversation_records)),
+            pending_background_replies: Arc::default(),
+            event_sequence_cursor: Arc::new(Mutex::new(event_sequence_cursor)),
+            degraded: Arc::new(AtomicBool::new(false)),
+            turn_id: None,
+            session_id,
+        })
+    }
+
+    pub(crate) fn append_usage_baseline(&self) -> io::Result<()> {
+        append_usage_baseline(&self.path)
+    }
+
+    pub fn enter_turn(&mut self, turn_id: TurnId) {
+        self.turn_id = Some(turn_id);
+    }
+
+    pub(crate) fn conversation_records(&self) -> Vec<StoredConversationRecord> {
+        self.conversation_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn has_conversation_item(&self, item_id: &ConversationItemId) -> bool {
+        self.conversation_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|record| record.item_id.as_ref() == Some(item_id))
+    }
+
+    pub(crate) fn remember_live_background_reply(
+        &self,
+        index: usize,
+        reply: CompletedModelResponse,
+        context: Option<String>,
+    ) {
+        self.pending_background_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(LiveBackgroundReply {
+                index,
+                response: reply,
+                context,
+            });
+    }
+
+    pub(crate) fn unsaved_background_reply_ranges(
+        &self,
+        messages: &[Message],
+    ) -> io::Result<Vec<std::ops::Range<usize>>> {
+        let pending = self
+            .pending_background_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A write may be on disk even when its sync reported an error.
+        let mut saved = HashSet::new();
+        for record in iter_records(&self.path, HydrateImages::None)? {
+            if let SessionRecord::SemanticEvent { event } = record?
+                && event
+                    .payload
+                    .get("background_reply")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && let Some(record) = conversation_record_from_semantic_event(&event)?
+            {
+                saved.extend(record.item_id);
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut end = messages.len();
+        for LiveBackgroundReply {
+            index,
+            response: reply,
+            context: note,
+        } in pending.iter().rev()
+        {
+            let matches = |at: usize| {
+                let reply_at = at + usize::from(note.is_some());
+                reply_at < end
+                    && note
+                        .as_ref()
+                        .is_none_or(|note| messages[at].content_str() == Some(note))
+                    && matches!(&messages[reply_at], Message::Assistant {
+                        content, reasoning_content, tool_calls, cut_short, pinned: false,
+                    } if *content == reply.assistant_content && *reasoning_content == reply.assistant_reasoning
+                        && *tool_calls == reply.tool_calls && *cut_short == reply.cut_short)
+            };
+            let at = if matches(*index) {
+                Some(*index)
+            } else {
+                (0..end).rfind(|&at| matches(at))
+            };
+            if let Some(at) = at {
+                if !saved.contains(reply.conversation_item_id()) {
+                    ranges.push(at..at + 1 + usize::from(note.is_some()));
+                }
+                end = at;
+            }
+        }
+        ranges.reverse();
+        Ok(ranges)
+    }
+
+    pub(crate) fn append_identified_message(
+        &self,
+        item_id: ConversationItemId,
+        turn_id: TurnId,
+        message: &Message,
+    ) -> io::Result<()> {
+        self.append_conversation_record(StoredConversationRecord::identified(
+            item_id,
+            turn_id,
+            StoredMessage::from(message),
+        ))
+    }
+
+    /// Restore missing rows before the next saved message when one exists.
+    /// Byte offsets refer to the current plaintext transcript.
+    pub(crate) fn restore_conversation_messages(
+        &self,
+        restored: Vec<(u64, StoredConversationRecord)>,
+    ) -> io::Result<()> {
+        let mut insertions = Vec::new();
+        let mut restored = restored.into_iter().peekable();
+        let mut ledger = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut message_index = 0;
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut records = iter_records(&self.path, HydrateImages::NotToolMessages)?;
+        while restored.peek().is_some() {
+            let Some(record) = records.next().transpose()? else {
+                break;
+            };
+            let is_message = match &record {
+                SessionRecord::Message { .. } => true,
+                SessionRecord::SemanticEvent { event } => {
+                    conversation_record_from_semantic_event(event)?.is_some()
+                }
+                _ => false,
+            };
+            if !is_message
+                && !matches!(
+                    record,
+                    SessionRecord::SessionRewind(_)
+                        | SessionRecord::ContextCollapsed(_)
+                        | SessionRecord::ContextSummary(_)
+                        | SessionRecord::ManualCompactionSnapshot(_)
+                )
+            {
+                continue;
+            }
+            let offset = records.current_line_range().start;
+            while restored.peek().is_some_and(|(after, _)| *after <= offset) {
+                let (_, message) = restored.next().expect("peeked at restored message");
+                insertions.push((offset, message_index, message));
+            }
+            message_index += usize::from(is_message);
+        }
+        drop(records);
+        let inserted = !insertions.is_empty();
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        if inserted {
+            let end = file.stream_position()?;
+            insertions.extend(restored.map(|(_, record)| (end, ledger.len(), record)));
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |temporary| {
+                file.seek(SeekFrom::Start(0))?;
+                let mut start = 0;
+                for (offset, _, record) in &insertions {
+                    let count = *offset - start;
+                    if io::copy(&mut (&mut file).take(count), temporary)? != count {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    temporary.write_all(&encode_record_line(
+                        &self.path,
+                        &record.as_session_record(),
+                    )?)?;
+                    start = *offset;
+                }
+                io::copy(&mut file, temporary)?;
+                drop(file);
+                Ok(())
+            })
+            .map_err(io::Error::other)?;
+            ledger.reserve(insertions.len());
+            for (added, (_, index, record)) in insertions.into_iter().enumerate() {
+                ledger.insert(index + added, record);
+            }
+        } else {
+            for (_, record) in restored {
+                file.write_all(&encode_record_line(
+                    &self.path,
+                    &record.as_session_record(),
+                )?)?;
+                ledger.push(record);
+            }
+            file.sync_data()?;
+        }
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
+    }
+
+    pub(crate) fn next_event_seq(&self) -> u64 {
+        *self
+            .event_sequence_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn append_message(&mut self, message: &Message) -> io::Result<()> {
+        let message = StoredMessage::from(message);
+        let record = match &self.turn_id {
+            Some(turn_id) => StoredConversationRecord::identified(
+                ConversationItemId::new(),
+                turn_id.clone(),
+                message,
+            ),
+            None if matches!(message, StoredMessage::System { .. }) => {
+                StoredConversationRecord::legacy(message)
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "conversation message append requires an active turn identity",
+                ));
+            }
+        };
+        self.append_conversation_record(record)
+    }
+
+    pub(crate) fn append_nested_instruction(
+        &mut self,
+        version: &deepanvil_core::conversation::NestedInstructionVersion,
+    ) -> io::Result<()> {
+        let message = StoredMessage::System {
+            content: version.content.clone(),
+            pinned: false,
+            nested_instruction: Some(Box::new(version.identity.clone())),
+            context_fragments: Vec::new(),
+            system_prompt: None,
+        };
+        let record = match &self.turn_id {
+            Some(turn) => StoredConversationRecord::identified(
+                ConversationItemId::new(),
+                turn.clone(),
+                message,
+            ),
+            None => StoredConversationRecord::legacy(message),
+        };
+        self.append_conversation_record(record)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_legacy_message(&mut self, message: &Message) -> io::Result<()> {
+        self.append_conversation_record(StoredConversationRecord::legacy(StoredMessage::from(
+            message,
+        )))
+    }
+
+    /// Appends the messages of a conversation copied into this new saved
+    /// conversation, as a fork does, each with a new id, so that `Esc` and
+    /// `/rewind` can name them at once. A turn starts at each user message
+    /// that was not given while a turn ran and does not stand between a tool
+    /// call and its result; messages before the first user message, the
+    /// system prompt among them, keep no id, as they belong to no turn.
+    pub(crate) fn append_copied_messages(&mut self, messages: &[Message]) -> io::Result<()> {
+        let mut waiting = HashSet::new();
+        let mut turn: Option<TurnId> = None;
+        for (index, message) in messages.iter().enumerate() {
+            match message {
+                Message::User { .. }
+                    if waiting.is_empty() && (turn.is_none() || starts_a_turn(message)) =>
+                {
+                    turn = Some(TurnId::new());
+                }
+                Message::Assistant { tool_calls, .. } => {
+                    // The results this reply's calls got before the next reply.
+                    waiting = messages[index + 1..]
+                        .iter()
+                        .take_while(|later| !matches!(later, Message::Assistant { .. }))
+                        .filter_map(|later| match later {
+                            Message::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                            _ => None,
+                        })
+                        .filter(|id| tool_calls.iter().any(|call| call.id == *id))
+                        .collect();
+                }
+                Message::Tool { tool_call_id, .. } => {
+                    waiting.remove(tool_call_id.as_str());
+                }
+                _ => {}
+            }
+            let stored = StoredMessage::from(message);
+            let record = match &turn {
+                Some(turn_id) => StoredConversationRecord::identified(
+                    ConversationItemId::new(),
+                    turn_id.clone(),
+                    stored,
+                ),
+                None => StoredConversationRecord::legacy(stored),
+            };
+            self.append_conversation_record(record)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically append a stable system delivery once. The identity is carried
+    /// in the system envelope, so reopening the transcript also restores dedup.
+    pub(crate) fn append_system_delivery_once(&mut self, content: &str) -> io::Result<bool> {
+        let mut records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        // Re-read while holding the transcript lock: independently reopened
+        // writers must deduplicate against disk, not their cached ledgers.
+        for record in iter_records(&self.path, HydrateImages::NotToolMessages)? {
+            if let SessionRecord::Message {
+                message:
+                    StoredMessage::System {
+                        content: existing, ..
+                    },
+                ..
+            } = record?
+                && existing == content
+            {
+                return Ok(false);
+            }
+        }
+        let record = StoredConversationRecord::identified(
+            ConversationItemId::new(),
