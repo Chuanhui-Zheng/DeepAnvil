@@ -950,3 +950,955 @@ pub(crate) fn run_tool_turns<W: io::Write>(
                 },
                 io: RuntimeReadonlyToolTurnIo {
                     events,
+                    sink,
+                    conversation,
+                    history_writer: history_writer.as_deref_mut(),
+                },
+                services: RuntimeReadonlyToolTurnServices {
+                    mcp_registry,
+                    hooks,
+                    provider_response_ingress,
+                    task_registry: Some(task_registry),
+                    root_task_id: parent_task_id.or(root_task_id),
+                },
+            });
+            let mut usage_error = None;
+            for (call_id, usage) in service_usage {
+                let report_usage = emit_deltas && outcome.is_ok() && usage_error.is_none();
+                if let Err(error) = charge_tool_service_usage(
+                    usage,
+                    &call_id,
+                    cost_tracker,
+                    operation.as_deref_mut(),
+                    events,
+                    sink,
+                    history_writer.as_deref_mut(),
+                    report_usage,
+                ) && usage_error.is_none()
+                {
+                    usage_error = Some(error);
+                }
+            }
+            // The fees are charged; whatever the batch did not spend is free.
+            drop(fee_reservation.take());
+            let outcome = match outcome {
+                Ok(outcome) => {
+                    sampling_state.advance_tool_cursor_to_window_end(&dispatch_window);
+                    outcome
+                }
+                Err(error) if is_semantic_commit_failure(&error) => return Err(error),
+                Err(error) => {
+                    sampling_state.advance_tool_cursor_to_window_end(&dispatch_window);
+                    close_unstarted_tool_requests(
+                        sampling_state,
+                        tool_requests,
+                        &event_registry,
+                        events,
+                        sink,
+                        conversation,
+                        history_writer.as_deref_mut(),
+                        emit_deltas,
+                        provider_response_ingress,
+                        "an earlier read-only batch completed before an event I/O error",
+                    )?;
+                    return Err(error);
+                }
+            };
+            if let Some(operation) = operation.as_deref_mut() {
+                for request in dispatch_window.tool_requests() {
+                    operation.record_tool_completed(
+                        turn_id,
+                        &request.id,
+                        conversation_tool_settlement(conversation, &request.id).0,
+                        conversation_tool_settlement(conversation, &request.id).1,
+                    )?;
+                }
+            }
+            if let Some(error) = usage_error {
+                close_unstarted_tool_requests(
+                    sampling_state,
+                    tool_requests,
+                    &event_registry,
+                    events,
+                    sink,
+                    conversation,
+                    history_writer.as_deref_mut(),
+                    emit_deltas,
+                    provider_response_ingress,
+                    "an earlier tool batch completed before its fees could be reported",
+                )?;
+                return Err(error);
+            }
+            if matches!(outcome, ToolTurnOutcome::Return { .. }) {
+                close_unstarted_tool_requests(
+                    sampling_state,
+                    tool_requests,
+                    &event_registry,
+                    events,
+                    sink,
+                    conversation,
+                    history_writer.as_deref_mut(),
+                    emit_deltas,
+                    provider_response_ingress,
+                    "an earlier sibling ended the tool turn",
+                )?;
+                return Ok(outcome);
+            }
+            continue;
+        }
+
+        let RuntimeToolDispatch::Normal(tool_request) = dispatch else {
+            unreachable!("batch dispatches are handled before normal tool dispatch");
+        };
+
+        // Reserve the child budget from the parent operation for subagent
+        // children of this tool call; the effective spec bounds the child and
+        // settles back (RAII) once the tool settles. A refused lease is a
+        // budget stop, never a silent fallback to an unbounded child.
+        let budgeted_child = matches!(
+            tool_request.name,
+            deepanvil_core::tool_types::ToolName::Subagent
+                | deepanvil_core::tool_types::ToolName::Workflow
+                | deepanvil_core::tool_types::ToolName::WorkflowDraftAction
+        );
+        let mut child_lease = if budgeted_child {
+            let background = tool_request.name != deepanvil_core::tool_types::ToolName::Subagent
+                || crate::subagent::create_subagent_request(tool_request).mode
+                    == crate::subagent::SubagentMode::Async;
+            let siblings = tool_requests
+                .iter()
+                .skip_while(|request| request.id != tool_request.id)
+                .filter(|request| {
+                    matches!(
+                        request.name,
+                        deepanvil_core::tool_types::ToolName::Subagent
+                            | deepanvil_core::tool_types::ToolName::Workflow
+                            | deepanvil_core::tool_types::ToolName::WorkflowDraftAction
+                    )
+                })
+                .count()
+                .max(1);
+            let granted = match operation.as_deref_mut() {
+                Some(operation) if background => Some(operation.background_child_lease(
+                    config.budget.to_spec(),
+                    siblings,
+                    &tool_request.id,
+                )?),
+                Some(operation) => Some(operation.controller.child_lease(config.budget.to_spec())),
+                None => None,
+            };
+            match granted {
+                Some(Ok(lease)) => Some(lease),
+                Some(Err(stop)) => {
+                    // Settle in journal order: the admitted tool (committed
+                    // tool.started) as cancelled, then the conversation, then
+                    // the session boundary + terminal.
+                    if let Some(operation) = operation.as_deref_mut() {
+                        operation.record_tool_completed(
+                            turn_id,
+                            &tool_request.id,
+                            "cancelled",
+                            Some("budget stopped before dispatch".to_string()),
+                        )?;
+                    }
+                    close_unstarted_tool_requests(
+                        sampling_state,
+                        tool_requests,
+                        &event_registry,
+                        events,
+                        sink,
+                        conversation,
+                        history_writer.as_deref_mut(),
+                        emit_deltas,
+                        provider_response_ingress,
+                        "an earlier subagent dispatch was stopped by the operation budget",
+                    )?;
+                    let terminal = if let Some(operation) = operation.as_deref_mut() {
+                        operation.commit_budget_stop_with_boundary(
+                            turn_id,
+                            events.run_id(),
+                            history_writer.as_deref_mut(),
+                            &cost_tracker.totals(),
+                            None,
+                            stop,
+                        )?
+                    } else {
+                        return Ok(ToolTurnOutcome::Return {
+                            status: RunStatus::Failed,
+                            error: Some(format!(
+                                "budget stopped: {} (turns={}, tool_calls={})",
+                                stop.reason.as_str(),
+                                stop.usage.turns,
+                                stop.usage.tool_calls
+                            )),
+                            terminal: None,
+                        });
+                    };
+                    return Ok(ToolTurnOutcome::Return {
+                        status: RunStatus::Failed,
+                        error: Some(format!(
+                            "budget stopped: {} (turns={}, tool_calls={})",
+                            stop.reason.as_str(),
+                            stop.usage.turns,
+                            stop.usage.tool_calls
+                        )),
+                        terminal: Some(terminal),
+                    });
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(reservation) = child_lease
+            .as_ref()
+            .and_then(|lease| lease.durable_reservation())
+        {
+            task_registry.set_child_budget(
+                parent_task_id.or(root_task_id),
+                &tool_request.id,
+                reservation.clone(),
+            );
+        }
+        let execution = run_normal_tool_turn(RuntimeNormalToolTurnContext {
+            sampling_state,
+            request: RuntimeNormalToolTurnRequest {
+                config,
+                cwd,
+                tool_request,
+                subagent_depth,
+                emit_deltas,
+                goal_mode: tool_policy.is_goal_mode(),
+                headless: tool_policy.is_headless(),
+                policy,
+                root_task_id: parent_task_id.or(root_task_id),
+                task_id: parent_task_id,
+                child_budget: child_lease.as_ref().map(|lease| *lease.spec()),
+            },
+            io: RuntimeNormalToolTurnIo {
+                events,
+                sink,
+                conversation,
+                history_writer: history_writer.as_deref_mut(),
+                cost_tracker,
+                background_workflows,
+            },
+            services: RuntimeNormalToolTurnServices {
+                instructions,
+                memory,
+                mcp_registry,
+                hooks,
+            },
+            runtime: RuntimeNormalToolTurnRuntime {
+                cancel,
+                steer_handle: step_snapshot.turn_context.steer_handle,
+                task_registry,
+                workflow_ipc,
+                workflow_lifecycle_ingress,
+                wait_for_background_workflows,
+            },
+            interactions: RuntimeNormalToolTurnInteractions {
+                approval_handler,
+                permission_handler,
+                permission_handler_owned: permission_handler_owned.clone(),
+                user_input_handler,
+                mcp_elicitation_handler,
+                provider_response_ingress,
+            },
+            extensions,
+            executors: RuntimeNormalToolTurnExecutors {
+                subagent_child_executor: batch_child_executor,
+                workflow_child_executor,
+            },
+        });
+        // Validation may reject before the submission consumes this trusted binding.
+        task_registry.take_child_budget(parent_task_id.or(root_task_id), &tool_request.id);
+        let execution = match execution {
+            Ok(execution) => execution,
+            Err(failure) => {
+                settle_child_lease(&mut child_lease, failure.child_budget_usage, &mut operation)?;
+                // The call ran before the failure, so what it paid for is
+                // billed; the usage stream is skipped, since this path is
+                // already leaving with an error.
+                let _ = charge_tool_service_usage(
+                    failure.service_usage,
+                    &tool_request.id,
+                    cost_tracker,
+                    operation.as_deref_mut(),
+                    events,
+                    sink,
+                    None,
+                    false,
+                );
+                let error = failure.error;
+                if is_semantic_commit_failure(&error) {
+                    return Err(error);
+                }
+                if conversation_has_tool_result(conversation, &tool_request.id) {
+                    sampling_state.advance_tool_cursor_one(tool_requests.len());
+                    close_unstarted_tool_requests(
+                        sampling_state,
+                        tool_requests,
+                        &event_registry,
+                        events,
+                        sink,
+                        conversation,
+                        history_writer.as_deref_mut(),
+                        emit_deltas,
+                        provider_response_ingress,
+                        "an earlier tool result was recorded before persistence failed",
+                    )?;
+                    return Err(error);
+                }
+                let result = ToolResult::indeterminate(
+                    tool_request,
+                    format!(
+                        "Tool invocation outcome is indeterminate after runtime I/O error: {error}. Inspect external state before retrying."
+                    ),
+                );
+                emit_tool_terminal_events(
+                    events,
+                    sink,
+                    tool_request,
+                    &event_registry,
+                    &result,
+                    emit_deltas,
+                    provider_response_ingress,
+                )?;
+                record_tool_result_for_agent(
+                    conversation,
+                    history_writer.as_deref_mut(),
+                    &result,
+                    emit_deltas,
+                )?;
+                if let Some(operation) = operation.as_deref_mut() {
+                    operation.record_tool_completed(
+                        turn_id,
+                        &tool_request.id,
+                        "indeterminate",
+                        Some(result.error.clone().unwrap_or_default()),
+                    )?;
+                }
+                sampling_state.advance_tool_cursor_one(tool_requests.len());
+                close_unstarted_tool_requests(
+                    sampling_state,
+                    tool_requests,
+                    &event_registry,
+                    events,
+                    sink,
+                    conversation,
+                    history_writer.as_deref_mut(),
+                    emit_deltas,
+                    provider_response_ingress,
+                    "an earlier tool invocation ended after a runtime I/O error",
+                )?;
+                return Err(error);
+            }
+        };
+        sampling_state.advance_tool_cursor_one(tool_requests.len());
+        if let Some(error) = execution.event_error {
+            settle_child_lease(
+                &mut child_lease,
+                execution.child_budget_usage,
+                &mut operation,
+            )?;
+            let _ = charge_tool_service_usage(
+                execution.service_usage,
+                &tool_request.id,
+                cost_tracker,
+                operation.as_deref_mut(),
+                events,
+                sink,
+                None,
+                false,
+            );
+            close_unstarted_tool_requests(
+                sampling_state,
+                tool_requests,
+                &event_registry,
+                events,
+                sink,
+                conversation,
+                history_writer.as_deref_mut(),
+                emit_deltas,
+                provider_response_ingress,
+                "an earlier tool invocation completed before an event I/O error",
+            )?;
+            return Err(error);
+        }
+        let outcome = execution.outcome;
+        if let Some(operation) = operation.as_deref_mut() {
+            operation.record_tool_completed(
+                turn_id,
+                &tool_request.id,
+                conversation_tool_settlement(conversation, &tool_request.id).0,
+                conversation_tool_settlement(conversation, &tool_request.id).1,
+            )?;
+        }
+        if let Err(error) = charge_tool_service_usage(
+            execution.service_usage,
+            &tool_request.id,
+            cost_tracker,
+            operation.as_deref_mut(),
+            events,
+            sink,
+            history_writer.as_deref_mut(),
+            emit_deltas,
+        ) {
+            // The fee is in the tracker and the journal; only reporting it
+            // failed. As for any event I/O error, the calls that never
+            // started still get a terminal result before the error returns.
+            settle_child_lease(
+                &mut child_lease,
+                execution.child_budget_usage,
+                &mut operation,
+            )?;
+            close_unstarted_tool_requests(
+                sampling_state,
+                tool_requests,
+                &event_registry,
+                events,
+                sink,
+                conversation,
+                history_writer.as_deref_mut(),
+                emit_deltas,
+                provider_response_ingress,
+                "an earlier tool invocation completed before its fee could be reported",
+            )?;
+            return Err(error);
+        }
+        if matches!(outcome, ToolTurnOutcome::Return { .. }) {
+            settle_child_lease(
+                &mut child_lease,
+                execution.child_budget_usage,
+                &mut operation,
+            )?;
+            close_unstarted_tool_requests(
+                sampling_state,
+                tool_requests,
+                &event_registry,
+                events,
+                sink,
+                conversation,
+                history_writer.as_deref_mut(),
+                emit_deltas,
+                provider_response_ingress,
+                "an earlier sibling ended the tool turn",
+            )?;
+            return Ok(outcome);
+        }
+        settle_child_lease(
+            &mut child_lease,
+            execution.child_budget_usage,
+            &mut operation,
+        )?;
+    }
+
+    Ok(ToolTurnOutcome::Continue)
+}
+
+pub(crate) fn remaining_tool_call_allowance(operation: Option<&OperationContext>) -> Option<usize> {
+    operation.and_then(|operation| {
+        operation.controller.spec().max_tool_calls.map(|limit| {
+            usize::try_from(limit.saturating_sub(operation.controller.usage().tool_calls))
+                .unwrap_or(usize::MAX)
+        })
+    })
+}
+
+/// What the operation budget leaves for a parallel batch of network reads.
+/// A budget set without an operation to account for it keeps network reads
+/// one at a time.
+pub(crate) fn network_read_budget(
+    operation: Option<&OperationContext>,
+    config: &RunConfig,
+) -> NetworkReadBudget {
+    match operation {
+        Some(operation) if !operation.controller.spec().is_unlimited() => {
+            let headroom = operation.controller.batch_headroom();
+            NetworkReadBudget::Remaining {
+                tool_calls: headroom
+                    .tool_calls
+                    .map(|left| usize::try_from(left).unwrap_or(usize::MAX)),
+                cost_usd_micros: headroom.cost_usd_micros,
+            }
+        }
+        _ if !config.budget.to_spec().is_unlimited() => NetworkReadBudget::Sequential,
+        _ => NetworkReadBudget::UNLIMITED,
+    }
+}
+
+/// Settles a child budget lease exactly once: the child's consumed usage
+/// receipt (when the child reported one) merges into the parent operation and
+/// the reservation returns to its pool. Safe to call repeatedly on every
+/// branch exit; only the first call settles.
+fn settle_child_lease(
+    child_lease: &mut Option<crate::budget_controller::BudgetLease>,
+    child_usage: Option<deepanvil_core::budget::BudgetUsage>,
+    operation: &mut Option<&mut OperationContext>,
+) -> io::Result<()> {
+    let Some(lease) = child_lease.take() else {
+        return Ok(());
+    };
+    if let Some(reservation) = lease.durable_reservation() {
+        reservation.refund_unsubmitted()?;
+        if let Some(operation) = operation.as_deref_mut() {
+            operation.refresh_child_budgets()?;
+        }
+        return Ok(());
+    }
+    let consumed = child_usage.unwrap_or_else(|| lease.finish());
+    if let Some(operation) = operation.as_deref_mut() {
+        // Merging past the parent's ceiling latches the parent stop; the
+        // next turn admission surfaces it as a typed terminal.
+        let _ = operation.merge_child_usage(consumed)?;
+    }
+    Ok(())
+}
+
+/// The final settlement label for a tool from the committed conversation
+/// (the same source the tool events and recovery read), so the journal never
+/// disagrees with the conversation about a tool's outcome.
+fn conversation_tool_settlement(
+    conversation: &Conversation,
+    tool_call_id: &str,
+) -> (&'static str, Option<String>) {
+    conversation
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Tool {
+                tool_call_id: id,
+                terminal: Some(terminal),
+                ..
+            } if id == tool_call_id => {
+                Some((tool_status_label(&terminal.status), terminal.error.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or(("completed", None))
+}
+
+fn tool_status_label(status: &deepanvil_core::tool_types::ToolStatus) -> &'static str {
+    use deepanvil_core::tool_types::ToolStatus;
+    match status {
+        ToolStatus::Completed => "completed",
+        ToolStatus::Failed => "failed",
+        ToolStatus::Indeterminate => "indeterminate",
+        ToolStatus::Running => "running",
+        ToolStatus::Denied => "denied",
+        ToolStatus::Cancelled => "cancelled",
+        ToolStatus::NotImplemented => "not_implemented",
+    }
+}
+
+fn close_unstarted_tool_requests<W: io::Write>(
+    sampling_state: &mut RuntimeSamplingRequestState,
+    tool_requests: &[ToolRequest],
+    event_registry: &deepanvil_tools::registry::ToolRegistry,
+    events: &mut EventFactory,
+    sink: &mut EventSink<W>,
+    conversation: &mut Conversation,
+    mut history_writer: Option<&mut SessionWriter>,
+    emit_deltas: bool,
+    provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+    reason: &str,
+) -> io::Result<()> {
+    let pending_window =
+        sampling_state.tool_dispatch_window(tool_requests, |requests, _| requests.len());
+    let pending = pending_window.tool_requests();
+    let results = pending
+        .iter()
+        .map(|tool_request| ToolResult::cancelled_before_start(tool_request, reason))
+        .collect::<Vec<_>>();
+    if results.is_empty() {
+        return Ok(());
+    }
+    if let Some(ingress) = provider_response_ingress {
+        ingress
+            .commit_tool_results(&results)
+            .map_err(semantic_commit_failure)?;
+    }
+    let mut first_error = None;
+    for (tool_request, result) in pending.iter().zip(results.iter()) {
+        if let Err(error) = emit_tool_terminal_events(
+            events,
+            sink,
+            tool_request,
+            event_registry,
+            result,
+            emit_deltas,
+            None,
+        ) && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Err(error) = record_tool_result_for_agent(
+            conversation,
+            history_writer.as_deref_mut(),
+            result,
+            emit_deltas,
+        ) && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        sampling_state.advance_tool_cursor_one(tool_requests.len());
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn conversation_has_tool_result(conversation: &Conversation, tool_call_id: &str) -> bool {
+    conversation.messages.iter().rev().any(|message| {
+        matches!(
+            message,
+            deepanvil_core::conversation::Message::Tool {
+                tool_call_id: recorded_id,
+                ..
+            } if recorded_id == tool_call_id
+        )
+    })
+}
+
+fn emit_tool_terminal_events<W: io::Write>(
+    events: &mut EventFactory,
+    sink: &mut EventSink<W>,
+    request: &ToolRequest,
+    event_registry: &deepanvil_tools::registry::ToolRegistry,
+    result: &ToolResult,
+    emit_deltas: bool,
+    provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+) -> io::Result<()> {
+    if let Some(ingress) = provider_response_ingress {
+        ingress
+            .commit_tool_result(result)
+            .map_err(semantic_commit_failure)?;
+    }
+    if !emit_deltas {
+        return Ok(());
+    }
+    let requested = sink.emit(
+        RuntimeTaskActor::tool_call_requested_event_with_registry_for(
+            events,
+            request,
+            event_registry,
+        ),
+    );
+    let completed = sink.emit(RuntimeTaskActor::tool_call_completed_event_for(
+        events, request, result,
+    ));
+    requested.and(completed)
+}
+
+pub(crate) fn run_normal_tool_turn<W: io::Write>(
+    context: RuntimeNormalToolTurnContext<'_, W>,
+) -> Result<RuntimeNormalToolTurnExecution, RuntimeNormalToolTurnFailure> {
+    let RuntimeNormalToolTurnContext {
+        sampling_state,
+        request,
+        io,
+        services,
+        runtime,
+        interactions,
+        extensions,
+        executors,
+    } = context;
+    let RuntimeNormalToolTurnRequest {
+        config,
+        cwd,
+        tool_request,
+        subagent_depth,
+        emit_deltas,
+        goal_mode,
+        headless,
+        policy,
+        root_task_id,
+        task_id,
+        child_budget,
+    } = request;
+    let RuntimeNormalToolTurnExecutors {
+        subagent_child_executor,
+        workflow_child_executor,
+    } = executors;
+    let RuntimeNormalToolTurnIo {
+        events,
+        sink,
+        conversation,
+        mut history_writer,
+        cost_tracker,
+        background_workflows,
+    } = io;
+    let RuntimeNormalToolTurnServices {
+        instructions,
+        memory,
+        mcp_registry,
+        hooks,
+    } = services;
+    let RuntimeNormalToolTurnRuntime {
+        cancel,
+        steer_handle,
+        task_registry,
+        workflow_ipc,
+        workflow_lifecycle_ingress,
+        wait_for_background_workflows,
+    } = runtime;
+    let RuntimeNormalToolTurnInteractions {
+        approval_handler,
+        permission_handler,
+        permission_handler_owned,
+        user_input_handler,
+        mcp_elicitation_handler,
+        provider_response_ingress,
+    } = interactions;
+    if let Some(error) = subagent_budget_exhaustion_error(config, tool_request, cost_tracker) {
+        let event_registry = deepanvil_tools::registry::tool_registry_for_session(
+            Some(mcp_registry),
+            &config.external_tools,
+            config.tools.apply_patch,
+            config.alarms,
+        );
+        let result = ToolResult::failed_before_start(tool_request, error.clone(), None);
+        let event_error = emit_tool_terminal_events(
+            events,
+            sink,
+            tool_request,
+            &event_registry,
+            &result,
+            emit_deltas,
+            provider_response_ingress,
+        )
+        .err();
+        sampling_state.record_normal_tool_result(
+            conversation,
+            history_writer.as_deref_mut(),
+            tool_request,
+            &result,
+            RunStatus::Failed,
+            emit_deltas,
+        )?;
+        return Ok(RuntimeNormalToolTurnExecution {
+            outcome: ToolTurnOutcome::Return {
+                status: RunStatus::Failed,
+                error: Some(error),
+                terminal: None,
+            },
+            event_error,
+            child_budget_usage: None,
+            service_usage: ToolServiceUsage::default(),
+        });
+    }
+    let mut execution_context = ToolExecutionContext::new(cwd, subagent_depth, emit_deltas, policy)
+        .with_parent_conversation(conversation)
+        .with_goal_mode(goal_mode)
+        .with_headless(headless)
+        .with_root_task_id(root_task_id)
+        .with_task_id(task_id)
+        .with_steer_handle(steer_handle)
+        .with_child_budget(child_budget)
+        .with_services(instructions, memory, mcp_registry, hooks)
+        .with_runtime(
+            cost_tracker,
+            cancel,
+            task_registry,
+            background_workflows,
+            workflow_ipc,
+        )
+        .with_workflow_lifecycle(workflow_lifecycle_ingress, wait_for_background_workflows)
+        .with_permission_overlay(sampling_state.permission_overlay_mut())
+        .with_approval_handler(approval_handler)
+        .with_permission_handler(permission_handler)
+        .with_owned_permission_handler(permission_handler_owned)
+        .with_user_input_handler(user_input_handler)
+        .with_mcp_elicitation_handler(mcp_elicitation_handler)
+        .with_provider_response_ingress(provider_response_ingress);
+    if let Some(extensions) = extensions {
+        execution_context =
+            execution_context.with_extensions(extensions.registry(), extensions.stores());
+        if let Some(binding) = extensions
+            .stores()
+            .thread_store()
+            .get::<GoalRuntimeBinding>()
+        {
+            execution_context = execution_context.with_goal_runtime_binding((*binding).clone());
+        }
+    }
+    let mut execution = execute_tool_with_approval(
+        config,
+        events,
+        sink,
+        tool_request,
+        execution_context,
+        subagent_child_executor,
+        workflow_child_executor,
+    )?;
+    let child_budget_usage = execution.child_budget_usage;
+    let service_usage = execution.result.service_usage;
+    if execution
+        .event_error
+        .as_ref()
+        .is_some_and(is_semantic_commit_failure)
+    {
+        return Err(RuntimeNormalToolTurnFailure {
+            error: execution
+                .event_error
+                .take()
+                .expect("semantic commit failure remains available"),
+            child_budget_usage,
+            service_usage,
+        });
+    }
+
+    let budget_exhaustion = subagent_budget_exhaustion_error(config, tool_request, cost_tracker);
+    let mut event_error = execution.event_error;
+    let (record_outcome, committed) = sampling_state
+        .record_normal_tool_result(
+            conversation,
+            history_writer.as_deref_mut(),
+            tool_request,
+            &execution.result,
+            execution.status.clone(),
+            emit_deltas,
+        )
+        .map_err(|error| RuntimeNormalToolTurnFailure {
+            error,
+            child_budget_usage,
+            service_usage,
+        })?;
+    if committed
+        && !execution.result.observed_shell_completions.is_empty()
+        && let Some(service) = extensions.and_then(|extensions| {
+            extensions
+                .stores()
+                .thread_store()
+                .get::<crate::terminal_service::TerminalService>()
+        })
+    {
+        service.observe_completions(execution.result.observed_shell_completions.clone());
+    }
+    if budget_exhaustion.is_some() {
+        let totals = cost_tracker.totals();
+        if emit_deltas {
+            if let Err(error) = sink.emit(events.usage_updated(totals))
+                && event_error.is_none()
+            {
+                event_error = Some(error);
+            }
+            if let Some(writer) = history_writer.as_deref_mut()
+                && let Err(error) = writer.append_usage(totals)
+                && event_error.is_none()
+            {
+                event_error = Some(error);
+            }
+        }
+    }
+
+    let outcome = if let Some(error) = budget_exhaustion {
+        ToolTurnOutcome::Return {
+            status: RunStatus::Failed,
+            error: Some(error),
+            terminal: None,
+        }
+    } else {
+        if execution.disposition == RuntimeToolTurnDisposition::StopTurn {
+            ToolTurnOutcome::Return {
+                status: execution.status,
+                error: execution.result.error.clone(),
+                terminal: None,
+            }
+        } else {
+            ToolTurnOutcome::from_record_outcome(record_outcome)
+        }
+    };
+    record_root_task_output_truncation(
+        task_registry,
+        root_task_id,
+        execution.result.truncated,
+        events,
+        sink,
+    )
+    .map_err(|error| RuntimeNormalToolTurnFailure {
+        error,
+        child_budget_usage,
+        service_usage,
+    })?;
+    Ok(RuntimeNormalToolTurnExecution {
+        outcome,
+        event_error,
+        child_budget_usage,
+        service_usage,
+    })
+}
+
+/// Prices what a tool call paid a service for, apart from tokens: the cost
+/// goes into the tracker, the operation's cost budget and the usage stream.
+/// The call has already run, so a budget the fee passes stops the run at the
+/// next turn or tool admission, as a provider response's cost does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn charge_tool_service_usage<W: io::Write>(
+    usage: ToolServiceUsage,
+    tool_call_id: &str,
+    cost_tracker: &mut CostTracker,
+    operation: Option<&mut OperationContext>,
+    events: &mut EventFactory,
+    sink: &mut EventSink<W>,
+    history_writer: Option<&mut SessionWriter>,
+    emit_deltas: bool,
+) -> io::Result<()> {
+    if usage.is_empty() {
+        return Ok(());
+    }
+    let spent_before = crate::cost::usd_to_micros(cost_tracker.totals().estimated_cost_usd);
+    let totals = cost_tracker.add_service_usage(usage);
+    let delta = crate::cost::usd_to_micros(totals.estimated_cost_usd).saturating_sub(spent_before);
+    if delta > 0
+        && let Some(operation) = operation
+    {
+        // Every call is a bill of its own, as every image analysis is.
+        let accounting_id = format!(
+            "tool-service:{tool_call_id}:{}",
+            deepanvil_core::thread_identity::ConversationItemId::new()
+        );
+        // A stop latches in the controller; the next admission reports it.
+        let _ = operation.record_cost_usd_micros(delta, &accounting_id)?;
+    }
+    if emit_deltas {
+        sink.emit(events.usage_updated(totals))?;
+        if let Some(writer) = history_writer {
+            writer.append_usage(totals)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn record_root_task_output_truncation<W: io::Write>(
+    task_registry: &TaskRegistry,
+    root_task_id: Option<&str>,
+    truncated: bool,
+    events: &mut EventFactory,
+    sink: &mut EventSink<W>,
+) -> io::Result<()> {
+    if !truncated {
+        return Ok(());
+    }
+    let Some(task_id) = root_task_id else {
+        return Ok(());
+    };
+    task_registry
+        .mark_output_truncated(task_id)
+        .map_err(io::Error::other)?;
+    let task = task_registry.summary(task_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("root task '{task_id}' disappeared after recording output truncation"),
+        )
+    })?;
+    sink.emit(events.task_status_updated(&task))
+}
+
+#[cfg(test)]
+#[path = "tool_turn_tests.rs"]
+mod tests;
