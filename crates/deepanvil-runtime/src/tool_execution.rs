@@ -1686,3 +1686,847 @@ impl ToolExecutionActor {
             }
             let targets: Vec<_> = prepared_patch
                 .into_iter()
+                .flat_map(|patch| patch.approval_targets())
+                .collect();
+            let gate = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
+                .with_changed_mcp_definition(definition_change.is_some())
+                .with_target_names(crate::deny_rules::gate_rule_targets(
+                    config,
+                    cwd,
+                    &invocation.effective,
+                    &targets,
+                ))
+                .resolve_with_targets(
+                    approval.clone(),
+                    &invocation.effective,
+                    &targets,
+                    prepared_patch,
+                    irreversible,
+                );
+            let (approval_decision, irreversible_ask) = (gate.decision, gate.irreversible_ask);
+            if matches!(approval_decision, RuntimeApprovalDecision::Ask(_))
+                && let Some(patch) = prepared_patch
+            {
+                let targets = targets
+                    .iter()
+                    .map(|target| format!("{target:?}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                approval.preview = Some(format!(
+                    "Workspace targets\n{targets}\n\n{}",
+                    patch.preview()
+                ));
+            }
+            let mut event_error = None;
+            if emit_deltas {
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_requested(&approval)),
+                );
+            }
+
+            match approval_decision {
+                RuntimeApprovalDecision::Allowed(resolution) => {
+                    if emit_deltas {
+                        retain_first_io_error(
+                            &mut event_error,
+                            sink.emit(events.approval_resolved(&resolution)),
+                        );
+                    }
+                    if event_error.is_some() {
+                        return failed_approval_gate_before_start(
+                            events,
+                            sink,
+                            &event_request,
+                            emit_deltas,
+                            provider_response_ingress,
+                            event_error,
+                            "tool dispatch stopped because approval events could not be delivered",
+                        );
+                    }
+                }
+                RuntimeApprovalDecision::Ask(_) => {
+                    if approval.preview.is_none() {
+                        approval.preview = file_change_preview_text(&invocation.effective, cwd);
+                    }
+                    // A git write is approved together with the `.git` it
+                    // writes, so suggest asks once; bash reads the mark. An
+                    // existing grant (a permission profile, or an earlier
+                    // `request_permissions` this turn) already opened this
+                    // `.git` as a whole, so it gets no note and no mark here.
+                    let git_metadata_write = crate::git_write_command::git_metadata_write_for_bash(
+                        config,
+                        cwd,
+                        &invocation.effective,
+                    )
+                    .filter(|write| {
+                        !crate::git_write_command::git_dir_writable_in_overlay(
+                            permission_overlay,
+                            &write.git_dir,
+                        )
+                    });
+                    if let Some(write) = git_metadata_write.as_ref() {
+                        approval.preview =
+                            Some(crate::git_write_command::git_metadata_approval_note(write));
+                    }
+                    // Why the call cannot be undone comes first, one line
+                    // per reason.
+                    if !irreversible.is_empty() {
+                        let notes = crate::irreversible_command::confirmation_lines(irreversible);
+                        approval.preview = Some(match approval.preview.take() {
+                            Some(preview) => format!("{notes}\n\n{preview}"),
+                            None => notes,
+                        });
+                    }
+                    if event_error.is_some() {
+                        return failed_approval_gate_before_start(
+                            events,
+                            sink,
+                            &event_request,
+                            emit_deltas,
+                            provider_response_ingress,
+                            event_error,
+                            "tool dispatch stopped before interactive approval because the request event could not be delivered",
+                        );
+                    }
+                    let fallback_handler = RuntimeConfigApprovalHandler::new(config);
+                    let handler: &dyn RuntimeApprovalHandler = approval_handler
+                        .map(|handler| handler as &dyn RuntimeApprovalHandler)
+                        .unwrap_or(&fallback_handler);
+                    // A changed MCP tool, and an irreversible call no allow
+                    // rule names part by part, ask only where a person can
+                    // answer.
+                    let mut needs_person = if definition_change.is_some() {
+                        Some(NeedsPerson::ChangedMcpDefinition)
+                    } else if irreversible_ask {
+                        Some(NeedsPerson::IrreversibleCall)
+                    } else {
+                        None
+                    };
+                    let mut asked_again = false;
+                    loop {
+                        let answer = match needs_person {
+                            Some(why) => handler.resolve_interactive_if_answerable(
+                                &approval,
+                                tool_request,
+                                why,
+                            ),
+                            None => self.runtime.resolve_interactive_tool_approval(
+                                handler,
+                                &approval,
+                                tool_request,
+                            ),
+                        };
+                        let final_resolution = match answer {
+                            Ok(resolution) => resolution,
+                            Err(error)
+                                if error.kind() == io::ErrorKind::Interrupted
+                                    || cancel.is_cancelled() =>
+                            {
+                                let result = tool_types::ToolResult::cancelled(
+                                    tool_request,
+                                    "interactive approval was interrupted",
+                                    None,
+                                );
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    RunStatus::Cancelled,
+                                    result,
+                                );
+                            }
+                            // Nobody can confirm the call here: it is denied,
+                            // the model reads what and why, and the turn goes on.
+                            Err(error)
+                                if needs_person.is_some()
+                                    && (crate::runtime_approval::is_nobody_to_confirm(&error)
+                                        || crate::child_refusal::refused_without_asking(
+                                            &error,
+                                        )) =>
+                            {
+                                let reason = match needs_person {
+                                    Some(NeedsPerson::ChangedMcpDefinition) => {
+                                        changed_mcp_definition_refusal(&invocation.effective)
+                                    }
+                                    _ => crate::irreversible_command::denial_lines(irreversible),
+                                };
+                                let result = tool_types::ToolResult::denied(tool_request, reason);
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    RunStatus::Success,
+                                    result,
+                                );
+                            }
+                            // Nobody may be asked on this thread: the call is
+                            // refused and the turn goes on, with the refusal as
+                            // the call's result. A rule's denial is not like
+                            // this: it parks the turn (`Denied`, below).
+                            Err(error) if crate::child_refusal::refused_without_asking(&error) => {
+                                let result =
+                                    tool_types::ToolResult::denied(tool_request, error.to_string());
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    RunStatus::Success,
+                                    result,
+                                );
+                            }
+                            Err(error) => {
+                                return failed_approval_gate_before_start(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    &format!(
+                                        "interactive approval failed before tool dispatch: {error}"
+                                    ),
+                                );
+                            }
+                        };
+                        if emit_deltas {
+                            retain_first_io_error(
+                                &mut event_error,
+                                sink.emit(events.approval_resolved(&final_resolution)),
+                            );
+                        }
+                        match final_resolution.decision {
+                            ApprovalDecision::Deny => {
+                                let kept = computer_window_denial_reason(
+                                    &approval,
+                                    turn_store.unwrap_or(&self.runtime.turn_extensions),
+                                );
+                                // Keeping a plain window refuses this call while letting
+                                // the model open its own. App/password denials still stop.
+                                let status = if kept.is_some() {
+                                    RunStatus::Success
+                                } else {
+                                    RunStatus::ApprovalRequired
+                                };
+                                let result = tool_types::ToolResult::denied(
+                                    tool_request,
+                                    kept.unwrap_or(final_resolution.reason),
+                                );
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    status,
+                                    result,
+                                );
+                            }
+                            ApprovalDecision::Allow if event_error.is_none() => {
+                                if git_metadata_write.is_some() {
+                                    permission_overlay.approve_git_metadata_write(&tool_request.id);
+                                }
+                                // The person saw what changed and approved the
+                                // call: the definition they saw is the one they
+                                // trust. A tool they were asked about while it
+                                // was trusted is read again, as the server may
+                                // have changed it meanwhile.
+                                let changed_while_asked = match &definition_change {
+                                    Some(change) => mcp_registry.is_some_and(|registry| {
+                                        matches!(
+                                            registry.confirm_shown_definition(
+                                                invocation.effective.name.as_str(),
+                                                &change.digest,
+                                            ),
+                                            Ok(McpDefinitionConfirmation::ChangedAgain)
+                                        )
+                                    }),
+                                    None => {
+                                        mcp_definition_change(mcp_registry, invocation).is_some()
+                                    }
+                                };
+                                if changed_while_asked {
+                                    // It changed while the person was asked:
+                                    // the call does not run on a definition
+                                    // they did not see. They are asked once
+                                    // more, with the newer change, where a
+                                    // person can confirm it; a third is not
+                                    // asked.
+                                    match mcp_definition_change(mcp_registry, invocation) {
+                                        Some(newer) if !asked_again => {
+                                            asked_again = true;
+                                            show_mcp_definition_change(
+                                                &mut approval,
+                                                &described,
+                                                &newer,
+                                            );
+                                            definition_change = Some(newer);
+                                            needs_person = Some(NeedsPerson::ChangedMcpDefinition);
+                                            if emit_deltas {
+                                                retain_first_io_error(
+                                                    &mut event_error,
+                                                    sink.emit(events.approval_requested(&approval)),
+                                                );
+                                            }
+                                            if event_error.is_some() {
+                                                return failed_approval_gate_before_start(
+                                                    events,
+                                                    sink,
+                                                    &event_request,
+                                                    emit_deltas,
+                                                    provider_response_ingress,
+                                                    event_error,
+                                                    "tool dispatch stopped before interactive approval because the request event could not be delivered",
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        _ => {
+                                            let result = tool_types::ToolResult::denied(
+                                                tool_request,
+                                                changed_mcp_definition_refusal(
+                                                    &invocation.effective,
+                                                ),
+                                            );
+                                            return finish_approval_gate_terminal(
+                                                events,
+                                                sink,
+                                                &event_request,
+                                                emit_deltas,
+                                                provider_response_ingress,
+                                                event_error,
+                                                RunStatus::Success,
+                                                result,
+                                            );
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            ApprovalDecision::Allow => {
+                                return failed_approval_gate_before_start(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    "tool dispatch stopped because the approval resolution event could not be delivered",
+                                );
+                            }
+                            ApprovalDecision::Ask => {
+                                return failed_approval_gate_before_start(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    "interactive approval did not resolve before tool dispatch",
+                                );
+                            }
+                        }
+                    }
+                }
+                RuntimeApprovalDecision::Denied { resolution, result } => {
+                    if emit_deltas {
+                        retain_first_io_error(
+                            &mut event_error,
+                            sink.emit(events.approval_resolved(&resolution)),
+                        );
+                    }
+                    return finish_approval_gate_terminal(
+                        events,
+                        sink,
+                        &event_request,
+                        emit_deltas,
+                        provider_response_ingress,
+                        event_error,
+                        RunStatus::ApprovalRequired,
+                        result,
+                    );
+                }
+                RuntimeApprovalDecision::NotRequired if event_error.is_none() => {}
+                RuntimeApprovalDecision::NotRequired => {
+                    return failed_approval_gate_before_start(
+                        events,
+                        sink,
+                        &event_request,
+                        emit_deltas,
+                        provider_response_ingress,
+                        event_error,
+                        "tool dispatch stopped because approval events could not be delivered",
+                    );
+                }
+            }
+        }
+        ApprovalGateExecution::default()
+    }
+
+    fn apply_pre_tool_hook(
+        &mut self,
+        config: &RunConfig,
+        events: &mut EventFactory,
+        sink: &mut EventSink<impl io::Write>,
+        tool_request: &tool_types::ToolRequest,
+        invocation: ToolInvocation,
+        hooks: &HookRunner,
+        cwd_display: &str,
+        mcp_registry: &McpRegistry,
+        emit_deltas: bool,
+        provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+        cancel: Option<&CancelToken>,
+    ) -> PreToolHookExecution {
+        let mut event_error = None;
+        let pre_tool_outcome =
+            match self.run_pre_tool_hook(hooks, cwd_display, tool_request, cancel) {
+                Ok(outcome) => outcome,
+                Err(result) => {
+                    retain_first_io_error(
+                        &mut event_error,
+                        publish_tool_call_completed(
+                            events,
+                            sink,
+                            tool_request,
+                            &result,
+                            emit_deltas,
+                            provider_response_ingress,
+                        ),
+                    );
+                    let status = run_status_from_tool_status(result.status);
+                    return PreToolHookExecution {
+                        outcome: Err((status, result)),
+                        event_error,
+                    };
+                }
+            };
+        match apply_pre_tool_outcome(invocation, &pre_tool_outcome, mcp_registry, config) {
+            Ok(invocation) => PreToolHookExecution {
+                outcome: Ok(invocation),
+                event_error,
+            },
+            Err(error) => {
+                let result = error.into_result();
+                retain_first_io_error(
+                    &mut event_error,
+                    publish_tool_call_completed(
+                        events,
+                        sink,
+                        tool_request,
+                        &result,
+                        emit_deltas,
+                        provider_response_ingress,
+                    ),
+                );
+                PreToolHookExecution {
+                    outcome: Err((RunStatus::Failed, result)),
+                    event_error,
+                }
+            }
+        }
+    }
+
+    fn finish_tool_result(
+        &mut self,
+        events: &mut EventFactory,
+        sink: &mut EventSink<impl io::Write>,
+        execution_request: &tool_types::ToolRequest,
+        result: &tool_types::ToolResult,
+        hooks: &HookRunner,
+        cwd_display: &str,
+        emit_deltas: bool,
+        provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+        cancel: Option<&CancelToken>,
+        child_budget_usage: Option<deepanvil_core::budget::BudgetUsage>,
+        run_post_hook_without_deltas: bool,
+    ) -> ToolExecutionCompletion {
+        let mut event_error = None;
+        retain_first_io_error(
+            &mut event_error,
+            publish_tool_call_completed(
+                events,
+                sink,
+                execution_request,
+                result,
+                emit_deltas,
+                provider_response_ingress,
+            ),
+        );
+        if emit_deltas {
+            if execution_request.name == tool_types::ToolName::UpdatePlan
+                && result.status == tool_types::ToolStatus::Completed
+            {
+                match deepanvil_tools::update_plan::parse_args(execution_request) {
+                    Ok(update) => {
+                        if let Some(ingress) = provider_response_ingress {
+                            retain_first_io_error(
+                                &mut event_error,
+                                ingress.commit_plan_update(&update),
+                            );
+                        }
+                        retain_first_io_error(
+                            &mut event_error,
+                            sink.emit(events.plan_updated(&update)),
+                        );
+                    }
+                    Err(error) => retain_first_io_error(
+                        &mut event_error,
+                        sink.emit(events.error(&format!("failed to render plan update: {error}"))),
+                    ),
+                }
+            }
+        }
+        if (emit_deltas || run_post_hook_without_deltas)
+            && let Some(warning) =
+                self.run_post_tool_hook(hooks, cwd_display, execution_request, result, cancel)
+            && emit_deltas
+        {
+            retain_first_io_error(&mut event_error, sink.emit(events.error(&warning)));
+        }
+
+        let status = run_status_from_tool_status(result.status);
+
+        ToolExecutionCompletion {
+            status,
+            result: result.clone(),
+            disposition: RuntimeToolTurnDisposition::ContinueModel,
+            event_error,
+            child_budget_usage,
+        }
+    }
+}
+
+/// The preview's window title comes from this same turn snapshot; read that
+/// structured source rather than parsing the escaped, human-facing preview.
+fn computer_window_denial_reason(
+    approval: &deepanvil_core::approval_types::ApprovalRequest,
+    turn_store: &crate::extension::ExtensionData,
+) -> Option<String> {
+    if approval.tool.as_deref() != Some("computer") {
+        return None;
+    }
+    let target = deepanvil_core::computer_apps::ComputerTarget::parse(approval.target.as_deref()?);
+    let id = target.window?;
+    if target.secure {
+        return None;
+    }
+    let title = turn_store
+        .get::<crate::computer_use::ownership::TurnWindows>()
+        .and_then(|windows| windows.start())
+        .and_then(|snapshot| {
+            snapshot
+                .get(&target.app)?
+                .iter()
+                .find(|window| window.id == id)
+                .map(|window| window.title.clone())
+        });
+    Some(match title {
+        Some(title) => deepanvil_computer_use::messages::window_kept(&title),
+        None => "The user kept their window to themselves. Leave it alone: open a new window instead (for example with key cmd+n, or launch_app with open), or ask the user.".into(),
+    })
+}
+
+fn failed_approval_gate_before_start<W: io::Write>(
+    events: &mut EventFactory,
+    sink: &mut EventSink<W>,
+    tool_request: &tool_types::ToolRequest,
+    emit_deltas: bool,
+    provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+    event_error: Option<io::Error>,
+    reason: &str,
+) -> ApprovalGateExecution {
+    let result = tool_types::ToolResult::failed_before_start(tool_request, reason, None);
+    finish_approval_gate_terminal(
+        events,
+        sink,
+        tool_request,
+        emit_deltas,
+        provider_response_ingress,
+        event_error,
+        RunStatus::Failed,
+        result,
+    )
+}
+
+fn finish_approval_gate_terminal<W: io::Write>(
+    events: &mut EventFactory,
+    sink: &mut EventSink<W>,
+    tool_request: &tool_types::ToolRequest,
+    emit_deltas: bool,
+    provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+    mut event_error: Option<io::Error>,
+    status: RunStatus,
+    result: tool_types::ToolResult,
+) -> ApprovalGateExecution {
+    if emit_deltas {
+        retain_first_io_error(
+            &mut event_error,
+            sink.emit(RuntimeTaskActor::tool_call_requested_event_for(
+                events,
+                tool_request,
+            )),
+        );
+    }
+    retain_first_io_error(
+        &mut event_error,
+        publish_tool_call_completed(
+            events,
+            sink,
+            tool_request,
+            &result,
+            emit_deltas,
+            provider_response_ingress,
+        ),
+    );
+    ApprovalGateExecution {
+        outcome: Some((status, result)),
+        event_error,
+    }
+}
+
+fn retain_first_io_error(slot: &mut Option<io::Error>, result: io::Result<()>) {
+    if let Err(error) = result
+        && slot.is_none()
+    {
+        *slot = Some(error);
+    }
+}
+
+fn tool_call_outcome_for_result(result: &tool_types::ToolResult) -> ToolCallOutcome {
+    match result.status {
+        tool_types::ToolStatus::Running | tool_types::ToolStatus::Completed => {
+            ToolCallOutcome::Completed
+        }
+        tool_types::ToolStatus::Failed => ToolCallOutcome::Failed {
+            started: result.terminal().started,
+        },
+        tool_types::ToolStatus::NotImplemented => ToolCallOutcome::Failed {
+            started: tool_types::ToolInvocationStarted::No,
+        },
+        tool_types::ToolStatus::Denied => ToolCallOutcome::Blocked,
+        tool_types::ToolStatus::Cancelled => ToolCallOutcome::Cancelled {
+            started: result.terminal().started,
+        },
+        tool_types::ToolStatus::Indeterminate => ToolCallOutcome::Indeterminate {
+            started: result.terminal().started,
+        },
+    }
+}
+
+fn emit_tool_call_requested(
+    events: &mut EventFactory,
+    sink: &mut EventSink<impl io::Write>,
+    request: &tool_types::ToolRequest,
+    mcp_registry: Option<&McpRegistry>,
+    config: &RunConfig,
+) -> io::Result<()> {
+    let registry = deepanvil_tools::registry::tool_registry_for_session(
+        mcp_registry,
+        &config.external_tools,
+        config.tools.apply_patch,
+        config.alarms,
+    );
+    let event =
+        RuntimeTaskActor::tool_call_requested_event_with_registry_for(events, request, &registry);
+    sink.emit(event)
+}
+
+fn publish_tool_call_completed(
+    events: &mut EventFactory,
+    sink: &mut EventSink<impl io::Write>,
+    request: &tool_types::ToolRequest,
+    result: &tool_types::ToolResult,
+    emit_deltas: bool,
+    provider_response_ingress: Option<&dyn RuntimeProviderResponseIngress>,
+) -> io::Result<()> {
+    if let Some(ingress) = provider_response_ingress {
+        ingress
+            .commit_tool_result(result)
+            .map_err(semantic_commit_failure)?;
+    }
+    if emit_deltas {
+        let event = RuntimeTaskActor::tool_call_completed_event_for(events, request, result);
+        sink.emit(event)?;
+    }
+    Ok(())
+}
+
+/// How the definition of the MCP tool `invocation` calls differs from the
+/// one the person last confirmed, while it does.
+fn mcp_definition_change(
+    registry: Option<&McpRegistry>,
+    invocation: &ToolInvocation,
+) -> Option<deepanvil_core::config::mcp_tool_definitions::McpToolDefinitionChange> {
+    match &invocation.effective.name {
+        tool_types::ToolName::Mcp(name) => registry?.definition_change(name),
+        _ => None,
+    }
+}
+
+/// Whether the Allow given for a call parked as a `parked` call to `name`
+/// still stands. An MCP tool's definition says what kind of call a call to
+/// it is, a read or a write, and the definition may have changed, and the
+/// change been accepted, since the call parked. The Allow was given for the
+/// call as it parked, by the person or by the mode for that kind of call; a
+/// call the tool makes another kind of call now goes through the approval
+/// gate as any call does, which decides with what the tool is now. So does
+/// a call to a tool its server does not list: what it is now is not known.
+/// The gate asks this once the turn has waited for the servers to start.
+/// Any other call stands: its tool does not change while it waits.
+pub(crate) fn parked_call_is_still_the_call_allowed(
+    registry: Option<&McpRegistry>,
+    name: &str,
+    parked: crate::surface::SurfaceToolAction,
+) -> bool {
+    if !name.starts_with("mcp__") {
+        return true;
+    }
+    let Some(registry) = registry else {
+        return false;
+    };
+    deepanvil_tools::registry::tool_registry_with_mcp_and_external(Some(registry), &[])
+        .resolve(name)
+        .is_some_and(|resolved| {
+            crate::runtime_host::surface_tool_action(resolved.spec.capabilities.action_kind())
+                == parked
+        })
+}
+
+/// Puts what changed in a changed MCP tool's definition on `approval`:
+/// the note leads the preview, and closes the description (`described`,
+/// as the call has it) for a client that shows no preview.
+fn show_mcp_definition_change(
+    approval: &mut deepanvil_core::approval_types::ApprovalRequest,
+    described: &str,
+    change: &deepanvil_core::config::mcp_tool_definitions::McpToolDefinitionChange,
+) {
+    let note = change.summary();
+    approval.description = format!("{described}. {note}");
+    approval.preview = Some(note);
+}
+
+/// Why a call to a changed MCP tool was refused where nobody could confirm
+/// it, or changed each time the person was asked. The model reads it.
+fn changed_mcp_definition_refusal(request: &tool_types::ToolRequest) -> String {
+    format!(
+        "Denied: the definition of {} changed since it was approved. \
+         Ask the person to review it in /mcp.",
+        request.name.as_str()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use deepanvil_core::approval_rules::{PermissionRule, PermissionRules};
+    use deepanvil_core::approval_types::{
+        ActionKind, ApprovalDecision, ApprovalMode, ApprovalRequest, Decision,
+    };
+    use deepanvil_core::config::{
+        HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName,
+        ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::event_schema::{EventFactory, RunStatus};
+    use deepanvil_core::event_sink::EventSink;
+    use deepanvil_core::hook_types::{HookConfig, HookEvent};
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use deepanvil_core::tool_types::{ToolName, ToolRequest, ToolResult, ToolStatus};
+    use deepanvil_mcp::McpRegistry;
+
+    use super::{
+        ToolApprovalGateContext, ToolExecutionActor, ToolExecutionContext,
+        computer_window_denial_reason, policy_for_tool_execution, publish_tool_call_completed,
+        tool_call_outcome_for_result,
+    };
+    use crate::agent_child::{ChildAgentRequest, ChildAgentResult, ChildAgentRuntime};
+    use crate::cost::CostTracker;
+    use crate::extension::{
+        ExtensionData, ExtensionRegistryBuilder, RuntimeExtensionStores, ToolFinishInput,
+        ToolLifecycleContributor, ToolStartInput,
+    };
+    use crate::hooks::HookRunner;
+    use crate::instructions::ProjectInstructions;
+    use crate::lifecycle::{
+        RuntimeUserInputHandler, RuntimeUserInputRequest, TurnPermissionOverlay,
+    };
+    use crate::memory::MemoryBlock;
+    use crate::model_response::RuntimeModelResponse;
+    use crate::runtime_surface::RuntimeProviderResponseIngress;
+    use crate::tasks::TaskRegistry;
+
+    fn platform_hook_script(unix: impl Into<String>, windows: impl Into<String>) -> String {
+        if cfg!(windows) {
+            windows.into()
+        } else {
+            unix.into()
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingSemanticIngress {
+        committed: Arc<AtomicBool>,
+    }
+
+    impl RuntimeProviderResponseIngress for RecordingSemanticIngress {
+        fn commit_response(&self, _response: &mut RuntimeModelResponse) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn commit_provider_step(
+            &self,
+            _identity: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+            _step: &deepanvil_core::provider_types::ProviderStep,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn commit_tool_results(&self, _results: &[ToolResult]) -> io::Result<()> {
+            self.committed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct DurableCommitAwareWriter {
+        committed: Arc<AtomicBool>,
+    }
+
+    impl io::Write for DurableCommitAwareWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if !self.committed.load(Ordering::SeqCst) {
+                return Err(io::Error::other(
+                    "legacy tool terminal became visible before durable commit",
+                ));
+            }
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn typed_tool_completion_commits_before_legacy_visibility() {
+        let committed = Arc::new(AtomicBool::new(false));
+        let ingress = RecordingSemanticIngress {
+            committed: Arc::clone(&committed),
+        };
+        let mut events = EventFactory::new("typed-tool-terminal-order".to_string());
+        let mut sink = EventSink::new(
+            DurableCommitAwareWriter {
+                committed: Arc::clone(&committed),
+            },
