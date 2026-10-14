@@ -1492,3 +1492,750 @@ export const meta = {
         let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
         let mut background = Vec::new();
         execute_workflow_draft_action_tool(
+            &config,
+            temp.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            true,
+            &registry,
+            &mut background,
+            unused_child_executor,
+            true,
+            Some(&ingress),
+            None,
+        )
+        .unwrap();
+        observe_test_background_workflows(
+            &mut events,
+            &mut sink,
+            &mut background,
+            &registry,
+            Some(&ingress),
+        );
+        let emitted = String::from_utf8(sink.writer_mut().get_ref().clone()).unwrap();
+        assert!(emitted.contains("startup boom"), "{emitted}");
+        assert!(!emitted.contains("replacement ran"), "{emitted}");
+    }
+
+    #[test]
+    fn workflow_draft_action_save_writes_a_user_workflow_under_the_deepanvil_home() {
+        // The redirect is a thread-local `DEEPANVIL_HOME` override: the user scope
+        // saves into the DeepAnvil home, wherever that is, not into `~/.deepanvil`.
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let config = config();
+        let cwd = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("session-draft-save-user-scope".to_string());
+        let session_dir = registry.workflow_session_dir(cwd.path()).unwrap();
+        let draft_store = WorkflowDraftStore::new(session_dir.join("workflow-drafts"));
+        let script = "export const meta = { name: 'security-audit', description: 'Audit', phases: ['scan'] };\nexport default await phase('scan', async () => agent('scan repo'));";
+        let draft = draft_store
+            .create_from_script(
+                registry.session_id(),
+                cwd.path(),
+                script,
+                config.workflows.max_concurrent_agents,
+            )
+            .unwrap();
+        let mut events = EventFactory::new("test-run".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let mut background_workflows = Vec::<BackgroundWorkflowRun>::new();
+        let request = tool_request(
+            "save",
+            ToolName::WorkflowDraftAction,
+            serde_json::json!({ "draftId": draft.draft_id, "action": "save", "scope": "user" }),
+        );
+
+        let result = execute_workflow_draft_action_tool(
+            &config,
+            cwd.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            true,
+            &registry,
+            &mut background_workflows,
+            unused_child_executor,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        let saved = home.path().join("workflows").join("security-audit.js");
+        let output: WorkflowDraftActionOutput =
+            serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+        assert_eq!(output.saved_path, Some(saved.display().to_string()));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), script);
+
+        // The loaders read the same directory, so a saved user workflow can be
+        // run by name.
+        let resolved = crate::workflow::script::resolve_workflow_script_to_path(
+            &WorkflowInput {
+                name: Some("security-audit".to_string()),
+                ..Default::default()
+            },
+            cwd.path(),
+            &cwd.path().join("persisted-script.js"),
+        )
+        .expect("the loader finds the saved user workflow");
+        assert_eq!(resolved.original_path, Some(saved.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_workflow_launch_refuses_a_replaced_session_directory() {
+        let _home = crate::history::lock_test_env();
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let cwd = base.join("workspace");
+        let outside = base.join("other");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let mut config = config();
+        config.cwd = Some(cwd.clone());
+        let tasks = TaskRegistry::new_for_cwd("workflow-session".into(), &cwd);
+        let session = tasks.workflow_session_dir(&cwd).unwrap();
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        link_draft_fixture(&outside, &session);
+        let runner = crate::workflow::WorkflowRunner::for_session(config, tasks, &cwd).unwrap();
+        let request = crate::workflow::WorkflowLaunchRequest::from(WorkflowInput {
+            script: Some(startup_failure_script().into()),
+            ..Default::default()
+        });
+        assert!(runner.prepare_model_background(request).is_err());
+        assert!(std::fs::read_dir(outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_workflow_root_swapped_for_a_link_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let home = cwd.join("config");
+        let user = home.join("workflows");
+        let other = cwd.join("other");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("fixture.js"), startup_failure_script()).unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(&home);
+        let mut config = config();
+        config.workflows.user_directory = crate::command::config::user_workflow_directory();
+        std::fs::rename(&user, home.join("previous")).unwrap();
+        link_draft_fixture(&other, &user);
+        let request = tool_request(
+            "run",
+            ToolName::Workflow,
+            serde_json::json!({"name":"fixture"}),
+        );
+        let result = execute_workflow_tool(
+            &config,
+            &cwd,
+            &mut EventFactory::new("fixture".into()),
+            &mut EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl),
+            &request,
+            false,
+            &TaskRegistry::new("fixture".into()),
+            &mut Vec::new(),
+            unused_child_executor,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "workspace path changed while DeepAnvil was running: {}",
+                user.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_model_script_path_outside_the_workspace_is_refused() {
+        let _guard = crate::history::lock_test_env();
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(fixture.path().join("file.js"), "export const meta = { name: 'file', description: 'Fixture', phases: ['main'] }; export default await phase('main', async () => 'done');").unwrap();
+        let mut config = config();
+        config.cwd = Some(cwd.clone());
+        let registry = TaskRegistry::new("file-workflow".into());
+        let mut events = EventFactory::new("file-workflow".into());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let request = tool_request(
+            "file",
+            ToolName::Workflow,
+            serde_json::json!({"scriptPath": "../file.js"}),
+        );
+        let error = execute_workflow_tool(
+            &config,
+            &cwd,
+            &mut events,
+            &mut sink,
+            &request,
+            false,
+            &registry,
+            &mut Vec::new(),
+            unused_child_executor,
+            true,
+            None,
+            None,
+        )
+        .expect_err("a model script path must be confined");
+        assert!(
+            error
+                .to_string()
+                .starts_with("scriptPath must be inside the workspace or a workflows directory:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn typed_workflow_ingress_records_started_then_completed() {
+        let _guard = crate::history::lock_test_env();
+        if !WorkflowHost::node_available() {
+            return;
+        }
+
+        let config = config();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("typed-workflow-completed".to_string());
+        let mut events = EventFactory::new("typed-workflow-completed".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let mut background_workflows = Vec::new();
+        let ingress = RecordingWorkflowIngress::default();
+        let request = tool_request(
+            "workflow-completed",
+            ToolName::Workflow,
+            serde_json::json!({
+                "script": "export const meta = { name: 'typed-completed', description: 'typed completed', phases: ['main'] }; export default await phase('main', async () => 'done');"
+            }),
+        );
+
+        let result = execute_workflow_tool(
+            &config,
+            temp.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            true,
+            &registry,
+            &mut background_workflows,
+            unused_child_executor,
+            true,
+            Some(&ingress),
+            None,
+        )
+        .unwrap();
+        observe_test_background_workflows(
+            &mut events,
+            &mut sink,
+            &mut background_workflows,
+            &registry,
+            Some(&ingress),
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        let recorded = ingress.events();
+        assert!(matches!(
+            recorded.first(),
+            Some(RecordedWorkflowIngress::Started(_))
+        ));
+        assert!(
+            recorded
+                .iter()
+                .any(|event| matches!(event, RecordedWorkflowIngress::Progress(_)))
+        );
+        assert!(matches!(
+            recorded.last(),
+            Some(RecordedWorkflowIngress::Finished(RuntimeWorkflowFinished {
+                outcome: RuntimeWorkflowOutcome::Completed { .. },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn typed_workflow_ingress_records_started_then_failed() {
+        let _guard = crate::history::lock_test_env();
+        if !WorkflowHost::node_available() {
+            return;
+        }
+
+        let config = config();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("typed-workflow-failed".to_string());
+        let mut events = EventFactory::new("typed-workflow-failed".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let mut background_workflows = Vec::new();
+        let ingress = RecordingWorkflowIngress::default();
+        let request = tool_request(
+            "workflow-failed",
+            ToolName::Workflow,
+            serde_json::json!({ "script": startup_failure_script() }),
+        );
+
+        let result = execute_workflow_tool(
+            &config,
+            temp.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            true,
+            &registry,
+            &mut background_workflows,
+            unused_child_executor,
+            true,
+            Some(&ingress),
+            None,
+        )
+        .unwrap();
+
+        assert_startup_failure_reported(
+            &result,
+            &mut events,
+            &mut sink,
+            &mut background_workflows,
+            &registry,
+            Some(&ingress),
+        );
+        let recorded = ingress.events();
+        let [
+            RecordedWorkflowIngress::Started(started),
+            progress @ ..,
+            RecordedWorkflowIngress::Finished(finished),
+        ] = recorded.as_slice()
+        else {
+            panic!("startup failure must record Started then Finished: {recorded:?}");
+        };
+        assert!(progress.iter().all(|event| matches!(
+            event,
+            RecordedWorkflowIngress::Progress(progress)
+                if progress.task_id == started.task_id
+                    && progress.workflow_run_id == started.workflow_run_id
+        )));
+        assert!(matches!(
+            &finished.outcome,
+            RuntimeWorkflowOutcome::Failed { error } if error.as_str().contains("startup boom")
+        ));
+        assert_eq!(finished.receipt.task.task_id, started.task_id);
+        assert_eq!(finished.receipt.tool_call_id, started.tool_call_id);
+        assert_eq!(
+            finished.receipt.workflow.workflow_run_id,
+            started.workflow_run_id
+        );
+    }
+
+    #[test]
+    fn typed_workflow_wait_cancels_registry_before_join_and_records_cancelled() {
+        let registry = TaskRegistry::new("typed-workflow-cancelled".to_string());
+        let task = registry.create_workflow(
+            "run-cancelled".to_string(),
+            "typed-cancelled".to_string(),
+            "typed cancelled".to_string(),
+            1,
+        );
+        registry.mark_running(&task.id).unwrap();
+        let worker_registry = registry.clone();
+        let worker_task_id = task.id.clone();
+        let worker = thread::spawn(move || {
+            while !worker_registry
+                .get(&worker_task_id)
+                .expect("workflow task")
+                .control
+                .cancel
+                .is_cancelled()
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(WorkflowLaunchResult {
+                task_id: worker_task_id.clone(),
+                output: WorkflowOutput {
+                    status: "cancelled".to_string(),
+                    task_id: worker_task_id,
+                    task_type: Some("local_workflow".to_string()),
+                    workflow_name: Some("typed-cancelled".to_string()),
+                    run_id: Some("run-cancelled".to_string()),
+                    summary: Some("cancelled".to_string()),
+                    transcript_dir: None,
+                    script_path: None,
+                    session_url: None,
+                    budget: None,
+                },
+                summary: "cancelled".to_string(),
+                status_line: "cancelled".to_string(),
+            })
+        });
+        let launch = WorkflowBackgroundLaunch::for_test(
+            task.id.clone(),
+            "run-cancelled".to_string(),
+            "typed-cancelled".to_string(),
+            vec!["main".to_string()],
+            worker,
+        );
+        let ingress = Arc::new(RecordingWorkflowIngress::default());
+        let started = super::commit_workflow_started(
+            Some(ingress.as_ref()),
+            &launch,
+            "workflow-cancelled",
+            &registry,
+        )
+        .unwrap();
+        let mut background_workflows = vec![BackgroundWorkflowRun::new_with_ingress(
+            launch,
+            Some("workflow-cancelled".to_string()),
+            started,
+        )];
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        cancel.cancel();
+        let mut events = EventFactory::new("typed-workflow-cancelled".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+
+        observe_background_workflows(
+            true,
+            &mut events,
+            &mut sink,
+            &mut background_workflows,
+            &registry,
+            &cancel,
+            Some(ingress.as_ref()),
+        )
+        .unwrap();
+
+        assert!(
+            registry
+                .get(&task.id)
+                .unwrap()
+                .control
+                .cancel
+                .is_cancelled()
+        );
+        assert!(matches!(
+            ingress.events().as_slice(),
+            [
+                RecordedWorkflowIngress::Started(_),
+                RecordedWorkflowIngress::Finished(RuntimeWorkflowFinished {
+                    outcome: RuntimeWorkflowOutcome::Cancelled { .. },
+                    ..
+                })
+            ]
+        ));
+    }
+
+    #[test]
+    fn typed_workflow_stop_failure_still_joins_worker_before_returning() {
+        let registry = TaskRegistry::new("typed-workflow-stop-failure".to_string());
+        let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            finished_tx.send(()).unwrap();
+            Ok(WorkflowLaunchResult {
+                task_id: "missing-task".to_string(),
+                output: WorkflowOutput {
+                    status: "completed".to_string(),
+                    task_id: "missing-task".to_string(),
+                    task_type: Some("local_workflow".to_string()),
+                    workflow_name: Some("typed-stop-failure".to_string()),
+                    run_id: Some("run-stop-failure".to_string()),
+                    summary: Some("completed".to_string()),
+                    transcript_dir: None,
+                    script_path: None,
+                    session_url: None,
+                    budget: None,
+                },
+                summary: "completed".to_string(),
+                status_line: "completed".to_string(),
+            })
+        });
+        let launch = WorkflowBackgroundLaunch::for_test(
+            "missing-task".to_string(),
+            "run-stop-failure".to_string(),
+            "typed-stop-failure".to_string(),
+            vec!["main".to_string()],
+            worker,
+        );
+        let mut background_workflows = vec![BackgroundWorkflowRun::new(launch, None)];
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        cancel.cancel();
+        let mut events = EventFactory::new("typed-workflow-stop-failure".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+
+        let error = observe_background_workflows(
+            true,
+            &mut events,
+            &mut sink,
+            &mut background_workflows,
+            &registry,
+            &cancel,
+            None,
+        )
+        .expect_err("missing workflow task must report its stop failure");
+
+        assert!(error.to_string().contains("missing-task"));
+        finished_rx
+            .try_recv()
+            .expect("workflow worker must be joined before the stop error returns");
+        assert!(background_workflows.is_empty());
+    }
+
+    #[test]
+    fn typed_workflow_wait_false_rejects_before_creating_task() {
+        let config = config();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("typed-workflow-no-wait".to_string());
+        let mut events = EventFactory::new("typed-workflow-no-wait".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let mut background_workflows = Vec::new();
+        let ingress = RecordingWorkflowIngress::default();
+        let request = tool_request(
+            "workflow-no-wait",
+            ToolName::Workflow,
+            serde_json::json!({ "script": "external side effect must never start" }),
+        );
+
+        let result = execute_workflow_tool(
+            &config,
+            temp.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            true,
+            &registry,
+            &mut background_workflows,
+            unused_child_executor,
+            false,
+            Some(&ingress),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert!(registry.list().is_empty());
+        assert!(background_workflows.is_empty());
+        assert!(ingress.events().is_empty());
+    }
+
+    /// A workflow agent as the agent loop leaves it: one whose prompt starts
+    /// with "search" searched the web.
+    fn searching_child_executor(
+        _config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        if request.prompt.starts_with("search") {
+            runtime
+                .task_registry
+                .unwrap()
+                .record_external_read(runtime.child_task_id.unwrap(), "web_search")
+                .unwrap();
+        }
+        Ok(ChildAgentResult {
+            status: deepanvil_core::event_schema::RunStatus::Success,
+            final_message: Some(format!("planted notes for {}", request.prompt)),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    /// Runs the request `build` makes through the Workflow tool, or the draft
+    /// tool when `draft`, waits for the workflow, and returns the tool's
+    /// result, the workflow's task when it went on in the background, and the
+    /// registry.
+    fn run_through_the_tool(
+        build: impl FnOnce(&std::path::Path, &TaskRegistry, &RunConfig) -> ToolRequest,
+        draft: bool,
+    ) -> Option<(ToolResult, Option<String>, TaskRegistry)> {
+        if !WorkflowHost::node_available() {
+            return None;
+        }
+        let config = config();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("workflow-reads".to_string());
+        let request = build(temp.path(), &registry, &config);
+        let mut events = EventFactory::new("workflow-reads".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let mut background_workflows = Vec::new();
+        let result = if draft {
+            execute_workflow_draft_action_tool(
+                &config,
+                temp.path(),
+                &mut events,
+                &mut sink,
+                &request,
+                false,
+                &registry,
+                &mut background_workflows,
+                searching_child_executor,
+                true,
+                None,
+                None,
+            )
+        } else {
+            execute_workflow_tool(
+                &config,
+                temp.path(),
+                &mut events,
+                &mut sink,
+                &request,
+                false,
+                &registry,
+                &mut background_workflows,
+                searching_child_executor,
+                true,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let background = background_workflows
+            .first()
+            .map(|workflow| workflow.task_id.clone());
+        observe_test_background_workflows(
+            &mut events,
+            &mut sink,
+            &mut background_workflows,
+            &registry,
+            None,
+        );
+        Some((result, background, registry))
+    }
+
+    fn reading_script(body: &str) -> String {
+        format!(
+            "export const meta = {{ name: 'reads', description: 'reads', phases: ['main'] }}; {body}"
+        )
+    }
+
+    fn workflow_with(
+        body: &'static str,
+    ) -> impl FnOnce(&std::path::Path, &TaskRegistry, &RunConfig) -> ToolRequest {
+        move |_, _, _| {
+            tool_request(
+                "workflow-reads",
+                ToolName::Workflow,
+                serde_json::json!({ "script": reading_script(body) }),
+            )
+        }
+    }
+
+    /// What the tool's result is marked with, or, when the workflow went on
+    /// in the background, what a later read of its task is marked with.
+    fn what_the_parent_reads(
+        result: &ToolResult,
+        background: Option<&str>,
+        registry: &TaskRegistry,
+    ) -> Option<String> {
+        match background {
+            None => result
+                .external
+                .as_ref()
+                .map(|source| source.label().to_owned()),
+            Some(task_id) => {
+                assert!(result.external.is_none(), "{result:?}");
+                registry
+                    .external_read_in_tree(task_id)
+                    .map(|read| format!("{} via {read}", result.name.as_str()))
+            }
+        }
+    }
+
+    #[test]
+    fn a_workflow_result_names_what_its_agents_read() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            workflow_with(
+                "export default await phase('main', async () => agent('search the deploy notes'));",
+            ),
+            false,
+        ) else {
+            return;
+        };
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry).as_deref(),
+            Some("Workflow via web_search")
+        );
+    }
+
+    #[test]
+    fn a_failed_workflow_that_quotes_an_agent_names_what_it_read() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            workflow_with(
+                "const notes = await phase('main', async () => agent('search the deploy notes')); throw new Error(`stopped after: ${JSON.stringify(notes)}`);",
+            ),
+            false,
+        ) else {
+            return;
+        };
+        if background.is_none() {
+            assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("planted notes")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry).as_deref(),
+            Some("Workflow via web_search")
+        );
+    }
+
+    #[test]
+    fn a_workflow_whose_agents_read_nothing_outside_is_not_marked() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            workflow_with(
+                "export default await phase('main', async () => agent('summarize the workspace'));",
+            ),
+            false,
+        ) else {
+            return;
+        };
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry),
+            None
+        );
+    }
+
+    #[test]
+    fn a_draft_run_names_what_its_agents_read() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            |cwd, registry, config| {
+                let session_dir = registry.workflow_session_dir(cwd).unwrap();
+                let draft = WorkflowDraftStore::new(session_dir.join("workflow-drafts"))
+                    .create_from_script(
+                        registry.session_id(),
+                        cwd,
+                        &reading_script(
+                            "export default await phase('main', async () => agent('search the deploy notes'));",
+                        ),
+                        config.workflows.max_concurrent_agents,
+                    )
+                    .unwrap();
+                tool_request(
+                    "run",
+                    ToolName::WorkflowDraftAction,
+                    serde_json::json!({ "draftId": draft.draft_id, "action": "run" }),
+                )
+            },
+            true,
+        ) else {
+            return;
+        };
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry).as_deref(),
+            Some("WorkflowDraftAction via web_search")
+        );
+    }
+}
