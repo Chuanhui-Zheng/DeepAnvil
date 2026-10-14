@@ -2219,3 +2219,743 @@ fn stopping_child_tool_result_closes_three_call_sibling_boundary() {
         .collect::<Vec<_>>();
     let raw_calls = tool_requests
         .iter()
+        .map(|request| RawToolCall {
+            id: request.id.clone(),
+            function_name: request.name.as_str().to_string(),
+            arguments: request.raw_arguments.clone().unwrap_or_default(),
+        })
+        .collect();
+    setup
+        .conversation
+        .add_assistant(Some("run tools".to_string()), None, raw_calls);
+    let mut tracker = CostTracker::new(None);
+    let result = ToolResult::cancelled(&tool_requests[0], "turn interrupted", Some(130));
+
+    let fold = fold_child_agent_tool_result_and_close_siblings(
+        &mut setup,
+        &tool_requests[0],
+        &tool_requests[1..].iter().collect::<Vec<_>>(),
+        true,
+        result,
+        None,
+        &mut tracker,
+    );
+
+    assert!(matches!(
+        fold,
+        ChildAgentToolResultFold::Stop(ChildAgentResult {
+            status: RunStatus::Cancelled,
+            ..
+        })
+    ));
+    let terminal_messages = setup
+        .conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                terminal: Some(terminal),
+                ..
+            } => Some((tool_call_id.as_str(), terminal)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminal_messages.len(), 3);
+    for (index, (tool_call_id, terminal)) in terminal_messages.iter().enumerate() {
+        assert_eq!(*tool_call_id, tool_requests[index].id);
+        assert_eq!(terminal.status, ToolStatus::Cancelled);
+        assert_eq!(
+            terminal.started,
+            if index == 0 {
+                ToolInvocationStarted::Yes
+            } else {
+                ToolInvocationStarted::No
+            }
+        );
+    }
+}
+
+#[test]
+fn child_tool_reads_its_own_working_directory() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    std::fs::write(parent.path().join("notes.txt"), "parent file").unwrap();
+    std::fs::write(child.path().join("notes.txt"), "child file").unwrap();
+    let mut config = config(None);
+    config.cwd = Some(parent.path().to_path_buf());
+    crate::command::config::accept_workspace(&mut config, parent.path()).unwrap();
+    let request = ChildAgentRequest::new(
+        "read notes.txt".into(),
+        SubagentType::General,
+        None,
+        1,
+        true,
+    );
+    let cancel = CancelToken::new();
+    let mut events = EventFactory::new("child-checkout".into());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = runtime(
+        &mut sink,
+        &mut events,
+        &cancel,
+        crate::agent_loop::execute_child_agent_loop,
+    );
+    runtime.cwd = child.path();
+    let (result, _) = run_child_agent(&config, &request, &mut runtime);
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let output = String::from_utf8(sink.writer_mut().get_ref().clone()).unwrap();
+    assert!(output.contains("child file"), "{output}");
+    assert!(!output.contains("parent file"), "{output}");
+}
+
+#[test]
+fn run_child_agent_applies_subagent_model_override() {
+    let request = ChildAgentRequest {
+        prompt: "inspect repo".to_string(),
+        subagent_type: SubagentType::General,
+        model: Some(FLASH_MODEL.to_string()),
+        reasoning_effort: None,
+        depth: 1,
+        emit_deltas: false,
+        headless_root: false,
+        allowed_tools: None,
+        tool_policy_label: None,
+        workflow_ipc: None,
+        continuation: None,
+        fork_prefix: None,
+    };
+    let cancel = CancelToken::new();
+    let mut events = EventFactory::new("test-run".to_string());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = runtime(&mut sink, &mut events, &cancel, |child_config, _, _, _| {
+        assert_eq!(child_config.model.as_deref(), Some(FLASH_MODEL));
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("ok".to_string()),
+            error: None,
+            budget_usage: None,
+        })
+    });
+
+    let (result, _) = run_child_agent(&config(None), &request, &mut runtime);
+
+    assert_eq!(result.status, RunStatus::Success);
+}
+
+#[test]
+fn run_child_agent_ignores_auto_override() {
+    let request = ChildAgentRequest {
+        prompt: "inspect repo".to_string(),
+        subagent_type: SubagentType::General,
+        model: Some(AUTO_MODEL.to_string()),
+        reasoning_effort: None,
+        depth: 1,
+        emit_deltas: false,
+        headless_root: false,
+        allowed_tools: None,
+        tool_policy_label: None,
+        workflow_ipc: None,
+        continuation: None,
+        fork_prefix: None,
+    };
+    let cancel = CancelToken::new();
+    let mut events = EventFactory::new("test-run".to_string());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = runtime(&mut sink, &mut events, &cancel, |child_config, _, _, _| {
+        assert_eq!(child_config.model.as_deref(), Some("deepseek-v4-pro"));
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: None,
+            error: None,
+            budget_usage: None,
+        })
+    });
+
+    let _ = run_child_agent(&config(Some("deepseek-v4-pro")), &request, &mut runtime);
+}
+
+#[test]
+fn run_child_agent_preserves_cost_tracker_on_loop_error() {
+    let request = ChildAgentRequest {
+        prompt: "inspect repo".to_string(),
+        subagent_type: SubagentType::General,
+        model: None,
+        reasoning_effort: None,
+        depth: 1,
+        emit_deltas: false,
+        headless_root: false,
+        allowed_tools: None,
+        tool_policy_label: None,
+        workflow_ipc: None,
+        continuation: None,
+        fork_prefix: None,
+    };
+    let cancel = CancelToken::new();
+    let mut events = EventFactory::new("test-run".to_string());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = runtime(&mut sink, &mut events, &cancel, |_, _, _, tracker| {
+        tracker.add_usage(Usage {
+            input_tokens: 7,
+            output_tokens: 3,
+            cache_tokens: 2,
+        });
+        Err(io::Error::other("child loop failed"))
+    });
+
+    let (result, tracker) = run_child_agent(&config(None), &request, &mut runtime);
+
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(result.error.as_deref(), Some("child loop failed"));
+    let tracker_debug = format!("{tracker:?}");
+    assert!(tracker_debug.contains("input_tokens: 7"));
+    assert!(tracker_debug.contains("output_tokens: 3"));
+}
+
+fn fork_tool_request(context: Option<&str>) -> ToolRequest {
+    let mut arguments = serde_json::json!({
+        "description": "inspect parent evidence",
+        "prompt": "Report the relevant evidence.",
+        "subagent_type": "explorer",
+        "model": "deepseek-flash"
+    });
+    if let Some(context) = context {
+        arguments["context"] = context.into();
+    }
+    ToolRequest {
+        id: "fork-child".into(),
+        name: ToolName::Subagent,
+        action: ActionKind::Agent,
+        target: None,
+        raw_arguments: Some(arguments.to_string()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordedHistory {
+    Empty,
+    Ordinary,
+    OpeningCompaction,
+    ImageRewrite,
+    Interrupted,
+}
+
+fn recorded_provider(
+    replies: Vec<serde_json::Value>,
+    mut observe: impl FnMut(usize, &[u8], &mut serde_json::Value) + Send + 'static,
+) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for (index, mut delta) in replies.into_iter().enumerate() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return bodies;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("provider accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            observe(index, &body, &mut delta);
+            bodies.push(body);
+            let finish = if delta.get("tool_calls").is_some() {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            let chunk = serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]});
+            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        bodies
+    });
+    (base_url, server)
+}
+
+fn run_recorded_fork(
+    context: Option<&str>,
+    history: RecordedHistory,
+    attempt_write: bool,
+) -> (Vec<Vec<u8>>, ChildAgentResult) {
+    let mut replies = Vec::new();
+    if attempt_write {
+        replies.push(serde_json::json!({"reasoning_content":"try a write", "tool_calls":[{
+            "index":0,"id":"child-write","function":{"name":"write_file", "arguments":"{\"path\":\"fork-write.txt\",\"content\":\"unexpected\"}"}
+        }]}));
+    }
+    run_recorded_fork_with(context, history, replies, |_, _| {})
+}
+
+fn run_recorded_fork_with(
+    context: Option<&str>,
+    history: RecordedHistory,
+    mut child_replies: Vec<serde_json::Value>,
+    configure: impl FnOnce(&std::path::Path, &mut RunConfig),
+) -> (Vec<Vec<u8>>, ChildAgentResult) {
+    use deepanvil_core::conversation::Conversation;
+    use deepanvil_provider::tool_schema::ProviderToolDefinition;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let deepanvil_home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(deepanvil_home.path());
+    let mut replies = vec![serde_json::json!({"content": "parent response"})];
+    replies.append(&mut child_replies);
+    replies.push(serde_json::json!({"content": "child report"}));
+    let (base_url, server) = recorded_provider(replies, |_, _, _| {});
+    let mut config = config(Some(PRO_MODEL));
+    config.provider = ProviderKind::DeepSeek;
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.api_key = Some("local-fixture".into());
+    config.base_url = Some(base_url);
+    configure(cwd.path(), &mut config);
+    let completed = history != RecordedHistory::Empty;
+    let mut parent = Conversation::new();
+    parent.add_system("Recorded parent system prompt".into());
+    if completed {
+        parent.add_user("Describe the recorded evidence".into());
+        parent.add_assistant(
+            None,
+            Some("recorded reasoning".into()),
+            vec![RawToolCall {
+                id: "parent-read".into(),
+                function_name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        parent.add_tool_result(
+            "parent-read".into(),
+            "recorded evidence from the completed turn\n".repeat(512),
+        );
+        parent.add_assistant(Some("parent completed report".into()), None, vec![]);
+    }
+    if history == RecordedHistory::Interrupted {
+        // The prior turn was cancelled before it produced any reply.
+        parent.messages.truncate(2);
+    }
+    if history == RecordedHistory::ImageRewrite {
+        let Message::Tool { images, .. } = &mut parent.messages[3] else {
+            panic!("expected earlier tool result");
+        };
+        images.push(ImageInput {
+            source: ImageSource::Url {
+                url: "https://example.invalid/evidence.png".into(),
+            },
+            detail: ImageDetail::Low,
+        });
+    }
+    if history == RecordedHistory::OpeningCompaction {
+        parent.add_user("prior compaction evidence ".repeat(1500));
+        parent.add_assistant(Some("prior report".into()), None, vec![]);
+    }
+    parent.add_user("in-flight parent prompt".into());
+    parent.start_provider_turn("parent-turn");
+    if history == RecordedHistory::OpeningCompaction {
+        parent = deepanvil_provider::context::compact(
+            &parent,
+            &deepanvil_provider::context::ContextConfig {
+                max_tokens: 400,
+                reserved_for_response: 100,
+                ..Default::default()
+            },
+        );
+        assert!(
+            parent.summary.baseline.is_some(),
+            "compaction should leave a summary"
+        );
+    }
+
+    if completed {
+        parent.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: "active-tool".into(),
+                function_name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        parent.add_tool_result("active-tool".into(), "in-flight result".into());
+        parent.add_user("in-flight steering".into());
+        parent.note_provider_turn_steer();
+    }
+    let registry = deepanvil_tools::registry::tool_registry_with_memory(
+        None,
+        &[],
+        false,
+        config.alarms,
+        config.agent_memory,
+    );
+    let parent_config = deepanvil_provider::ProviderConfig {
+        api_key: config.api_key.clone(),
+        base_url: config.base_url.clone(),
+        model: Some(PRO_MODEL.into()),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+        tools_override: Some(
+            ["write_file", "read_file"]
+                .into_iter()
+                .chain(config.agent_memory.then_some("memory_write"))
+                .map(|name| {
+                    let spec = registry.get(name).unwrap().spec();
+                    ProviderToolDefinition {
+                        name: name.into(),
+                        description: spec.description.clone(),
+                        input_schema: spec.input_schema.clone(),
+                        strict_capable: false,
+                    }
+                })
+                .collect(),
+        ),
+        mcp_registry: None,
+        external_tools: vec![],
+        max_output_tokens: None,
+    };
+    let cancel = CancelToken::new();
+    let mut prepared = parent.clone();
+    deepanvil_core::tool_images::drop_tool_images(&mut prepared.messages, TOOL_IMAGE_UNAVAILABLE_NOTE);
+    deepanvil_provider::deepseek_http::bind_replay_source(&mut prepared, &parent);
+    let recorded = deepanvil_provider::call_streaming(
+        ProviderKind::DeepSeek,
+        &prepared,
+        &parent_config,
+        &cancel,
+        &mut |_| {},
+    );
+    assert_eq!(
+        recorded.assistant_content.as_deref(),
+        Some("parent response")
+    );
+    if completed {
+        parent.add_assistant(
+            None,
+            None,
+            vec![RawToolCall {
+                id: "pending-tool".into(),
+                function_name: "subagent".into(),
+                arguments: "{}".into(),
+            }],
+        );
+    }
+    let mut request = crate::subagent::create_subagent_request(&fork_tool_request(context));
+    let registry = crate::tasks::TaskRegistry::new("recorded-fork".into());
+    crate::subagent::prepare_fork_request(&mut request, &config, Some(&parent), &registry).unwrap();
+    let mut child = ChildAgentRequest::new(
+        request.prompt,
+        request.subagent_type,
+        request.model,
+        1,
+        false,
+    );
+    child.fork_prefix = request.fork_prefix_ref.map(|reference| {
+        registry
+            .continuation_store()
+            .unwrap()
+            .load_fork_prefix(reference)
+            .unwrap()
+    });
+    let mut events = EventFactory::new("fork-child".into());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = runtime(
+        &mut sink,
+        &mut events,
+        &cancel,
+        crate::agent_loop::execute_child_agent_loop,
+    );
+    runtime.cwd = cwd.path();
+    let (result, _) = run_child_agent(&config, &child, &mut runtime);
+    assert!(!cwd.path().join("fork-write.txt").exists());
+    assert!(!deepanvil_home.path().join("memory").exists());
+    (server.join().unwrap(), result)
+}
+
+fn recorded_wire_messages(body: &[u8]) -> Vec<Box<serde_json::value::RawValue>> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        messages: Vec<Box<serde_json::value::RawValue>>,
+    }
+    serde_json::from_slice::<Request>(body).unwrap().messages
+}
+
+#[test]
+fn a_fork_childs_first_request_shares_the_parents_prefix() {
+    let (bodies, result) = run_recorded_fork(Some("fork"), RecordedHistory::Ordinary, false);
+    let parent = recorded_wire_messages(&bodies[0]);
+    let child = recorded_wire_messages(&bodies[1]);
+    let inherited = 5;
+    for (parent, child) in parent[..inherited].iter().zip(&child[..inherited]) {
+        assert_eq!(parent.get(), child.get());
+    }
+    assert!(
+        child[2]
+            .get()
+            .contains(r#""reasoning_content":"recorded reasoning""#)
+    );
+    assert!(
+        child[inherited]
+            .get()
+            .contains("Report the relevant evidence")
+    );
+    assert!(child[inherited].get().contains("read-only"));
+    #[derive(serde::Deserialize)]
+    struct Tools {
+        tools: Box<serde_json::value::RawValue>,
+    }
+    let tools = |body: &[u8]| serde_json::from_slice::<Tools>(body).unwrap().tools;
+    assert_eq!(tools(&bodies[0]).get(), tools(&bodies[1]).get());
+    let matching_message_bytes: usize = child[..inherited]
+        .iter()
+        .map(|message| message.get().len())
+        .sum();
+    let shared = matching_message_bytes + tools(&bodies[1]).get().len();
+    eprintln!(
+        "Recorded fork share: {shared}/{} request bytes ({:.2}%)",
+        bodies[1].len(),
+        100.0 * shared as f64 / bodies[1].len() as f64
+    );
+    assert_eq!(result.final_message.as_deref(), Some("child report"));
+}
+
+#[test]
+fn a_hosted_fork_childs_first_request_has_the_inherited_messages() {
+    let (parent, child) = recorded_hosted_fork(false, false, None);
+    assert_hosted_fork_inherits(&parent, &child);
+}
+
+#[test]
+fn a_hosted_fork_that_outlives_its_lease_settles_normally() {
+    let (parent, child) = recorded_hosted_fork(false, false, Some(1_000));
+    assert_hosted_fork_inherits(&parent, &child);
+}
+
+#[test]
+fn a_fork_recovered_from_the_queue_still_inherits() {
+    let (parent, child) = recorded_hosted_fork(true, false, None);
+    assert_hosted_fork_inherits(&parent, &child);
+}
+
+#[test]
+fn a_recovered_fork_with_a_missing_prefix_file_says_why_it_started_fresh() {
+    let (_, child) = recorded_hosted_fork(true, true, None);
+    let child = std::str::from_utf8(&child).unwrap();
+    assert!(child.contains("Fork context unavailable:"), "{child}");
+    assert!(
+        child.contains("referenced fork prefix is missing"),
+        "{child}"
+    );
+    assert!(child.contains("Starting fresh."), "{child}");
+    assert!(child.contains("Report the relevant evidence."), "{child}");
+    assert!(!child.contains("Earlier parent evidence."));
+}
+
+#[test]
+fn a_hosted_fork_without_a_usable_prefix_says_why_it_started_fresh() {
+    let (_, child) = recorded_hosted_fork(false, true, None);
+    let child = std::str::from_utf8(&child).unwrap();
+    assert!(child.contains("Fork context unavailable:"), "{child}");
+    assert!(
+        child.contains("referenced fork prefix is missing"),
+        "{child}"
+    );
+    assert!(child.contains("Starting fresh."), "{child}");
+    assert!(!child.contains("Earlier parent evidence."));
+}
+
+#[test]
+fn task_stop_stops_a_hosted_fork_child() {
+    assert_hosted_fork_stop(false);
+}
+
+#[test]
+fn stopping_a_hosted_fork_does_not_cancel_its_parent_or_siblings() {
+    assert_hosted_fork_stop(true);
+}
+
+fn assert_hosted_fork_stop(with_sibling: bool) {
+    use crate::agent_controller::AgentController;
+    use crate::runtime_host::RuntimeHost;
+    use crate::runtime_subagent_call::RuntimeSubagentInvocation;
+    use crate::runtime_tool_actor::RuntimeToolActorContext;
+    use crate::runtime_tool_call::RuntimeToolCallRuntime;
+    use crate::subagent::create_subagent_request;
+    use crate::tasks::TaskRegistry;
+    use deepanvil_core::conversation::ProviderForkPrefix;
+    use deepanvil_core::task_types::TaskStatus;
+    use std::time::{Duration, Instant};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let registry = TaskRegistry::new("hosted-fork-stop".into());
+    let parent = registry.create_main_session("fork parent".into());
+    registry.mark_running(&parent.id).unwrap();
+    let parent_cancel = registry.get(&parent.id).unwrap().control.cancel;
+    let mut config = config(Some(FLASH_MODEL));
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.provider = ProviderKind::DeepSeek;
+    let endpoint = "http://127.0.0.1:0";
+    config.base_url = Some(endpoint.into());
+    let prefix_ref = registry
+        .continuation_store()
+        .unwrap()
+        .store_fork_prefix(ProviderForkPrefix {
+            model: FLASH_MODEL.into(),
+            endpoint: endpoint.into(),
+            reasoning_effort: config.reasoning_effort,
+            messages: vec![r#"{"role":"user","content":"Earlier parent evidence."}"#.into()],
+            tools: vec![],
+            estimated_tokens: 5,
+            system_messages: vec![],
+            redacted: false,
+        })
+        .unwrap();
+
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config.clone(), "Fork parent").unwrap();
+    let controller = Arc::new(AgentController::new(
+        host.handle(),
+        thread.thread_id().into(),
+        thread.thread_id().into(),
+        0,
+    ));
+    let runtime = RuntimeToolCallRuntime::for_normal_execution();
+    let mut batch = runtime.start_subagent_batch(
+        &parent_cancel,
+        &registry,
+        config.subagents.limits,
+        None,
+        Some(&parent.id),
+    );
+    let batch_size = if with_sibling { 2 } else { 1 };
+    if with_sibling {
+        std::fs::write(cwd.path().join("require-sibling"), []).unwrap();
+    }
+    for (index, name) in ["stop-target", "sibling"]
+        .into_iter()
+        .take(batch_size)
+        .enumerate()
+    {
+        let mut tool_request = fork_tool_request(Some("fork"));
+        tool_request.id = name.into();
+        let mut request = create_subagent_request(&tool_request);
+        request.description = name.into();
+        request.prompt = name.into();
+        request.fork_prefix_ref = Some(prefix_ref);
+        let invocation = RuntimeSubagentInvocation::snapshot(
+            tool_request,
+            request,
+            &config,
+            cwd.path(),
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &McpRegistry::default(),
+            &HookRunner::default(),
+            None,
+            1,
+            |_, request, runtime, _| {
+                assert!(request.fork_prefix.is_some());
+                std::fs::write(runtime.cwd.join(&request.prompt), [])?;
+                let release_sibling = runtime.cwd.join("release-sibling");
+                let is_target = request.prompt == "stop-target";
+                std::fs::write(runtime.cwd.join(format!("ready-{}", request.prompt)), [])?;
+                let readiness_deadline = Instant::now() + Duration::from_secs(10);
+                while runtime.cwd.join("require-sibling").exists()
+                    && (!runtime.cwd.join("ready-stop-target").exists()
+                        || !runtime.cwd.join("ready-sibling").exists())
+                {
+                    if Instant::now() >= readiness_deadline {
+                        return Err(io::Error::other(
+                            "sibling did not reach the readiness barrier",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let deadline = Instant::now() + Duration::from_secs(if is_target { 3 } else { 10 });
+                while !runtime.cancel.is_cancelled() && (is_target || !release_sibling.exists()) {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other("fork did not observe the stop or release"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(ChildAgentResult {
+                    status: if runtime.cancel.is_cancelled() {
+                        RunStatus::Cancelled
+                    } else {
+                        RunStatus::Success
+                    },
+                    final_message: Some("fork finished".into()),
+                    error: None,
+                    budget_usage: None,
+                })
+            },
+            None,
+            None,
+            &registry,
+            Some(&parent.id),
+            Some(Arc::clone(&controller)),
+            "fork-stop-batch".into(),
+            batch_size as u32,
+        );
+        let admission = batch.admit(index, invocation, |_| Ok(()));
+        assert!(admission.immediate.is_none());
+        assert!(admission.event_error.is_none());
+    }
+
+    let wait_for = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for a fork");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let target = cwd.path().join("stop-target");
+    wait_for(&|| target.exists() && (!with_sibling || cwd.path().join("sibling").exists()));
+    let task_id = registry
+        .list()
+        .into_iter()
+        .find(|task| task.description == "stop-target")
+        .unwrap()
+        .id;
+    let stop = RuntimeToolActorContext::new("fork-parent").execute_task_stop_tool(
+        &ToolRequest {
+            id: "stop-fork".into(),
+            name: ToolName::TaskStop,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(serde_json::json!({"task_id": task_id}).to_string()),
+        },
+        &registry,
+    );
+    assert_eq!(stop.status, ToolStatus::Completed, "{:?}", stop.error);
+    wait_for(&|| !registry.get(&task_id).unwrap().status.is_active());
+    std::fs::write(cwd.path().join("release-sibling"), []).unwrap();
+    let (mut outputs, event_error) = batch.finish(&mut |_, _, _, _| Ok(()));
+    host.shutdown().unwrap();
+
