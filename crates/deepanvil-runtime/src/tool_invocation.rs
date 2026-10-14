@@ -1546,3 +1546,776 @@ mod tests {
     }
 
     #[test]
+    fn provider_mcp_resource_tools_require_an_enabled_server() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        for (disabled_servers, available) in [
+            (vec![], false),
+            (vec![true], false),
+            (vec![false], true),
+            (vec![true, false], true),
+        ] {
+            let mut config = config_with_external(Vec::new());
+            config.cwd = Some(home.path().to_path_buf());
+            for (index, disabled) in disabled_servers.into_iter().enumerate() {
+                config
+                    .mcp_servers
+                    .push(deepanvil_core::mcp_types::McpServerConfig {
+                        name: format!("configured-server-{index}"),
+                        disabled,
+                        ..Default::default()
+                    });
+            }
+            let names = advertised_names(&config);
+            for name in [
+                "list_mcp_resources",
+                "list_mcp_resource_templates",
+                "read_mcp_resource",
+            ] {
+                assert_eq!(
+                    names.iter().any(|offered| offered == name),
+                    available,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_ask_user_question_follows_headless_exec_signal() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        for (mode, headless) in [
+            ("exec", true),
+            ("TUI", false),
+            ("ACP with userInput", false),
+            ("ACP without userInput", true),
+            ("server", false),
+        ] {
+            let mut config = config_with_external(Vec::new());
+            config.cwd = Some(home.path().to_path_buf());
+            config.tools.headless_exec = headless;
+            assert_eq!(
+                advertised_names(&config)
+                    .iter()
+                    .any(|name| name == "ask_user_question"),
+                !headless,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_approval_request_carries_the_invocation_preview() {
+        let requested = request(
+            ToolName::plain("computer"),
+            ActionKind::Computer,
+            Some("com.apple.Safari"),
+            None,
+        );
+        let invocation = ToolInvocation {
+            effective: requested.clone(),
+            requested,
+            action: Some(ActionKind::Computer),
+            approval_preview: Some("operate Safari".into()),
+        };
+        let approval = approval_request_for_invocation(&invocation).unwrap();
+        assert_eq!(approval.preview.as_deref(), Some("operate Safari"));
+    }
+
+    #[test]
+    fn custom_agent_catalog_is_model_visible_and_policy_rejects_mutations() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        std::fs::create_dir(home.path().join("agents")).unwrap();
+        std::fs::write(home.path().join("agents/audit.md"),
+            "---\nname: audit\ndescription: Review safely\ntools: [read_file]\n---\nPrivate agent instructions.\n").unwrap();
+        let mut config = config_with_external(Vec::new());
+        config.cwd = Some(cwd.path().to_path_buf());
+        let mcp = McpRegistry::default();
+        let provider = provider_config_for_agent_loop(
+            &config,
+            config.cwd.as_deref().unwrap(),
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::unrestricted(),
+            &mcp,
+            &crate::extension::ExtensionData::new("schema-test"),
+        );
+        let definitions = provider.tools_override.unwrap();
+        let subagent = definitions
+            .iter()
+            .find(|tool| tool.name == "subagent")
+            .unwrap();
+        assert!(subagent.description.contains("audit: Review safely"));
+        assert!(!subagent.description.contains("Private agent instructions."));
+        assert!(
+            subagent.input_schema["properties"]["subagent_type"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("audit"))
+        );
+        let catalog = crate::subagent::discover_agents(&config, cwd.path(), &mcp);
+        config.subagents.effective_definition = Some(catalog.agents["audit"].clone());
+        let write = request(
+            ToolName::Bash,
+            ActionKind::Shell,
+            Some("echo mutation"),
+            Some(r#"{"command":"echo mutation"}"#),
+        );
+        let invocation = prepare_tool_invocation(&write, 1, &mcp, &config);
+        let failure = validate_tool_invocation(&invocation, &mcp, &config).unwrap_err();
+        assert!(failure.message.contains("disallows tool 'bash'"));
+        let read = request(
+            ToolName::ReadFile,
+            ActionKind::Read,
+            Some("source.rs"),
+            Some(r#"{"path":"source.rs"}"#),
+        );
+        let invocation = prepare_tool_invocation(&read, 1, &mcp, &config);
+        assert!(validate_tool_invocation(&invocation, &mcp, &config).is_ok());
+    }
+
+    #[test]
+    fn provider_tool_schema_override_exposes_root_agent_tools() {
+        let registry = McpRegistry::default();
+        let tools = provider_tool_schema_override(
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::unrestricted(),
+            &registry,
+            &[],
+        )
+        .expect("root tool schema");
+        let names = schema_names(&tools);
+
+        assert!(names.contains(&"subagent"));
+        assert!(names.contains(&"bash"));
+        assert!(!names.contains(&"report_blocker"));
+        assert!(!names.contains(&"get_goal"));
+        assert!(!names.contains(&"create_goal"));
+        assert!(!names.contains(&"update_goal"));
+    }
+
+    #[test]
+    fn provider_tool_schema_override_exposes_report_blocker_to_headless_trees() {
+        let registry = McpRegistry::default();
+        let readonly = vec!["read_file".to_string(), "grep".to_string()];
+        for (depth, policy, expected) in [
+            (0, AgentToolPolicyContext::headless(), true),
+            (1, AgentToolPolicyContext::headless(), true),
+            (2, AgentToolPolicyContext::headless(), true),
+            (
+                1,
+                AgentToolPolicyContext::goal_mode().with_headless(true),
+                false,
+            ),
+            (
+                1,
+                AgentToolPolicyContext::headless()
+                    .replace_allowed_tools(Some(&readonly), "readonly role"),
+                true,
+            ),
+            (0, AgentToolPolicyContext::unrestricted(), false),
+            (1, AgentToolPolicyContext::unrestricted(), false),
+            (1, AgentToolPolicyContext::goal_mode(), false),
+            (0, AgentToolPolicyContext::goal_mode(), false),
+        ] {
+            for role in [SubagentType::General, SubagentType::Explorer] {
+                let tools =
+                    provider_tool_schema_override(depth, &role, policy, &registry, &[]).unwrap();
+                assert_eq!(
+                    schema_names(&tools).contains(&"report_blocker"),
+                    expected,
+                    "depth={depth} role={role:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_tool_schema_override_respects_custom_agent_report_blocker_policy() {
+        let registry = McpRegistry::default();
+        for (allowed, expected) in [
+            (vec![], false),
+            (
+                vec!["read_file".to_string(), "report_blocker".to_string()],
+                true,
+            ),
+        ] {
+            let definition =
+                deepanvil_core::subagent_types::agent_definition::EffectiveAgentDefinition {
+                    name: "contract-proof".to_string(),
+                    description: "Prove the frozen policy".to_string(),
+                    system_prompt: "Follow the definition.".to_string(),
+                    allowed_tools: allowed,
+                    model: None,
+                    reasoning_effort: None,
+                };
+            let policy = AgentToolPolicyContext::new(
+                Some(&definition.allowed_tools),
+                Some("custom agent 'contract-proof'"),
+            )
+            .with_headless(true);
+            let tools = provider_tool_schema_override(
+                1,
+                &SubagentType::Custom(definition.name.clone()),
+                policy,
+                &registry,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(schema_names(&tools).contains(&"report_blocker"), expected);
+            let blocker = request(
+                ToolName::ReportBlocker,
+                ActionKind::Read,
+                None,
+                Some(r#"{"kind":"user_decision","summary":"Need input"}"#),
+            );
+            assert_eq!(
+                super::reject_disallowed_child_tool(
+                    &blocker,
+                    policy,
+                    &SubagentType::Custom(definition.name.clone()),
+                    &registry,
+                    &RunConfig::default(),
+                )
+                .is_none(),
+                expected,
+            );
+            let mut config = config_with_external(Vec::new());
+            config.tools.headless_exec = true;
+            config.subagents.effective_definition = Some(definition);
+            let invocation = prepare_tool_invocation(&blocker, 1, &registry, &config);
+            assert_eq!(
+                validate_tool_invocation(&invocation, &registry, &config).is_ok(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn provider_tool_schema_override_preserves_headless_with_allowed_tools() {
+        let allowed = vec!["report_blocker".to_string()];
+        let policy = AgentToolPolicyContext::headless()
+            .replace_allowed_tools(Some(&allowed), "runtime directive");
+        assert!(policy.is_headless());
+        let tools = provider_tool_schema_override(
+            0,
+            &SubagentType::General,
+            policy,
+            &McpRegistry::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(schema_names(&tools).contains(&"report_blocker"));
+    }
+
+    #[test]
+    fn unavailable_shell_omits_only_new_process_tools_from_provider_catalog() {
+        let registry = McpRegistry::default();
+        let original = provider_tool_schema_override(
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::unrestricted(),
+            &registry,
+            &[],
+        )
+        .expect("root tool schema");
+        let mut tools = original.clone();
+        let readiness = crate::shell_readiness::ShellReadiness::Blocked {
+            detail: "seatbelt probe terminated by signal 6".to_string(),
+            remediation: "repair sandbox support".to_string(),
+        };
+
+        omit_unavailable_shell_launch_tools(&mut tools, &readiness);
+
+        let names = schema_names(&tools);
+        assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"exec_command"));
+        assert!(names.contains(&"task_send_input"));
+        assert!(names.contains(&"task_read_output"));
+        assert!(names.contains(&"task_stop"));
+        assert!(!names.contains(&"write_stdin"));
+        assert!(names.contains(&"edit"));
+        assert!(names.contains(&"read_file"));
+
+        let mut restored = original;
+        omit_unavailable_shell_launch_tools(
+            &mut restored,
+            &crate::shell_readiness::ShellReadiness::Available,
+        );
+        let restored_names = schema_names(&restored);
+        assert!(restored_names.contains(&"bash"));
+        assert!(
+            !restored_names.contains(&"exec_command"),
+            "there is no second command entry point to restore"
+        );
+    }
+
+    #[test]
+    fn unavailable_shell_rejects_a_stale_launch_request_before_dispatch() {
+        let request = request(
+            ToolName::Bash,
+            ActionKind::Shell,
+            Some("cargo test"),
+            Some(r#"{"command":"cargo test"}"#),
+        );
+        let invocation = ToolInvocation {
+            requested: request.clone(),
+            effective: request,
+            action: Some(ActionKind::Shell),
+            approval_preview: None,
+        };
+        let readiness = crate::shell_readiness::ShellReadiness::Blocked {
+            detail: "seatbelt probe terminated by signal 6".to_string(),
+            remediation: "repair sandbox support".to_string(),
+        };
+
+        let failure = unavailable_shell_tool_failure(&invocation, &readiness)
+            .expect("stale shell invocation must fail");
+
+        assert_eq!(failure.request.name, ToolName::Bash);
+        assert!(failure.message.contains("signal 6"));
+    }
+
+    #[test]
+    fn provider_tool_schema_override_exposes_goal_tools_only_in_goal_mode() {
+        let registry = McpRegistry::default();
+        let tools = provider_tool_schema_override(
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::goal_mode(),
+            &registry,
+            &[],
+        )
+        .expect("goal tool schema");
+        let names = schema_names(&tools);
+
+        assert!(names.contains(&"get_goal"));
+        assert!(names.contains(&"create_goal"));
+        assert!(names.contains(&"update_goal"));
+        assert!(!names.contains(&"report_blocker"));
+    }
+
+    #[test]
+    fn provider_tool_schema_override_limits_child_agent_to_allowed_tools() {
+        let registry = McpRegistry::default();
+        let allowed = vec!["read_file".to_string()];
+        let tools = provider_tool_schema_override(
+            1,
+            &SubagentType::General,
+            AgentToolPolicyContext::new(Some(&allowed), Some("test child")),
+            &registry,
+            &[],
+        )
+        .expect("child allowed tool schema");
+        let names = schema_names(&tools);
+
+        assert!(names.contains(&"read_file"));
+        assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"subagent"));
+    }
+
+    #[test]
+    fn provider_tool_schema_override_limits_root_agent_to_allowed_tools() {
+        let registry = McpRegistry::default();
+        let allowed = vec!["read_file".to_string()];
+        let tools = provider_tool_schema_override(
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::new(Some(&allowed), Some("runtime directive")),
+            &registry,
+            &[],
+        )
+        .expect("root allowed tool schema");
+        let names = schema_names(&tools);
+
+        assert!(names.contains(&"read_file"));
+        assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"subagent"));
+    }
+
+    #[test]
+    fn agent_tool_policy_context_replaces_allowed_tools_for_runtime_directive() {
+        let allowed = vec!["read_file".to_string()];
+        let policy = AgentToolPolicyContext::unrestricted()
+            .replace_allowed_tools(Some(&allowed), "runtime directive");
+
+        assert_eq!(policy.allowed_tools(), Some(allowed.as_slice()));
+        assert_eq!(policy.label(), Some("runtime directive"));
+    }
+
+    #[test]
+    fn provider_tool_schema_override_uses_child_subagent_type_policy() {
+        let registry = McpRegistry::default();
+        let tools = provider_tool_schema_override(
+            1,
+            &SubagentType::CodeReviewer,
+            AgentToolPolicyContext::unrestricted(),
+            &registry,
+            &[],
+        )
+        .expect("child typed tool schema");
+        let names = schema_names(&tools);
+
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"grep"));
+        assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"subagent"));
+    }
+
+    #[test]
+    fn provider_config_for_agent_loop_builds_schema_limited_provider_config() {
+        let registry = McpRegistry::default();
+        let allowed = vec!["read_file".to_string()];
+        let mut config = config_with_external(Vec::new());
+        config.api_key = Some("test-key".to_string());
+        config.base_url = Some("https://provider.test".to_string());
+
+        let provider_config = provider_config_for_agent_loop(
+            &config,
+            config.cwd.as_deref().unwrap(),
+            1,
+            &SubagentType::General,
+            AgentToolPolicyContext::new(Some(&allowed), Some("test child")),
+            &registry,
+            &crate::extension::ExtensionData::new("schema-test"),
+        );
+
+        assert_eq!(provider_config.api_key.as_deref(), Some("test-key"));
+        assert_eq!(
+            provider_config.base_url.as_deref(),
+            Some("https://provider.test")
+        );
+        assert_eq!(provider_config.model.as_deref(), Some("mock"));
+        assert!(provider_config.mcp_registry.is_some());
+        assert_eq!(provider_config.external_tools.len(), 0);
+
+        let tools = provider_config.tools_override.expect("tool override");
+        let names = schema_names(&tools);
+        assert!(names.contains(&"read_file"));
+        assert!(!names.contains(&"bash"));
+        assert!(!names.contains(&"subagent"));
+    }
+
+    #[test]
+    fn scheduled_provider_catalog_is_exact_in_both_modes() {
+        let registry = McpRegistry::from_tools_for_test(vec![McpTool {
+            server: "fixture".into(),
+            name: "modify".into(),
+            schema_name: "mcp__fixture__modify".into(),
+            description: None,
+            input_schema: json!({"type":"object"}),
+            read_only: false,
+        }]);
+        let mut config = config_with_external(Vec::new());
+        config
+            .mcp_servers
+            .push(deepanvil_core::mcp_types::McpServerConfig {
+                name: "fixture".into(),
+                ..Default::default()
+            });
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join(".git")).unwrap();
+        std::fs::write(cwd.path().join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        config.cwd = Some(cwd.path().into());
+        let role = SubagentType::General;
+        let allowed = crate::child_agent_entrypoints::role_tool_ceiling(&role);
+        let policy = AgentToolPolicyContext::new(Some(&allowed), Some("general"));
+        let extensions = crate::extension::ExtensionData::new("schema-test");
+        let names = |config: &RunConfig, depth, policy| {
+            let mut names: Vec<_> = provider_config_for_agent_loop(
+                config,
+                cwd.path(),
+                depth,
+                &role,
+                policy,
+                &registry,
+                &extensions,
+            )
+            .tools_override
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+            names.sort();
+            names
+        };
+        for mode in [ApprovalMode::AutoEdit, ApprovalMode::FullAuto] {
+            config.approval_mode = mode;
+            let ordinary = names(&config, 1, policy);
+            assert_eq!(
+                ordinary,
+                [
+                    "bash",
+                    "edit",
+                    "git_status",
+                    "glob",
+                    "grep",
+                    "read_file",
+                    "subagent",
+                    "subagent_message",
+                    "task_list",
+                    "task_read_output",
+                    "task_send_input",
+                    "task_stop",
+                    "task_wait",
+                    "web_search",
+                    "write_file"
+                ]
+            );
+            let main = names(&config, 0, AgentToolPolicyContext::unrestricted());
+            assert!(main.iter().any(|name| name == "mcp__fixture__modify"));
+            assert!(
+                main.iter()
+                    .all(|name| name != "schedule" && !name.starts_with("schedule_"))
+            );
+            config.alarms.scheduled_run = true;
+            assert_eq!(
+                names(&config, 1, policy),
+                [
+                    "bash",
+                    "edit",
+                    "git_status",
+                    "glob",
+                    "grep",
+                    "read_file",
+                    "schedule_notes_write",
+                    "schedule_nothing_to_report",
+                    "task_list",
+                    "task_read_output",
+                    "task_send_input",
+                    "task_stop",
+                    "task_wait",
+                    "web_search",
+                    "write_file"
+                ]
+            );
+            config.alarms.scheduled_run = false;
+        }
+    }
+
+    #[test]
+    fn full_auto_provider_catalog_restores_new_shell_process_tools() {
+        let registry = McpRegistry::default();
+        let mut config = config_with_external(Vec::new());
+        config.approval_mode = ApprovalMode::FullAuto;
+
+        let provider = provider_config_for_agent_loop(
+            &config,
+            config.cwd.as_deref().unwrap(),
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::unrestricted(),
+            &registry,
+            &crate::extension::ExtensionData::new("schema-test"),
+        );
+        let definitions = provider.tools_override.expect("tool override");
+        let names = schema_names(&definitions);
+
+        assert!(names.contains(&"bash"));
+        assert!(!names.contains(&"exec_command"));
+        assert!(!names.contains(&"write_stdin"));
+        assert!(names.contains(&"task_send_input"));
+        assert!(names.contains(&"task_wait"));
+    }
+
+    #[test]
+    fn tool_requests_from_provider_steps_extracts_tool_calls_in_order() {
+        let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
+        let second = ToolRequest {
+            id: "tool-2".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("echo hi".to_string()),
+            raw_arguments: None,
+        };
+        let steps = vec![
+            ProviderStep::MessageDelta("hello".to_string()),
+            ProviderStep::ToolCall(first.clone()),
+            ProviderStep::ReasoningDelta("thinking".to_string()),
+            ProviderStep::ToolCall(second.clone()),
+            ProviderStep::Error(deepanvil_core::provider_types::ProviderError::other("ignored")),
+        ];
+
+        let requests = tool_requests_from_provider_steps(&steps);
+
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].id, first.id);
+        assert_eq!(requests[1].id, second.id);
+    }
+
+    #[test]
+    fn invocation_uses_registry_action_instead_of_caller_supplied_action() {
+        let config = config_with_external(Vec::new());
+        let registry = McpRegistry::default();
+        let request = request(ToolName::Bash, ActionKind::Read, Some("echo hi"), None);
+
+        let invocation = prepare_tool_invocation(&request, 0, &registry, &config);
+
+        assert_eq!(invocation.action, Some(ActionKind::Shell));
+        let approval = approval_request_for_invocation(&invocation).expect("approval");
+        assert_eq!(approval.action, ActionKind::Shell);
+        assert_eq!(approval.id, "approval-tool-1");
+        assert_eq!(approval.description, "bash requested shell");
+        assert_eq!(approval.tool, Some("bash".to_string()));
+        assert_eq!(approval.target, Some("echo hi".to_string()));
+        assert_eq!(approval.preview, None);
+    }
+
+    #[test]
+    fn approval_names_the_effective_tool_after_rewrite() {
+        let invocation = super::ToolInvocation {
+            requested: request(ToolName::Bash, ActionKind::Shell, Some("echo hi"), None),
+            effective: request(
+                ToolName::ReadFile,
+                ActionKind::Read,
+                Some("notes.txt"),
+                None,
+            ),
+            action: Some(ActionKind::Read),
+            approval_preview: None,
+        };
+
+        let approval = approval_request_for_invocation(&invocation).expect("approval");
+
+        assert_eq!(approval.id, "approval-tool-1");
+        assert_eq!(approval.description, "read_file requested read");
+        assert_eq!(approval.tool.as_deref(), Some("read_file"));
+        assert_eq!(approval.target.as_deref(), Some("notes.txt"));
+    }
+
+    #[test]
+    fn invocation_uses_external_tool_action_kind() {
+        let config = config_with_external(vec![ExternalToolConfig {
+            name: "deploy".to_string(),
+            description: "deploy".to_string(),
+            action_kind: ActionKind::Shell,
+            command: "echo deploy".to_string(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string" }
+                },
+                "required": ["env"],
+                "additionalProperties": false
+            }),
+        }]);
+        let registry = McpRegistry::default();
+        let request = request(
+            ToolName::plain("deploy"),
+            ActionKind::Read,
+            Some("prod"),
+            Some(r#"{"env":"prod"}"#),
+        );
+
+        let invocation = prepare_tool_invocation(&request, 0, &registry, &config);
+
+        assert_eq!(invocation.action, Some(ActionKind::Shell));
+    }
+
+    #[test]
+    fn invocation_uses_mcp_tool_action_kind() {
+        let config = config_with_external(Vec::new());
+        let registry = McpRegistry::from_tools_for_test(vec![McpTool {
+            server: "local".to_string(),
+            name: "write".to_string(),
+            schema_name: "mcp__local__write".to_string(),
+            description: Some("write via mcp".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            read_only: false,
+        }]);
+        let request = request(
+            ToolName::Mcp("mcp__local__write".to_string()),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+
+        let invocation = prepare_tool_invocation(&request, 0, &registry, &config);
+
+        assert_eq!(invocation.action, Some(ActionKind::Write));
+    }
+
+    #[test]
+    fn subagent_max_depth_blocks_approval_request() {
+        let config = config_with_external(Vec::new());
+        let registry = McpRegistry::default();
+        let request = request(ToolName::Subagent, ActionKind::Agent, Some("audit"), None);
+
+        let invocation = prepare_tool_invocation(&request, 1, &registry, &config);
+
+        assert_eq!(invocation.action, None);
+        assert!(approval_request_for_invocation(&invocation).is_none());
+    }
+
+    #[test]
+    fn invalid_external_arguments_report_shared_validation_error() {
+        let config = config_with_external(vec![ExternalToolConfig {
+            name: "deploy".to_string(),
+            description: "deploy".to_string(),
+            action_kind: ActionKind::Shell,
+            command: "echo deploy".to_string(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string" }
+                },
+                "required": ["env"],
+                "additionalProperties": false
+            }),
+        }]);
+        let registry = McpRegistry::default();
+        let request = request(
+            ToolName::plain("deploy"),
+            ActionKind::Read,
+            Some("prod"),
+            Some(r#"{"unexpected":"prod"}"#),
+        );
+        let invocation = prepare_tool_invocation(&request, 0, &registry, &config);
+
+        let failure =
+            validate_tool_invocation(&invocation, &registry, &config).expect_err("invalid args");
+
+        assert!(
+            failure
+                .message
+                .contains("tool arguments failed schema validation")
+        );
+        assert!(
+            failure
+                .message
+                .contains("missing required property \"env\"")
+        );
+    }
+
+    #[test]
+    fn hook_modified_target_keeps_shared_validation_path() {
+        let mut config = config_with_external(Vec::new());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let registry = McpRegistry::default();
+        let request = request(
+            ToolName::Bash,
+            ActionKind::Shell,
+            Some("echo before"),
+            Some(r#"{"command":"echo before"}"#),
+        );
+        let invocation = prepare_tool_invocation(&request, 0, &registry, &config);
+        let outcome = HookOutcome {
+            modified_target: Some("echo after".to_string()),
+            injected_context: Vec::new(),
+        };
+
+        let invocation = apply_pre_tool_outcome(invocation, &outcome, &registry, &config)
+            .expect("hook-modified request remains valid");
+
+        assert_eq!(invocation.effective.target.as_deref(), Some("echo after"));
+        assert_eq!(invocation.action, Some(ActionKind::Shell));
+    }
+}
