@@ -1,0 +1,805 @@
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use deepanvil_core::config::WorkflowConfig;
+use deepanvil_core::workflow_types::{
+    WorkflowArgSpec, WorkflowArgType, WorkflowArgsSchema, WorkflowInput, WorkflowMeta,
+};
+use deepanvil_platform::fs::VerifiedDirectory;
+use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkflowScriptSource {
+    ScriptPath,
+    InlineScript,
+    NamedWorkflow,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedWorkflowScript {
+    pub source_kind: WorkflowScriptSource,
+    pub original_path: Option<PathBuf>,
+    pub persisted_path: PathBuf,
+    pub meta: WorkflowMeta,
+    pub args_schema: WorkflowArgsSchema,
+    pub script: String,
+    pub script_digest: String,
+}
+
+pub fn resolve_workflow_script(
+    input: &WorkflowInput,
+    cwd: &Path,
+    session_dir: &Path,
+) -> io::Result<ResolvedWorkflowScript> {
+    let persisted_path = session_dir
+        .join("workflows")
+        .join("scripts")
+        .join("script.js");
+    resolve_workflow_script_to_path(input, cwd, &persisted_path)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ScriptPathAccess<'a> {
+    User,
+    Model,
+    Draft(&'a Path, &'a VerifiedDirectory),
+}
+
+pub fn resolve_workflow_script_to_path(
+    input: &WorkflowInput,
+    cwd: &Path,
+    persisted_path: &Path,
+) -> io::Result<ResolvedWorkflowScript> {
+    resolve_workflow_script_for_launch(
+        input,
+        cwd,
+        persisted_path,
+        crate::command::config::user_workflow_directory().as_deref(),
+        ScriptPathAccess::User,
+    )
+}
+
+pub(super) fn resolve_workflow_script_for_launch(
+    input: &WorkflowInput,
+    cwd: &Path,
+    persisted_path: &Path,
+    user_directory: Option<&Path>,
+    access: ScriptPathAccess<'_>,
+) -> io::Result<ResolvedWorkflowScript> {
+    let config_dir = deepanvil_core::config::folder_trust::config_dir()
+        .unwrap_or_else(|| deepanvil_core::project_dirs::project_state_dir(Path::new("")));
+    let default_user_dir = user_directory
+        .is_none()
+        .then(crate::command::config::user_workflow_directory)
+        .flatten();
+    let fallback = config_dir.join("workflows");
+    let user_dir = user_directory
+        .or(default_user_dir.as_deref())
+        .unwrap_or(&fallback);
+    resolve_workflow_script_with_dirs_to_path(
+        input,
+        cwd,
+        user_dir,
+        Some(&config_dir),
+        persisted_path,
+        access,
+    )
+}
+
+pub fn resolve_workflow_script_with_user_dir(
+    input: &WorkflowInput,
+    cwd: &Path,
+    session_dir: &Path,
+    user_workflow_dir: &Path,
+) -> io::Result<ResolvedWorkflowScript> {
+    let persisted_path = session_dir
+        .join("workflows")
+        .join("scripts")
+        .join("script.js");
+    resolve_workflow_script_with_user_dir_to_path(input, cwd, user_workflow_dir, &persisted_path)
+}
+
+pub fn resolve_workflow_script_with_user_dir_and_config_dir(
+    input: &WorkflowInput,
+    cwd: &Path,
+    session_dir: &Path,
+    user_workflow_dir: &Path,
+    config_dir: &Path,
+) -> io::Result<ResolvedWorkflowScript> {
+    let persisted_path = session_dir
+        .join("workflows")
+        .join("scripts")
+        .join("script.js");
+    let user_dir =
+        crate::command::config::canonicalize_config_path(&std::path::absolute(user_workflow_dir)?)?;
+    resolve_workflow_script_with_dirs_to_path(
+        input,
+        cwd,
+        &user_dir,
+        Some(config_dir),
+        &persisted_path,
+        ScriptPathAccess::User,
+    )
+}
+
+pub fn resolve_workflow_script_with_user_dir_to_path(
+    input: &WorkflowInput,
+    cwd: &Path,
+    user_workflow_dir: &Path,
+    persisted_path: &Path,
+) -> io::Result<ResolvedWorkflowScript> {
+    let config_dir = deepanvil_core::config::folder_trust::config_dir();
+    let user_dir =
+        crate::command::config::canonicalize_config_path(&std::path::absolute(user_workflow_dir)?)?;
+    resolve_workflow_script_with_dirs_to_path(
+        input,
+        cwd,
+        &user_dir,
+        config_dir.as_deref(),
+        persisted_path,
+        ScriptPathAccess::User,
+    )
+}
+
+fn resolve_workflow_script_with_dirs_to_path(
+    input: &WorkflowInput,
+    cwd: &Path,
+    user_workflow_dir: &Path,
+    config_dir: Option<&Path>,
+    persisted_path: &Path,
+    access: ScriptPathAccess<'_>,
+) -> io::Result<ResolvedWorkflowScript> {
+    let workspace = if matches!(access, ScriptPathAccess::Model) {
+        deepanvil_tools::open_workspace_root(cwd)?;
+        Some(cwd)
+    } else {
+        None
+    };
+    let uses_user_directory = input.script_path.as_deref().is_some_and(|script_path| {
+        deepanvil_platform::fs::path_starts_with(&resolve_path(cwd, script_path), user_workflow_dir)
+    });
+    let user = if workspace.is_some() || input.name.is_some() || uses_user_directory {
+        match deepanvil_tools::open_workspace_root(user_workflow_dir) {
+            Ok(_) => Some(user_workflow_dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let read_script = |path: &Path, label: &str| match access {
+        ScriptPathAccess::User
+            if user.is_some() && deepanvil_platform::fs::path_starts_with(path, user_workflow_dir) =>
+        {
+            let root = user.expect("checked workflow root");
+            read_resolved_workflow_script(root, &path.canonicalize()?)
+        }
+        ScriptPathAccess::User => fs::read_to_string(path),
+        ScriptPathAccess::Model => read_model_script_path(
+            path,
+            label,
+            workspace.expect("model workspace root"),
+            user,
+            config_dir,
+        ),
+        ScriptPathAccess::Draft(session_dir, root) => {
+            let relative = path.strip_prefix(session_dir).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workflow draft script must be inside the session drafts directory",
+                )
+            })?;
+            let mut script = String::new();
+            deepanvil_tools::open_relative_file(root, relative)?.read_to_string(&mut script)?;
+            Ok(script)
+        }
+    };
+    let (source_kind, original_path, script) = if let Some(script_path) = input
+        .script_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let path = resolve_path(cwd, script_path);
+        let script = read_script(&path, script_path)?;
+        (WorkflowScriptSource::ScriptPath, Some(path), script)
+    } else if let Some(script) = input.script.as_ref() {
+        (WorkflowScriptSource::InlineScript, None, script.clone())
+    } else if let Some(name) = input
+        .name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let command = if matches!(access, ScriptPathAccess::Model) {
+            deepanvil_core::brand::COMMAND_NAME
+        } else {
+            deepanvil_core::brand::launched_command_name()
+        };
+        let path = find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir, command)?;
+        let script = read_script(&path, &path.to_string_lossy())?;
+        (WorkflowScriptSource::NamedWorkflow, Some(path), script)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workflow input must include scriptPath, script, or name",
+        ));
+    };
+
+    let meta = parse_workflow_meta(&script)?;
+    validate_workflow_runtime_contract(&script, &meta)?;
+    let args_schema = parse_workflow_args_schema(&script)?.unwrap_or_default();
+    if let Some(parent) = persisted_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&persisted_path, &script)?;
+
+    Ok(ResolvedWorkflowScript {
+        source_kind,
+        original_path,
+        persisted_path: persisted_path.to_path_buf(),
+        script_digest: sha256_hex(script.as_bytes()),
+        meta,
+        args_schema,
+        script,
+    })
+}
+
+fn read_model_script_path(
+    path: &Path,
+    label: &str,
+    workspace: &Path,
+    user: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> io::Result<String> {
+    let canonical = path.canonicalize()?;
+    if canonical.starts_with(workspace) {
+        return read_resolved_workflow_script(workspace, &canonical);
+    }
+    if let Some(user) = user.filter(|user| canonical.starts_with(user)) {
+        return read_resolved_workflow_script(user, &canonical);
+    }
+    if let Some(config_dir) = config_dir {
+        for ancestor in workspace.ancestors().skip(1) {
+            for state in deepanvil_core::project_dirs::project_state_dirs_for_read(ancestor) {
+                let directory = state.join("workflows");
+                if canonical.starts_with(&directory)
+                    && deepanvil_core::config::folder_trust::is_trusted_with_config_dir(
+                        ancestor, config_dir,
+                    )
+                {
+                    return read_resolved_workflow_script(&directory, &canonical);
+                }
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("scriptPath must be inside the workspace or a workflows directory: {label}"),
+    ))
+}
+
+fn read_resolved_workflow_script(root: &Path, path: &Path) -> io::Result<String> {
+    let mut file = deepanvil_tools::open_workspace_file(root, path)?;
+    let mut script = String::new();
+    file.read_to_string(&mut script)?;
+    Ok(script)
+}
+
+pub(super) fn single_workflow_component(name: &str) -> bool {
+    !name.contains(['/', '\\'])
+        && matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(component)) if component == name
+        )
+}
+
+pub fn contains_workflow_keyword(prompt: &str, config: &WorkflowConfig) -> bool {
+    config.keyword_trigger_enabled && prompt.split_whitespace().any(|word| word == "ultracode")
+}
+
+fn resolve_path(cwd: &Path, raw_path: &str) -> PathBuf {
+    let path = PathBuf::from(raw_path);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+pub fn find_saved_workflow(
+    cwd: &Path,
+    name: &str,
+    user_workflow_dir: &Path,
+) -> io::Result<PathBuf> {
+    let config_dir = deepanvil_core::config::folder_trust::config_dir();
+    find_saved_workflow_in(
+        cwd,
+        name,
+        user_workflow_dir,
+        config_dir.as_deref(),
+        deepanvil_core::brand::launched_command_name(),
+    )
+}
+
+pub fn find_saved_workflow_with_config_dir(
+    cwd: &Path,
+    name: &str,
+    user_workflow_dir: &Path,
+    config_dir: &Path,
+) -> io::Result<PathBuf> {
+    find_saved_workflow_in(
+        cwd,
+        name,
+        user_workflow_dir,
+        Some(config_dir),
+        deepanvil_core::brand::launched_command_name(),
+    )
+}
+
+fn find_saved_workflow_in(
+    cwd: &Path,
+    name: &str,
+    user_workflow_dir: &Path,
+    config_dir: Option<&Path>,
+    command: &str,
+) -> io::Result<PathBuf> {
+    if !single_workflow_component(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("workflow name must be a saved workflow name, not a path: {name}"),
+        ));
+    }
+    let mut untrusted: Option<PathBuf> = None;
+    for ancestor in cwd.ancestors() {
+        let Some(candidate) = deepanvil_core::project_dirs::project_state_dirs_for_read(ancestor)
+            .into_iter()
+            .map(|dir| dir.join("workflows").join(format!("{name}.js")))
+            .find(|candidate| candidate.exists())
+        else {
+            continue;
+        };
+        if config_dir.is_some_and(|config_dir| {
+            deepanvil_core::config::folder_trust::is_trusted_with_config_dir(ancestor, config_dir)
+        }) {
+            return Ok(candidate);
+        }
+        // Remember it: a workflow that exists but is gated is a trust problem, not a typo.
+        untrusted.get_or_insert_with(|| candidate.clone());
+    }
+
+    let user_candidate = user_workflow_dir.join(format!("{name}.js"));
+    if user_candidate.exists() {
+        return Ok(user_candidate);
+    }
+
+    if let Some(path) = untrusted {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "workflow script `{name}` exists at {} but that workspace is not trusted \
+                 (run `{command} trust add --cwd {}`)",
+                path.display(),
+                path.parent()
+                    .and_then(|workflows| workflows.parent())
+                    .map(|workspace| workspace.display().to_string())
+                    .unwrap_or_else(|| path.display().to_string())
+            ),
+        ));
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("workflow script `{name}` not found"),
+    ))
+}
+
+pub fn parse_workflow_meta(script: &str) -> io::Result<WorkflowMeta> {
+    validate_supported_workflow_exports(script)?;
+    let export_index = script
+        .find("export const meta")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing `export const meta`"))?;
+    let object_start = script[export_index..]
+        .find('{')
+        .map(|offset| export_index + offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing meta object"))?;
+    let object_end = find_matching_brace(script, object_start)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated meta object"))?;
+    let body = &script[object_start + 1..object_end];
+
+    let mut name = None;
+    let mut description = None;
+    let mut phases = None;
+    let mut tags = Vec::new();
+    let mut version = None;
+
+    for field in split_top_level(body, ',') {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let Some((key, value)) = split_key_value(trimmed) else {
+            continue;
+        };
+        match key.trim() {
+            "name" => name = Some(parse_quoted_string(value)?),
+            "description" => description = Some(parse_quoted_string(value)?),
+            "phases" => phases = Some(parse_phases(value)?),
+            "tags" => tags = parse_string_array(value)?,
+            "version" => version = Some(parse_quoted_string(value)?),
+            _ => {}
+        }
+    }
+
+    if phases.is_none() {
+        phases = parse_exported_phases(script)?;
+    }
+
+    Ok(WorkflowMeta {
+        name: name.ok_or_else(|| missing_meta_field("name"))?,
+        description: description.ok_or_else(|| missing_meta_field("description"))?,
+        phases: phases.ok_or_else(|| missing_meta_field("phases"))?,
+        tags,
+        version,
+    })
+}
+
+pub fn validate_workflow_runtime_contract(script: &str, meta: &WorkflowMeta) -> io::Result<()> {
+    reject_unsupported_workflow_apis(script)?;
+
+    if workflow_script_has_executable_marker(script)? {
+        return Ok(());
+    }
+
+    if !meta.phases.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hand-written workflow with string phases must call phase()/agent() at top level and export a default result, or use auto mode tasks: [{ prompt: \"...\" }]",
+        ));
+    }
+
+    Ok(())
+}
+
+fn reject_unsupported_workflow_apis(script: &str) -> io::Result<()> {
+    for marker in ["phase.agent(", ".runParallel("] {
+        if script_contains_code_marker(script, marker)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported workflow API `{marker}`; use top-level phase(\"name\", async () => agent(\"prompt\")) or auto mode tasks: [{{ prompt: \"...\" }}]"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn workflow_script_has_executable_marker(script: &str) -> io::Result<bool> {
+    for marker in [
+        "export default",
+        "agent(",
+        "phase(",
+        "parallel(",
+        "pipeline(",
+        "tasks",
+    ] {
+        if script_contains_code_marker(script, marker)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn script_contains_code_marker(script: &str, marker: &str) -> io::Result<bool> {
+    let mut index = 0usize;
+    while index < script.len() {
+        let rest = &script[index..];
+        if rest.starts_with("//") {
+            index = skip_line_comment(script, index + 2);
+            continue;
+        }
+        if rest.starts_with("/*") {
+            index = skip_block_comment(script, index + 2)?;
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '\'' || ch == '"' || ch == '`' {
+            index = skip_quoted_or_template(script, index, ch)?;
+            continue;
+        }
+
+        if rest.starts_with(marker) && marker_has_identifier_boundaries(script, index, marker) {
+            return Ok(true);
+        }
+
+        index += ch.len_utf8();
+    }
+
+    Ok(false)
+}
+
+fn marker_has_identifier_boundaries(script: &str, start: usize, marker: &str) -> bool {
+    let end = start + marker.len();
+    let starts_with_identifier = marker.chars().next().is_some_and(is_identifier_part);
+    let ends_with_identifier = marker.chars().last().is_some_and(is_identifier_part);
+    let before = script[..start].chars().next_back();
+    let after = script[end..].chars().next();
+
+    (!starts_with_identifier || before.is_none_or(|ch| !is_identifier_part(ch)))
+        && (!ends_with_identifier || after.is_none_or(|ch| !is_identifier_part(ch)))
+}
+
+pub fn parse_workflow_args_schema(script: &str) -> io::Result<Option<WorkflowArgsSchema>> {
+    let Some(export_index) = script.find("export const args") else {
+        return Ok(None);
+    };
+    let object_start = script[export_index..]
+        .find('{')
+        .map(|offset| export_index + offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing args object"))?;
+    let object_end = find_matching_brace(script, object_start)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated args object"))?;
+    let body = &script[object_start + 1..object_end];
+
+    let mut schema = WorkflowArgsSchema::new();
+    for field in split_top_level(body, ',') {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = split_key_value(trimmed) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workflow args field must use key: { ... }",
+            ));
+        };
+        let key = parse_object_key(key)?;
+        let spec = parse_workflow_arg_spec(value)?;
+        schema.insert(key, spec);
+    }
+
+    Ok(Some(schema))
+}
+
+pub fn validate_workflow_args(
+    args: Option<Value>,
+    schema: &WorkflowArgsSchema,
+) -> io::Result<Value> {
+    if schema.is_empty() {
+        return Ok(args.unwrap_or(Value::Null));
+    }
+
+    let mut object = match args.unwrap_or_else(|| Value::Object(Map::new())) {
+        Value::Object(object) => object,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow args must be an object when the script exports an args schema",
+            ));
+        }
+    };
+
+    for (name, spec) in schema {
+        match object.get(name) {
+            Some(value) if !arg_value_matches_type(value, spec.arg_type) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("workflow arg `{name}` must be {}", spec.arg_type.as_str()),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(default) = spec.default.clone() {
+                    object.insert(name.clone(), default);
+                } else if spec.required {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("missing required workflow arg `{name}`"),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(Value::Object(object))
+}
+
+fn parse_workflow_arg_spec(input: &str) -> io::Result<WorkflowArgSpec> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "workflow args spec must be an object",
+        ));
+    }
+    let body = &trimmed[1..trimmed.len() - 1];
+    let mut arg_type = None;
+    let mut required = false;
+    let mut default = None;
+
+    for field in split_top_level(body, ',') {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = split_key_value(trimmed) else {
+            continue;
+        };
+        match parse_object_key(key)?.as_str() {
+            "type" => arg_type = Some(parse_arg_type(value)?),
+            "required" => required = parse_bool_literal(value)?,
+            "default" => default = Some(parse_jsonish_literal(value)?),
+            _ => {}
+        }
+    }
+
+    Ok(WorkflowArgSpec {
+        arg_type: arg_type.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workflow args spec missing `type`",
+            )
+        })?,
+        required,
+        default,
+    })
+}
+
+fn parse_object_key(input: &str) -> io::Result<String> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return parse_quoted_string(trimmed);
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch == '_' || ch == '-' || ch.is_ascii_alphanumeric())
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid workflow object key `{trimmed}`"),
+    ))
+}
+
+fn parse_arg_type(input: &str) -> io::Result<WorkflowArgType> {
+    match parse_quoted_string(input)?.as_str() {
+        "string" => Ok(WorkflowArgType::String),
+        "number" => Ok(WorkflowArgType::Number),
+        "boolean" => Ok(WorkflowArgType::Boolean),
+        "json" => Ok(WorkflowArgType::Json),
+        value => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported workflow arg type `{value}`"),
+        )),
+    }
+}
+
+fn parse_bool_literal(input: &str) -> io::Result<bool> {
+    match input.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected boolean literal",
+        )),
+    }
+}
+
+fn parse_jsonish_literal(input: &str) -> io::Result<Value> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return parse_quoted_string(trimmed).map(Value::String);
+    }
+    match trimmed {
+        "true" => return Ok(Value::Bool(true)),
+        "false" => return Ok(Value::Bool(false)),
+        "null" => return Ok(Value::Null),
+        _ => {}
+    }
+    if let Ok(number) = trimmed.parse::<i64>() {
+        return Ok(Value::Number(Number::from(number)));
+    }
+    if let Ok(number) = trimmed.parse::<f64>() {
+        if let Some(number) = Number::from_f64(number) {
+            return Ok(Value::Number(number));
+        }
+    }
+    serde_json::from_str(trimmed).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn arg_value_matches_type(value: &Value, arg_type: WorkflowArgType) -> bool {
+    match arg_type {
+        WorkflowArgType::String => value.is_string(),
+        WorkflowArgType::Number => value.is_number(),
+        WorkflowArgType::Boolean => value.is_boolean(),
+        WorkflowArgType::Json => true,
+    }
+}
+
+fn validate_supported_workflow_exports(script: &str) -> io::Result<()> {
+    let mut index = 0usize;
+
+    while index < script.len() {
+        let rest = &script[index..];
+        if rest.starts_with("//") {
+            index = skip_line_comment(script, index + 2);
+            continue;
+        }
+        if rest.starts_with("/*") {
+            index = skip_block_comment(script, index + 2)?;
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '\'' || ch == '"' || ch == '`' {
+            index = skip_quoted_or_template(script, index, ch)?;
+            continue;
+        }
+
+        if is_identifier_start(ch) {
+            let ident_start = index;
+            let ident_end = read_identifier_end(script, index + ch.len_utf8());
+            if &script[ident_start..ident_end] == "export" {
+                validate_workflow_export(script, ident_start, ident_end)?;
+            }
+            index = ident_end;
+            continue;
+        }
+
+        index += ch.len_utf8();
+    }
+
+    Ok(())
+}
+
+fn validate_workflow_export(
+    script: &str,
+    export_start: usize,
+    export_end: usize,
+) -> io::Result<()> {
+    if has_identifier_neighbor(script, export_start, export_end) {
+        return Ok(());
+    }
+
+    let first_start = skip_ignorable(script, export_end)?;
+    let Some(first_char) = script[first_start..].chars().next() else {
+        return unsupported_workflow_export("export");
+    };
+    if !is_identifier_start(first_char) {
+        return unsupported_workflow_export("export");
+    }
+    let first_end = read_identifier_end(script, first_start + first_char.len_utf8());
+    let first = &script[first_start..first_end];
+
+    match first {
+        "default" => Ok(()),
+        "const" => {
+            let second_start = skip_ignorable(script, first_end)?;
+            let Some(second_char) = script[second_start..].chars().next() else {
+                return unsupported_workflow_export("export const");
+            };
+            if !is_identifier_start(second_char) {
+                return unsupported_workflow_export("export const");
+            }
+            let second_end = read_identifier_end(script, second_start + second_char.len_utf8());
+            match &script[second_start..second_end] {
+                "meta" | "phases" | "args" => Ok(()),
+                other => unsupported_workflow_export(&format!("export const {other}")),
+            }
+        }
+        other => unsupported_workflow_export(&format!("export {other}")),
+    }
+}
+
+fn unsupported_workflow_export<T>(kind: &str) -> io::Result<T> {
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
