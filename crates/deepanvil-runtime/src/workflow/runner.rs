@@ -2311,3 +2311,774 @@ impl WorkflowRunner {
             {
                 let _ = self.tasks.stop(
                     &child_task_id,
+                    "workflow child cancelled before execution".into(),
+                );
+                // A child submitted after its workflow task started stopping
+                // is created cancelled, so this check can see a stop before
+                // the host loop does. Report it as the stop, like the checks
+                // before the call: the script rethrows this error, and any
+                // other message fails the stopped run.
+                if self.tasks.is_cancelled(workflow_task_id) {
+                    return Err(WorkflowChildAgentCallError {
+                        cancelled: true,
+                        ..workflow_continuation_error(STOP_REQUESTED_ERROR.to_string())
+                    });
+                }
+                return Err(workflow_continuation_error(
+                    "workflow child cancelled before execution".into(),
+                ));
+            }
+            if scope.acquire(&child_task_id, chrono::Utc::now().timestamp_millis())
+                == crate::execution_scope::Admission::Started
+            {
+                break;
+            }
+            scope.wait_for_capacity(Some(cancel), std::time::Duration::from_millis(50));
+        }
+        let worktree_execution = prepare_workflow_child_worktree(source.as_ref(), isolation, cwd)
+            .map_err(|error| {
+            let _ = self.tasks.fail(&child_task_id, error.clone());
+            workflow_continuation_error(error)
+        })?;
+        let child_cwd = worktree_execution.cwd().to_path_buf();
+        let worktree_binding = worktree_execution.binding();
+        let (mut workflow_child_config, mcp_registry) =
+            Self::workflow_child_runtime_parts(&self.config, &self.delegation);
+        if let Some(child_budget) = child_budget {
+            workflow_child_config.budget = deepanvil_core::config::BudgetConfig::from_spec(child_budget);
+        }
+        let effective_model = workflow_child_config.model.as_option();
+        let effective_cwd = child_cwd.display().to_string();
+        let (compatibility_model, compatibility_hash) = match compute_resumable_model_compatibility(
+            source.as_ref(),
+            &SubagentType::General,
+            effective_model.as_deref(),
+            isolation,
+            &effective_cwd,
+            worktree_binding.as_ref(),
+            &self.delegation,
+            &mcp_registry,
+            &workflow_child_config.external_tools,
+            None,
+        ) {
+            Ok(compatibility) => compatibility,
+            Err(error) => {
+                let mut message =
+                    continuation_error("failed to compute workflow compatibility", &error);
+                let worktree = worktree_execution.finish().ok().flatten();
+                append_worktree_outcome(&mut message, worktree.as_ref());
+                let _ = self.tasks.fail(&child_task_id, message.clone());
+                return Err(workflow_continuation_error(message));
+            }
+        };
+        let compatibility = ContinuationCompatibility {
+            subagent_type: "general".to_string(),
+            frozen_agent: None,
+            reasoning_effort: None,
+            model: compatibility_model,
+            isolation,
+            effective_cwd,
+            worktree: worktree_binding,
+            compatibility_hash,
+        };
+        let prompt_id = AgentPromptId::new();
+        let prepared = match resume_from.as_deref() {
+            Some(selector) => coordinator.prepare_resume(ResumeContinuationInput {
+                selector: selector.to_string(),
+                parent_task_id: Some(workflow_task_id.to_string()),
+                task_id: child_task_id.clone(),
+                prompt_id,
+                compatibility,
+            }),
+            None => coordinator.create(CreateContinuationInput {
+                continuation_id: Some(AgentContinuationId::new()),
+                parent_task_id: Some(workflow_task_id.to_string()),
+                task_id: child_task_id.clone(),
+                prompt_id,
+                compatibility,
+            }),
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut message =
+                    continuation_error("failed to prepare workflow continuation", &error);
+                let worktree = worktree_execution.finish().ok().flatten();
+                append_worktree_outcome(&mut message, worktree.as_ref());
+                let _ = self.tasks.fail(&child_task_id, message.clone());
+                return Err(workflow_continuation_error(message));
+            }
+        };
+        let lease = match coordinator.acquire(&prepared) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let mut message =
+                    continuation_error("failed to acquire workflow continuation", &error);
+                let worktree = worktree_execution.finish().ok().flatten();
+                append_worktree_outcome(&mut message, worktree.as_ref());
+                let _ = self.tasks.fail(&child_task_id, message.clone());
+                return Err(workflow_continuation_error(message));
+            }
+        };
+        let continuation_start_result = prepared
+            .checkpoint
+            .clone()
+            .map(|checkpoint| {
+                ChildAgentContinuationStart::new(
+                    prepared.continuation_id.clone(),
+                    prepared.attempt_id.clone(),
+                    prepared.prompt_id.clone(),
+                    checkpoint,
+                    ChildAgentCompatibilityIdentity::new(prepared.compatibility.compatibility_hash),
+                )
+            })
+            .transpose();
+        let continuation_start = match continuation_start_result {
+            Ok(start) => start,
+            Err(error) => {
+                let mut message =
+                    continuation_error("failed to construct workflow continuation start", &error);
+                let projection = coordinator
+                    .commit_terminal(
+                        &lease,
+                        coordinator.projection(&child_task_id)?.revision,
+                        AgentTerminal::Failed {
+                            error: message.clone(),
+                        },
+                    )
+                    .ok();
+                let worktree = worktree_execution.finish().ok().flatten();
+                append_worktree_outcome(&mut message, worktree.as_ref());
+                if let Some(projection) = projection.as_ref() {
+                    message.push_str("\n\n");
+                    message.push_str(&continuation_footer(projection));
+                }
+                let _ = self.tasks.fail(&child_task_id, message.clone());
+                return Err(workflow_continuation_error(message));
+            }
+        };
+        let (checkpoint_observer, shared_revision) =
+            build_checkpoint_observer(coordinator.clone(), lease.clone(), &prepared);
+        let heartbeat = WorkflowContinuationHeartbeat::start(
+            coordinator.clone(),
+            lease.clone(),
+            Arc::clone(&shared_revision),
+        );
+        let mut events = EventFactory::new(format!("workflow-child-{}", call.call_id));
+        let event_buffer = SharedEventBuffer::default();
+        let mut sink = EventSink::new(event_buffer.clone(), OutputFormat::Jsonl);
+        let instructions = instructions::load_for_cwd_or_default(cwd);
+        let memory = memory::load_for_cwd(cwd, self.config.agent_memory);
+        let hooks = HookRunner::new_with_capabilities(
+            self.config.hooks.clone(),
+            deepanvil_core::capability::CapabilitySet::for_approval_mode(self.config.approval_mode),
+        );
+        let child_request = ChildAgentRequest {
+            prompt: call.prompt.clone(),
+            subagent_type: SubagentType::General,
+            model: None,
+            reasoning_effort: None,
+            depth: 1,
+            emit_deltas: true,
+            headless_root: false,
+            allowed_tools: execution_policy.allowed_tools.clone(),
+            tool_policy_label: execution_policy.tool_policy_label.clone(),
+            workflow_ipc: Some(workflow_ipc.clone()),
+            continuation: continuation_start,
+            fork_prefix: None,
+        };
+        let mut lifecycle =
+            RuntimeSessionLifecycle::new(format!("workflow-child-{}", call.call_id));
+        lifecycle.start_task(RuntimeTaskKind::Subagent);
+        let child = panic::catch_unwind(AssertUnwindSafe(|| {
+            let retry_ingress =
+                self.provider_retries
+                    .as_deref()
+                    .map(|retries| WorkflowChildRetryIngress {
+                        retries,
+                        task_id: &child_task_id,
+                    });
+            let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
+                cwd: &child_cwd,
+                events: &mut events,
+                sink: &mut sink,
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &mcp_registry,
+                hooks: &hooks,
+                cancel,
+                lifecycle: Some(&mut lifecycle),
+                task_registry: Some(&self.tasks),
+                root_task_id: Some(&child_task_id),
+                child_task_id: Some(&child_task_id),
+                checkpoint_observer: Some(&checkpoint_observer),
+                permission_handler: None,
+                turn_id: None,
+                executor: self.child_executor,
+            });
+            runtime.provider_response_ingress = retry_ingress
+                .as_ref()
+                .map(|ingress| ingress as &dyn RuntimeProviderResponseIngress);
+            run_child_agent(&workflow_child_config, &child_request, &mut runtime)
+        }));
+        heartbeat.stop();
+        let (result, child_cost_tracker) = match child {
+            Ok(result) => result,
+            Err(payload) => {
+                self.record_parent_budget_usage(None);
+                let mut message = format!(
+                    "Workflow child panicked after execution started: {}. Inspect external state before retrying.",
+                    panic_payload_message(payload)
+                );
+                let projection = commit_workflow_terminal(
+                    &coordinator,
+                    &lease,
+                    &shared_revision,
+                    AgentTerminal::Indeterminate {
+                        reason: message.clone(),
+                    },
+                )
+                .ok();
+                let worktree = finish_workflow_child_worktree(worktree_execution, &mut message);
+                append_worktree_outcome(&mut message, worktree.as_ref());
+                let continuation = projection.as_ref().map(task_continuation_summary);
+                if let Some(projection) = projection.as_ref() {
+                    message.push_str("\n\n");
+                    message.push_str(&continuation_footer(projection));
+                }
+                let _ = self.tasks.fail(&child_task_id, message.clone());
+                return Err(WorkflowChildAgentCallError {
+                    message,
+                    usage: None,
+                    retryable: false,
+                    cancelled: false,
+                    tool_events: parse_child_tool_events(&event_buffer.content()),
+                    task: lifecycle
+                        .finish_task(RunStatus::Failed)
+                        .map(workflow_task_lifecycle_evidence),
+                    continuation,
+                    budget_usage: None,
+                });
+            }
+        };
+        self.record_parent_budget_usage(result.budget_usage);
+        let budget_usage = result.budget_usage;
+        let task = lifecycle
+            .finish_task(result.status.clone())
+            .map(workflow_task_lifecycle_evidence)
+            .or_else(|| {
+                lifecycle
+                    .active_task()
+                    .map(workflow_task_lifecycle_evidence)
+            });
+        let usage = child_cost_tracker.totals();
+        let tool_events = parse_child_tool_events(&event_buffer.content());
+        match result.status {
+            RunStatus::Success => {
+                if let Some(max_agent_tokens) = execution_policy.max_agent_tokens {
+                    let total_tokens = usage.total_tokens();
+                    if total_tokens > max_agent_tokens {
+                        let mut error = format!(
+                            "{total_tokens} tokens exceeded per-agent token budget {max_agent_tokens}"
+                        );
+                        let projection = commit_workflow_terminal(
+                            &coordinator,
+                            &lease,
+                            &shared_revision,
+                            AgentTerminal::Failed {
+                                error: error.clone(),
+                            },
+                        )?;
+                        let worktree =
+                            finish_workflow_child_worktree(worktree_execution, &mut error);
+                        append_worktree_outcome(&mut error, worktree.as_ref());
+                        let continuation = task_continuation_summary(&projection);
+                        error.push_str("\n\n");
+                        error.push_str(&continuation_footer(&projection));
+                        let _ =
+                            self.tasks
+                                .fail_with_usage(&child_task_id, error.clone(), Some(usage));
+                        return Err(WorkflowChildAgentCallError {
+                            message: error,
+                            usage: Some(usage),
+                            retryable: false,
+                            cancelled: false,
+                            tool_events,
+                            task,
+                            continuation: Some(continuation),
+                            budget_usage,
+                        });
+                    }
+                }
+                let mut message = result.final_message.unwrap_or_default();
+                let projection = commit_workflow_terminal(
+                    &coordinator,
+                    &lease,
+                    &shared_revision,
+                    AgentTerminal::Completed {
+                        result: Some(message.clone()),
+                    },
+                )?;
+                let worktree = finish_workflow_child_worktree(worktree_execution, &mut message);
+                message.push_str("\n\n");
+                message.push_str(&continuation_footer(&projection));
+                let continuation = task_continuation_summary(&projection);
+                self.tasks
+                    .complete_with_usage(&child_task_id, message.clone(), Some(usage))
+                    .map_err(workflow_continuation_error)?;
+                Ok(WorkflowChildAgentCallOutput {
+                    message,
+                    usage,
+                    worktree,
+                    tool_events,
+                    task,
+                    continuation,
+                    budget_usage,
+                })
+            }
+            _ => {
+                let cancelled = result.status == RunStatus::Cancelled;
+                let mut error = result
+                    .error
+                    .or(result.final_message)
+                    .unwrap_or_else(|| "workflow child agent failed".to_string());
+                let terminal = if cancelled {
+                    AgentTerminal::Cancelled {
+                        reason: Some(error.clone()),
+                    }
+                } else {
+                    AgentTerminal::Failed {
+                        error: error.clone(),
+                    }
+                };
+                let projection =
+                    commit_workflow_terminal(&coordinator, &lease, &shared_revision, terminal)?;
+                error.push_str("\n\n");
+                error.push_str(&continuation_footer(&projection));
+                let continuation = task_continuation_summary(&projection);
+                let retryable = !cancelled
+                    && !continuation.indeterminate
+                    && is_retryable_child_agent_error(&error);
+                let worktree = if retryable && continuation.resumable {
+                    worktree_execution.preserve()
+                } else {
+                    finish_workflow_child_worktree(worktree_execution, &mut error)
+                };
+                append_worktree_outcome(&mut error, worktree.as_ref());
+                let _ = self
+                    .tasks
+                    .fail_with_usage(&child_task_id, error.clone(), Some(usage));
+                Err(WorkflowChildAgentCallError {
+                    message: error,
+                    usage: Some(usage),
+                    retryable,
+                    cancelled,
+                    tool_events,
+                    task,
+                    continuation: Some(continuation),
+                    budget_usage,
+                })
+            }
+        }
+    }
+
+    fn workflow_child_config(config: &RunConfig, delegation: &DelegationSnapshot) -> RunConfig {
+        let mut workflow_child_config = config.clone();
+        delegation.apply_to(&mut workflow_child_config, None);
+        workflow_child_config.output_format = OutputFormat::Jsonl;
+        workflow_child_config
+    }
+
+    fn workflow_child_runtime_parts(
+        config: &RunConfig,
+        delegation: &DelegationSnapshot,
+    ) -> (RunConfig, deepanvil_mcp::McpRegistry) {
+        let workflow_child_config = Self::workflow_child_config(config, delegation);
+        let mcp_registry = deepanvil_mcp::initialize_registry(
+            &workflow_child_config.mcp_servers,
+            workflow_child_config.mcp_credentials_path.clone(),
+        );
+        mcp_registry.wait_for_startup(&|| false);
+        (workflow_child_config, mcp_registry)
+    }
+
+    fn finish_stopped_run(
+        &self,
+        mut state: WorkflowRunState,
+        workflow_name: String,
+        script_path: PathBuf,
+        transcript_dir: PathBuf,
+        task_id: String,
+        run_id: String,
+        counters: WorkflowExecutionCounters,
+    ) -> io::Result<WorkflowLaunchResult> {
+        state.status = WorkflowRunStatus::Stopped;
+        state.total_agent_count = counters.total_agents;
+        state.final_summary = Some(STOPPED_SUMMARY.to_string());
+        state.error = None;
+        self.state.write_state(&state)?;
+        let progress_result = self.refresh_task_progress(&task_id, &state);
+        let evidence_result = self.write_evidence_for_state(&state, Some(&counters));
+        let task_stop_result = self
+            .tasks
+            .stop(&task_id, STOPPED_SUMMARY.to_string())
+            .map_err(io::Error::other);
+        let _ = self.state.mark_worker_exited(&run_id);
+        progress_result?;
+        evidence_result?;
+        task_stop_result?;
+        let counts = self.state.agent_status_counts(&run_id)?;
+
+        Ok(WorkflowLaunchResult {
+            task_id: task_id.clone(),
+            output: WorkflowOutput {
+                status: "stopped".to_string(),
+                task_id,
+                task_type: Some(task_type_name(TaskType::Workflow).to_string()),
+                workflow_name: Some(workflow_name),
+                run_id: Some(run_id),
+                summary: Some(STOPPED_SUMMARY.to_string()),
+                transcript_dir: Some(transcript_dir.display().to_string()),
+                script_path: Some(script_path.display().to_string()),
+                session_url: None,
+                budget: counters.token_budget.map(|total| {
+                    WorkflowTokenBudget::from_total_and_spent(total, counters.settled_tokens)
+                }),
+            },
+            summary: STOPPED_SUMMARY.to_string(),
+            status_line: workflow_status_line(
+                &state,
+                &counts,
+                &counters,
+                self.config.workflows.max_concurrent_agents,
+                counters.token_budget.map(|total| {
+                    WorkflowTokenBudget::from_total_and_spent(total, counters.settled_tokens)
+                }),
+            ),
+        })
+    }
+
+    fn refresh_task_progress(&self, task_id: &str, state: &WorkflowRunState) -> io::Result<()> {
+        let counts = self.state.agent_status_counts(&state.run_id)?;
+        let terminal_agents = terminal_agent_count(&counts);
+        let running_agents = state.total_agent_count.saturating_sub(terminal_agents);
+        let progress = WorkflowTaskProgress {
+            total_agents: state.total_agent_count,
+            running_agents,
+            completed_agents: counts.completed.saturating_add(counts.cached),
+            failed_agents: counts.failed.saturating_add(counts.cancelled),
+            completed_phases: state
+                .phases
+                .iter()
+                .filter(|phase| phase.status == WorkflowRunStatus::Completed)
+                .count(),
+            running_phases: state
+                .phases
+                .iter()
+                .filter(|phase| phase.status == WorkflowRunStatus::Running)
+                .count(),
+            failed_phases: state
+                .phases
+                .iter()
+                .filter(|phase| {
+                    matches!(
+                        phase.status,
+                        WorkflowRunStatus::Failed
+                            | WorkflowRunStatus::Cancelled
+                            | WorkflowRunStatus::Stopped
+                    )
+                })
+                .count(),
+        };
+        let phases = workflow_phase_summaries(state);
+        let agent_records = self.state.agent_records(&state.run_id)?;
+        let agents = self.state.agent_summaries(&state.run_id)?;
+        self.tasks
+            .update_workflow_progress(task_id, progress)
+            .map_err(io::Error::other)?;
+        self.tasks
+            .update_workflow_phases(task_id, phases.clone())
+            .map_err(io::Error::other)?;
+        self.tasks
+            .update_workflow_agents(task_id, agents.clone())
+            .map_err(io::Error::other)?;
+        self.tasks
+            .update_workflow_result_summary(
+                task_id,
+                state.final_summary.clone(),
+                workflow_failure_count(state, &self.state.agent_status_counts(&state.run_id)?),
+            )
+            .map_err(io::Error::other)?;
+        if let Some(ingress) = self.progress_ingress.as_ref() {
+            ingress.commit_progress(&RuntimeWorkflowProgress {
+                task_id: SurfaceTaskId::try_new(task_id.to_string())
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                workflow_run_id: SurfaceWorkflowRunId::try_new(state.run_id.clone())
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+                phases,
+                agents: agent_records
+                    .into_iter()
+                    .map(|agent| {
+                        let output = agent.output.as_ref().map(result_to_summary);
+                        RuntimeWorkflowAgentProgress {
+                            call_id: agent.call_id,
+                            call_path: agent.call_path,
+                            phase: agent.phase,
+                            status: agent.status,
+                            attempt: agent.attempt,
+                            output,
+                            error: agent.error,
+                            usage: agent.usage,
+                        }
+                    })
+                    .collect(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn write_evidence_for_state(
+        &self,
+        state: &WorkflowRunState,
+        counters: Option<&WorkflowExecutionCounters>,
+    ) -> io::Result<()> {
+        let identity = WorkflowEvidenceIdentity {
+            app_version: self.config.app_version.clone(),
+            binary_path: std::env::current_exe()
+                .ok()
+                .map(|path| path.display().to_string()),
+            generated_at_ms: now_ms(),
+        };
+        let mut bundle = self.state.build_evidence_bundle(state, identity)?;
+        bundle.max_configured_concurrent_agents =
+            self.config.workflows.max_concurrent_agents as u32;
+        bundle.max_observed_concurrent_agents = counters
+            .map(|counters| counters.max_observed_concurrent_agents as u32)
+            .unwrap_or_default();
+        self.state.write_evidence_bundle(&bundle)
+    }
+}
+
+fn terminal_agent_count(counts: &WorkflowAgentStatusCounts) -> u32 {
+    counts
+        .completed
+        .saturating_add(counts.failed)
+        .saturating_add(counts.cancelled)
+        .saturating_add(counts.cached)
+}
+
+fn workflow_failure_count(state: &WorkflowRunState, counts: &WorkflowAgentStatusCounts) -> u32 {
+    let phase_failures = state
+        .phases
+        .iter()
+        .filter(|phase| phase.status == WorkflowRunStatus::Failed)
+        .count() as u32;
+    let workflow_failure = u32::from(state.status == WorkflowRunStatus::Failed);
+    counts
+        .failed
+        .saturating_add(counts.cancelled)
+        .saturating_add(phase_failures)
+        .saturating_add(workflow_failure)
+}
+
+fn workflow_status_line(
+    state: &WorkflowRunState,
+    counts: &WorkflowAgentStatusCounts,
+    counters: &WorkflowExecutionCounters,
+    max_configured_concurrent_agents: usize,
+    budget: Option<WorkflowTokenBudget>,
+) -> String {
+    let completed_agents = counts.completed.saturating_add(counts.cached);
+    let failed_agents = counts.failed.saturating_add(counts.cancelled);
+    let running_agents = state
+        .total_agent_count
+        .saturating_sub(terminal_agent_count(counts));
+    let completed_phases = state
+        .phases
+        .iter()
+        .filter(|phase| phase.status == WorkflowRunStatus::Completed)
+        .count();
+    let failed_phases = state
+        .phases
+        .iter()
+        .filter(|phase| {
+            matches!(
+                phase.status,
+                WorkflowRunStatus::Failed
+                    | WorkflowRunStatus::Cancelled
+                    | WorkflowRunStatus::Stopped
+            )
+        })
+        .count();
+    let fallback_phases = state
+        .phases
+        .iter()
+        .filter(|phase| phase.fallback.is_some())
+        .count();
+    let budget_line = budget
+        .map(|budget| {
+            let warning = u128::from(budget.spent) * 100 >= u128::from(budget.total) * 80
+                && budget.remaining > 0;
+            format!(
+                "\nBudget: {} spent / {} tokens ({} remaining){}",
+                budget.spent,
+                budget.total,
+                budget.remaining,
+                if warning { " · warning" } else { "" }
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "Workflow {}\nAgents: {} completed, {} failed, {} running\nPhases: {} completed, {} failed, {} with fallback\nMax observed concurrency: {} / {}\nInspect: /workflows -> {}{}",
+        workflow_run_status_label(state.status),
+        completed_agents,
+        failed_agents,
+        running_agents,
+        completed_phases,
+        failed_phases,
+        fallback_phases,
+        counters.max_observed_concurrent_agents,
+        max_configured_concurrent_agents,
+        state.run_id,
+        budget_line
+    )
+}
+
+fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
+    match status {
+        WorkflowRunStatus::Queued => "queued",
+        WorkflowRunStatus::Running => "running",
+        WorkflowRunStatus::Paused => "paused",
+        WorkflowRunStatus::Stopping => "stopping",
+        WorkflowRunStatus::Stopped => "stopped",
+        WorkflowRunStatus::Completed => "completed",
+        WorkflowRunStatus::Failed => "failed",
+        WorkflowRunStatus::Cancelled => "cancelled",
+        WorkflowRunStatus::AsyncLaunched => "async_launched",
+    }
+}
+
+fn call_path_matches_phase(call_path: &str, restart_phase: Option<&str>) -> bool {
+    let Some(restart_phase) = restart_phase
+        .map(str::trim)
+        .filter(|phase| !phase.is_empty())
+    else {
+        return false;
+    };
+    let Some((phase, _)) = call_path.split_once(':') else {
+        return call_path == restart_phase;
+    };
+    phase == restart_phase || phase.strip_prefix("phases.") == Some(restart_phase)
+}
+
+fn workflow_task_lifecycle_evidence(task: &RuntimeTaskLifecycle) -> WorkflowTaskLifecycleEvidence {
+    WorkflowTaskLifecycleEvidence {
+        task_id: task.id().to_string(),
+        kind: match task.kind() {
+            RuntimeTaskKind::Agent => "agent",
+            RuntimeTaskKind::Workflow => "workflow",
+            RuntimeTaskKind::Subagent => "subagent",
+            RuntimeTaskKind::Shell => "shell",
+        }
+        .to_string(),
+        status: match task.status() {
+            RuntimeTaskStatus::Running => "running",
+            RuntimeTaskStatus::Succeeded => "succeeded",
+            RuntimeTaskStatus::Blocked => "blocked",
+            RuntimeTaskStatus::Failed => "failed",
+            RuntimeTaskStatus::Cancelled => "cancelled",
+            RuntimeTaskStatus::ApprovalRequired => "approval_required",
+            RuntimeTaskStatus::BudgetExhausted => "budget_exhausted",
+        }
+        .to_string(),
+        turn: task.current_turn(),
+    }
+}
+
+fn parse_child_tool_events(bytes: &[u8]) -> Vec<WorkflowEvidenceToolEvent> {
+    let content = String::from_utf8_lossy(bytes);
+    let mut events_by_id = std::collections::BTreeMap::<String, WorkflowEvidenceToolEvent>::new();
+    let mut anonymous_events = Vec::new();
+    for line in content.lines() {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(event_type) = event.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if event_type != "tool.call.requested" && event_type != "tool.call.completed" {
+            continue;
+        }
+        let payload = event.get("payload").unwrap_or(&Value::Null);
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let tool_event = WorkflowEvidenceToolEvent {
+            id: id.clone(),
+            name: name.clone(),
+            status: payload
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            target: payload
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            error: payload
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            is_mcp: name.starts_with("mcp__"),
+            file_effect_count: payload
+                .get("file_effects")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+        };
+        if let Some(id) = id {
+            events_by_id
+                .entry(id)
+                .and_modify(|existing| merge_tool_event(existing, &tool_event))
+                .or_insert(tool_event);
+        } else {
+            anonymous_events.push(tool_event);
+        }
+    }
+    events_by_id.into_values().chain(anonymous_events).collect()
+}
+
+fn merge_tool_event(existing: &mut WorkflowEvidenceToolEvent, update: &WorkflowEvidenceToolEvent) {
+    if existing.status.is_none() {
+        existing.status = update.status.clone();
+    }
+    if existing.target.is_none() {
+        existing.target = update.target.clone();
+    }
+    if existing.error.is_none() {
+        existing.error = update.error.clone();
+    }
+    existing.is_mcp |= update.is_mcp;
+    existing.file_effect_count = existing.file_effect_count.max(update.file_effect_count);
+}
+
+fn workflow_phase_summaries(state: &WorkflowRunState) -> Vec<WorkflowPhaseTaskSummary> {
+    state
+        .phases
+        .iter()
+        .map(|phase| WorkflowPhaseTaskSummary {
+            name: phase.name.clone(),
+            status: phase.status,
+            agent_count: phase.agent_count,
+            error: phase.error.clone(),
+            fallback: phase.fallback.clone(),
+        })
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
