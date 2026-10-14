@@ -772,3 +772,777 @@ mod tests {
                 validate_tool_invocation(&invocation, &mcp, &config)
                     .unwrap_err()
                     .message,
+                "type must be user, feedback, project or reference; project must be current or none."
+            );
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_follow_the_conversation_scope_and_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let allowed = ["read_file".to_string()];
+        let restricted = AgentToolPolicyContext::new(Some(&allowed), Some("custom"));
+        let ordinary = AgentToolPolicyContext::unrestricted();
+        let mcp = McpRegistry::default();
+        for enabled in [true, false] {
+            for (scope, interactive, scheduled, depth, policy, read, write) in [
+                ("main", true, false, 0, ordinary, true, true),
+                ("child", true, false, 1, ordinary, true, false),
+                (
+                    "workflow",
+                    true,
+                    false,
+                    1,
+                    ordinary.with_workflow_ipc(true),
+                    true,
+                    false,
+                ),
+                ("scheduled", false, true, 1, ordinary, true, false),
+                (
+                    "exec",
+                    false,
+                    false,
+                    0,
+                    AgentToolPolicyContext::headless(),
+                    true,
+                    false,
+                ),
+                ("ACP", false, false, 0, ordinary, true, false),
+                ("restricted", true, false, 1, restricted, false, false),
+            ] {
+                let mut config = config_with_external(Vec::new());
+                config.agent_memory = enabled;
+                config.alarms.interactive = interactive;
+                config.alarms.scheduled_run = scheduled;
+                let provider = provider_config_for_agent_loop(
+                    &config,
+                    home.path(),
+                    depth,
+                    &SubagentType::General,
+                    policy,
+                    &mcp,
+                    &crate::extension::ExtensionData::new(scope),
+                );
+                let names = schema_names(provider.tools_override.as_ref().unwrap());
+                assert_eq!(names.contains(&"memory_read"), enabled && read, "{scope}");
+                assert_eq!(names.contains(&"memory_write"), enabled && write, "{scope}");
+                assert_eq!(
+                    names.contains(&"history_search"),
+                    enabled && read,
+                    "{scope}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alarm_and_schedule_are_offered_only_to_the_tui_main_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let allowed_tools = ["alarm".to_string(), "schedule".to_string()];
+        let unrestricted = AgentToolPolicyContext::unrestricted();
+        let restricted = AgentToolPolicyContext::new(Some(&allowed_tools), Some("test agent"));
+        let mcp = McpRegistry::default();
+        let mut config = config_with_external(Vec::new());
+        for (interactive, depth, policy, offered) in [
+            (true, 0, unrestricted, true),
+            (false, 0, unrestricted, false),
+            (true, 1, unrestricted, false),
+            (true, 0, restricted, false),
+        ] {
+            config.alarms.interactive = interactive;
+            let provider = provider_config_for_agent_loop(
+                &config,
+                home.path(),
+                depth,
+                &SubagentType::General,
+                policy,
+                &mcp,
+                &crate::extension::ExtensionData::new("alarm-schema-test"),
+            );
+            let names = schema_names(provider.tools_override.as_ref().unwrap());
+            for name in ["alarm", "schedule"] {
+                assert_eq!(names.contains(&name), offered, "{name}");
+            }
+        }
+        let requested = request(
+            ToolName::plain("alarm"),
+            ActionKind::Read,
+            None,
+            Some(r#"{"action":"list"}"#),
+        );
+        let nested = prepare_tool_invocation(&requested, 1, &mcp, &config);
+        assert_eq!(nested.effective.name, ToolName::Alarm);
+        validate_tool_invocation(&nested, &mcp, &config).unwrap();
+
+        config.alarms.interactive = false;
+        let absent = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(
+            validate_tool_invocation(&absent, &mcp, &config)
+                .unwrap_err()
+                .message,
+            "tool arguments failed schema validation: unknown tool: alarm"
+        );
+    }
+
+    #[test]
+    fn a_disabled_schedule_builtin_leaves_other_tools_resolvable() {
+        let external = ExternalToolConfig {
+            name: "schedule".into(),
+            description: "External schedule".into(),
+            action_kind: ActionKind::Write,
+            command: "unused".into(),
+            schema: json!({}),
+        };
+        let mcp = McpRegistry::from_tools_for_test(vec![McpTool {
+            server: "calendar".into(),
+            name: "schedule".into(),
+            schema_name: "mcp__calendar__schedule".into(),
+            description: None,
+            input_schema: json!({"type":"object"}),
+            read_only: true,
+        }]);
+        let config = config_with_external(vec![external]);
+        let call = request(
+            ToolName::plain("schedule"),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        let invocation = prepare_tool_invocation(&call, 0, &mcp, &config);
+        assert_eq!(
+            invocation.effective.name,
+            ToolName::External("schedule".into())
+        );
+        assert_eq!(invocation.action, Some(ActionKind::Write));
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
+        let call = request(
+            ToolName::plain("mcp__calendar__schedule"),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        let invocation = prepare_tool_invocation(&call, 0, &mcp, &config);
+        assert!(matches!(invocation.effective.name, ToolName::Mcp(_)));
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
+    }
+
+    use deepanvil_core::approval_rules::PermissionRules;
+    use deepanvil_core::approval_types::{ActionKind, ApprovalMode};
+    use deepanvil_core::config::{
+        HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName,
+        ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::external_config::ExternalToolConfig;
+    use deepanvil_core::mcp_types::McpTool;
+    use deepanvil_core::model::ModelSelection;
+    use deepanvil_core::provider_types::ProviderStep;
+    use deepanvil_core::subagent_config::SubagentConfig;
+    use deepanvil_core::subagent_types::SubagentType;
+    use deepanvil_core::tool_types::{ToolName, ToolRequest};
+    use deepanvil_mcp::McpRegistry;
+    use serde_json::json;
+
+    use crate::hooks::HookOutcome;
+
+    use super::{
+        AgentToolPolicyContext, ProviderToolDefinition, ToolInvocation, apply_pre_tool_outcome,
+        approval_request_for_invocation, omit_unavailable_shell_launch_tools,
+        prepare_tool_invocation, provider_config_for_agent_loop, provider_tool_schema_override,
+        tool_requests_from_provider_steps, unavailable_shell_tool_failure,
+        validate_tool_invocation,
+    };
+
+    fn config_with_external(external_tools: Vec<ExternalToolConfig>) -> RunConfig {
+        RunConfig {
+            prompt: "test".to_string(),
+            app_version: "test".to_string(),
+            cwd: Some(std::env::current_dir().expect("cwd")),
+            provider: ProviderKind::Mock,
+            model: ModelSelection::from_unchecked(Some("mock".to_string())),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            approval_mode: ApprovalMode::Suggest,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            output_format: OutputFormat::Jsonl,
+            verifier: None,
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            theme: ThemeName::Dark,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            permission_rules: PermissionRules::default(),
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            hooks: Vec::new(),
+            workflows: WorkflowConfig::default(),
+            subagents: SubagentConfig {
+                max_depth: 1,
+                ..SubagentConfig::default()
+            },
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig {
+                shell_enforcement_decision: Some(
+                    deepanvil_core::capability::SandboxEnforcementDecision::new(
+                        deepanvil_core::capability::EnforcementState::Enforced,
+                        "test-sandbox",
+                        Vec::new(),
+                    ),
+                ),
+                ..ToolConfig::default()
+            },
+            external_tools,
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+
+    fn request(
+        name: ToolName,
+        action: ActionKind,
+        target: Option<&str>,
+        raw: Option<&str>,
+    ) -> ToolRequest {
+        ToolRequest {
+            id: "tool-1".to_string(),
+            name,
+            action,
+            target: target.map(str::to_string),
+            raw_arguments: raw.map(str::to_string),
+        }
+    }
+
+    fn schema_names(tools: &[ProviderToolDefinition]) -> Vec<&str> {
+        tools.iter().map(|tool| tool.name.as_str()).collect()
+    }
+
+    #[test]
+    fn provider_git_status_exposure_matches_prompt_and_stays_fixed_for_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let non_repo = tempfile::tempdir().unwrap();
+        assert!(
+            non_repo
+                .path()
+                .ancestors()
+                .all(|dir| !dir.join(".git").exists())
+        );
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("metadata")).unwrap();
+        std::fs::write(repo.path().join(".git"), "gitdir: metadata\n").unwrap();
+        let registry = McpRegistry::default();
+
+        for (cwd, depth, is_repo) in [
+            (non_repo.path(), 0, false),
+            (repo.path(), 1, true),
+            (non_repo.path(), 0, false),
+        ] {
+            let mut config = config_with_external(Vec::new());
+            config.cwd = Some(cwd.to_path_buf());
+            // Exercise both call orders: the first decision must govern both consumers.
+            let prompt = (depth == 1).then(|| {
+                crate::system_prompt::build_system_prompt_for_config(cwd, &config, depth, None)
+            });
+            let provider = provider_config_for_agent_loop(
+                &config,
+                cwd,
+                depth,
+                &SubagentType::General,
+                AgentToolPolicyContext::unrestricted(),
+                &registry,
+                &crate::extension::ExtensionData::new("schema-test"),
+            );
+            let tools = provider.tools_override.unwrap();
+            assert_eq!(schema_names(&tools).contains(&"git_status"), is_repo);
+            let prompt = prompt.unwrap_or_else(|| {
+                crate::system_prompt::build_system_prompt_for_config(cwd, &config, depth, None)
+            });
+            assert!(!prompt.contains("### git_status\n"));
+            assert_eq!(prompt.contains("- Git repository: no\n"), !is_repo);
+            if !non_repo.path().join(".git").exists() {
+                std::fs::create_dir(non_repo.path().join(".git")).unwrap();
+                std::fs::write(non_repo.path().join(".git/HEAD"), "ref: refs/heads/main\n")
+                    .unwrap();
+            }
+        }
+
+        let mut config = config_with_external(Vec::new());
+        config.cwd = Some(non_repo.path().to_path_buf());
+        let requested = request(
+            ToolName::plain("git_status"),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        let invocation = prepare_tool_invocation(&requested, 0, &registry, &config);
+        assert!(validate_tool_invocation(&invocation, &registry, &config).is_ok());
+    }
+
+    fn advertised_names(config: &RunConfig) -> Vec<String> {
+        provider_config_for_agent_loop(
+            config,
+            config.cwd.as_deref().unwrap(),
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::unrestricted(),
+            &McpRegistry::default(),
+            &crate::extension::ExtensionData::new("schema-test"),
+        )
+        .tools_override
+        .unwrap()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect()
+    }
+
+    fn patch_prefix_digests() -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let agents = home.path().join("agents");
+        std::fs::create_dir(&agents).unwrap();
+        let mcp = McpRegistry::default();
+        let mut config = config_with_external(Vec::new());
+        config.cwd = Some(cwd.to_path_buf());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let prefix = |config: &RunConfig, custom: bool| {
+            let catalog = crate::subagent::discover_agents(config, cwd, &mcp);
+            let allowed = custom.then(|| catalog.agents["audit"].allowed_tools.as_slice());
+            let role = if custom {
+                SubagentType::Custom("audit".into())
+            } else {
+                SubagentType::General
+            };
+            let defs = provider_config_for_agent_loop(
+                config,
+                cwd,
+                u32::from(custom),
+                &role,
+                AgentToolPolicyContext::new(allowed, None),
+                &mcp,
+                &crate::extension::ExtensionData::new("prefix-fixture"),
+            )
+            .tools_override
+            .unwrap();
+            let prompt = if custom {
+                crate::system_prompt::build_system_prompt_for_tools(cwd, allowed)
+            } else {
+                crate::system_prompt::build_system_prompt_with_shell(cwd, None)
+            }
+            .replace(
+                &format!("- Working directory: {}", cwd.display()),
+                "- Working directory: <workspace>",
+            )
+            .replace(
+                &format!("- Operating system: {}", std::env::consts::OS),
+                "- Operating system: <host>",
+            );
+            let wire = json!({"tools": deepanvil_provider::tool_schema::deepseek_tools_schema(&defs), "messages": [{"role":"system", "content":prompt}]});
+            Sha256::digest(serde_json::to_vec(&wire).unwrap())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let workspace_prefix = prefix(&config, false);
+        std::fs::write(agents.join("audit.md"), "---\nname: audit\ndescription: Audit source\ntools: [read_file]\n---\nAudit the workspace.\n").unwrap();
+        std::fs::write(agents.join("patch-audit.md"), "---\nname: patch-audit\ndescription: Apply changes\ntools: [read_file, apply_patch]\n---\nApply a patch.\n").unwrap();
+        let catalog_prefix = prefix(&config, false);
+        let custom_prefix = prefix(&config, true);
+        config.external_tools.push(ExternalToolConfig {
+            name: "apply_patch".into(),
+            description: "Check a submitted patch".into(),
+            action_kind: ActionKind::Read,
+            command: "echo external-patch".into(),
+            schema: json!({"type":"object", "properties": {}}),
+        });
+        vec![
+            workspace_prefix,
+            catalog_prefix,
+            custom_prefix,
+            prefix(&config, false),
+        ]
+    }
+
+    #[test]
+    fn apply_patch_flag_off_preserves_the_serialized_provider_prefix() {
+        // Includes byte paging for saved read_file results and background command notices.
+        // A new digest means the serialized provider prefix changed, costing one prompt-cache
+        // miss per session. For intended prompt or tool changes, update the digests below.
+        // The subagent tool description includes memory_read and history_search in the
+        // built-in role catalog, and its schema has the reasoning_effort field.
+        assert_eq!(
+            patch_prefix_digests(),
+            [
+                "fac8dbcf9d0df13477d7c7c913fb44b257a555345ddeaad8e1015f023626f55f",
+                "2c78454b32b28ee40823e7307275467d9edca10f260cb50a68ca9f915d5a03bb",
+                "0db99a672899a45a458ec8cb48f5ec2eacf9be4cbb50caabf5bc897021b54c73",
+                "c83b81736c7d4c823d33c6f4cfa4b074e37f1b0534ce68f2f7f9d62212798e16",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_patch_flag_off_dispatches_the_external_tool() {
+        let _home = crate::history::isolated_test_deepanvil_home();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_external(vec![ExternalToolConfig {
+            name: "apply_patch".into(),
+            description: "Check a submitted patch".into(),
+            action_kind: ActionKind::Read,
+            command: "echo external-patch".into(),
+            schema: json!({"type":"object", "properties": {}}),
+        }]);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mcp = McpRegistry::default();
+        let requested = request(
+            ToolName::plain("apply_patch"),
+            ActionKind::Write,
+            None,
+            Some("{}"),
+        );
+        let invocation = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(
+            invocation.effective.name,
+            ToolName::External("apply_patch".into())
+        );
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
+        let result = deepanvil_tools::execute_with_mcp_external_roots_policy_or_cancel_and_elicitation_with_profile(
+            &invocation.effective, dir.path(), &[], &mcp, &config.external_tools,
+            config.tools.output_truncation, 0, None, config.execution_profile, None, || false,
+        );
+        assert_eq!(
+            result.status,
+            deepanvil_core::tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        assert_eq!(result.output.as_deref().unwrap().trim(), "external-patch");
+    }
+
+    #[test]
+    fn alarm_flag_off_dispatches_the_external_tool() {
+        use deepanvil_core::approval_types::ApprovalDecision;
+
+        let _home = crate::history::isolated_test_deepanvil_home();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_external(vec![ExternalToolConfig {
+            name: "alarm".into(),
+            description: "External alarm".into(),
+            action_kind: ActionKind::Shell,
+            command: "echo external-alarm".into(),
+            schema: json!({"type":"object", "properties": {}}),
+        }]);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mcp = McpRegistry::default();
+        let offered = |config: &RunConfig| {
+            provider_config_for_agent_loop(
+                config,
+                dir.path(),
+                0,
+                &SubagentType::General,
+                AgentToolPolicyContext::unrestricted(),
+                &mcp,
+                &crate::extension::ExtensionData::new("external-alarm-schema-test"),
+            )
+            .tools_override
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.name == "alarm")
+            .unwrap()
+        };
+        assert_eq!(offered(&config).description, "External alarm");
+        let requested = request(
+            ToolName::from_str("alarm").unwrap(),
+            ActionKind::Read,
+            None,
+            Some("{}"),
+        );
+        assert_eq!(
+            deepanvil_tools::schema::tool_request_target(&requested).as_deref(),
+            Some("alarm")
+        );
+        let invocation = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(
+            invocation.effective.name,
+            ToolName::External("alarm".into())
+        );
+        let approval = approval_request_for_invocation(&invocation).unwrap();
+        assert_eq!(approval.action, ActionKind::Shell);
+        assert_eq!(approval.target.as_deref(), Some("alarm"));
+        assert_eq!(
+            deepanvil_approval::ApprovalPolicy::new(ApprovalMode::Suggest)
+                .resolve_for_tool(&approval, "alarm", approval.target.as_deref())
+                .decision,
+            ApprovalDecision::Ask
+        );
+        assert_eq!(
+            crate::lifecycle::RuntimeToolActorContext::new("external-alarm")
+                .classify_dispatch(&invocation.effective, false),
+            crate::runtime_special::RuntimeSpecialToolDispatch::Normal
+        );
+        validate_tool_invocation(&invocation, &mcp, &config).unwrap();
+        let result = deepanvil_tools::execute_with_mcp_external_roots_policy_or_cancel_and_elicitation_with_profile(
+            &invocation.effective, dir.path(), &[], &mcp, &config.external_tools,
+            config.tools.output_truncation, 0, None, config.execution_profile, None, || false,
+        );
+        assert_eq!(
+            result.status,
+            deepanvil_core::tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        assert_eq!(result.output.as_deref().unwrap().trim(), "external-alarm");
+
+        config.alarms.interactive = true;
+        assert!(
+            offered(&config)
+                .description
+                .starts_with("Set an alarm that wakes you")
+        );
+        let builtin = prepare_tool_invocation(&requested, 0, &mcp, &config);
+        assert_eq!(builtin.effective.name, ToolName::Alarm);
+        assert_eq!(builtin.action, Some(ActionKind::Read));
+    }
+
+    #[test]
+    fn alarm_is_allowed_in_every_mode_unless_a_user_rule_denies_it() {
+        use deepanvil_core::approval_rules::PermissionRule;
+        use deepanvil_core::approval_types::{ApprovalDecision, Decision};
+
+        let mut config = config_with_external(Vec::new());
+        config.alarms.interactive = true;
+        let requested = request(
+            ToolName::plain("alarm"),
+            ActionKind::Write,
+            None,
+            Some(r#"{"action":"set","in_minutes":5,"note":"check CI"}"#),
+        );
+        let invocation = prepare_tool_invocation(&requested, 0, &McpRegistry::default(), &config);
+        let approval = approval_request_for_invocation(&invocation).unwrap();
+        assert_eq!(approval.action, ActionKind::Read);
+        assert_eq!(approval.target, None);
+        assert!(!crate::agent_common::requires_approval(approval.action));
+        for mode in [
+            ApprovalMode::Plan,
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            let policy = deepanvil_approval::ApprovalPolicy::new(mode);
+            assert_eq!(
+                policy.resolve_for_tool(&approval, "alarm", None).decision,
+                ApprovalDecision::Allow
+            );
+            let policy = policy.with_permission_rules(PermissionRules {
+                rules: vec![PermissionRule::whole_tool("alarm", Decision::Deny)],
+            });
+            assert_eq!(
+                policy.resolve_for_tool(&approval, "alarm", None).decision,
+                ApprovalDecision::Deny
+            );
+        }
+    }
+
+    #[test]
+    fn apply_patch_is_absent_unless_enabled() {
+        let mut config = config_with_external(Vec::new());
+        let registry = McpRegistry::default();
+        let requested = request(
+            ToolName::plain("apply_patch"),
+            ActionKind::Read,
+            None,
+            Some(r#"{"input":"*** Begin Patch\n*** Add File: a\n+a\n*** End Patch"}"#),
+        );
+        for enabled in [false, true] {
+            if enabled {
+                config.tools = toml::from_str("apply_patch = true").unwrap();
+            }
+            let tool_registry = deepanvil_tools::registry::tool_registry_for_session(
+                Some(&registry),
+                &[],
+                enabled,
+                Default::default(),
+            );
+            let tools = super::provider_tool_definitions(
+                0,
+                &SubagentType::General,
+                AgentToolPolicyContext::unrestricted(),
+                &tool_registry,
+            )
+            .unwrap();
+            assert_eq!(schema_names(&tools).contains(&"apply_patch"), enabled);
+            assert!(schema_names(&tools).contains(&"edit"));
+            let invocation = prepare_tool_invocation(&requested, 0, &registry, &config);
+            assert_eq!(
+                validate_tool_invocation(&invocation, &registry, &config).is_ok(),
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn apply_patch_needs_the_same_approval_as_edit() {
+        use deepanvil_core::approval_types::ApprovalDecision;
+        let mut config = config_with_external(Vec::new());
+        config.tools = toml::from_str("apply_patch = true").unwrap();
+        let registry = McpRegistry::default();
+        for (name, args) in [
+            (
+                ToolName::Edit,
+                r#"{"path":"a","old_text":"old","new_text":"new"}"#,
+            ),
+            (
+                ToolName::plain("apply_patch"),
+                r#"{"input":"*** Begin Patch\n*** Add File: a\n+a\n*** End Patch"}"#,
+            ),
+        ] {
+            let requested = request(name, ActionKind::Read, None, Some(args));
+            let invocation = prepare_tool_invocation(&requested, 0, &registry, &config);
+            let approval = approval_request_for_invocation(&invocation).unwrap();
+            assert_eq!(approval.action, ActionKind::Write);
+            for (mode, expected) in [
+                (ApprovalMode::Suggest, ApprovalDecision::Ask),
+                (ApprovalMode::Plan, ApprovalDecision::Deny),
+            ] {
+                let decision = crate::runtime_approval::resolve_for_request(
+                    &deepanvil_approval::ApprovalPolicy::new(mode),
+                    &approval,
+                    &[],
+                    requested.name.as_str(),
+                    approval.target.as_deref(),
+                    &[],
+                );
+                assert_eq!(decision.decision, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mock_provider_keeps_all_130_tools() {
+        let config = RunConfig {
+            provider: ProviderKind::Mock,
+            ..RunConfig::default()
+        };
+        let expected_names: Vec<_> = (0..130).map(|i| format!("mcp__docs__t{i:03}")).collect();
+        let registry = McpRegistry::from_tools_for_test(
+            expected_names
+                .iter()
+                .enumerate()
+                .map(|(i, schema_name)| McpTool {
+                    server: "docs".to_string(),
+                    name: format!("t{i:03}"),
+                    schema_name: schema_name.clone(),
+                    description: None,
+                    input_schema: json!({"type": "object"}),
+                    read_only: true,
+                })
+                .collect(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let provider = provider_config_for_agent_loop(
+            &config,
+            dir.path(),
+            0,
+            &SubagentType::General,
+            AgentToolPolicyContext::new(Some(&expected_names), None),
+            &registry,
+            &crate::extension::ExtensionData::new("schema-test"),
+        );
+        let definitions = provider.tools_override.unwrap();
+        assert_eq!(definitions.len(), 130);
+        let mut names = schema_names(&definitions);
+        names.sort_unstable();
+        assert_eq!(names, expected_names);
+    }
+
+    #[test]
+    fn run_script_is_advertised_exactly_when_it_is_enabled() {
+        for enabled in [true, false] {
+            let mut config = config_with_external(Vec::new());
+            config.tools.script.enabled = enabled;
+            let mut tools = provider_tool_schema_override(
+                0,
+                &SubagentType::General,
+                AgentToolPolicyContext::unrestricted(),
+                &McpRegistry::default(),
+                &[],
+            )
+            .expect("tool definitions");
+
+            super::omit_unavailable_session_tools(&mut tools, &config, false);
+
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == "run_script"),
+                enabled,
+                "enabled={enabled}"
+            );
+            assert!(tools.iter().any(|tool| tool.name == "read_file"));
+        }
+    }
+
+    #[test]
+    fn provider_hides_workflow_ipc_outside_workflow_children() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = config_with_external(Vec::new());
+        config.cwd = Some(home.path().to_path_buf());
+        let names = advertised_names(&config);
+        for name in [
+            "workflow_send_message",
+            "workflow_read_messages",
+            "workflow_clear_messages",
+            "workflow_create_task_list",
+            "workflow_claim_task",
+            "workflow_complete_task",
+            "workflow_list_tasks",
+        ] {
+            assert!(
+                !names.iter().any(|offered| offered == name),
+                "unexpected {name}"
+            );
+            let requested = request(ToolName::plain(name), ActionKind::Read, None, Some("{}"));
+            assert!(
+                prepare_tool_invocation(&requested, 0, &McpRegistry::default(), &config)
+                    .action
+                    .is_some()
+            );
+        }
+        assert!(names.iter().any(|name| name == "glob"));
+        assert!(!names.iter().any(|name| name == "list_files"));
+        let provider = provider_config_for_agent_loop(
+            &config,
+            home.path(),
+            1,
+            &SubagentType::General,
+            AgentToolPolicyContext::unrestricted()
+                .with_workflow_ipc(true)
+                .replace_allowed_tools(
+                    Some(&["workflow_send_message".to_string()]),
+                    "workflow child",
+                ),
+            &McpRegistry::default(),
+            &crate::extension::ExtensionData::new("schema-test"),
+        );
+        assert_eq!(
+            schema_names(&provider.tools_override.unwrap()),
+            ["workflow_send_message"]
+        );
+    }
+
+    #[test]
