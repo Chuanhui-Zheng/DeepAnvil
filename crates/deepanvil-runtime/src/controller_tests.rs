@@ -3226,3 +3226,810 @@ fn runtime_capture_preserves_tool_groups_and_restores_current_fragments() {
         &mut config,
         Duration::from_secs(10),
         [scripted_reply()],
+        move |_, body| {
+            capture.send(body.to_vec()).unwrap();
+        },
+    );
+    let mut resumed = RuntimeThread::start(&config, "verify the current runbook").unwrap();
+    assert_eq!(
+        resumed
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("verify the current runbook"),
+                io::sink()
+            )
+            .unwrap(),
+        RunStatus::Success
+    );
+    let mut requests = requests;
+    requests.extend(provider.join().unwrap());
+    let final_messages = requests[3]["messages"].as_array().unwrap();
+    let count_text = |needle: &str| {
+        final_messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .map(|content| content.matches(needle).count())
+            .sum::<usize>()
+    };
+    assert_eq!(count_text(current), 1);
+    assert_eq!(count_text(initial), 0);
+    assert_eq!(count_text("Current date context"), 1);
+    report_context_request_bytes(&captures.into_iter().collect::<Vec<_>>(), &requests);
+}
+
+fn report_context_request_bytes(captures: &[Vec<u8>], requests: &[serde_json::Value]) {
+    use serde_json::value::RawValue;
+    #[derive(serde::Deserialize)]
+    struct CapturedBody<'a> {
+        #[serde(borrow)]
+        messages: Vec<&'a RawValue>,
+    }
+    #[derive(serde::Serialize)]
+    struct TailMessage<'a> {
+        role: &'static str,
+        content: &'a str,
+    }
+
+    assert_eq!(captures.len(), requests.len());
+    let mut previous_capture: &[u8] = &[];
+    let mut previous_tail = Vec::new();
+    for (index, (capture, request)) in captures.iter().zip(requests).enumerate() {
+        let CapturedBody { messages } = serde_json::from_slice(capture).unwrap();
+        let mut latest = std::collections::BTreeMap::<&str, &str>::new();
+        let mut retained = Vec::new();
+        for (message, raw) in request["messages"].as_array().unwrap().iter().zip(messages) {
+            let content = message["content"].as_str().unwrap_or_default();
+            if message["role"] != "system"
+                || !content.starts_with("Current ")
+                || !content.contains(" context (this replaces any earlier version):\n")
+            {
+                retained.push(raw.get());
+                continue;
+            }
+            for part in content.split("\n\nCurrent ") {
+                let (id, text) = part
+                    .trim_start_matches("Current ")
+                    .split_once(" context (this replaces any earlier version):\n")
+                    .unwrap();
+                latest.insert(id, text);
+            }
+        }
+        let sort_order = [
+            "date",
+            "mode",
+            "runtime",
+            "skills",
+            "nested-project-instructions",
+        ];
+        assert!(
+            latest.keys().all(|id| sort_order.contains(id)),
+            "{:?}",
+            latest.keys()
+        );
+        let tail = sort_order
+            .iter()
+            .filter_map(|id| latest.get(id).copied())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let tail_message = serde_json::to_string(&TailMessage {
+            role: "system",
+            content: &tail,
+        })
+        .unwrap();
+        retained.push(&tail_message);
+        let key = b"\"messages\":";
+        let start = capture
+            .windows(key.len())
+            .position(|bytes| bytes == key)
+            .unwrap()
+            + key.len();
+        let mut parser =
+            serde_json::Deserializer::from_slice(&capture[start..]).into_iter::<&RawValue>();
+        parser.next().unwrap().unwrap();
+        let end = start + parser.byte_offset();
+        let mut tail_request = capture[..start].to_vec();
+        tail_request.push(b'[');
+        tail_request.extend(retained.join(",").as_bytes());
+        tail_request.push(b']');
+        tail_request.extend(&capture[end..]);
+        let prefix = |left: &[u8], right: &[u8]| {
+            left.iter()
+                .zip(right)
+                .take_while(|(left, right)| left == right)
+                .count()
+        };
+        let current_prefix = prefix(previous_capture, capture);
+        let tail_prefix = prefix(&previous_tail, &tail_request);
+        println!(
+            "request {}: captured prefix {}, suffix {}; computed old tail prefix {}, suffix {}",
+            index + 1,
+            current_prefix,
+            capture.len() - current_prefix,
+            tail_prefix,
+            tail_request.len() - tail_prefix
+        );
+        previous_capture = capture;
+        previous_tail = tail_request;
+    }
+}
+
+fn serve_scripted_provider(
+    config: &mut RunConfig,
+    responses: impl IntoIterator<Item = serde_json::Value>,
+) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+    serve_scripted_provider_with(config, Duration::from_secs(10), responses, |_, _| {})
+}
+
+fn serve_scripted_provider_with(
+    config: &mut RunConfig,
+    request_timeout: Duration,
+    responses: impl IntoIterator<Item = serde_json::Value>,
+    mut before_reply: impl FnMut(usize, &[u8]) + Send + 'static,
+) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = responses.into_iter().collect::<Vec<_>>();
+    let provider = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for (index, response) in responses.into_iter().enumerate() {
+            let deadline = std::time::Instant::now() + request_timeout;
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "provider request timed out"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            before_reply(index, &body);
+            received.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+            let body = format!("data: {response}\n\ndata: [DONE]\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        received
+    });
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(format!("http://{address}"));
+    provider
+}
+
+fn assert_steer_reaches_waiting_parent(use_task_wait: bool, inputs: &[&'static str]) {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "wait for a child").unwrap();
+    let registry = thread.session().task_registry().clone();
+    let root = registry.create_main_session("root".into());
+    let child = registry.create_subagent_with_parent(
+        "long-running child".into(),
+        None,
+        Some(root.id.clone()),
+    );
+    registry.mark_running(&child.id).unwrap();
+    let first_response = if use_task_wait {
+        scripted_tool_call("task_wait", serde_json::json!({"task_ids": [&child.id]}))
+    } else {
+        scripted_reply()
+    };
+    let provider = serve_scripted_provider(&mut config, [first_response, scripted_reply()]);
+    let steer = ThreadSteerHandle::default();
+    let (entered, wait_entered) = std::sync::mpsc::sync_channel(1);
+    let (resume, wait_resume) = std::sync::mpsc::channel();
+    steer.probe_next_wait(entered, wait_resume);
+    let (responses, observed) = std::sync::mpsc::channel();
+    let child_finished_before_answer = std::thread::scope(|scope| {
+        let worker_steer = steer.clone();
+        let worker_registry = registry.clone();
+        let child_id = child.id.clone();
+        let worker = scope.spawn(move || {
+            wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            for &text in inputs {
+                assert!(worker_steer.push(text));
+            }
+            resume.send(()).unwrap();
+            let timed_out = observed.recv_timeout(Duration::from_secs(3)).is_err();
+            worker_registry
+                .complete(&child_id, "child done".into())
+                .unwrap();
+            timed_out
+        });
+        let response_count = AtomicUsize::new(0);
+        let request = ThreadTurnRequest::new("wait for a child")
+            .with_root_task_id(root.id)
+            .with_steer_handle(steer.clone())
+            .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+                if event.event_type == EventType::ModelResponseCompleted
+                    && response_count.fetch_add(1, Ordering::Relaxed) == 1
+                {
+                    let _ = responses.send(());
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while registry.get(&child.id).unwrap().status.is_active() {
+                        assert!(std::time::Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            }));
+        let result = thread.run_request(&config, &request, io::sink());
+        let timed_out = worker.join().unwrap();
+        assert_eq!(result.unwrap(), RunStatus::Success);
+        timed_out
+    });
+    let received = provider.join().unwrap();
+    let messages = received[1]["messages"].as_array().unwrap();
+    let user_inputs = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(user_inputs, [&["wait for a child"][..], inputs].concat());
+    if use_task_wait {
+        let result = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "tool"
+                    && message["tool_call_id"] == "shell-test"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("steer_pending"))
+            })
+            .expect("wait result must settle before steering");
+        let first_steer = messages
+            .iter()
+            .position(|message| message["role"] == "user" && message["content"] == inputs[0])
+            .unwrap();
+        assert!(result < first_steer);
+    }
+    assert!(
+        !child_finished_before_answer,
+        "the parent answered only after the child finished"
+    );
+}
+
+#[test]
+fn a_steer_during_task_wait_is_answered_before_the_child_finishes() {
+    assert_steer_reaches_waiting_parent(true, &["answer this while the child runs"]);
+}
+
+#[test]
+fn a_steer_during_the_end_of_turn_child_wait_is_answered() {
+    assert_steer_reaches_waiting_parent(false, &["answer this while the child runs"]);
+}
+
+#[test]
+fn two_steers_during_a_wait_are_answered_in_order() {
+    assert_steer_reaches_waiting_parent(true, &["first steer", "second steer"]);
+}
+
+fn assert_alarm_in_parent_wait(use_task_wait: bool, expected_hold: Option<crate::AlarmHold>) {
+    let parent_timeout = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
+    let request_while_live_timeout =
+        Duration::from_secs(if cfg!(windows) && expected_hold.is_none() {
+            30
+        } else {
+            2
+        });
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(cwd.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Record;
+    config.alarms.interactive = true;
+    let mut thread = RuntimeThread::start(&config, "wait for a child").unwrap();
+    let path = thread.session_mut().writer_mut().unwrap().path().to_owned();
+    let store = crate::AlarmStore::restore(Some(&path));
+    thread.thread_extensions_handle().insert(Arc::clone(&store));
+    let now = Arc::new(Mutex::new(0));
+    let clock = Arc::clone(&now);
+    store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+    let limit = expected_hold == Some(crate::AlarmHold::Limit);
+    if limit {
+        let earlier = store.set(60_000, "earlier wake").unwrap();
+        *now.lock().unwrap() = earlier.due_at_ms;
+        for _ in 0..crate::MAX_UNATTENDED_ALARM_WAKES {
+            assert!(store.try_count_due_wake());
+        }
+        store.delivered(&earlier.id).unwrap();
+    } else {
+        store.set_hold(expected_hold);
+    }
+    let due = store.now_ms() + 60_000;
+    let alarms = [
+        store.set(due, "check CI").unwrap(),
+        store.set(due, "check docs").unwrap(),
+    ];
+    let hold_updates = store.subscribe();
+
+    let registry = thread.session().task_registry().clone();
+    let root = registry.create_main_session("root".into());
+    let child = registry.create_subagent_with_parent(
+        "long-running child".into(),
+        None,
+        Some(root.id.clone()),
+    );
+    registry.mark_running(&child.id).unwrap();
+    let first_reply = if use_task_wait {
+        // Leave room for the full observation deadline before task_wait expires.
+        scripted_tool_call(
+            "task_wait",
+            serde_json::json!({"task_ids": [&child.id], "wait_ms": 60_000}),
+        )
+    } else {
+        scripted_reply()
+    };
+    let (requested, next_request) = std::sync::mpsc::channel();
+    let (child_finished, wait_child_finished) = std::sync::mpsc::channel();
+    let provider = serve_scripted_provider_with(
+        &mut config,
+        Duration::from_secs(if cfg!(windows) { 30 } else { 10 }),
+        [first_reply, scripted_reply()],
+        move |index, _| {
+            if index == 1 {
+                let _ = requested.send(());
+                wait_child_finished.recv_timeout(parent_timeout).unwrap();
+            }
+        },
+    );
+    let steer = ThreadSteerHandle::default();
+    let (entered, wait_entered) = std::sync::mpsc::sync_channel(1);
+    let (resume, wait_resume) = std::sync::mpsc::channel();
+    steer.probe_next_wait(entered, wait_resume);
+    let worker = std::thread::spawn(move || {
+        wait_entered.recv_timeout(parent_timeout).unwrap();
+        *now.lock().unwrap() = due;
+        resume.send(()).unwrap();
+        let requested_while_live = next_request
+            .recv_timeout(request_while_live_timeout)
+            .is_ok();
+        let hold_while_live = hold_updates.borrow().hold;
+        registry.complete(&child.id, "child done".into()).unwrap();
+        child_finished.send(()).unwrap();
+        (requested_while_live, hold_while_live)
+    });
+    let request = ThreadTurnRequest::new("wait for a child")
+        .with_root_task_id(root.id)
+        .with_steer_handle(steer);
+    assert_eq!(
+        thread.run_request(&config, &request, io::sink()).unwrap(),
+        RunStatus::Success
+    );
+    let (requested_while_live, hold_while_live) = worker.join().unwrap();
+    let received = provider.join().unwrap();
+    let messages = received[1]["messages"].as_array().unwrap();
+    let notice = messages.iter().position(|message| {
+        message["role"] == "system"
+            && message["content"].as_str().is_some_and(|text| {
+                text.starts_with("<alarm id=\"") && text.contains("check CI")
+            })
+    });
+    assert_eq!(
+        requested_while_live,
+        expected_hold.is_none(),
+        "the alarm should end the wait only when unheld"
+    );
+    assert_eq!(hold_while_live, expected_hold);
+    if expected_hold.is_some() {
+        assert_eq!(notice, None);
+        assert_eq!(store.due(), alarms);
+        assert_eq!(
+            store.unattended_wakes(),
+            if limit {
+                crate::MAX_UNATTENDED_ALARM_WAKES
+            } else {
+                0
+            }
+        );
+    } else {
+        let notice = notice.expect("next request carries the alarm notice");
+        assert!(
+            messages[notice + 1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("check docs")
+        );
+        assert!(crate::AlarmStore::restore(Some(&path)).list().is_empty());
+        assert_eq!(store.unattended_wakes(), 1);
+        if use_task_wait {
+            let result = &messages[notice - 1];
+            assert_eq!(result["role"], "tool");
+            let result: serde_json::Value =
+                serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["return_reason"], "alarm_due");
+        }
+    }
+}
+
+#[test]
+fn an_alarm_ends_the_parent_child_wait_after_the_last_answer() {
+    assert_alarm_in_parent_wait(false, None);
+}
+
+#[test]
+fn an_interrupted_alarm_stays_pending_while_the_parent_waits_for_a_child() {
+    assert_alarm_in_parent_wait(false, Some(crate::AlarmHold::Interrupted));
+}
+
+#[test]
+fn an_alarm_at_the_limit_leaves_the_parent_waiting_for_a_child() {
+    assert_alarm_in_parent_wait(false, Some(crate::AlarmHold::Limit));
+}
+
+#[test]
+fn an_alarm_ends_the_parent_task_wait_before_its_notice_is_delivered() {
+    assert_alarm_in_parent_wait(true, None);
+}
+
+#[test]
+fn a_steer_outside_a_wait_is_unchanged() {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    let provider = serve_scripted_provider(&mut config, [scripted_reply(), scripted_reply()]);
+    let mut thread = RuntimeThread::start(&config, "reply without waiting").unwrap();
+    let steer = ThreadSteerHandle::default();
+    let replies = AtomicUsize::new(0);
+    let request = ThreadTurnRequest::new("reply without waiting")
+        .with_steer_handle(steer.clone())
+        .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+            if event.event_type == EventType::ModelResponseCompleted
+                && replies.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                assert!(steer.push("one more thing"));
+            }
+            Ok(())
+        }));
+    assert_eq!(
+        thread.run_request(&config, &request, io::sink()).unwrap(),
+        RunStatus::Success
+    );
+    let received = provider.join().unwrap();
+    assert!(
+        received[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "user" && message["content"] == "one more thing"
+            })
+    );
+}
+
+#[test]
+fn an_ended_reply_receives_each_child_result_as_it_arrives() {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    let mut thread = RuntimeThread::start(&config, "collect child results").unwrap();
+    let registry = thread.session().task_registry().clone();
+    let root = registry.create_main_session("root".into());
+    let [first, second] = ["first result", "second result"].map(|label| {
+        let child =
+            registry.create_subagent_with_parent(label.into(), None, Some(root.id.clone()));
+        registry.mark_running(&child.id).unwrap();
+        registry.mark_subagent_result_pending(&child.id);
+        child.id
+    });
+    let provider = serve_scripted_provider(
+        &mut config,
+        std::array::from_fn::<_, 3, _>(|_| scripted_reply()),
+    );
+    let (responses, observed) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+            registry
+                .complete(&first, "first child done".into())
+                .unwrap();
+            let resumed = observed.recv_timeout(Duration::from_secs(2)).is_ok();
+            registry
+                .complete(&second, "second child done".into())
+                .unwrap();
+            resumed
+        });
+        let request = ThreadTurnRequest::new("collect child results")
+            .with_root_task_id(root.id)
+            .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+                if event.event_type == EventType::ModelResponseCompleted {
+                    let _ = responses.send(());
+                }
+                Ok(())
+            }));
+        assert_eq!(
+            thread.run_request(&config, &request, io::sink()).unwrap(),
+            RunStatus::Success
+        );
+        assert!(
+            worker.join().unwrap(),
+            "the first result waited for the second child"
+        );
+    });
+    let received = provider.join().unwrap();
+    let notice_count = |request: &serde_json::Value, text: &str| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "system"
+                    && message["content"].as_str().is_some_and(|content| {
+                        content.starts_with("<task-notification>") && content.contains(text)
+                    })
+            })
+            .count()
+    };
+    assert_eq!(notice_count(&received[1], "first child done"), 1);
+    assert_eq!(notice_count(&received[1], "second child done"), 0);
+    assert_eq!(notice_count(&received[2], "first child done"), 1);
+    assert_eq!(notice_count(&received[2], "second child done"), 1);
+}
+
+#[test]
+fn a_completion_during_a_turn_reaches_the_next_model_request() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            scripted_tool_call(
+                "bash",
+                serde_json::json!({
+                    "command": command_after_release("release-first", "first-output"),
+                    "yield_time_ms": 10
+                }),
+            ),
+            scripted_reply(),
+        ],
+    );
+    let mut thread = RuntimeThread::start(&config, "same-turn notice").unwrap();
+    let (result, tasks) =
+        run_turn_with_shell_completions(&mut thread, &config, cwd.path(), false, || Ok(()));
+    let received = provider.join().unwrap();
+    let messages = received[1]["messages"].as_array().unwrap();
+    let notices = messages
+        .iter()
+        .filter_map(|message| {
+            let text = message["content"].as_str()?;
+            (message["role"] == "system" && text.starts_with("<task-notification>"))
+                .then_some(text)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1, "{messages:?}");
+    assert!(notices[0].contains(&tasks[0]));
+    assert!(notices[0].contains("first-output"));
+    assert_eq!(result.unwrap(), RunStatus::Success);
+}
+
+#[test]
+fn an_alarm_and_shell_completion_follow_the_saved_tool_result_in_one_request() {
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(cwd.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Record;
+    config.alarms.interactive = true;
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            scripted_tool_call(
+                "bash",
+                serde_json::json!({
+                    "command": command_after_release("release-first", "first-output"),
+                    "yield_time_ms": 10
+                }),
+            ),
+            scripted_reply(),
+        ],
+    );
+    let mut thread = RuntimeThread::start(&config, "alarm and shell notices").unwrap();
+    let path = thread
+        .session_mut()
+        .writer_mut()
+        .unwrap()
+        .path()
+        .to_path_buf();
+    let store = crate::AlarmStore::restore(Some(&path));
+    thread.thread_extensions_handle().insert(Arc::clone(&store));
+    let now = Arc::new(Mutex::new(0));
+    let clock = Arc::clone(&now);
+    store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+    let alarm = store.set(60_000, "check CI").unwrap();
+    let before_boundary = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&before_boundary);
+    let session_path = path.clone();
+    let due = alarm.due_at_ms;
+    let (result, tasks) =
+        run_turn_with_shell_completions(&mut thread, &config, cwd.path(), false, move || {
+            *captured.lock().unwrap() = std::fs::read(&session_path)?;
+            *now.lock().unwrap() = due;
+            Ok(())
+        });
+    assert_eq!(result.unwrap(), RunStatus::Success);
+    assert!(store.list().is_empty());
+    let received = provider.join().unwrap();
+    let notice = crate::alarm_notice(&alarm, due, &chrono::Local);
+    assert!(
+        !received[0]["messages"].as_array().unwrap().iter().any(|m| {
+            m["content"] == notice
+                || m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<task-notification>"))
+        })
+    );
+    let messages = received[1]["messages"].as_array().unwrap();
+    let tool = messages.iter().position(|m| m["role"] == "tool").unwrap();
+    assert_eq!(messages[tool + 1]["role"], "system");
+    assert_eq!(messages[tool + 1]["content"], notice);
+    assert_eq!(messages[tool + 2]["role"], "system");
+    let shell = messages[tool + 2]["content"].as_str().unwrap();
+    assert!(shell.starts_with("<task-notification>") && shell.contains(&tasks[0]));
+
+    let before = before_boundary.lock().unwrap();
+    assert!(!before.is_empty());
+    let after = std::fs::read(&path).unwrap();
+    let appended = after
+        .strip_prefix(before.as_slice())
+        .expect("transcript prefix changed");
+    let records = std::str::from_utf8(appended)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["type"] == "conversation.message")
+        .collect::<Vec<_>>();
+    assert_eq!(records[0]["message"]["role"], "tool");
+    assert_eq!(records[1]["message"]["role"], "system");
+    assert_eq!(records[1]["message"]["content"], notice);
+    assert_eq!(records[2]["message"]["role"], "system");
+    assert_eq!(records[2]["message"]["content"], shell);
+}
+
+#[test]
+fn a_failed_tool_result_commit_keeps_the_notice() {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+
+    for tool in ["task_wait", "task_read_output"] {
+        let cwd = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(cwd.path());
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().into());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = HistoryMode::Record;
+        let mut thread = RuntimeThread::start(&config, "failed tool result commit").unwrap();
+        let (service, task_id) = start_shell_for_notice(&thread, &config, cwd.path());
+        let arguments = if tool == "task_wait" {
+            serde_json::json!({"task_ids": [&task_id], "wait_ms": 5000})
+        } else {
+            serde_json::json!({"task_id": &task_id, "cursor": 0})
+        };
+        let provider =
+            serve_scripted_provider(&mut config, [scripted_tool_call(tool, arguments)]);
+        let path = thread
+            .session_mut()
+            .runtime_parts()
+            .writer
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let backup = path.with_extension("backup");
+        let (transcript, saved) = (path.clone(), backup.clone());
+        let workdir = cwd.path().to_path_buf();
+        let release_service = Arc::clone(&service);
+        let id = task_id.clone();
+        let request = ThreadTurnRequest::new("collect a finished command").with_event_observer(
+            Arc::new(move |event: &EventEnvelope| {
+                match event.event_type {
+                    EventType::ModelResponseCompleted => {
+                        release_shell_for_notice(&release_service, &workdir, &id)
+                    }
+                    EventType::ToolCallCompleted => {
+                        std::fs::rename(&transcript, &saved)?;
+                        std::fs::create_dir(&transcript)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }),
+        );
+        let result = thread.run_request(&config, &request, io::sink());
+        assert!(path.is_dir(), "{tool} did not reach its result: {result:?}");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+        provider.join().unwrap();
+        let notices = service.pending_completions();
+        assert_eq!(
+            notices
+                .iter()
+                .map(|notice| &notice.task_id)
+                .collect::<Vec<_>>(),
+            vec![&task_id],
+            "{tool}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn stopping_an_already_finished_command_withdraws_its_notice() {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+    use deepanvil_core::tool_types::ToolStatus;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "stop finished command").unwrap();
+    let (service, task_id) = start_shell_for_notice(&thread, &config, cwd.path());
+    let release_service = Arc::clone(&service);
+    let id = task_id.clone();
+    let workdir = cwd.path().to_path_buf();
+    let request = ThreadTurnRequest::new(format!("task_stop {task_id}")).with_event_observer(
+        Arc::new(move |event: &EventEnvelope| {
+            if event.event_type == EventType::ModelResponseCompleted
+                && !workdir.join("release-notice").exists()
+            {
+                release_shell_for_notice(&release_service, &workdir, &id);
+            }
+            Ok(())
+        }),
+    );
+    assert_eq!(
+        thread.run_request(&config, &request, io::sink()).unwrap(),
+        RunStatus::Success
+    );
+    let conversation = thread.session().conversation();
+    assert!(conversation.messages.iter().any(|message| matches!(message,
+        Message::Tool { content, terminal: Some(terminal), .. }
+            if terminal.status == ToolStatus::Failed && content.contains("task is already completed")
+    )));
+    assert_eq!(shell_completion_messages(conversation).count(), 0);
+    assert!(service.pending_completions().is_empty());
+}
+
+fn run_with_completion_during_final_answer(
+    max_turns: u32,
+) -> (
+    RuntimeThread,
+    RunConfig,
+    tempfile::TempDir,
+    RunStatus,
+    usize,
+) {
