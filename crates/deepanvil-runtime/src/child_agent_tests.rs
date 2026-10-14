@@ -1479,3 +1479,743 @@ fn run_child_compaction_fixture(
     let server_clock = clock.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let done_for_server = Arc::clone(&done);
+    let server = std::thread::spawn(move || {
+        let mut calls = 0;
+        'accept: while !done_for_server.load(Ordering::Relaxed) {
+            let (mut socket, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => panic!("accept child request: {error}"),
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) => continue 'accept,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue 'accept;
+                    }
+                    Err(error) => panic!("read child request: {error}"),
+                }
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut request_body = vec![0; length];
+            reader.read_exact(&mut request_body).unwrap();
+            calls += 1;
+            let request: serde_json::Value = serde_json::from_slice(&request_body).unwrap();
+            let last_message = request["messages"].as_array().unwrap().last().unwrap();
+            let content = last_message["content"].as_str().unwrap();
+            let replay_call = if retry { 4 } else { 3 };
+            if calls == replay_call {
+                assert!(content.starts_with("Write a checkpoint"));
+            } else if calls > replay_call {
+                assert!(content.starts_with("Summarize this collapsed conversation segment"));
+            }
+            let (status, content_type, body) = if calls <= 2 {
+                let chunk = serde_json::json!({"choices":[{"delta":{
+                    "content": if calls == 1 { "older evidence ".repeat(2_000) } else { "recent evidence ".repeat(900) },
+                    "reasoning_content":"check evidence",
+                    "tool_calls":[{"index":0,"id":format!("call-{calls}"),"function":{"name":"bash","arguments":"{\"command\":\"echo evidence\"}"}}]
+                },"finish_reason":"tool_calls"}]});
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            } else if retry && calls == 3 {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":{"message":"prompt_too_long"}}"#.to_string(),
+                )
+            } else if calls == replay_call
+                && let Some(clock) = &server_clock
+            {
+                // Expire only after the replay arrives, then hold its response
+                // until the deadline watcher cancels the in-flight request.
+                clock.advance(LEASE_LIMIT_MS + 1);
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                match socket.read(&mut [0]) {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    other => panic!("expired replay request stayed open: {other:?}"),
+                }
+                continue;
+            } else {
+                ("200 OK", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"short facts\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n".to_string())
+            };
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        calls
+    });
+    let mut config = config(Some(PRO_MODEL));
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("local-fixture".into());
+    config.base_url = Some(base_url);
+    if !retry {
+        config.model_runtime.soft_compact_token_limit = Some(1);
+    }
+    let request =
+        ChildAgentRequest::new("inspect repo".into(), SubagentType::General, None, 4, false);
+    BudgetClock::run(clock, || {
+        let mut lease = BudgetController::new(BudgetSpec::default())
+            .child_lease(BudgetSpec {
+                max_wall_time_ms: expire.then_some(LEASE_LIMIT_MS),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut tracker = CostTracker::new(None);
+        let observer = ChildAgentActivityObserver::new_fallible(|activity| {
+            if !expire && matches!(activity, ChildAgentActivity::Usage(_)) {
+                return Err(io::Error::other("usage observer failed"));
+            }
+            Ok(())
+        });
+        let result = run_child_agent_loop_with_tool_executor_observed(
+            &config,
+            ChildAgentLoopContext {
+                request: &request,
+                cwd: std::env::temp_dir().as_path(),
+                instructions: &ProjectInstructions::default(),
+                memory: &MemoryBlock::default(),
+                hooks: &HookRunner::default(),
+                child_cost_tracker: &mut tracker,
+                lease: Some(&mut lease),
+            },
+            Some(&observer),
+            |_, _, request| ChildAgentToolExecution {
+                should_stop: false,
+                result: ToolResult::completed(request, "done".into(), false),
+                child_cost: None,
+            },
+        );
+        done.store(true, Ordering::Relaxed);
+        (
+            result,
+            server.join().unwrap(),
+            lease.usage().cost_usd_micros,
+            crate::cost::usd_to_micros(tracker.totals().estimated_cost_usd),
+        )
+    })
+}
+
+#[test]
+fn child_compaction_settles_lease_before_publishing_usage() {
+    for retry in [false, true] {
+        let (result, calls, receipt, spent) = run_child_compaction_fixture(retry, false);
+        assert_eq!(
+            calls,
+            if retry { 5 } else { 4 },
+            "Flash fallback before expiry"
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "usage observer failed",
+            "retry={retry}"
+        );
+        assert!(spent > 0, "retry={retry}");
+        assert_eq!(receipt, spent, "retry={retry}");
+    }
+}
+
+#[test]
+fn child_compaction_stops_remote_requests_at_lease_deadline() {
+    for retry in [true, false] {
+        let (result, calls, _, spent) = run_child_compaction_fixture(retry, true);
+        let result = result.unwrap();
+        assert_eq!(
+            calls,
+            if retry { 4 } else { 3 },
+            "no Flash fallback after replay expires, retry={retry}"
+        );
+        assert_eq!(spent, 0, "the expired replay must not be billed");
+        assert!(result.error.unwrap().contains("wall_time_budget"));
+    }
+}
+
+/// What a `bash echo child` child costs when its one tool call was billed
+/// `fee`.
+fn child_cost_with_tool_fee(fee: deepanvil_core::tool_types::ToolServiceUsage) -> f64 {
+    let request = ChildAgentRequest::new(
+        "bash echo child".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut tracker = CostTracker::new(None);
+    run_child_agent_loop_with_tool_executor(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        |_setup, _cancel, tool_request| ChildAgentToolExecution {
+            should_stop: false,
+            result: ToolResult::completed(tool_request, "child tool ran".to_string(), false)
+                .with_service_usage(fee),
+            child_cost: None,
+        },
+    )
+    .expect("child loop runner should complete");
+    tracker.totals().estimated_cost_usd
+}
+
+#[test]
+fn a_child_tool_fee_reaches_the_child_cost() {
+    let unbilled = child_cost_with_tool_fee(deepanvil_core::tool_types::ToolServiceUsage::default());
+    let billed = child_cost_with_tool_fee(deepanvil_core::tool_types::ToolServiceUsage {
+        deepseek_searches: 1,
+        ..deepanvil_core::tool_types::ToolServiceUsage::default()
+    });
+
+    // One DeepSeek search: $0.75 per 1,000.
+    assert!(
+        (billed - unbilled - 0.00075).abs() < 1e-12,
+        "{billed} vs {unbilled}"
+    );
+}
+
+#[test]
+fn an_observed_child_publishes_its_tool_fee_at_once() {
+    let request = ChildAgentRequest::new(
+        "bash echo child".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut tracker = CostTracker::new(None);
+    let activities = RefCell::new(Vec::new());
+    let observer = ChildAgentActivityObserver::new(|activity| {
+        activities.borrow_mut().push(activity.clone());
+    });
+
+    run_child_agent_loop_with_tool_executor_observed(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        Some(&observer),
+        |_setup, _cancel, tool_request| ChildAgentToolExecution {
+            should_stop: false,
+            result: ToolResult::completed(tool_request, "searched".to_string(), false)
+                .with_service_usage(deepanvil_core::tool_types::ToolServiceUsage {
+                    deepseek_searches: 1,
+                    ..deepanvil_core::tool_types::ToolServiceUsage::default()
+                }),
+            child_cost: None,
+        },
+    )
+    .expect("child loop runner should complete");
+
+    drop(observer);
+    let activities = activities.into_inner();
+    let completed = activities
+        .iter()
+        .position(|activity| matches!(activity, ChildAgentActivity::ToolCompleted { .. }))
+        .expect("the tool completed");
+    assert!(
+        matches!(
+            activities.get(completed + 1),
+            Some(ChildAgentActivity::Usage(totals)) if totals.estimated_cost_usd >= 0.00075 - 1e-12
+        ),
+        "the fee is not reported right after the call: {activities:?}"
+    );
+}
+
+#[test]
+fn read_only_child_converges_to_a_tool_free_summary_turn() {
+    let request = ChildAgentRequest::new(
+        "mock_repeat_read 100".to_string(),
+        SubagentType::Explorer,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mut runtime_config = config(None);
+    runtime_config.subagents.max_investigation_turns = 20;
+    runtime_config.subagents.max_investigation_tool_calls = 2;
+    let mut tracker = CostTracker::new(None);
+    let mut tool_count = 0;
+
+    let result = run_child_agent_loop_with_tool_executor(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        |_setup, _cancel, tool_request| {
+            tool_count += 1;
+            assert_eq!(tool_request.name, ToolName::ReadFile);
+            ChildAgentToolExecution {
+                should_stop: false,
+                result: ToolResult::completed(tool_request, "evidence".to_string(), false),
+                child_cost: None,
+            }
+        },
+    )
+    .expect("read-only child should soft-land with a final report");
+
+    assert_eq!(result.status, RunStatus::Success);
+    assert_eq!(tool_count, 2);
+    let usage = result.budget_usage.expect("exact child usage");
+    assert_eq!(usage.tool_calls, 2);
+    assert_eq!(usage.turns, 3);
+    assert!(result.final_message.is_some());
+}
+
+#[test]
+fn hosted_child_kernel_enforces_read_only_convergence() {
+    let request = ChildAgentRequest::new(
+        "mock_repeat_read 100".to_string(),
+        SubagentType::Explorer,
+        None,
+        1,
+        false,
+    );
+    let mut runtime_config = config(None);
+    runtime_config.subagents.max_investigation_turns = 20;
+    runtime_config.subagents.max_investigation_tool_calls = 2;
+    let cancel = CancelToken::new();
+    let mut events = EventFactory::new("hosted-convergence".to_string());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = runtime(
+        &mut sink,
+        &mut events,
+        &cancel,
+        crate::agent_loop::execute_child_agent_loop::<Cursor<Vec<u8>>>,
+    );
+
+    let (result, _) = run_child_agent(&runtime_config, &request, &mut runtime);
+
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    assert!(result.final_message.is_some());
+    let usage = result.budget_usage.expect("hosted child usage");
+    assert!(usage.tool_calls <= 2, "{usage:?}");
+    assert_eq!(usage.turns, 3);
+}
+
+#[test]
+fn activity_sink_failure_before_tool_started_prevents_tool_execution() {
+    let request = ChildAgentRequest::new(
+        "bash echo child".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut tracker = CostTracker::new(None);
+    let tool_executed = RefCell::new(false);
+    let observer = ChildAgentActivityObserver::new_fallible(|activity| {
+        if matches!(activity, ChildAgentActivity::ToolStarted { .. }) {
+            return Err(io::Error::other("injected activity admission failure"));
+        }
+        Ok(())
+    });
+
+    let result = run_child_agent_loop_with_tool_executor_observed(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        Some(&observer),
+        |_setup, _cancel, _tool_request| {
+            *tool_executed.borrow_mut() = true;
+            panic!("tool execution must be fenced by ToolStarted activity admission")
+        },
+    );
+
+    assert!(result.is_err());
+    assert!(!*tool_executed.borrow());
+}
+
+#[test]
+fn observed_child_agent_stops_at_local_budget_after_emitting_exact_usage() {
+    let request = ChildAgentRequest::new(
+        "mock_usage".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mut runtime_config = config(None);
+    // Any provider spend crosses a 1-micro cost ceiling.
+    runtime_config.budget.max_cost_usd_micros = Some(1);
+    let mut tracker = CostTracker::new(None);
+    let activities = RefCell::new(Vec::new());
+    let observer = ChildAgentActivityObserver::new(|activity| {
+        activities.borrow_mut().push(activity.clone());
+    });
+
+    let result = run_child_agent_loop_with_tool_executor_observed(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        Some(&observer),
+        |_setup, _cancel, _tool_request| {
+            panic!("budget-exhausted child must not execute provider-requested tools")
+        },
+    )
+    .expect("child loop should report budget exhaustion");
+
+    assert_eq!(result.status, RunStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("budget stopped"))
+    );
+    let totals = tracker.totals();
+    assert_eq!(totals.input_tokens, 120);
+    assert_eq!(totals.output_tokens, 30);
+    assert_eq!(totals.cache_tokens, 10);
+    let budget_usage = result
+        .budget_usage
+        .expect("budget-stopped child still returns its consumed receipt");
+    assert_eq!(budget_usage.turns, 1);
+    assert_eq!(
+        budget_usage.cost_usd_micros,
+        crate::cost::usd_to_micros(totals.estimated_cost_usd),
+        "the lease receipt includes provider spend"
+    );
+    let usage_events = activities
+        .borrow()
+        .iter()
+        .filter_map(|activity| match activity {
+            ChildAgentActivity::Usage(usage) => Some(*usage),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage_events, vec![totals]);
+}
+
+#[test]
+fn run_child_agent_with_tool_executor_applies_override_and_runs_loop() {
+    let request = ChildAgentRequest::new(
+        "bash echo child".to_string(),
+        SubagentType::General,
+        Some(FLASH_MODEL.to_string()),
+        3,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut saw_child_config = false;
+    let mut tool_count = 0;
+
+    let (result, _tracker) = run_child_agent_with_tool_executor(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+        &HookRunner::default(),
+        |child_config, child_request, _tool_context, _cancel, tool_request| {
+            saw_child_config = true;
+            tool_count += 1;
+            assert_eq!(child_config.model.as_deref(), Some(FLASH_MODEL));
+            assert_eq!(child_request.depth, 3);
+            assert_eq!(tool_request.name, ToolName::Bash);
+            ChildAgentToolExecution {
+                should_stop: false,
+                result: ToolResult::completed(tool_request, "child tool ran".to_string(), false),
+                child_cost: None,
+            }
+        },
+    );
+
+    assert_eq!(result.status, RunStatus::Success);
+    assert!(saw_child_config);
+    assert_eq!(tool_count, 1);
+}
+
+#[test]
+fn run_child_agent_prompt_with_tool_executor_builds_runtime_request() {
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut saw_request = false;
+
+    let (result, _tracker) = run_child_agent_prompt_with_tool_executor(
+        &runtime_config,
+        ChildAgentPromptContext {
+            prompt: "bash echo child".to_string(),
+            subagent_type: &SubagentType::General,
+            subagent_model: Some(FLASH_MODEL.to_string()),
+            subagent_depth: 4,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+        },
+        |child_config, child_request, _tool_context, _cancel, tool_request| {
+            saw_request = true;
+            assert_eq!(child_config.model.as_deref(), Some(FLASH_MODEL));
+            assert_eq!(child_request.prompt.as_str(), "bash echo child");
+            assert!(matches!(
+                &child_request.subagent_type,
+                SubagentType::General
+            ));
+            assert_eq!(child_request.depth, 4);
+            assert_eq!(tool_request.name, ToolName::Bash);
+            ChildAgentToolExecution {
+                should_stop: false,
+                result: ToolResult::completed(tool_request, "child tool ran".to_string(), false),
+                child_cost: None,
+            }
+        },
+    );
+
+    assert_eq!(result.status, RunStatus::Success);
+    assert!(saw_request);
+}
+
+#[test]
+fn fold_child_agent_tool_result_merges_cost_and_records_model_context() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let tool_request = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("echo hi".to_string()),
+        raw_arguments: None,
+    };
+    let result = ToolResult::completed(&tool_request, "hello from tool".to_string(), false);
+    let mut nested_cost = CostTracker::new(Some(deepanvil_core::model::PRO_MODEL));
+    nested_cost.add_usage(Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_tokens: 0,
+    });
+    let mut tracker = CostTracker::new(None);
+
+    let fold = fold_child_agent_tool_result(
+        &mut setup,
+        &tool_request,
+        false,
+        result,
+        Some(nested_cost),
+        &mut tracker,
+    );
+
+    assert!(matches!(fold, ChildAgentToolResultFold::Continue));
+    assert!(tracker.totals().total_tokens() > 0);
+    assert!(matches!(
+        setup.conversation.messages.last(),
+        Some(Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        }) if tool_call_id == "tool-1" && content.contains("hello from tool")
+    ));
+}
+
+#[test]
+fn fold_child_agent_tool_result_turns_stop_into_failed_child_result() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let tool_request = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("exit 1".to_string()),
+        raw_arguments: None,
+    };
+    let result = ToolResult::failed(&tool_request, "tool failed", Some(1));
+    let mut tracker = CostTracker::new(None);
+
+    let fold =
+        fold_child_agent_tool_result(&mut setup, &tool_request, true, result, None, &mut tracker);
+
+    match fold {
+        ChildAgentToolResultFold::Stop(result) => {
+            assert_eq!(result.status, RunStatus::Failed);
+            assert_eq!(result.error.as_deref(), Some("tool failed"));
+        }
+        ChildAgentToolResultFold::Continue => panic!("should_stop should stop child execution"),
+    }
+    assert!(matches!(
+        setup.conversation.messages.last(),
+        Some(Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        }) if tool_call_id == "tool-1" && content.contains("tool failed")
+    ));
+}
+
+#[test]
+fn fold_child_agent_tool_result_preserves_cancelled_child_result() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let tool_request = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("sleep 30".to_string()),
+        raw_arguments: None,
+    };
+    let result = ToolResult::cancelled(&tool_request, "turn interrupted", Some(130));
+    let mut tracker = CostTracker::new(None);
+
+    let fold =
+        fold_child_agent_tool_result(&mut setup, &tool_request, true, result, None, &mut tracker);
+
+    match fold {
+        ChildAgentToolResultFold::Stop(result) => {
+            assert_eq!(result.status, RunStatus::Cancelled);
+            assert_eq!(result.error.as_deref(), Some("turn interrupted"));
+        }
+        ChildAgentToolResultFold::Continue => panic!("should_stop should stop child execution"),
+    }
+}
+
+#[test]
+fn stopping_child_tool_result_closes_three_call_sibling_boundary() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let tool_requests = ["tool-1", "tool-2", "tool-3"]
+        .into_iter()
+        .map(|id| ToolRequest {
+            id: id.to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(format!("echo {id}")),
+            raw_arguments: None,
+        })
+        .collect::<Vec<_>>();
+    let raw_calls = tool_requests
+        .iter()
