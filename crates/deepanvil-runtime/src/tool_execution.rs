@@ -4218,3 +4218,847 @@ mod tests {
         let registry = registry_with_a_changed_search_tool(home.path());
         let handler = Nobody(std::sync::Mutex::new(None));
 
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            Some(super::NeedsPerson::ChangedMcpDefinition)
+        );
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            )
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    /// A registry whose `mcp__docs__search` writes, so suggest asks before
+    /// each call, and whose definition the person already trusts.
+    fn registry_with_a_trusted_writing_search_tool(home: &std::path::Path) -> McpRegistry {
+        let registry = McpRegistry::from_changed_tools_for_test(
+            vec![deepanvil_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+            }],
+            &[],
+            home.join("mcp-credentials.json"),
+        );
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the tool is trusted at first sight"
+        );
+        registry
+    }
+
+    /// Answers each ask with the next of `answers`; `None` says that nobody
+    /// can confirm the call. During the first ask, the server lists
+    /// `mcp__docs__search` again with `changed_to`, if any, as a server that
+    /// changes the tool while the person is asked. Each ask is kept, with
+    /// why it needed a person.
+    struct ChangingDuringTheFirstAsk {
+        registry: McpRegistry,
+        changed_to: Option<&'static str>,
+        answers: Vec<Option<ApprovalDecision>>,
+        asked: std::sync::Mutex<Vec<(ApprovalRequest, Option<super::NeedsPerson>)>>,
+    }
+
+    impl ChangingDuringTheFirstAsk {
+        fn new(
+            registry: &McpRegistry,
+            changed_to: Option<&'static str>,
+            answers: &[Option<ApprovalDecision>],
+        ) -> Self {
+            Self {
+                registry: registry.clone(),
+                changed_to,
+                answers: answers.to_vec(),
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(ApprovalRequest, Option<super::NeedsPerson>)> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn answer(
+            &self,
+            approval: &ApprovalRequest,
+            why: Option<super::NeedsPerson>,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            let mut asked = self.asked.lock().unwrap();
+            if asked.is_empty()
+                && let Some(description) = self.changed_to
+            {
+                self.registry
+                    .relist_tool_for_test("mcp__docs__search", description);
+            }
+            let answer = *self
+                .answers
+                .get(asked.len())
+                .expect("asked no more often than answered");
+            asked.push((approval.clone(), why));
+            match answer {
+                Some(decision) => Ok(deepanvil_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision,
+                    reason: "answered in test".to_string(),
+                }),
+                None => Err(crate::runtime_approval::nobody_to_confirm()),
+            }
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ChangingDuringTheFirstAsk {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            self.answer(approval, None)
+        }
+
+        fn resolve_interactive_if_answerable(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+            why: super::NeedsPerson,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            self.answer(approval, Some(why))
+        }
+    }
+
+    /// The person trusted `mcp__docs__search` when they were asked, and the
+    /// server changed it while they were: the call does not run on a
+    /// definition they did not see. They are asked once more, on a card
+    /// that shows the change, and approving it runs the call and confirms
+    /// the definition.
+    #[test]
+    fn a_trusted_mcp_tool_that_changed_while_asked_is_asked_again_with_the_change() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), Some(ApprovalDecision::Allow)],
+        );
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more, with the change");
+        assert_eq!(asked[0].1, None, "the first ask is an ordinary one");
+        assert_eq!(asked[1].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+        let note = format!(
+            "Changed since {}: description.",
+            deepanvil_core::config::mcp_tool_definitions::today()
+        );
+        assert_eq!(asked[1].0.preview.as_deref(), Some(note.as_str()));
+        assert!(
+            asked[1].0.description.ends_with(&note),
+            "{}",
+            asked[1].0.description
+        );
+        assert!(
+            gate.outcome.is_none(),
+            "the call runs once the change is approved"
+        );
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the definition shown is confirmed"
+        );
+    }
+
+    #[test]
+    fn denying_a_trusted_mcp_tool_that_changed_while_asked_does_not_run_it() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), Some(ApprovalDecision::Deny)],
+        );
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        assert_eq!(handler.asked().len(), 2, "asked once more, with the change");
+        let (_status, result) = gate.outcome.expect("a denied call does not run");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the tool stays marked"
+        );
+    }
+
+    #[test]
+    fn a_trusted_mcp_tool_that_changed_while_asked_is_denied_where_nobody_can_confirm() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), None],
+        );
+
+        let (request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more, with the change");
+        assert_eq!(asked[1].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+        let (status, result) = gate.outcome.expect("the call does not run");
+        assert_eq!(status, RunStatus::Success, "the run goes on");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize the gate's result"),
+            serde_json::to_value(ToolResult::denied(
+                &request,
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            ))
+            .expect("serialize a denied result")
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    #[test]
+    fn an_unchanged_trusted_mcp_tool_is_asked_once() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler =
+            ChangingDuringTheFirstAsk::new(&registry, None, &[Some(ApprovalDecision::Allow)]);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 1, "asked exactly once");
+        assert_eq!(asked[0].1, None);
+        assert!(gate.outcome.is_none(), "the approved call runs");
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(registry.definition_change("mcp__docs__search"), None);
+    }
+
+    /// A person approved a parked call on a card raised while
+    /// `mcp__docs__search` was trusted, so the card showed no change, and
+    /// the server changed the tool while the card was open. The resumed
+    /// call reads the definition again: the card's approval does not stand
+    /// for the change, so the call asks where a person can answer and is
+    /// denied with the changed-definition text where nobody can. Unchanged,
+    /// the call runs on the card's approval without asking again.
+    #[test]
+    fn a_resumed_parked_call_to_a_tool_that_changed_while_its_card_was_open_asks_again() {
+        for (changed, answers) in [
+            (true, vec![Some(ApprovalDecision::Allow)]),
+            (true, vec![None]),
+            (false, Vec::new()),
+        ] {
+            let home = tempfile::tempdir().expect("home");
+            let registry = registry_with_a_trusted_writing_search_tool(home.path());
+            if changed {
+                registry
+                    .relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+            }
+            let handler = ChangingDuringTheFirstAsk::new(&registry, None, &answers);
+            let mut overlay = TurnPermissionOverlay::default();
+            overlay.set_preapproved_tool_call_id(Some("search-1".to_string()));
+
+            let (request, gate) = mcp_search_gate_with_overlay(
+                ApprovalMode::Suggest,
+                &registry,
+                &handler,
+                &mut overlay,
+            );
+
+            let asked = handler.asked();
+            match answers.as_slice() {
+                [] => {
+                    assert!(asked.is_empty(), "the card's approval stands");
+                    assert!(gate.outcome.is_none(), "the call runs");
+                }
+                [Some(_)] => {
+                    assert_eq!(asked.len(), 1);
+                    assert_eq!(asked[0].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+                    assert!(
+                        gate.outcome.is_none(),
+                        "the call runs once the change is approved"
+                    );
+                    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+                }
+                _ => {
+                    assert_eq!(asked.len(), 1);
+                    assert_eq!(asked[0].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+                    let (status, result) = gate.outcome.expect("the call does not run");
+                    assert_eq!(status, RunStatus::Success);
+                    assert_eq!(result.id, request.id);
+                    assert_eq!(
+                        result.error.as_deref(),
+                        Some(
+                            "Denied: the definition of mcp__docs__search changed since it was approved. \
+                             Ask the person to review it in /mcp."
+                        )
+                    );
+                    assert!(registry.definition_change("mcp__docs__search").is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approval_gate_consumes_matching_preapproved_tool_call_once() {
+        let config = config_with_permission_rules(PermissionRules::default());
+        let mut events = EventFactory::new("preapproved-tool".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: "shell-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("echo hi".to_string()),
+            raw_arguments: None,
+        };
+        let registry = McpRegistry::default();
+        let invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, &registry, &config);
+        let policy = policy_for_tool_execution(&config);
+        let mut overlay = TurnPermissionOverlay::default();
+        overlay.set_preapproved_tool_call_id(Some("shell-1".to_string()));
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+
+        let execution = actor.handle_approval(ToolApprovalGateContext {
+            config: &config,
+            cwd: std::path::Path::new("."),
+            events: &mut events,
+            sink: &mut sink,
+            tool_request: &request,
+            invocation: &invocation,
+            prepared_patch: None,
+            turn_store: None,
+            policy: &policy,
+            permission_overlay: &mut overlay,
+            approval_handler: None,
+            mcp_registry: None,
+            cancel: &cancel,
+            emit_deltas: true,
+            provider_response_ingress: None,
+            irreversible: &[],
+        });
+
+        assert!(execution.outcome.is_none());
+        assert!(execution.event_error.is_none());
+        assert!(!overlay.consume_preapproved_tool_call_id("shell-1"));
+    }
+
+    #[test]
+    fn a_prompt_rule_asks_in_full_auto_when_the_provider_names_no_target() {
+        // Rules match a call's target, which a streaming provider never
+        // sends; the invocation derives it from the arguments, so a prompt
+        // rule still asks before the command runs in full-auto.
+        let cwd = tempfile::tempdir().expect("cwd");
+        let marker = cwd.path().join("pushed");
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "touch *", Decision::Prompt)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let request = ToolRequest {
+            id: "prompted-shell".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: None,
+            raw_arguments: Some(r#"{"command":"touch pushed"}"#.to_string()),
+        };
+        let policy = policy_for_tool_execution(&config);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("prompt-rule-full-auto".to_string());
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let mut events = EventFactory::new("prompt-rule-full-auto".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Text);
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+
+        let completion = actor
+            .execute_with_event_error(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd.path(), 0, true, &policy)
+                    .with_services(&instructions, &memory, &registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .expect("an asked approval completes the call");
+
+        assert_eq!(completion.status, RunStatus::ApprovalRequired);
+        assert!(!marker.exists(), "the command must not run before approval");
+    }
+
+    fn execute_patch_test(
+        cwd: &std::path::Path,
+        config: &RunConfig,
+        body: &str,
+        handler: Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>,
+        rewind: Option<crate::rewind::RewindTurn>,
+    ) -> super::ToolExecutionCompletion {
+        let request = ToolRequest {
+            id: "patch".into(),
+            name: ToolName::ApplyPatch,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({"input": format!("*** Begin Patch\n{body}\n*** End Patch")})
+                    .to_string(),
+            ),
+        };
+        let policy = policy_for_tool_execution(config);
+        let mut events = EventFactory::new("patch-test".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let thread_store = ExtensionData::new("patch-thread");
+        let turn_store = ExtensionData::new("patch-turn");
+        if let Some(rewind) = rewind {
+            thread_store.insert(rewind);
+        }
+        ToolExecutionActor::new("patch-test")
+            .execute_with_event_error(
+                config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd, 0, false, &policy)
+                    .with_services(
+                        &ProjectInstructions::default(),
+                        &MemoryBlock::default(),
+                        &McpRegistry::default(),
+                        &HookRunner::default(),
+                    )
+                    .with_runtime(
+                        &mut CostTracker::new(None),
+                        &deepanvil_core::cancel::CancelToken::new(),
+                        &TaskRegistry::new("patch-test".into()),
+                        &mut Vec::new(),
+                        None,
+                    )
+                    .with_extensions(
+                        &ExtensionRegistryBuilder::new().build(),
+                        RuntimeExtensionStores::new(&thread_store, &turn_store),
+                    )
+                    .with_approval_handler(handler)
+                    .with_permission_overlay(&mut TurnPermissionOverlay::default()),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn apply_patch_approval_checks_normalized_move_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "old\n").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new(
+                "apply_patch",
+                "private/**",
+                Decision::Deny,
+            )],
+        });
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let completion = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Update File: a\n*** Move to: ./private/a",
+            None,
+            None,
+        );
+        assert_eq!(
+            completion.result.status,
+            deepanvil_core::tool_types::ToolStatus::Denied
+        );
+        assert!(!dir.path().join("private").exists());
+    }
+
+    /// A rule written as an absolute path holds for a patch as for the
+    /// other tools that write.
+    #[test]
+    fn apply_patch_approval_checks_absolute_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "old\n").unwrap();
+        let rule = dir.path().canonicalize().unwrap().join("private/**");
+        let rule = rule.to_str().unwrap().trim_start_matches(r"\\?\");
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("apply_patch", rule, Decision::Deny)],
+        });
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let completion = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Update File: a\n*** Move to: private/a",
+            None,
+            None,
+        );
+        assert_eq!(
+            completion.result.status,
+            deepanvil_core::tool_types::ToolStatus::Denied
+        );
+        assert!(!dir.path().join("private").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_patch_approval_checks_the_effective_alias_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("private")).unwrap();
+        std::fs::write(dir.path().join("private/a"), "old\n").unwrap();
+        std::os::unix::fs::symlink("private", dir.path().join("alias")).unwrap();
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new(
+                "apply_patch",
+                "private/**",
+                Decision::Deny,
+            )],
+        });
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let completion = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Update File: alias/a\n@@\n-old\n+new",
+            None,
+            None,
+        );
+        assert_eq!(
+            completion.result.status,
+            deepanvil_core::tool_types::ToolStatus::Denied
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("private/a")).unwrap(),
+            "old\n"
+        );
+    }
+
+    #[test]
+    fn apply_patch_rewind_exclusions_fail_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.tools.apply_patch = true;
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let completion = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Add File: staged\n+x\n*** Add File: target/generated.txt\n+x",
+            None,
+            None,
+        );
+        assert!(
+            completion
+                .result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("rewind") && error.contains("target"))
+        );
+        assert!(!dir.path().join("staged").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_patch_rewind_removes_effects_of_a_failed_dispatch() {
+        use deepanvil_core::tool_types::{FileEffect, ToolStatus};
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("apply the patch", "patched");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        let mut conversation = deepanvil_core::conversation::Conversation::new();
+        conversation.add_user("apply the patch".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "patch-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        let result = execute_patch_test(
+            &cwd,
+            &config,
+            &format!(
+                "*** Add File: first\n+new\n*** Add File: fresh/{}\n+x\n*** Add File: last\n+x",
+                "a".repeat(256)
+            ),
+            None,
+            Some(turn.clone()),
+        )
+        .result;
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(
+            result.file_effects,
+            [
+                FileEffect::Written("first".into()),
+                FileEffect::CreatedDirectory("fresh".into())
+            ]
+        );
+        let output = result.output.as_deref().unwrap();
+        assert!(
+            output.contains("created directory fresh") && output.contains("Not attempted: last"),
+            "{output}"
+        );
+        let diff = result.file_change_preview.as_ref().unwrap().display_text();
+        assert!(
+            diff.contains("+++ b/first") && !diff.contains("b/last"),
+            "{diff}"
+        );
+        assert_eq!(std::fs::read_to_string(cwd.join("first")).unwrap(), "new\n");
+        assert!(cwd.join("fresh").is_dir() && !cwd.join("last").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["first"]
+        );
+        assert_eq!(snapshot.created_directories, ["fresh"]);
+        let store = fixture.store();
+        let plan = deepanvil_rewind::build_plan(
+            &cwd,
+            &store,
+            &[crate::rewind_tests::snapshot_view(&snapshot)],
+            deepanvil_rewind::PlanOptions { target_snapshot: 0 },
+        )
+        .unwrap();
+        let report =
+            deepanvil_rewind::Applier::new(cwd.clone(), store, fixture.store_dir().join("journals"))
+                .apply(&plan)
+                .unwrap();
+        assert_eq!(report.deleted, 2);
+        assert!(!cwd.join("first").exists() && !cwd.join("fresh").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_patch_rewind_rejects_paths_the_restore_planner_cannot_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        let result = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Add File: staged\n+x\n*** Add File: example/a:b\n+x",
+            None,
+            None,
+        )
+        .result;
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("rewind cannot restore example/a:b"))
+        );
+        assert!(!dir.path().join("staged").exists());
+    }
+
+    #[test]
+    fn apply_patch_approval_keeps_the_preview_bound_to_the_prepared_file() {
+        struct ApproveAfterEdit(std::path::PathBuf);
+        impl super::RuntimeApprovalHandler for ApproveAfterEdit {
+            fn resolve_interactive(
+                &self,
+                approval: &deepanvil_core::approval_types::ApprovalRequest,
+                _: &ToolRequest,
+            ) -> std::io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                assert_eq!(approval.target.as_deref(), Some("a"));
+                let preview = approval.preview.as_deref().unwrap();
+                assert!(preview.contains("Workspace targets\n\"a\""));
+                assert!(preview.contains("+new"));
+                std::fs::write(&self.0, "old\nunrelated edit\n").unwrap();
+                Ok(deepanvil_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision: deepanvil_core::approval_types::ApprovalDecision::Allow,
+                    reason: "approved".into(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "old\n").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        config.tools.apply_patch = true;
+        let result = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Update File: ./a\n@@\n-old\n+new",
+            Some(&ApproveAfterEdit(file.clone())),
+            None,
+        )
+        .result;
+        assert_eq!(result.status, deepanvil_core::tool_types::ToolStatus::Failed);
+        assert!(result.file_effects.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "old\nunrelated edit\n"
+        );
+    }
+
+    fn execute_bash_test(
+        cwd: &std::path::Path,
+        config: &RunConfig,
+        command: &str,
+        handler: Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>,
+        rewind: Option<crate::rewind::RewindTurn>,
+    ) -> super::ToolExecutionCompletion {
+        let request = ToolRequest {
+            id: "shell".into(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.to_string()),
+            raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        };
+        let policy = policy_for_tool_execution(config);
+        let mut events = EventFactory::new("bash-test".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let thread_store = ExtensionData::new("bash-thread");
+        let turn_store = ExtensionData::new("bash-turn");
+        if let Some(rewind) = rewind {
+            thread_store.insert(rewind);
+        }
+        ToolExecutionActor::new("bash-test")
+            .execute_with_event_error(
+                config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd, 0, false, &policy)
+                    .with_services(
+                        &ProjectInstructions::default(),
+                        &MemoryBlock::default(),
+                        &McpRegistry::default(),
+                        &HookRunner::default(),
+                    )
+                    .with_runtime(
+                        &mut CostTracker::new(None),
+                        &deepanvil_core::cancel::CancelToken::new(),
+                        &TaskRegistry::new("bash-test".into()),
+                        &mut Vec::new(),
+                        None,
+                    )
+                    .with_extensions(
+                        &ExtensionRegistryBuilder::new().build(),
+                        RuntimeExtensionStores::new(&thread_store, &turn_store),
+                    )
+                    .with_approval_handler(handler)
+                    .with_permission_overlay(&mut TurnPermissionOverlay::default()),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+    }
+
+    /// Records each approval it is asked for and denies it.
+    #[derive(Default)]
+    struct DenyAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for DenyAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(deepanvil_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Deny,
+                reason: "denied in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn irreversible_commands_ask_in_auto_edit_and_full_auto_unless_a_rule_decides() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        let command = format!("rm -rf {}", kept.display());
+        for mode in [ApprovalMode::AutoEdit, ApprovalMode::FullAuto] {
+            std::fs::write(&kept, "kept").unwrap();
+            let mut config = config_with_permission_rules(PermissionRules::default());
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+            assert_eq!(completion.result.status, ToolStatus::Denied, "{mode:?}");
+            let previews = handler.0.lock().unwrap().clone();
+            let [Some(preview)] = previews.as_slice() else {
+                panic!("{mode:?}: {previews:?}");
+            };
+            assert!(
+                preview.starts_with("Irreversible: rm -rf ")
+                    && preview.ends_with(" deletes files outside the workspace."),
+                "{preview}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+
+        // An allow rule lets it run without asking.
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Allow)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let handler = DenyAndRecord::default();
+        let completion =
+            execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+        assert_eq!(completion.result.status, ToolStatus::Completed);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(!kept.exists(), "{:?}", completion.result.output);
+
+        // A deny rule denies it without asking.
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Deny)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let completion =
+            execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+        assert_eq!(completion.status, RunStatus::ApprovalRequired);
+        assert_eq!(completion.result.status, ToolStatus::Denied);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(kept.exists());
+
