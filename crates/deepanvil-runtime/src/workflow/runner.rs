@@ -1540,3 +1540,774 @@ impl WorkflowRunner {
             "cached 1 agent".to_string()
         } else {
             format!("cached {cached_agents} agents")
+        };
+        let summary = if cached_agents > 0 {
+            format!("{result} ({cache_summary})")
+        } else {
+            result.clone()
+        };
+
+        state.status = WorkflowRunStatus::Completed;
+        state.final_summary = Some(summary.clone());
+        self.state.write_state(&state)?;
+        let counters = gate.snapshot()?;
+        self.write_evidence_for_state(&state, Some(&counters))?;
+        let status_line = workflow_status_line(
+            &state,
+            &counts,
+            &counters,
+            self.config.workflows.max_concurrent_agents,
+            gate.budget()?,
+        );
+        self.refresh_task_progress(&task_id, &state)?;
+        self.tasks
+            .complete(&task_id, result.clone())
+            .map_err(io::Error::other)?;
+        let _ = self.state.mark_worker_exited(&run_id);
+
+        Ok(WorkflowLaunchResult {
+            task_id: task_id.clone(),
+            output: WorkflowOutput {
+                status: "completed".to_string(),
+                task_id,
+                task_type: Some(task_type_name(TaskType::Workflow).to_string()),
+                workflow_name: Some(resolved.meta.name),
+                run_id: Some(run_id),
+                summary: Some(summary.clone()),
+                transcript_dir: Some(transcript_dir.display().to_string()),
+                script_path: Some(resolved.persisted_path.display().to_string()),
+                session_url: None,
+                budget: gate.budget()?,
+            },
+            summary,
+            status_line,
+        })
+    }
+
+    fn reconcile_task_list_claims(&self, run_id: &str) -> io::Result<()> {
+        match self.state.open_artifact(run_id, "task-lists.json") {
+            Ok(file) => {
+                drop(file);
+                WorkflowIpcContext::reconcile_verified_claims(
+                    &self.state.task_lists_path(run_id),
+                    || self.state.open_artifact(run_id, "task-lists.json"),
+                )
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn resumed_spent_tokens(&self, resume_from: Option<&str>) -> io::Result<u64> {
+        resume_from
+            .map(|run_id| {
+                self.state.agent_summaries(run_id).map(|agents| {
+                    agents
+                        .into_iter()
+                        .filter_map(|agent| agent.usage)
+                        .map(UsageTotals::total_tokens)
+                        .sum()
+                })
+            })
+            .transpose()
+            .map(|spent| spent.unwrap_or_default())
+    }
+
+    /// Records on the workflow's task what the agent whose output it reuses
+    /// read when it ran, so the workflow passes it on as if the agent had run
+    /// again.
+    fn pass_on_what_a_cached_agent_read(
+        &self,
+        task_id: &str,
+        resume_run_id: &str,
+        call: &AgentCall,
+        hash: &str,
+        workflow_limits: &deepanvil_core::config::WorkflowConfig,
+    ) {
+        if let Some(read) =
+            self.what_a_cached_agent_read(resume_run_id, call, hash, workflow_limits)
+        {
+            let _ = self.tasks.record_external_read(task_id, &read);
+        }
+    }
+
+    fn what_a_cached_agent_read(
+        &self,
+        resume_run_id: &str,
+        call: &AgentCall,
+        hash: &str,
+        workflow_limits: &deepanvil_core::config::WorkflowConfig,
+    ) -> Option<String> {
+        let record = self
+            .state
+            .find_agent_record(resume_run_id, &call.call_path, hash)
+            .ok()
+            .flatten();
+        let earlier = self
+            .state
+            .load_run(resume_run_id)
+            .ok()
+            .filter(|run| self.tasks.get(&run.task_id).is_some());
+        let (Some(record), Some(earlier)) = (record, earlier) else {
+            // Nothing here says what the agent read: it counts as having read
+            // whatever its tools could.
+            return workflow_agent_outside_tool(call, workflow_limits)
+                .map(|tool| format!("a cached workflow agent with {tool}"));
+        };
+        if record.status == WorkflowAgentStatus::Cached {
+            // That run reused the output as well, and passed on what it read.
+            return self.tasks.external_read_in_tree(&earlier.task_id);
+        }
+        // The tasks that run started for this call, one per attempt.
+        let description = format!("workflow {}", call.call_path);
+        let attempts = self.tasks.records_snapshot().unwrap_or_default();
+        attempts
+            .iter()
+            .filter(|task| {
+                task.parent_task_id.as_deref() == Some(earlier.task_id.as_str())
+                    && task.description == description
+            })
+            .find_map(|task| self.tasks.external_read_in_tree(&task.id))
+            // A run recorded before reads were kept still lists the agent's
+            // own tool calls.
+            .or_else(|| outside_read_in_tool_events(&record.tool_events))
+    }
+
+    fn answer_agent_call(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        resume_from: Option<&str>,
+        restart_phase: Option<&str>,
+        transcript_dir: &std::path::Path,
+        call: AgentCall,
+        cached_agents: Arc<AtomicU32>,
+        gate: &Arc<WorkflowExecutionGate>,
+        workflow_ipc: &WorkflowIpcContext,
+        workflow_limits: &deepanvil_core::config::WorkflowConfig,
+        workflow_cancel: &CancelToken,
+    ) -> io::Result<HostCommand> {
+        let hash = input_hash(&call.prompt, &call.opts);
+        if self.workflow_stop_requested(run_id, task_id, workflow_cancel)? {
+            self.record_cancelled_agent(
+                run_id,
+                task_id,
+                transcript_dir,
+                &call,
+                &hash,
+                1,
+                1,
+                &[],
+                now_ms(),
+            )?;
+            return Ok(HostCommand::AgentError {
+                call_id: call.call_id,
+                error: STOP_REQUESTED_ERROR.to_string(),
+            });
+        }
+        if self.wait_while_paused(run_id, task_id, workflow_cancel)? {
+            self.record_cancelled_agent(
+                run_id,
+                task_id,
+                transcript_dir,
+                &call,
+                &hash,
+                1,
+                1,
+                &[],
+                now_ms(),
+            )?;
+            return Ok(HostCommand::AgentError {
+                call_id: call.call_id,
+                error: STOP_REQUESTED_ERROR.to_string(),
+            });
+        }
+        if let Some(resume_run_id) = resume_from
+            && !call_path_matches_phase(&call.call_path, restart_phase)
+        {
+            if let Some(cached_value) =
+                self.state
+                    .find_cached_agent_value(resume_run_id, &call.call_path, &hash)?
+            {
+                cached_agents.fetch_add(1, Ordering::Relaxed);
+                self.pass_on_what_a_cached_agent_read(
+                    task_id,
+                    resume_run_id,
+                    &call,
+                    &hash,
+                    workflow_limits,
+                );
+                let normalized_cached_value = normalize_cached_agent_result(&call, cached_value);
+                if let Err(error_message) =
+                    validate_workflow_agent_schema(&call, &normalized_cached_value)
+                {
+                    let transcript_path =
+                        write_agent_transcript(transcript_dir, &call, &error_message, true)?;
+                    self.state.record_agent_completed(
+                        run_id,
+                        WorkflowAgentRecord {
+                            call_id: call.call_id.clone(),
+                            call_path: call.call_path.clone(),
+                            phase: call.phase.clone(),
+                            prompt: call.prompt.clone(),
+                            opts: call.opts.clone(),
+                            team: workflow_agent_team(&call.opts),
+                            input_hash: hash,
+                            status: WorkflowAgentStatus::Failed,
+                            attempt: 1,
+                            max_attempts: 1,
+                            previous_errors: Vec::new(),
+                            output: Some(normalized_cached_value),
+                            error: Some(error_message.clone()),
+                            transcript_path: Some(transcript_path.display().to_string()),
+                            started_at_ms: Some(now_ms()),
+                            completed_at_ms: Some(now_ms()),
+                            usage: None,
+                            task: None,
+                            tool_events: Vec::new(),
+                            continuation: None,
+                        },
+                    )?;
+                    if let Ok(state) = self.state.load_run(run_id) {
+                        let _ = self.refresh_task_progress(task_id, &state);
+                    }
+                    return Ok(HostCommand::AgentError {
+                        call_id: call.call_id,
+                        error: error_message,
+                    });
+                }
+                let output = result_to_summary(&normalized_cached_value);
+                let transcript_path = write_agent_transcript(transcript_dir, &call, &output, true)?;
+                self.state.record_agent_completed(
+                    run_id,
+                    WorkflowAgentRecord {
+                        call_id: call.call_id.clone(),
+                        call_path: call.call_path.clone(),
+                        phase: call.phase.clone(),
+                        prompt: call.prompt.clone(),
+                        opts: call.opts.clone(),
+                        team: workflow_agent_team(&call.opts),
+                        input_hash: hash,
+                        status: WorkflowAgentStatus::Cached,
+                        attempt: 1,
+                        max_attempts: 1,
+                        previous_errors: Vec::new(),
+                        output: Some(normalized_cached_value.clone()),
+                        error: None,
+                        transcript_path: Some(transcript_path.display().to_string()),
+                        started_at_ms: Some(now_ms()),
+                        completed_at_ms: Some(now_ms()),
+                        usage: None,
+                        task: None,
+                        tool_events: Vec::new(),
+                        continuation: None,
+                    },
+                )?;
+                if let Ok(state) = self.state.load_run(run_id) {
+                    let _ = self.refresh_task_progress(task_id, &state);
+                }
+                return Ok(HostCommand::AgentResult {
+                    call_id: call.call_id,
+                    result: normalized_cached_value,
+                });
+            }
+        }
+
+        let mut continuation_selector = resume_from
+            .filter(|_| !call_path_matches_phase(&call.call_path, restart_phase))
+            .map(|resume_run_id| {
+                self.state
+                    .find_agent_record(resume_run_id, &call.call_path, &hash)
+            })
+            .transpose()?
+            .flatten()
+            .and_then(|record| record.continuation);
+        if continuation_selector
+            .as_ref()
+            .is_some_and(|continuation| continuation.indeterminate)
+        {
+            return Ok(HostCommand::AgentError {
+                call_id: call.call_id,
+                error: "workflow child continuation is indeterminate; inspect external state before retrying"
+                    .to_string(),
+            });
+        }
+        continuation_selector = continuation_selector.filter(|continuation| continuation.resumable);
+
+        let execution_policy = workflow_agent_execution_policy(&call, workflow_limits);
+        let max_attempts = execution_policy.max_agent_retries.saturating_add(1).max(1);
+        let mut child_ipc = workflow_ipc.for_sender(call.call_path.clone());
+        let mut previous_errors = Vec::new();
+        for attempt in 1..=max_attempts {
+            if self.workflow_stop_requested(run_id, task_id, workflow_cancel)? {
+                return Ok(HostCommand::AgentError {
+                    call_id: call.call_id,
+                    error: STOP_REQUESTED_ERROR.to_string(),
+                });
+            }
+            let mut permit = match gate.begin_agent(
+                workflow_limits.max_agents_per_run,
+                workflow_limits.max_concurrent_agents,
+                execution_policy.max_agent_tokens,
+            ) {
+                Ok(permit) => permit,
+                Err(error) => {
+                    return Ok(HostCommand::AgentError {
+                        call_id: call.call_id,
+                        error: error.to_string(),
+                    });
+                }
+            };
+            if self.workflow_stop_requested(run_id, task_id, workflow_cancel)? {
+                self.record_cancelled_agent(
+                    run_id,
+                    task_id,
+                    transcript_dir,
+                    &call,
+                    &hash,
+                    attempt,
+                    max_attempts,
+                    &previous_errors,
+                    now_ms(),
+                )?;
+                return Ok(HostCommand::AgentError {
+                    call_id: call.call_id,
+                    error: STOP_REQUESTED_ERROR.to_string(),
+                });
+            }
+            let started_at_ms = now_ms();
+            self.state.record_agent_completed(
+                run_id,
+                WorkflowAgentRecord {
+                    call_id: call.call_id.clone(),
+                    call_path: call.call_path.clone(),
+                    phase: call.phase.clone(),
+                    prompt: call.prompt.clone(),
+                    opts: call.opts.clone(),
+                    team: workflow_agent_team(&call.opts),
+                    input_hash: hash.clone(),
+                    status: WorkflowAgentStatus::Running,
+                    attempt,
+                    max_attempts,
+                    previous_errors: previous_errors.clone(),
+                    output: None,
+                    error: None,
+                    transcript_path: None,
+                    started_at_ms: Some(started_at_ms),
+                    completed_at_ms: None,
+                    usage: None,
+                    task: None,
+                    tool_events: Vec::new(),
+                    continuation: continuation_selector.clone(),
+                },
+            )?;
+            if let Ok(state) = self.state.load_run(run_id) {
+                let _ = self.refresh_task_progress(task_id, &state);
+            }
+            if let Some(min_hold_ms) = workflow_agent_min_hold_ms(&call.opts)
+                && self.wait_for_agent_delay(
+                    run_id,
+                    task_id,
+                    workflow_cancel,
+                    std::time::Duration::from_millis(min_hold_ms),
+                )?
+            {
+                self.record_cancelled_agent(
+                    run_id,
+                    task_id,
+                    transcript_dir,
+                    &call,
+                    &hash,
+                    attempt,
+                    max_attempts,
+                    &previous_errors,
+                    started_at_ms,
+                )?;
+                return Ok(HostCommand::AgentError {
+                    call_id: call.call_id,
+                    error: STOP_REQUESTED_ERROR.to_string(),
+                });
+            }
+
+            let mut child_execution_policy = execution_policy.clone();
+            if let Some(budget_cap) = permit.budget_cap() {
+                child_execution_policy.max_agent_tokens = Some(budget_cap);
+            }
+            let child_result = self.run_child_agent_call(
+                task_id,
+                &call,
+                &child_ipc,
+                &child_execution_policy,
+                workflow_cancel,
+                continuation_selector
+                    .as_ref()
+                    .map(|continuation| continuation.continuation_id.as_str()),
+                permit.budget_spec(),
+            );
+            match child_result {
+                Ok(child_output) => {
+                    let release_error = child_ipc.release_child_claims().err();
+                    permit.settle_usage(
+                        child_output.usage.total_tokens(),
+                        child_output.budget_usage,
+                    )?;
+                    if gate.is_exhausted()? {
+                        workflow_cancel.cancel();
+                    }
+                    let completed_at_ms = now_ms();
+                    let child_task = child_output.task.clone();
+                    let mut output = child_agent_output(&call.prompt, &child_output.message);
+                    append_worktree_outcome(&mut output, child_output.worktree.as_ref());
+                    let transcript_path =
+                        write_agent_transcript(transcript_dir, &call, &output, false)?;
+                    let result = workflow_agent_result(&call, Value::String(output.clone()), false);
+                    let failed_release = release_error.is_some();
+                    if let Err(error_message) = release_error
+                        .map_or_else(|| validate_workflow_agent_schema(&call, &result), Err)
+                    {
+                        self.state.record_agent_completed(
+                            run_id,
+                            WorkflowAgentRecord {
+                                call_id: call.call_id.clone(),
+                                call_path: call.call_path.clone(),
+                                phase: call.phase.clone(),
+                                prompt: call.prompt.clone(),
+                                opts: call.opts.clone(),
+                                team: workflow_agent_team(&call.opts),
+                                input_hash: hash.clone(),
+                                status: WorkflowAgentStatus::Failed,
+                                attempt,
+                                max_attempts,
+                                previous_errors: previous_errors.clone(),
+                                output: Some(result),
+                                error: Some(error_message.clone()),
+                                transcript_path: Some(transcript_path.display().to_string()),
+                                started_at_ms: Some(started_at_ms),
+                                completed_at_ms: Some(completed_at_ms),
+                                usage: Some(child_output.usage),
+                                task: child_task,
+                                tool_events: child_output.tool_events,
+                                continuation: Some(child_output.continuation),
+                            },
+                        )?;
+                        if let Ok(state) = self.state.load_run(run_id) {
+                            let _ = self.refresh_task_progress(task_id, &state);
+                        }
+                        if failed_release {
+                            return Err(io::Error::other(error_message));
+                        }
+
+                        return Ok(HostCommand::AgentError {
+                            call_id: call.call_id,
+                            error: error_message,
+                        });
+                    }
+                    self.state.record_agent_completed(
+                        run_id,
+                        WorkflowAgentRecord {
+                            call_id: call.call_id.clone(),
+                            call_path: call.call_path.clone(),
+                            phase: call.phase.clone(),
+                            prompt: call.prompt.clone(),
+                            opts: call.opts.clone(),
+                            team: workflow_agent_team(&call.opts),
+                            input_hash: hash.clone(),
+                            status: WorkflowAgentStatus::Completed,
+                            attempt,
+                            max_attempts,
+                            previous_errors: previous_errors.clone(),
+                            output: Some(result.clone()),
+                            error: None,
+                            transcript_path: Some(transcript_path.display().to_string()),
+                            started_at_ms: Some(started_at_ms),
+                            completed_at_ms: Some(completed_at_ms),
+                            usage: Some(child_output.usage),
+                            task: child_task,
+                            tool_events: child_output.tool_events,
+                            continuation: Some(child_output.continuation),
+                        },
+                    )?;
+                    if let Ok(state) = self.state.load_run(run_id) {
+                        let _ = self.refresh_task_progress(task_id, &state);
+                    }
+
+                    return Ok(HostCommand::AgentResult {
+                        call_id: call.call_id,
+                        result,
+                    });
+                }
+                Err(error) => {
+                    let completed_at_ms = now_ms();
+                    let WorkflowChildAgentCallError {
+                        message: mut error_message,
+                        usage,
+                        retryable,
+                        cancelled,
+                        tool_events,
+                        task,
+                        continuation,
+                        budget_usage,
+                    } = error;
+                    permit.settle_usage(
+                        usage.map(UsageTotals::total_tokens).unwrap_or_default(),
+                        budget_usage,
+                    )?;
+                    if gate.is_exhausted()? {
+                        workflow_cancel.cancel();
+                    }
+                    drop(permit);
+                    let will_retry = attempt < max_attempts && retryable && !cancelled;
+                    let keep_claims =
+                        will_retry && continuation.as_ref().is_some_and(|state| state.resumable);
+                    let mut failed_release = false;
+                    if !keep_claims && let Err(error) = child_ipc.release_child_claims() {
+                        error_message.push_str(&format!("\n{error}"));
+                        failed_release = true;
+                    }
+                    let transcript_path =
+                        write_agent_transcript(transcript_dir, &call, &error_message, false)?;
+                    self.state.record_agent_completed(
+                        run_id,
+                        WorkflowAgentRecord {
+                            call_id: call.call_id.clone(),
+                            call_path: call.call_path.clone(),
+                            phase: call.phase.clone(),
+                            prompt: call.prompt.clone(),
+                            opts: call.opts.clone(),
+                            team: workflow_agent_team(&call.opts),
+                            input_hash: hash.clone(),
+                            status: if cancelled {
+                                WorkflowAgentStatus::Cancelled
+                            } else {
+                                WorkflowAgentStatus::Failed
+                            },
+                            attempt,
+                            max_attempts,
+                            previous_errors: previous_errors.clone(),
+                            output: None,
+                            error: Some(error_message.clone()),
+                            transcript_path: Some(transcript_path.display().to_string()),
+                            started_at_ms: Some(started_at_ms),
+                            completed_at_ms: Some(completed_at_ms),
+                            usage,
+                            task,
+                            tool_events,
+                            continuation: continuation.clone(),
+                        },
+                    )?;
+                    if let Ok(state) = self.state.load_run(run_id) {
+                        let _ = self.refresh_task_progress(task_id, &state);
+                    }
+
+                    if failed_release {
+                        return Err(io::Error::other(error_message));
+                    }
+                    if will_retry {
+                        if !keep_claims {
+                            child_ipc = workflow_ipc.for_sender(call.call_path.clone());
+                        }
+                        previous_errors.push(error_message);
+                        continuation_selector =
+                            continuation.filter(|continuation| continuation.resumable);
+                        continue;
+                    }
+
+                    return Ok(HostCommand::AgentError {
+                        call_id: call.call_id,
+                        error: error_message,
+                    });
+                }
+            }
+        }
+
+        Ok(HostCommand::AgentError {
+            call_id: call.call_id,
+            error: "workflow child agent exhausted retry attempts".to_string(),
+        })
+    }
+
+    fn workflow_stop_requested(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        workflow_cancel: &CancelToken,
+    ) -> io::Result<bool> {
+        if workflow_cancel.is_cancelled() || self.tasks.is_cancelled(task_id) {
+            return Ok(true);
+        }
+        self.state.stop_requested(run_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_cancelled_agent(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        transcript_dir: &std::path::Path,
+        call: &AgentCall,
+        input_hash: &str,
+        attempt: u32,
+        max_attempts: u32,
+        previous_errors: &[String],
+        started_at_ms: i64,
+    ) -> io::Result<()> {
+        let completed_at_ms = now_ms();
+        let transcript_path =
+            write_agent_transcript(transcript_dir, call, STOP_REQUESTED_ERROR, false)?;
+        self.state.record_agent_completed(
+            run_id,
+            WorkflowAgentRecord {
+                call_id: call.call_id.clone(),
+                call_path: call.call_path.clone(),
+                phase: call.phase.clone(),
+                prompt: call.prompt.clone(),
+                opts: call.opts.clone(),
+                team: workflow_agent_team(&call.opts),
+                input_hash: input_hash.to_string(),
+                status: WorkflowAgentStatus::Cancelled,
+                attempt,
+                max_attempts,
+                previous_errors: previous_errors.to_vec(),
+                output: None,
+                error: Some(STOP_REQUESTED_ERROR.to_string()),
+                transcript_path: Some(transcript_path.display().to_string()),
+                started_at_ms: Some(started_at_ms),
+                completed_at_ms: Some(completed_at_ms),
+                usage: None,
+                task: None,
+                tool_events: Vec::new(),
+                continuation: None,
+            },
+        )?;
+        if let Ok(state) = self.state.load_run(run_id) {
+            let _ = self.refresh_task_progress(task_id, &state);
+        }
+        Ok(())
+    }
+
+    fn wait_for_agent_delay(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        workflow_cancel: &CancelToken,
+        delay: std::time::Duration,
+    ) -> io::Result<bool> {
+        let started = std::time::Instant::now();
+        loop {
+            if self.wait_while_paused(run_id, task_id, workflow_cancel)? {
+                return Ok(true);
+            }
+            if self.workflow_stop_requested(run_id, task_id, workflow_cancel)? {
+                return Ok(true);
+            }
+            let Some(remaining) = delay.checked_sub(started.elapsed()) else {
+                return Ok(false);
+            };
+            thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+        }
+    }
+
+    fn wait_while_paused(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        workflow_cancel: &CancelToken,
+    ) -> io::Result<bool> {
+        let mut paused = false;
+        while self.state.pause_requested(run_id)? {
+            if self.workflow_stop_requested(run_id, task_id, workflow_cancel)? {
+                return Ok(true);
+            }
+            let mut state = self.state.load_run(run_id)?;
+            if state.status != WorkflowRunStatus::Paused {
+                state.status = WorkflowRunStatus::Paused;
+                self.state.write_state(&state)?;
+                self.refresh_task_progress(task_id, &state)?;
+            }
+            let _ = self.tasks.request_pause(task_id);
+            paused = true;
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        if paused {
+            let mut state = self.state.load_run(run_id)?;
+            if state.status == WorkflowRunStatus::Paused {
+                state.status = WorkflowRunStatus::Running;
+                self.state.write_state(&state)?;
+                self.refresh_task_progress(task_id, &state)?;
+            }
+            let _ = self.tasks.request_resume(task_id);
+        }
+        Ok(false)
+    }
+
+    fn run_child_agent_call(
+        &self,
+        workflow_task_id: &str,
+        call: &AgentCall,
+        workflow_ipc: &WorkflowIpcContext,
+        execution_policy: &WorkflowAgentExecutionPolicy,
+        cancel: &CancelToken,
+        resume_from: Option<&str>,
+        child_budget: Option<deepanvil_core::budget::BudgetSpec>,
+    ) -> Result<WorkflowChildAgentCallOutput, WorkflowChildAgentCallError> {
+        let cwd = self
+            .config
+            .cwd
+            .as_deref()
+            .unwrap_or(self.session_dir.as_path());
+        let coordinator = ChildAgentCoordinator::new(self.tasks.clone()).map_err(|error| {
+            workflow_continuation_error(continuation_error(
+                "failed to initialize workflow continuation",
+                &error,
+            ))
+        })?;
+        let source = match resume_from {
+            Some(selector) => match coordinator.prepared(selector) {
+                Ok(source) => Some(source),
+                // A restart hands us the continuation recorded for a *failed* agent. When that
+                // record is gone (the agent died before committing one, or the store was
+                // pruned) the honest behaviour is to run the agent fresh — failing the whole
+                // restarted workflow made `restart-failed` useless for exactly the case it
+                // exists for. Every other error (corrupt/incompatible/active) stays fatal.
+                Err(AgentContinuationError::NotFound) => None,
+                Err(error) => {
+                    return Err(workflow_continuation_error(continuation_error(
+                        "failed to resolve workflow continuation",
+                        &error,
+                    )));
+                }
+            },
+            None => None,
+        }
+        .filter(|source| source.parent_task_id.as_deref() == Some(workflow_task_id));
+        let resume_from = source
+            .as_ref()
+            .map(|source| source.continuation_id.to_string());
+        let isolation = source
+            .as_ref()
+            .map(|source| source.compatibility.isolation)
+            .unwrap_or_else(|| {
+                if workflow_agent_uses_worktree(&call.opts) {
+                    crate::subagent::SubagentIsolation::Worktree
+                } else {
+                    crate::subagent::SubagentIsolation::None
+                }
+            });
+        let scope = self.tasks.execution_scope(&self.config.subagents.limits);
+        let submission = scope
+            .submit_subagent(
+                format!("workflow {}", call.call_path),
+                Some("workflow".to_string()),
+                Some(workflow_task_id.to_string()),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .map_err(|error| workflow_continuation_error(error.message()))?;
+        let child_task_id = submission.task_id;
+        loop {
+            if cancel.is_cancelled()
+                || self.tasks.is_cancelled(&child_task_id)
+                || self.tasks.deadline_expired(&child_task_id)
+            {
+                let _ = self.tasks.stop(
+                    &child_task_id,
