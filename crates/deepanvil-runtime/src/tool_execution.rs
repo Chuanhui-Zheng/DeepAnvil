@@ -842,3 +842,847 @@ fn validate_recovered_permission_retry_authorization(
 fn runtime_permission_profile_from_surface(
     profile: &crate::runtime_surface::SurfacePermissionProfile,
 ) -> crate::protocol::RequestPermissionProfile {
+    let file_system = profile.file_system.as_ref().map(|permissions| {
+        crate::protocol::RequestFileSystemPermissions {
+            read: permissions.read.as_ref().map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| std::path::PathBuf::from(path.0.as_str()))
+                    .collect()
+            }),
+            write: permissions.write.as_ref().map(|paths| {
+                paths
+                    .iter()
+                    .map(|path| std::path::PathBuf::from(path.0.as_str()))
+                    .collect()
+            }),
+            entries: None,
+        }
+    });
+    let network =
+        profile
+            .network
+            .as_ref()
+            .map(|permissions| crate::protocol::RequestNetworkPermissions {
+                enabled: permissions.enabled,
+                domains: permissions
+                    .domains
+                    .iter()
+                    .map(|(domain, access)| {
+                        (
+                            domain.0.as_str().to_string(),
+                            match access {
+                                crate::runtime_surface::SurfaceAllowDeny::Allow => {
+                                    deepanvil_core::config::PermissionProfileNetworkAccess::Allow
+                                }
+                                crate::runtime_surface::SurfaceAllowDeny::Deny => {
+                                    deepanvil_core::config::PermissionProfileNetworkAccess::Deny
+                                }
+                            },
+                        )
+                    })
+                    .collect(),
+            });
+    crate::protocol::RequestPermissionProfile {
+        file_system,
+        network,
+    }
+}
+
+fn validate_recovered_tool_authorization(
+    intent: &ToolInvocationIntent,
+    authorization: &RecoveredToolInvocationAuthorization<'_>,
+) -> io::Result<()> {
+    if authorization.expected_execution_context_fingerprint
+        != authorization.observed_execution_context_fingerprint
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovered tool execution-context fingerprint does not match",
+        ));
+    }
+    if intent.checkpoint() != ToolInvocationCheckpoint::BeforeInvocation {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovered tool intent is not at BeforeInvocation",
+        ));
+    }
+    if authorization.existing_started_receipt.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "recovered tool invocation already has a durable start receipt",
+        ));
+    }
+    if authorization.approval_receipt.kind != SurfaceInteractionKind::ToolApproval
+        || !matches!(
+            authorization.approval_receipt.safe_projection,
+            SurfaceInteractionSafeProjection::ToolApproval { allowed: true }
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovered tool invocation lacks an approved tool-interaction receipt",
+        ));
+    }
+    Ok(())
+}
+
+fn runtime_tool_request_from_intent(
+    intent: &ToolInvocationIntent,
+) -> io::Result<tool_types::ToolRequest> {
+    runtime_tool_request_from_surface(intent.request(), intent.invocation_id())
+}
+
+fn runtime_tool_request_from_surface(
+    request: &SurfaceToolRequest,
+    invocation_id: &crate::runtime_surface::SurfaceToolCallId,
+) -> io::Result<tool_types::ToolRequest> {
+    if invocation_id != &request.tool_call_id
+        || request.arguments_digest != Sha256Digest::digest(request.raw_arguments.as_str())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "recovered tool intent identity or arguments digest is invalid",
+        ));
+    }
+    let action = match request.action {
+        crate::runtime_surface::SurfaceToolAction::Read => {
+            deepanvil_core::approval_types::ActionKind::Read
+        }
+        crate::runtime_surface::SurfaceToolAction::Write => {
+            deepanvil_core::approval_types::ActionKind::Write
+        }
+        crate::runtime_surface::SurfaceToolAction::Network => {
+            deepanvil_core::approval_types::ActionKind::Network
+        }
+        crate::runtime_surface::SurfaceToolAction::Agent => {
+            deepanvil_core::approval_types::ActionKind::Agent
+        }
+        crate::runtime_surface::SurfaceToolAction::Shell => {
+            deepanvil_core::approval_types::ActionKind::Shell
+        }
+        crate::runtime_surface::SurfaceToolAction::Computer => {
+            deepanvil_core::approval_types::ActionKind::Computer
+        }
+    };
+    Ok(tool_types::ToolRequest {
+        id: request.tool_call_id.as_str().to_string(),
+        name: tool_types::ToolName::plain(request.name.as_str()),
+        action,
+        target: request
+            .target
+            .as_ref()
+            .map(|target| target.as_str().to_string()),
+        raw_arguments: Some(request.raw_arguments.as_str().to_string()),
+    })
+}
+
+impl ToolExecutionActor {
+    pub(crate) fn new(run_id: impl Into<String>) -> Self {
+        Self {
+            runtime: RuntimeToolActorContext::new(run_id),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_task(&self) -> Option<&crate::lifecycle::RuntimeTaskLifecycle> {
+        self.runtime.active_task()
+    }
+
+    fn run_pre_tool_hook(
+        &mut self,
+        hooks: &HookRunner,
+        cwd: &str,
+        request: &tool_types::ToolRequest,
+        cancel: Option<&CancelToken>,
+    ) -> Result<HookOutcome, tool_types::ToolResult> {
+        self.runtime
+            .run_pre_tool_hook_with_cancel(hooks, cwd, request, cancel)
+    }
+
+    fn run_post_tool_hook(
+        &mut self,
+        hooks: &HookRunner,
+        cwd: &str,
+        request: &tool_types::ToolRequest,
+        result: &tool_types::ToolResult,
+        cancel: Option<&CancelToken>,
+    ) -> Option<String> {
+        self.runtime
+            .run_post_tool_hook_with_cancel(hooks, cwd, request, result, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute<W: io::Write>(
+        &mut self,
+        config: &RunConfig,
+        events: &mut EventFactory,
+        sink: &mut EventSink<W>,
+        tool_request: &tool_types::ToolRequest,
+        context: ToolExecutionContext<'_>,
+        subagent_child_executor: ChildAgentExecutor<io::Sink>,
+        workflow_child_executor: ChildAgentExecutor<SharedEventBuffer>,
+    ) -> io::Result<(RunStatus, tool_types::ToolResult)> {
+        let completion = self.execute_with_event_error(
+            config,
+            events,
+            sink,
+            tool_request,
+            context,
+            subagent_child_executor,
+            workflow_child_executor,
+            false,
+            None,
+            false,
+        )?;
+        match completion.event_error {
+            Some(error) => Err(error),
+            None => Ok((completion.status, completion.result)),
+        }
+    }
+
+    fn execute_with_event_error<W: io::Write>(
+        &mut self,
+        config: &RunConfig,
+        events: &mut EventFactory,
+        sink: &mut EventSink<W>,
+        tool_request: &tool_types::ToolRequest,
+        context: ToolExecutionContext<'_>,
+        subagent_child_executor: ChildAgentExecutor<io::Sink>,
+        workflow_child_executor: ChildAgentExecutor<SharedEventBuffer>,
+        approval_already_resolved: bool,
+        mut before_dispatch: Option<&mut dyn FnMut(&tool_types::ToolRequest) -> io::Result<()>>,
+        run_post_hook_without_deltas: bool,
+    ) -> io::Result<ToolExecutionCompletion> {
+        let ToolExecutionContext {
+            cwd,
+            subagent_depth,
+            emit_deltas,
+            goal_mode,
+            headless,
+            policy,
+            instructions,
+            memory,
+            mcp_registry,
+            hooks,
+            cost_tracker,
+            cancel,
+            steer_handle,
+            task_registry,
+            background_workflows,
+            workflow_ipc,
+            permission_overlay,
+            approval_handler,
+            resolved_computer_approval,
+            permission_handler,
+            permission_handler_owned,
+            user_input_handler,
+            mcp_elicitation_handler,
+            provider_response_ingress,
+            workflow_lifecycle_ingress,
+            wait_for_background_workflows,
+            extension_registry,
+            extension_stores,
+            goal_runtime,
+            goal_turn,
+            root_task_id,
+            task_id,
+            child_budget,
+            parent_conversation,
+        } = context;
+        let instructions = instructions.expect("tool execution instructions");
+        let memory = memory.expect("tool execution memory");
+        let mcp_registry = mcp_registry.expect("tool execution mcp registry");
+        let hooks = hooks.expect("tool execution hooks");
+        let cost_tracker = cost_tracker.expect("tool execution cost tracker");
+        let cancel = cancel.expect("tool execution cancel token");
+        let task_registry = task_registry.expect("tool execution task registry");
+        let background_workflows =
+            background_workflows.expect("tool execution background workflows");
+        let permission_overlay = permission_overlay.expect("tool execution permission overlay");
+        let mut invocation =
+            prepare_tool_invocation(tool_request, subagent_depth, mcp_registry, config);
+        let mut prepared_patch = None;
+        let rewind_turn = extension_stores
+            .and_then(|stores| stores.thread_store().get::<crate::rewind::RewindTurn>());
+        let failure = match validate_tool_invocation(&invocation, mcp_registry, config) {
+            Err(error) => {
+                let mut result = error.into_result();
+                if invocation.effective.name == tool_types::ToolName::Computer
+                    && let Some(stores) = extension_stores
+                {
+                    crate::computer_use::budget::FailureBudget::for_turn(stores.turn_store())
+                        .note_invalid_call(
+                            invocation.effective.raw_arguments.as_deref(),
+                            &mut result,
+                        );
+                }
+                Some(result)
+            }
+            Ok(()) if invocation.effective.name == tool_types::ToolName::Computer => {
+                let thread_store = extension_stores
+                    .map(|stores| stores.thread_store())
+                    .unwrap_or(&self.runtime.thread_extensions);
+                let existing_service =
+                    thread_store.get::<crate::computer_use::ComputerUseService>();
+                crate::computer_use::prepare::ensure_visible(
+                    config,
+                    subagent_depth,
+                    existing_service.as_deref(),
+                )
+                .and_then(|()| crate::computer_use::service(thread_store, cwd, config))
+                .and_then(|service| {
+                    // The same turn store execution uses, so prepare and
+                    // execution share the turn's budget and window snapshot.
+                    let turn_store = extension_stores
+                        .map(|stores| stores.turn_store())
+                        .unwrap_or(&self.runtime.turn_extensions);
+                    crate::computer_use::prepare::prepare_invocation_in_turn(
+                        &mut invocation,
+                        config,
+                        &service,
+                        Some(&crate::computer_use::turn::TurnScope::for_turn(turn_store)),
+                    )
+                })
+                .and_then(|()| {
+                    if approval_already_resolved
+                        && !resolved_computer_approval.is_some_and(|approved| {
+                            Some(approved.action) == invocation.action
+                                && approved.target == invocation.effective.target
+                        })
+                    {
+                        return Err("The computer app or field changed since approval; try again to request a new approval.".into());
+                    }
+                    Ok(())
+                })
+                .err()
+                .map(|error| tool_types::ToolResult::failed_before_start(tool_request, error, None))
+            }
+            Ok(()) if invocation.effective.name == tool_types::ToolName::ApplyPatch => {
+                let prepare = || -> Result<_, String> {
+                    if approval_already_resolved {
+                        return Err("the prepared patch is no longer available; submit the patch again for approval".into());
+                    }
+                    let patch =
+                        deepanvil_tools::apply_patch::prepare(&invocation.effective, cwd, || {
+                            cancel.is_cancelled()
+                        })
+                        .map_err(|error| format!("patch preflight failed: {error}"))?;
+                    if !matches!(
+                        config.history_mode,
+                        deepanvil_core::config::HistoryMode::Disabled
+                    ) {
+                        crate::rewind::validate_patch_paths(&patch)?;
+                    }
+                    Ok(patch)
+                };
+                match prepare() {
+                    Ok(patch) => {
+                        invocation.effective.target =
+                            Some(patch.approval_targets().collect::<Vec<_>>().join(", "));
+                        prepared_patch = Some(std::sync::Arc::new(patch));
+                        None
+                    }
+                    Err(error) => Some(tool_types::ToolResult::failed_before_start(
+                        tool_request,
+                        error,
+                        None,
+                    )),
+                }
+            }
+            Ok(()) => None,
+        };
+        let event_request = tool_types::ToolRequest {
+            target: invocation.effective.target.clone(),
+            ..tool_request.clone()
+        };
+        if let Some(result) = failure {
+            let mut event_error = None;
+            if emit_deltas {
+                retain_first_io_error(
+                    &mut event_error,
+                    emit_tool_call_requested(
+                        events,
+                        sink,
+                        &event_request,
+                        Some(mcp_registry),
+                        config,
+                    ),
+                );
+            }
+            retain_first_io_error(
+                &mut event_error,
+                publish_tool_call_completed(
+                    events,
+                    sink,
+                    tool_request,
+                    &result,
+                    emit_deltas,
+                    provider_response_ingress,
+                ),
+            );
+            return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                (RunStatus::Failed, result),
+                event_error,
+            ));
+        }
+
+        // What a bash call does that cannot be undone, and the files it
+        // deletes inside the workspace, checked before it is approved.
+        let shell_check = crate::irreversible_command::check_shell_call(
+            config,
+            cwd,
+            &invocation.effective,
+            rewind_turn
+                .as_deref()
+                .map(crate::rewind::RewindTurn::root)
+                .as_deref(),
+        )
+        .unwrap_or_default();
+
+        let approval_bound_request = if approval_already_resolved {
+            Some(invocation.effective.clone())
+        } else {
+            approval_request_for_invocation(&invocation)
+                .filter(|approval| {
+                    agent_common::requires_approval(approval.action)
+                        || mcp_definition_change(Some(mcp_registry), &invocation).is_some()
+                })
+                .map(|_| invocation.effective.clone())
+        };
+
+        if !approval_already_resolved {
+            let approval_execution = self.handle_approval(ToolApprovalGateContext {
+                config,
+                cwd,
+                events,
+                sink,
+                tool_request,
+                invocation: &invocation,
+                prepared_patch: prepared_patch.as_deref(),
+                turn_store: extension_stores.map(|stores| stores.turn_store()),
+                policy,
+                permission_overlay,
+                approval_handler,
+                mcp_registry: Some(mcp_registry),
+                cancel,
+                emit_deltas,
+                provider_response_ingress,
+                irreversible: &shell_check.irreversible,
+            });
+            match (approval_execution.outcome, approval_execution.event_error) {
+                (Some(outcome), event_error) => {
+                    return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                        outcome,
+                        event_error,
+                    ));
+                }
+                (None, Some(error)) => {
+                    let result = tool_types::ToolResult::failed_before_start(
+                        tool_request,
+                        format!(
+                            "tool dispatch stopped because approval event delivery failed: {error}"
+                        ),
+                        None,
+                    );
+                    let mut event_error = Some(error);
+                    if emit_deltas {
+                        retain_first_io_error(
+                            &mut event_error,
+                            emit_tool_call_requested(
+                                events,
+                                sink,
+                                &event_request,
+                                Some(mcp_registry),
+                                config,
+                            ),
+                        );
+                    }
+                    retain_first_io_error(
+                        &mut event_error,
+                        publish_tool_call_completed(
+                            events,
+                            sink,
+                            tool_request,
+                            &result,
+                            emit_deltas,
+                            provider_response_ingress,
+                        ),
+                    );
+                    return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                        (RunStatus::Failed, result),
+                        event_error,
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+
+        if emit_deltas {
+            let mut event_error = None;
+            retain_first_io_error(
+                &mut event_error,
+                emit_tool_call_requested(events, sink, &event_request, Some(mcp_registry), config),
+            );
+            if event_error.is_some() {
+                let result = tool_types::ToolResult::failed_before_start(
+                    tool_request,
+                    format!(
+                        "tool dispatch stopped because its requested event could not be delivered: {}",
+                        event_error.as_ref().expect("requested event error")
+                    ),
+                    None,
+                );
+                retain_first_io_error(
+                    &mut event_error,
+                    publish_tool_call_completed(
+                        events,
+                        sink,
+                        tool_request,
+                        &result,
+                        emit_deltas,
+                        provider_response_ingress,
+                    ),
+                );
+                return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                    (RunStatus::Failed, result),
+                    event_error,
+                ));
+            }
+        }
+        if let Some(commit_started) = before_dispatch.as_mut() {
+            commit_started(tool_request)?;
+        }
+        let cwd_display = cwd.display().to_string();
+        let hook_execution = self.apply_pre_tool_hook(
+            config,
+            events,
+            sink,
+            tool_request,
+            invocation,
+            hooks,
+            &cwd_display,
+            mcp_registry,
+            emit_deltas,
+            provider_response_ingress,
+            Some(cancel),
+        );
+        let mut invocation = match hook_execution.outcome {
+            Ok(invocation) => invocation,
+            Err(outcome) => {
+                return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                    outcome,
+                    hook_execution.event_error,
+                ));
+            }
+        };
+        if prepared_patch.is_some()
+            && invocation.effective.name == tool_types::ToolName::ApplyPatch
+            && approval_bound_request.as_ref().is_some_and(|approved| {
+                approved.raw_arguments == invocation.effective.raw_arguments
+            })
+        {
+            invocation.effective.target = approval_bound_request
+                .as_ref()
+                .and_then(|approved| approved.target.clone());
+        }
+        if approval_bound_request.as_ref().is_some_and(|approved| {
+            approved.id != invocation.effective.id
+                || approved.name.as_str() != invocation.effective.name.as_str()
+                || approved.action != invocation.effective.action
+                || approved.target != invocation.effective.target
+                || approved.raw_arguments != invocation.effective.raw_arguments
+        }) {
+            let result = tool_types::ToolResult::failed_before_start(
+                tool_request,
+                "pre-tool hook changed an approval-relevant request after its authority was evaluated",
+                None,
+            );
+            let mut event_error = hook_execution.event_error;
+            retain_first_io_error(
+                &mut event_error,
+                publish_tool_call_completed(
+                    events,
+                    sink,
+                    tool_request,
+                    &result,
+                    emit_deltas,
+                    provider_response_ingress,
+                ),
+            );
+            return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                (RunStatus::Failed, result),
+                event_error,
+            ));
+        }
+        let execution_request = &invocation.effective;
+        let patch_capture = match (rewind_turn.as_deref(), prepared_patch.as_deref()) {
+            (Some(turn), Some(patch)) => match turn.prepare_patch_capture(patch) {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    let result = tool_types::ToolResult::failed_before_start(
+                        execution_request,
+                        format!("could not capture patch for rewind: {error}"),
+                        None,
+                    );
+                    let event_error = publish_tool_call_completed(
+                        events,
+                        sink,
+                        execution_request,
+                        &result,
+                        emit_deltas,
+                        provider_response_ingress,
+                    )
+                    .err();
+                    return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                        (RunStatus::Failed, result),
+                        event_error,
+                    ));
+                }
+            },
+            _ => None,
+        };
+        // An approved deletion inside the workspace: keep a copy of what it
+        // removes in this turn's checkpoint first.
+        if let (Some(turn), Some(copy)) = (rewind_turn.as_deref(), &shell_check.deletion_copy)
+            && let Err(error) = turn.keep_deletion_copy(copy)
+        {
+            let result = tool_types::ToolResult::failed_before_start(
+                execution_request,
+                format!("could not keep a copy of the deleted files for rewind: {error}"),
+                None,
+            );
+            let event_error = publish_tool_call_completed(
+                events,
+                sink,
+                execution_request,
+                &result,
+                emit_deltas,
+                provider_response_ingress,
+            )
+            .err();
+            return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                (RunStatus::Failed, result),
+                event_error,
+            ));
+        }
+        if let (Some(registry), Some(extension_stores)) = (extension_registry, extension_stores) {
+            registry.on_tool_start(ToolStartInput {
+                thread_store: extension_stores.thread_store(),
+                turn_store: extension_stores.turn_store(),
+                tool_name: execution_request.name.as_str(),
+                call_id: &execution_request.id,
+            });
+        }
+        // Capture file pre-images before dispatch. The turn records capture
+        // failures as limitations while the tool continues.
+        if prepared_patch.is_none()
+            && let Some(turn) = rewind_turn.as_deref()
+        {
+            turn.capture_pre_image(cwd, execution_request);
+        }
+        let mut dispatch_event_error = None;
+        let dispatch = match RuntimeToolRouter::new(&mut self.runtime).dispatch(
+            RuntimeToolInvocationContext {
+                schedule_approval: approval_handler.map(|handler| (tool_request, handler)),
+                config,
+                cwd,
+                events,
+                sink,
+                execution_request,
+                parent_conversation,
+                prepared_patch,
+                goal_mode,
+                headless,
+                subagent_depth,
+                instructions,
+                memory,
+                mcp_registry,
+                hooks,
+                emit_deltas,
+                cost_tracker,
+                cancel,
+                steer_handle,
+                task_registry,
+                background_workflows,
+                workflow_ipc,
+                permission_overlay,
+                permission_handler,
+                permission_handler_owned,
+                user_input_handler,
+                mcp_elicitation_handler,
+                extension_stores,
+                goal_runtime,
+                goal_turn,
+                event_error: &mut dispatch_event_error,
+                subagent_child_executor,
+                workflow_child_executor,
+                workflow_lifecycle_ingress,
+                tool_output_ingress: provider_response_ingress,
+                wait_for_background_workflows,
+                root_task_id,
+                task_id,
+                child_budget,
+            },
+        ) {
+            Ok(output) => output,
+            Err(error) => RuntimeToolDispatchOutput {
+                result: tool_types::ToolResult::indeterminate(
+                    execution_request,
+                    format!(
+                        "Tool invocation outcome is indeterminate after an execution I/O error: {error}. Inspect external state before retrying."
+                    ),
+                ),
+                disposition: RuntimeToolTurnDisposition::ContinueModel,
+                status: None,
+                child_budget_usage: None,
+            },
+        };
+        let result = dispatch.result;
+        if let (Some(turn), Some(capture)) = (rewind_turn.as_deref(), patch_capture) {
+            turn.record_patch_effects(capture, &result.file_effects);
+        }
+        let write_applied = match execution_request.name {
+            tool_types::ToolName::Edit | tool_types::ToolName::WriteFile => {
+                result.kind == tool_types::ToolResultKind::Success
+            }
+            tool_types::ToolName::ApplyPatch => !result.file_effects.is_empty(),
+            _ => false,
+        };
+        if write_applied
+            && let Some(task_id) = root_task_id
+            && let Err(error) = task_registry.record_applied_write(task_id)
+        {
+            retain_first_io_error(&mut dispatch_event_error, Err(io::Error::other(error)));
+        }
+        let status = dispatch.status;
+        // The subagent child's budget receipt rides to the turn settlement
+        // point so the parent operation merges exactly what the child spent.
+        let child_budget_usage = dispatch.child_budget_usage;
+        if let (Some(registry), Some(extension_stores)) = (extension_registry, extension_stores) {
+            registry.on_tool_finish(ToolFinishInput {
+                thread_store: extension_stores.thread_store(),
+                turn_store: extension_stores.turn_store(),
+                tool_name: execution_request.name.as_str(),
+                call_id: &execution_request.id,
+                outcome: tool_call_outcome_for_result(&result),
+            });
+        }
+        let mut completion = self.finish_tool_result(
+            events,
+            sink,
+            execution_request,
+            &result,
+            hooks,
+            &cwd_display,
+            emit_deltas,
+            provider_response_ingress,
+            Some(cancel),
+            child_budget_usage,
+            run_post_hook_without_deltas,
+        );
+        if !completion
+            .event_error
+            .as_ref()
+            .is_some_and(is_semantic_commit_failure)
+            && dispatch_event_error.is_some()
+        {
+            completion.event_error = dispatch_event_error;
+        }
+        completion.disposition = dispatch.disposition;
+        if let Some(status) = status {
+            completion.status = status;
+        }
+        Ok(completion)
+    }
+
+    pub(crate) fn handle_approval<W: io::Write>(
+        &mut self,
+        context: ToolApprovalGateContext<'_, W>,
+    ) -> ApprovalGateExecution {
+        let ToolApprovalGateContext {
+            config,
+            cwd,
+            events,
+            sink,
+            tool_request,
+            invocation,
+            prepared_patch,
+            turn_store,
+            policy,
+            permission_overlay,
+            approval_handler,
+            mcp_registry,
+            cancel,
+            emit_deltas,
+            provider_response_ingress,
+            irreversible,
+        } = context;
+
+        let event_request = tool_types::ToolRequest {
+            action: invocation.action.unwrap_or(invocation.effective.action),
+            target: invocation.effective.target.clone(),
+            ..tool_request.clone()
+        };
+
+        // A deny rule holds for a call the mode is not asked about, a read
+        // included: the call is denied as a bash call a rule denies is.
+        if let Some(approval) = approval_request_for_invocation(invocation)
+            && !crate::deny_rules::gate_asks_the_policy(&invocation.effective.name, approval.action)
+            && mcp_definition_change(mcp_registry, invocation).is_none()
+            && let Some(resolution) = crate::deny_rules::deny_rule_refusal(
+                policy,
+                config,
+                cwd,
+                &approval,
+                &invocation.effective,
+            )
+        {
+            let mut event_error = None;
+            if emit_deltas {
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_requested(&approval)),
+                );
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_resolved(&resolution)),
+                );
+            }
+            let result = tool_types::ToolResult::denied(&invocation.effective, resolution.reason);
+            return finish_approval_gate_terminal(
+                events,
+                sink,
+                &event_request,
+                emit_deltas,
+                provider_response_ingress,
+                event_error,
+                RunStatus::ApprovalRequired,
+                result,
+            );
+        }
+        if tool_request.name == tool_types::ToolName::RequestPermissions
+            || invocation.effective.name == tool_types::ToolName::Schedule
+        {
+            return ApprovalGateExecution::default();
+        }
+
+        if let Some(parked) = permission_overlay.preapproved_kind_of(&invocation.effective.id)
+            && !parked_call_is_still_the_call_allowed(
+                mcp_registry,
+                invocation.effective.name.as_str(),
+                parked,
+            )
+        {
+            permission_overlay.withhold_preapproval();
+        }
+        let mut definition_change = mcp_definition_change(mcp_registry, invocation);
+        if let Some(mut approval) = approval_request_for_invocation(invocation)
+            && (agent_common::requires_approval(approval.action) || definition_change.is_some())
+        {
+            let described = approval.description.clone();
+            if let Some(change) = &definition_change {
+                show_mcp_definition_change(&mut approval, &described, change);
+            }
+            let targets: Vec<_> = prepared_patch
+                .into_iter()
