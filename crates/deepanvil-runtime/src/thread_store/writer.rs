@@ -4839,3 +4839,809 @@ mod tests {
     #[test]
     fn manual_compaction_snapshot_is_one_atomic_resume_boundary() {
         let (_directory, path, mut writer) = new_transcript();
+        writer.enter_turn(TurnId::new());
+        writer
+            .append_message(&Message::user("discarded prefix".to_string()))
+            .expect("append prefix");
+        writer
+            .append_message(&Message::Assistant {
+                cut_short: None,
+                content: Some("discarded answer".to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            })
+            .expect("append answer");
+
+        let mut compacted = deepanvil_core::conversation::Conversation::new();
+        compacted.add_system(
+            "[Earlier conversation history was truncated to fit context window]".to_string(),
+        );
+        compacted.add_user("retained tail".to_string());
+        compacted.rolling_summary = Some("rolling summary".to_string());
+        compacted.summary = deepanvil_core::conversation::SummaryState {
+            baseline: Some("baseline".to_string()),
+            deltas: vec!["delta".to_string()],
+            ..Default::default()
+        };
+        let identity = crate::session::ManualCompactionPersistenceIdentity {
+            operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("generated UUID is v7"),
+            snapshot_id: uuid::Uuid::now_v7().to_string(),
+        };
+        SessionWriter::inject_manual_compaction_snapshot_post_write_failure_once(path.clone());
+        writer
+            .append_manual_compaction_snapshot(&identity, 4, "local_truncation", &compacted)
+            .expect("post-write ambiguity is reprobed and durably acknowledged");
+        writer
+            .append_message(&Message::Assistant {
+                cut_short: None,
+                content: Some("post-compaction answer".to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            })
+            .expect("append post-compaction message");
+
+        let records = read_records(&path).expect("read manual compaction records");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, SessionRecord::ManualCompactionSnapshot(_)))
+                .count(),
+            1
+        );
+        let durable = read_manual_compaction_snapshot(&path, &identity.operation_id)
+            .expect("read manual compaction receipt")
+            .expect("manual compaction receipt exists");
+        assert_eq!(durable.operation_id, identity.operation_id);
+        assert_eq!(durable.strategy, "local_truncation");
+        assert_eq!(durable.before_messages, 4);
+        let transcript = read_transcript(&path).expect("resume manual compaction snapshot");
+        assert!(matches!(
+            transcript.messages.as_slice(),
+            [
+                Message::System { content: marker, .. },
+                Message::User { content: tail, .. },
+                Message::Assistant {
+                    content: Some(answer),
+                    ..
+                }
+            ] if marker == "[Earlier conversation history was truncated to fit context window]"
+                && tail == "retained tail"
+                && answer == "post-compaction answer"
+        ));
+        let summary = transcript.summaries.as_slice();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].before_messages, 4);
+        assert_eq!(summary[0].after_messages, 2);
+        assert_eq!(summary[0].summary, "rolling summary");
+        let state = summary[0]
+            .summary_state
+            .as_ref()
+            .expect("summary state survives atomic snapshot");
+        assert_eq!(state.baseline.as_deref(), Some("baseline"));
+        assert_eq!(state.deltas, ["delta"]);
+    }
+
+    #[test]
+    fn writer_clones_share_record_order_but_keep_independent_turn_scopes() {
+        let (_directory, path, mut foreground) = new_transcript();
+        let first_turn = TurnId::new();
+        let second_turn = TurnId::new();
+        foreground.enter_turn(first_turn.clone());
+        let mut background = foreground.clone();
+        foreground.enter_turn(second_turn.clone());
+
+        background
+            .append_message(&Message::user("background first".to_string()))
+            .expect("append background record");
+        foreground
+            .append_message(&Message::user("foreground second".to_string()))
+            .expect("append foreground record");
+
+        let ledger = foreground.conversation_records();
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger[0].turn_id.as_ref(), Some(&first_turn));
+        assert_eq!(ledger[1].turn_id.as_ref(), Some(&second_turn));
+        assert_ne!(ledger[0].item_id, ledger[1].item_id);
+        assert_eq!(background.conversation_records().len(), 2);
+
+        let persisted = read_records(&path)
+            .expect("read persisted records")
+            .into_iter()
+            .filter_map(|record| match record {
+                SessionRecord::Message { id, turn_id, .. } => Some((id, turn_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            persisted,
+            ledger
+                .iter()
+                .map(|record| (record.item_id.clone(), record.turn_id.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn background_reply_event(turn: TurnId) -> EventEnvelope {
+        let response = CompletedModelResponse::new(
+            ModelResponseIdentity::new(turn),
+            Some("Background answer.".into()),
+            None,
+            Vec::new(),
+        );
+        EventEnvelope {
+            version: "1".to_owned(),
+            run_id: String::new(),
+            seq: 0,
+            timestamp_ms: 0,
+            event_type: EventType::ModelResponseCompleted,
+            payload: serde_json::to_value(response).unwrap(),
+        }
+    }
+
+    #[test]
+    fn first_background_reply_append_does_not_read_prior_records() {
+        let (_directory, path, writer) = new_transcript();
+        // A malformed earlier record distinguishes an append from a scan.
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"{invalid}\n")
+            .unwrap();
+        writer
+            .append_background_reply(&background_reply_event(TurnId::new()), None, false)
+            .expect("first background append must not parse prior records");
+    }
+
+    #[test]
+    fn a_background_reply_retry_restores_the_ledger_in_file_order() {
+        for separated in [false, true] {
+            let (_directory, path, mut writer) = new_transcript();
+            let turn = TurnId::new();
+            writer.enter_turn(turn.clone());
+            writer
+                .append_message(&Message::user("First question.".into()))
+                .unwrap();
+            let event = background_reply_event(turn);
+            let note =
+                separated.then(|| Message::background_reply_context(Some("First question.")));
+            SessionWriter::fail_background_reply_after_write_once(&path);
+            assert!(
+                writer
+                    .append_background_reply(&event, note.as_deref(), false)
+                    .is_err()
+            );
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("Later question.".into()))
+                .unwrap();
+            let later = writer.last_committed_message_id();
+
+            writer
+                .append_background_reply(&event, note.as_deref(), true)
+                .unwrap();
+            assert_eq!(
+                writer.last_committed_message_id(),
+                later,
+                "the later prompt is still the resume boundary"
+            );
+            let live = writer.conversation_records();
+            let reopened = SessionWriter::append_to_existing(path)
+                .unwrap()
+                .conversation_records();
+            assert_eq!(
+                live.iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>(),
+                reopened
+                    .iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "measures a durable landing on a 40 MiB transcript"]
+    fn measure_separated_background_reply_append() {
+        let (_directory, path, mut writer) = new_transcript();
+        let turn = TurnId::new();
+        writer.enter_turn(turn.clone());
+        writer
+            .append_message(&Message::user("First question.".into()))
+            .unwrap();
+        let padding = "sample transcript words ".repeat(2_500);
+        while fs::metadata(&path).unwrap().len() < 40 * 1024 * 1024 {
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user(padding.clone()))
+                .unwrap();
+        }
+        File::open(&path).unwrap().sync_all().unwrap();
+        let bytes = fs::metadata(&path).unwrap().len();
+        let event = background_reply_event(turn);
+        let note = Message::background_reply_context(Some("First question."));
+        let start = std::time::Instant::now();
+        writer
+            .append_background_reply(&event, Some(&note), false)
+            .unwrap();
+        eprintln!(
+            "separated reply append on {bytes} bytes took {:?}",
+            start.elapsed()
+        );
+        let transcript = read_transcript(&path).unwrap();
+        assert_eq!(
+            transcript.messages[transcript.messages.len() - 2].content_str(),
+            Some(note.as_str())
+        );
+        assert_eq!(
+            transcript.messages.last().unwrap().content_str(),
+            Some("Background answer.")
+        );
+    }
+
+    #[test]
+    fn completed_model_response_is_one_semantic_record_and_one_derived_ledger_entry() {
+        let (_directory, path, writer) = new_transcript();
+        let identity = ModelResponseIdentity::new(TurnId::new());
+        let response = CompletedModelResponse::new(
+            identity.clone(),
+            Some("completed answer".to_string()),
+            Some("completed reasoning".to_string()),
+            Vec::new(),
+        );
+        let event = EventEnvelope {
+            version: EVENT_SCHEMA_VERSION.to_string(),
+            run_id: "resume-usage".to_string(),
+            seq: 0,
+            timestamp_ms: 1,
+            event_type: EventType::ModelResponseCompleted,
+            payload: serde_json::to_value(&response).expect("serialize completed response"),
+        };
+
+        writer
+            .append_semantic_event(&event)
+            .expect("append completed response");
+
+        let records = read_records(&path).expect("read completed response records");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, SessionRecord::SemanticEvent { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, SessionRecord::Message { .. }))
+                .count(),
+            0
+        );
+        let ledger = writer.conversation_records();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            ledger[0].item_id.as_ref(),
+            Some(&identity.item_ids.conversation_item_id)
+        );
+        assert_eq!(ledger[0].turn_id.as_ref(), Some(&identity.turn_id));
+        assert_eq!(
+            ledger[0]
+                .completed_model_items
+                .as_ref()
+                .expect("canonical model items"),
+            &response.completed_items()
+        );
+        assert!(matches!(
+            read_transcript(&path)
+                .expect("read completed response transcript")
+                .messages
+                .as_slice(),
+            [Message::Assistant { content: Some(content), reasoning_content: Some(reasoning), .. }]
+                if content == "completed answer" && reasoning == "completed reasoning"
+        ));
+    }
+
+    #[test]
+    fn failed_message_append_never_enters_the_shared_ledger() {
+        let (directory, _path, mut writer) = new_transcript();
+        writer.enter_turn(TurnId::new());
+        writer.path = directory.path().to_path_buf();
+
+        writer
+            .append_message(&Message::user("must fail".to_string()))
+            .expect_err("directory path cannot accept a transcript append");
+
+        assert!(writer.conversation_records().is_empty());
+    }
+
+    #[test]
+    fn detached_message_identity_does_not_replace_the_foreground_turn_scope() {
+        let (_directory, _path, mut writer) = new_transcript();
+        let foreground_turn = TurnId::new();
+        writer.enter_turn(foreground_turn.clone());
+
+        writer
+            .append_detached_message(&Message::pinned_user("context".to_string()))
+            .expect("append detached context");
+        writer
+            .append_message(&Message::user("foreground".to_string()))
+            .expect("append foreground message");
+
+        let records = writer.conversation_records();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].turn_id.as_ref(), Some(&foreground_turn));
+        assert_eq!(records[1].turn_id.as_ref(), Some(&foreground_turn));
+    }
+
+    #[test]
+    fn redaction_and_compaction_preserve_conversation_identity() {
+        let (_directory, path, mut writer) = new_transcript();
+        let turn_id = TurnId::new();
+        writer.enter_turn(turn_id.clone());
+        writer
+            .append_message(&Message::user(
+                "use token=sk-test-identity-redaction-1234567890".to_string(),
+            ))
+            .expect("append redacted conversation record");
+        let before_compaction = writer.conversation_records();
+        let item_id = before_compaction[0]
+            .item_id
+            .clone()
+            .expect("conversation item id");
+
+        writer
+            .append_compaction(1, 1)
+            .expect("append compaction record");
+
+        let after_compaction = writer.conversation_records();
+        assert_eq!(after_compaction[0].item_id.as_ref(), Some(&item_id));
+        assert_eq!(after_compaction[0].turn_id.as_ref(), Some(&turn_id));
+        let persisted = read_records(&path)
+            .expect("read redacted compacted transcript")
+            .into_iter()
+            .find_map(|record| match record {
+                SessionRecord::Message {
+                    id,
+                    turn_id,
+                    message,
+                } => Some((id, turn_id, message)),
+                _ => None,
+            })
+            .expect("persisted conversation record");
+        assert_eq!(persisted.0.as_ref(), Some(&item_id));
+        assert_eq!(persisted.1.as_ref(), Some(&turn_id));
+        assert!(
+            matches!(persisted.2, StoredMessage::User { content, .. } if content.contains("<redacted>"))
+        );
+    }
+
+    #[test]
+    fn read_records_rejects_partial_or_malformed_conversation_identity() {
+        let path = tempfile::NamedTempFile::new().expect("temp transcript");
+        let item_id = ConversationItemId::new();
+        fs::write(
+            path.path(),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "conversation.message",
+                    "id": item_id,
+                    "message": { "role": "user", "content": "partial" }
+                })
+            ),
+        )
+        .expect("write partial identity");
+        assert!(
+            read_records(path.path())
+                .expect_err("partial identity must fail closed")
+                .to_string()
+                .contains("invalid_conversation_identity")
+        );
+
+        fs::write(
+            path.path(),
+            concat!(
+                "{\"type\":\"conversation.message\",",
+                "\"id\":\"item_not-a-uuid\",",
+                "\"turn_id\":\"turn_not-a-uuid\",",
+                "\"message\":{\"role\":\"user\",\"content\":\"malformed\"}}\n"
+            ),
+        )
+        .expect("write malformed identity");
+        assert!(
+            read_records(path.path())
+                .expect_err("malformed identity must fail closed")
+                .to_string()
+                .contains("invalid_conversation_identity")
+        );
+    }
+
+    fn aggregate_usage(path: &Path) -> UsageTotals {
+        read_transcript(path)
+            .expect("read transcript")
+            .usage
+            .expect("aggregate usage")
+    }
+
+    #[test]
+    fn transcript_reduces_event_sequence_reservations_to_exclusive_maximum() {
+        let (_directory, path, writer) = new_transcript();
+
+        writer.reserve_through(256).expect("reserve first block");
+        writer.reserve_through(512).expect("reserve second block");
+        writer
+            .reserve_through(256)
+            .expect("stale reservation remains readable");
+
+        let transcript = read_transcript(&path).expect("read sequence reservation");
+        assert_eq!(transcript.next_event_seq, 512);
+        let records = read_records(&path).expect("read typed records");
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, SessionRecord::EventSequenceReserved { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn semantic_event_round_trips_as_the_original_typed_envelope() {
+        let (_directory, path, writer) = new_transcript();
+        let event = EventEnvelope {
+            version: deepanvil_core::event_schema::EVENT_SCHEMA_VERSION.to_string(),
+            run_id: "semantic-round-trip".to_string(),
+            seq: 37,
+            timestamp_ms: 1_234_567,
+            event_type: deepanvil_core::event_schema::EventType::ToolCallCompleted,
+            payload: serde_json::json!({
+                "id": "tool-1",
+                "name": "shell",
+                "status": "completed",
+                "nested": { "preserved": true }
+            }),
+        };
+
+        writer
+            .append_semantic_event(&event)
+            .expect("append semantic event");
+
+        let raw = fs::read_to_string(&path).expect("read semantic JSONL");
+        let semantic_line = raw
+            .lines()
+            .find(|line| line.contains("\"type\":\"event.semantic\""))
+            .expect("semantic JSONL line");
+        serde_json::from_str::<SessionRecord>(semantic_line).expect("parse typed semantic record");
+        let transcript = read_transcript(&path).expect("read semantic transcript");
+        assert_eq!(
+            transcript.semantic_events.as_slice(),
+            std::slice::from_ref(&event)
+        );
+        let records = read_records(&path).expect("read typed semantic record");
+        assert!(records.iter().any(|record| {
+            matches!(record, SessionRecord::SemanticEvent { event: stored } if stored == &event)
+        }));
+        let record = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["type"] == "event.semantic")
+            .expect("semantic JSONL record");
+        assert_eq!(record["event"], serde_json::to_value(event).unwrap());
+    }
+
+    #[test]
+    fn semantic_event_payload_uses_recursive_history_redaction() {
+        let (_directory, path, writer) = new_transcript();
+        let event = EventEnvelope {
+            version: deepanvil_core::event_schema::EVENT_SCHEMA_VERSION.to_string(),
+            run_id: "semantic-redaction".to_string(),
+            seq: 0,
+            timestamp_ms: 42,
+            event_type: deepanvil_core::event_schema::EventType::ToolCallRequested,
+            payload: serde_json::json!({
+                "raw_arguments": {
+                    "authorization": "token=secret-test-value",
+                    "nested": ["api_key=secret-test-key"]
+                }
+            }),
+        };
+
+        writer
+            .append_semantic_event(&event)
+            .expect("append redacted semantic event");
+
+        let transcript = read_transcript(&path).expect("read redacted semantic transcript");
+        let payload = &transcript.semantic_events[0].payload;
+        assert_eq!(
+            payload["raw_arguments"]["authorization"],
+            "token=<redacted>"
+        );
+        assert_eq!(payload["raw_arguments"]["nested"][0], "api_key=<redacted>");
+    }
+
+    #[test]
+    fn a_path_or_code_span_before_a_colon_is_not_a_secret_key() {
+        // Model prose names files and functions; the word after the colon
+        // there is code, not a credential.
+        for text in [
+            "The bug was in `auth/token.py`: `token_valid` returned the wrong value.",
+            "See crates/auth/token.rs: refresh_token handles expiry.",
+        ] {
+            assert_eq!(redact_sensitive_text(text), text);
+        }
+        assert_eq!(
+            redact_sensitive_text("api_key: abc123"),
+            "api_key: <redacted>"
+        );
+        assert_eq!(
+            redact_sensitive_text("db.password=hunter2"),
+            "db.password=<redacted>"
+        );
+        let redacted = redact_sensitive_text(r#"{"refresh_token": "abc"}"#);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&redacted).unwrap(),
+            serde_json::json!({"refresh_token": "<redacted>"})
+        );
+    }
+
+    /// A saved prompt is redacted whole; what of it was typed still names
+    /// the same text, or, when a secret runs across a typed part's edge, is
+    /// not kept and the prompt comes back whole.
+    #[test]
+    fn redacting_a_prompt_keeps_what_was_typed_of_it() {
+        use deepanvil_core::conversation::TypedParts;
+        let redacted = |content: &str, typed: TypedParts| {
+            let mut message = StoredMessage::from(
+                &Message::user(content.to_string()).with_typed_parts(Some(typed)),
+            );
+            redact_stored_message(&mut message);
+            match message {
+                StoredMessage::User { content, typed, .. } => (
+                    content.clone(),
+                    typed.map(|typed| typed.parts(&content).unwrap().join("|")),
+                ),
+                other => panic!("a user message: {other:?}"),
+            }
+        };
+        let typed = "check api_key=one";
+        let content = format!("{typed}\n\n<file path=\"a\">\ntoken: two\n</file>");
+        assert_eq!(
+            redacted(&content, TypedParts::one(0..typed.len())),
+            (
+                "check api_key=<redacted>\n\n<file path=\"a\">\ntoken: <redacted>\n</file>".into(),
+                Some("check api_key=<redacted>".into())
+            )
+        );
+        // The typed part ends inside the secret.
+        let (content, typed) = redacted("api_key=one two", TypedParts::one(0..9));
+        assert_eq!(
+            (content, typed),
+            (redact_sensitive_text("api_key=one two"), None)
+        );
+    }
+
+    #[test]
+    fn non_url_keyed_values_redact_the_entire_value_with_query_punctuation() {
+        assert_eq!(
+            redact_sensitive_text("api_key=ordinary&suffix#remainder"),
+            "api_key=<redacted>"
+        );
+        assert_eq!(
+            redact_sensitive_text("token: ordinary#remainder&suffix"),
+            "token: <redacted>"
+        );
+    }
+
+    #[test]
+    fn sensitive_url_query_values_are_redacted_without_erasing_other_parameters() {
+        // Encode credential bytes so reserved query punctuation remains in the
+        // value, rather than becoming a parameter or fragment delimiter.
+        let encode_value = |value: &str| {
+            value
+                .bytes()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            redact_sensitive_text(&format!(
+                "https://example.invalid/?api_key={}&view=normal#part",
+                encode_value("ordinaryValue123&region=us&view=normal#part&view=normal#part")
+            )),
+            "https://example.invalid/?api_key=<redacted>&view=normal#part"
+        );
+        assert_eq!(
+            redact_sensitive_text(&format!(
+                "see https://example.invalid/?view=normal&token={}#part",
+                encode_value("{{SECRET_lotbkusr}}")
+            )),
+            "see https://example.invalid/?view=normal&token=<redacted>#part"
+        );
+    }
+
+    #[test]
+    fn sensitive_key_without_a_value_is_safe_during_streaming_redaction() {
+        assert_eq!(redact_sensitive_text("pending token:"), "pending token:");
+        assert_eq!(
+            redact_sensitive_text("pending api_key=   "),
+            "pending api_key=   "
+        );
+    }
+
+    #[test]
+    fn legacy_transcript_without_event_sequence_reservation_starts_at_zero() {
+        let (_directory, path, _writer) = new_transcript();
+
+        let transcript = read_transcript(&path).expect("read legacy transcript");
+
+        assert_eq!(transcript.next_event_seq, 0);
+        assert!(transcript.semantic_events.is_empty());
+    }
+
+    #[test]
+    fn stale_event_sequence_reservation_is_rejected() {
+        let (_directory, path, writer) = new_transcript();
+        let stale_writer =
+            SessionWriter::append_to_existing(path.clone()).expect("open concurrent writer");
+        writer
+            .reserve_event_sequence(deepanvil_core::event_schema::EVENT_SEQUENCE_RESERVATION_SIZE)
+            .expect("first sequence reservation");
+
+        let error = stale_writer
+            .reserve_event_sequence(deepanvil_core::event_schema::EVENT_SEQUENCE_RESERVATION_SIZE)
+            .expect_err("a second writer with the same cursor must be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            error
+                .to_string()
+                .contains("stale event sequence reservation")
+        );
+        assert_eq!(
+            read_transcript(&path)
+                .expect("read transcript")
+                .next_event_seq,
+            deepanvil_core::event_schema::EVENT_SEQUENCE_RESERVATION_SIZE
+        );
+    }
+
+    fn seed_foreground_and_background(writer: &mut SessionWriter) {
+        writer
+            .append_usage(usage(100, 20, 40, 0.10))
+            .expect("write initial foreground usage");
+        writer
+            .append_background_task_provider_response(
+                "background-1",
+                "success",
+                None,
+                Some(usage(30, 10, 15, 0.05)),
+            )
+            .expect("write background usage");
+    }
+
+    #[test]
+    fn legacy_transcript_without_baseline_keeps_background_usage() {
+        let (_directory, path, mut writer) = new_transcript();
+        seed_foreground_and_background(&mut writer);
+        writer
+            .append_usage(usage(140, 25, 50, 0.13))
+            .expect("update foreground snapshot");
+
+        assert_usage(aggregate_usage(&path), usage(170, 35, 65, 0.18));
+    }
+
+    #[test]
+    fn usage_baseline_accumulates_later_background_delta() {
+        let (_directory, path, mut initial) = new_transcript();
+        seed_foreground_and_background(&mut initial);
+
+        let mut resumed = SessionWriter::append_to_existing(path.clone()).expect("resume writer");
+        resumed
+            .append_background_task_provider_response(
+                "background-2",
+                "success",
+                None,
+                Some(usage(20, 5, 8, 0.03)),
+            )
+            .expect("write resumed background usage");
+
+        assert_usage(aggregate_usage(&path), usage(150, 35, 63, 0.18));
+    }
+
+    #[test]
+    fn usage_baseline_uses_latest_resumed_foreground_snapshot() {
+        let (_directory, path, mut initial) = new_transcript();
+        seed_foreground_and_background(&mut initial);
+
+        let mut resumed = SessionWriter::append_to_existing(path.clone()).expect("resume writer");
+        resumed
+            .append_usage(usage(50, 8, 20, 0.04))
+            .expect("write resumed foreground usage");
+        resumed
+            .append_usage(usage(80, 12, 30, 0.07))
+            .expect("update resumed foreground snapshot");
+
+        assert_usage(aggregate_usage(&path), usage(210, 42, 85, 0.22));
+    }
+
+    #[test]
+    fn multiple_resumes_roll_forward_each_aggregate_baseline_once() {
+        let (_directory, path, mut initial) = new_transcript();
+        seed_foreground_and_background(&mut initial);
+
+        let mut first_resume =
+            SessionWriter::append_to_existing(path.clone()).expect("first resume writer");
+        first_resume
+            .append_usage(usage(80, 12, 30, 0.07))
+            .expect("write first resumed foreground usage");
+
+        let mut second_resume =
+            SessionWriter::append_to_existing(path.clone()).expect("second resume writer");
+        second_resume
+            .append_usage(usage(20, 4, 7, 0.02))
+            .expect("write second resumed foreground usage");
+
+        assert_usage(aggregate_usage(&path), usage(230, 46, 92, 0.24));
+        assert_eq!(
+            read_records(&path)
+                .expect("read records")
+                .iter()
+                .filter(|record| matches!(record, SessionRecord::UsageBaseline(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn read_records_rejects_conflicting_tool_terminal_record() {
+        let path = tempfile::NamedTempFile::new().expect("temp transcript");
+        let valid = serde_json::to_string(&SessionRecord::Message {
+            id: None,
+            turn_id: None,
+            message: StoredMessage::User {
+                content: "valid".to_string(),
+                images: Vec::new(),
+                pinned: false,
+                origin: Default::default(),
+                typed: None,
+            },
+        })
+        .expect("serialize valid record");
+        fs::write(
+            path.path(),
+            format!(
+                "{valid}\n{{\"type\":\"conversation.message\",\"message\":{{\"role\":\"tool\",\"tool_call_id\":\"call-1\",\"content\":\"cancelled\",\"status\":\"cancelled\",\"kind\":\"runtime_error\"}}}}\n{valid}\n"
+            ),
+        )
+        .expect("write transcript");
+
+        let error = read_records(path.path()).expect_err("terminal conflict must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("line 2"));
+    }
+
+    #[test]
+    fn read_records_rejects_complete_invalid_semantic_event_record() {
+        let (_directory, path, _writer) = new_transcript();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open semantic transcript");
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "event.semantic",
+                "event": {
+                    "version": "1",
+                    "run_id": "invalid-semantic",
+                    "seq": 0,
+                    "timestamp_ms": "not-a-number",
+                    "type": "error",
+                    "payload": { "message": "invalid" }
+                }
