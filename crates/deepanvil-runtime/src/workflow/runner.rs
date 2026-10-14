@@ -3853,3 +3853,773 @@ mod tests {
                     task: None,
                     tool_events: Vec::new(),
                     continuation: None,
+                },
+            )
+            .expect("persist source usage");
+
+        let resumed = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(script_path.display().to_string()),
+                resume_from_run_id: Some(source.run_id),
+                ..Default::default()
+            }))
+            .expect("prepare resumed workflow");
+        let launch = runner
+            .activate_background(resumed)
+            .expect("activate resumed workflow");
+
+        assert_eq!(
+            launch.output.budget,
+            Some(WorkflowTokenBudget::from_total_and_spent(100, 40))
+        );
+        launch
+            .join()
+            .expect("resume worker thread")
+            .expect("resume workflow result");
+    }
+
+    #[test]
+    fn workflow_draft_resolution_preserves_token_budget() {
+        let temp = tempdir().unwrap();
+        let session_dir = temp.path().join("workflow-session");
+        let draft_dir = session_dir.join("workflow-drafts").join("draft-budget");
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(
+            draft_dir.join("script.js"),
+            "export const meta = { name: 'draft-budget', description: 'budget', phases: ['main'] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("workflow-draft-budget".to_string()),
+            session_dir,
+        );
+
+        let resolved = runner
+            .resolve_launch_input(&WorkflowInput {
+                draft_id: Some("draft-budget".to_string()),
+                token_budget: Some(321),
+                ..Default::default()
+            })
+            .expect("draft input should resolve");
+
+        assert_eq!(resolved.token_budget, Some(321));
+    }
+
+    #[test]
+    fn workflow_launch_rejects_zero_token_budget() {
+        let temp = tempdir().unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("workflow-zero-budget".to_string()),
+            temp.path().join("workflow-session"),
+        );
+
+        let error = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script: Some(
+                    "export const meta = { name: 'zero-budget', description: 'budget', phases: ['main'] };\nexport default 'done';".to_string(),
+                ),
+                token_budget: Some(0),
+                ..Default::default()
+            }))
+            .expect_err("zero token budgets should be rejected");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("tokenBudget must be at least 1"));
+    }
+
+    #[test]
+    fn durable_workflow_state_repairs_interrupted_task_for_every_terminal_outcome() {
+        for (run_status, task_status) in [
+            (WorkflowRunStatus::Completed, TaskStatus::Completed),
+            (WorkflowRunStatus::Failed, TaskStatus::Failed),
+            (WorkflowRunStatus::Stopped, TaskStatus::Stopped),
+        ] {
+            let temp = tempdir().unwrap();
+            let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+            fs::create_dir_all(&workflow_dir).unwrap();
+            let script_path = workflow_dir.join("durable-terminal.js");
+            fs::write(
+                &script_path,
+                "export const meta = { name: 'durable-terminal', description: 'durable terminal', phases: ['main'] };\nexport default 'done';",
+            )
+            .unwrap();
+            let session_id = format!("workflow-terminal-{run_status:?}");
+            let task_root = temp.path().join("task-sessions");
+            let tasks =
+                TaskRegistry::new_persistent(session_id.clone(), task_root.clone()).unwrap();
+            let mut config = test_run_config();
+            config.cwd = Some(temp.path().to_path_buf());
+            let workflow_session = temp.path().join("workflow-session");
+            let runner =
+                WorkflowRunner::new(config.clone(), tasks.clone(), workflow_session.clone());
+            let prepared = runner
+                .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                    script_path: Some(script_path.display().to_string()),
+                    ..Default::default()
+                }))
+                .unwrap();
+            runner
+                .activate_prepared_run(&prepared.prepared)
+                .expect("activate durable workflow fixture");
+            let mut state = runner.state.load_run(&prepared.run_id).unwrap();
+            state.status = run_status;
+            match run_status {
+                WorkflowRunStatus::Completed | WorkflowRunStatus::Stopped => {
+                    state.final_summary = Some(format!("{run_status:?} result"));
+                    state.error = None;
+                }
+                WorkflowRunStatus::Failed => {
+                    state.final_summary = None;
+                    state.error = Some("durable failure".to_string());
+                }
+                _ => unreachable!(),
+            }
+            runner.state.write_state(&state).unwrap();
+            drop(runner);
+            drop(tasks);
+
+            let reopened_tasks =
+                TaskRegistry::new_persistent(session_id, task_root.clone()).unwrap();
+            assert_eq!(
+                reopened_tasks.get(&prepared.task_id).unwrap().status,
+                TaskStatus::Failed,
+                "active TaskRegistry record must first expose the restart interruption window"
+            );
+            let reopened = WorkflowRunner::new(config, reopened_tasks, workflow_session.clone());
+            assert!(
+                reopened
+                    .reconcile_durable_terminal_outcome(
+                        &prepared.task_id,
+                        "workflow-run-mismatched-owner",
+                    )
+                    .unwrap()
+                    .is_none(),
+                "a terminal task cannot authorize a different workflow run"
+            );
+            let repaired = reopened
+                .reconcile_durable_terminal_outcome(&prepared.task_id, &prepared.run_id)
+                .unwrap()
+                .expect("durable workflow state must repair the interrupted task");
+            assert_eq!(repaired.status, task_status);
+            assert_eq!(
+                reopened.state.load_run(&prepared.run_id).unwrap().status,
+                run_status
+            );
+        }
+    }
+
+    #[test]
+    fn missing_workflow_state_preserves_task_terminal_or_defers_restart_settlement() {
+        for task_is_terminal in [false, true] {
+            let temp = tempdir().unwrap();
+            let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+            fs::create_dir_all(&workflow_dir).unwrap();
+            let script_path = workflow_dir.join("missing-state.js");
+            fs::write(
+                &script_path,
+                "export const meta = { name: 'missing-state', description: 'missing state', phases: ['main'] };\nexport default 'done';",
+            )
+            .unwrap();
+            let session_id = format!("workflow-missing-state-{task_is_terminal}");
+            let task_root = temp.path().join("task-sessions");
+            let tasks =
+                TaskRegistry::new_persistent(session_id.clone(), task_root.clone()).unwrap();
+            let mut config = test_run_config();
+            config.cwd = Some(temp.path().to_path_buf());
+            let workflow_session = temp.path().join("workflow-session");
+            let runner =
+                WorkflowRunner::new(config.clone(), tasks.clone(), workflow_session.clone());
+            let prepared = runner
+                .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                    script_path: Some(script_path.display().to_string()),
+                    ..Default::default()
+                }))
+                .unwrap();
+            runner
+                .activate_prepared_run(&prepared.prepared)
+                .expect("persist task before simulating missing workflow state");
+            fs::remove_file(runner.state.state_path(&prepared.run_id)).unwrap();
+            if task_is_terminal {
+                tasks
+                    .complete(&prepared.task_id, "durable task result".to_string())
+                    .unwrap();
+            }
+            drop(runner);
+            drop(tasks);
+
+            let reopened_tasks =
+                TaskRegistry::new_persistent(session_id, task_root.clone()).unwrap();
+            let reopened =
+                WorkflowRunner::new(config, reopened_tasks.clone(), workflow_session.clone());
+            let outcome = reopened
+                .reconcile_durable_terminal_outcome(&prepared.task_id, &prepared.run_id)
+                .expect("missing workflow state is a legal cross-store edge");
+            if task_is_terminal {
+                let outcome = outcome.expect("TaskRegistry terminal outcome remains authoritative");
+                assert_eq!(outcome.status, TaskStatus::Completed);
+                assert_eq!(outcome.result.as_deref(), Some("durable task result"));
+            } else {
+                assert!(
+                    outcome.is_none(),
+                    "interrupted active task must defer to generic restart settlement"
+                );
+                assert_eq!(
+                    reopened_tasks.get(&prepared.task_id).unwrap().status,
+                    TaskStatus::Failed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn updates_from_the_host_and_the_runner_are_both_kept() {
+        let result = run_task_list_workflow(
+            "createTaskList('host', ['from host']);
+             await agent('create runner list');
+             export default [listTasks('host'), listTasks('runner')];",
+        );
+        assert_eq!(result[0][0]["value"], "from host");
+        assert_eq!(result[1][0]["value"], "from runner");
+        assert_ne!(result[0][0]["id"], result[1][0]["id"]);
+    }
+
+    #[test]
+    fn a_crashed_claimant_releases_its_task() {
+        let result = run_task_list_workflow(
+            "await agent('create runner list');
+             let failed = false;
+             try { await agent('claim and fail'); } catch { failed = true; }
+             const released = listTasks('runner')[0];
+             await agent('claim and complete');
+             export default { failed, released, completed: listTasks('runner')[0] };",
+        );
+        assert_eq!(result["failed"], true);
+        assert_eq!(result["released"]["status"], "pending");
+        assert!(result["released"]["claimedBy"].is_null());
+        assert_eq!(result["released"]["id"], "workflow-task-1");
+        assert_eq!(result["completed"]["id"], "workflow-task-1");
+        assert_eq!(result["completed"]["status"], "completed");
+        assert_eq!(result["completed"]["result"], "finished");
+    }
+
+    #[test]
+    fn workflow_checkpointed_retry_keeps_its_claim() {
+        let result = run_task_list_workflow(
+            "createTaskList('runner', ['keep']);
+             await agent('claim and retry');
+             export default listTasks('runner');",
+        );
+        assert_eq!(result[0]["status"], "completed");
+        assert_eq!(result[0]["result"], "retried");
+    }
+
+    #[test]
+    fn workflow_resume_releases_dead_claims_and_reruns_mutating_calls() {
+        const ENTRY: &str = "workflow::runner::tests::workflow_abandon_task_list_claim";
+        let temp = tempdir().unwrap();
+        let script = temp.path().join("workflow.js");
+        fs::write(
+            &script,
+            "export const meta = { name: 'restart', description: 'Task list restart', phases: [] };
+            await agent('create runner list');
+            await agent('read runner list');
+            export default listTasks('runner');",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().into());
+        let session = temp.path().join("session");
+        let request = WorkflowLaunchRequest::from_script_path(script.display().to_string());
+        let runner = WorkflowRunner::new(
+            config.clone(),
+            TaskRegistry::new("restart".into()),
+            session.clone(),
+        )
+        .with_child_executor(task_list_child_executor);
+        let original = runner.launch(request.clone()).unwrap();
+        let run_id = original.output.run_id.unwrap();
+        let path = runner.state.task_lists_path(&run_id);
+        drop(runner);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("DEEPANVIL_HOME")
+            .args(["--exact", ENTRY])
+            .env("DEEPANVIL_TEST_ABANDON_TASK_LIST", &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let persisted = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted()["lists"]["runner"][0]["status"], "running");
+
+        let reopened = WorkflowRunner::new(config, TaskRegistry::new("restart".into()), session)
+            .with_child_executor(task_list_child_executor);
+        let resumed = reopened.resume(request.with_resume_from(run_id)).unwrap();
+        assert_eq!(persisted()["lists"]["runner"][0]["status"], "pending");
+        assert!(persisted()["lists"]["runner"][0]["claimedBy"].is_null());
+        let result = resumed
+            .summary
+            .strip_suffix(" (cached 1 agent)")
+            .expect(&resumed.summary);
+        assert_eq!(
+            serde_json::from_str::<Value>(result).unwrap()[0]["value"],
+            "from runner"
+        );
+    }
+
+    #[test]
+    fn workflow_abandon_task_list_claim() {
+        let Some(path) = std::env::var_os("DEEPANVIL_TEST_ABANDON_TASK_LIST") else {
+            return;
+        };
+        let ipc = WorkflowIpcContext::new_durable_task_lists(path.into()).unwrap();
+        let child = ipc.for_sender("abandoned");
+        assert_eq!(
+            child.claim_task("runner", None).unwrap()["status"],
+            "running"
+        );
+        std::process::exit(0);
+    }
+
+    fn run_task_list_workflow(script_body: &str) -> Value {
+        let temp = tempdir().unwrap();
+        let script = temp.path().join("workflow.js");
+        fs::write(
+            &script,
+            format!(
+                "export const meta = {{ name: 'task-list-test', description: 'Shared task list', phases: [] }};\n{script_body}"
+            ),
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().into());
+        config.workflows.max_agent_retries = 1;
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("task-list-test".into()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(task_list_child_executor);
+        let launched = runner
+            .launch(WorkflowLaunchRequest::from_script_path(
+                script.display().to_string(),
+            ))
+            .unwrap();
+        serde_json::from_str(&launched.summary).unwrap()
+    }
+
+    fn task_list_child_executor(
+        _config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        let ipc = request.workflow_ipc.as_ref().unwrap();
+        match request.prompt.as_str() {
+            "create runner list" => {
+                ipc.create_task_list("runner", vec![serde_json::json!("from runner")])
+                    .map_err(io::Error::other)?;
+            }
+            "read runner list" => {
+                ipc.list_tasks("runner").map_err(io::Error::other)?;
+            }
+            "claim and retry" if request.continuation.is_none() => {
+                assert_eq!(ipc.claim_task("runner", None).unwrap()["status"], "running");
+                let mut conversation = deepanvil_core::conversation::Conversation::new();
+                conversation.add_user("claim and retry".into());
+                runtime
+                    .checkpoint_observer
+                    .unwrap()
+                    .checkpoint(crate::child_agent_types::ChildAgentCheckpointObservation {
+                        conversation: &conversation,
+                        turn: 1,
+                        usage: deepanvil_core::budget::BudgetUsage {
+                            turns: 1,
+                            ..Default::default()
+                        },
+                        last_tool_boundary: None,
+                    })
+                    .map_err(io::Error::other)?;
+                return Ok(ChildAgentResult {
+                    status: RunStatus::Failed,
+                    final_message: None,
+                    error: Some("provider disconnected".into()),
+                    budget_usage: None,
+                });
+            }
+            "claim and retry" => {
+                assert!(
+                    ipc.for_sender("competing child")
+                        .claim_task("runner", None)
+                        .unwrap()
+                        .is_null()
+                );
+                ipc.complete_task(
+                    "runner",
+                    "workflow-task-1",
+                    serde_json::json!("retried"),
+                    None,
+                )
+                .map_err(io::Error::other)?;
+            }
+            "claim and fail" => {
+                let task = ipc.claim_task("runner", None).map_err(io::Error::other)?;
+                assert_eq!(task["status"], "running");
+                panic!("claimant stopped unexpectedly");
+            }
+            "claim and complete" => {
+                let task = ipc.claim_task("runner", None).map_err(io::Error::other)?;
+                if let Some(id) = task["id"].as_str() {
+                    ipc.complete_task("runner", id, serde_json::json!("finished"), None)
+                        .map_err(io::Error::other)?;
+                }
+            }
+            prompt => panic!("unexpected child prompt: {prompt}"),
+        }
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("done".into()),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    #[test]
+    fn workflow_child_agent_call_uses_injected_child_executor() {
+        let temp = tempdir().unwrap();
+        let mut config = test_run_config();
+        let home = tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        memory::agent::AgentMemory::open_default()
+            .unwrap()
+            .remember("Workflow memory", None)
+            .unwrap();
+        config.agent_memory = true;
+        config.cwd = Some(temp.path().to_path_buf());
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("workflow-injected-child".to_string()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(fake_workflow_child_executor);
+        let workflow_ipc = WorkflowIpcContext::new();
+        let cancel = CancelToken::new();
+        for (call_id, tool) in [("call-1", "read_file"), ("call-2", "memory_read")] {
+            let policy = WorkflowAgentExecutionPolicy {
+                max_agent_retries: 1,
+                max_agent_tokens: None,
+                allowed_tools: Some(vec![tool.to_owned()]),
+                tool_policy_label: Some("test-policy".to_string()),
+            };
+            let call = AgentCall {
+                call_id: call_id.to_string(),
+                call_path: "agent-a".to_string(),
+                phase: Some("phase-a".to_string()),
+                prompt: tool.to_owned(),
+                opts: serde_json::json!({}),
+            };
+            let output = runner
+                .run_child_agent_call(
+                    "workflow-test",
+                    &call,
+                    &workflow_ipc,
+                    &policy,
+                    &cancel,
+                    None,
+                    None,
+                )
+                .expect("injected child executor should satisfy workflow agent call");
+
+            assert!(output.message.starts_with("injected workflow child result"));
+            assert!(output.message.contains("[agent_continuation]"));
+            assert!(!output.continuation.continuation_id.is_empty());
+        }
+    }
+
+    #[test]
+    fn workflow_execution_gate_normalizes_zero_concurrency() {
+        let gate = Arc::new(WorkflowExecutionGate::new());
+        let permit = gate
+            .begin_agent(1, 0, None)
+            .expect("zero concurrency should normalize to one worker");
+        let counters = gate.snapshot().expect("gate counters");
+
+        assert_eq!(counters.active_agents, 1);
+        assert_eq!(counters.max_observed_concurrent_agents, 1);
+        drop(permit);
+    }
+
+    #[test]
+    fn workflow_execution_gate_rechecks_total_limit_after_waiting() {
+        let gate = Arc::new(WorkflowExecutionGate::new());
+        let first = gate
+            .begin_agent(2, 1, None)
+            .expect("first workflow agent should acquire the only active slot");
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                let gate = Arc::clone(&gate);
+                let result_tx = result_tx.clone();
+                scope.spawn(move || {
+                    let result = gate.begin_agent(2, 1, None);
+                    let acquired = result.is_ok();
+                    result_tx.send(acquired).expect("send gate result");
+                    thread::sleep(Duration::from_millis(25));
+                    drop(result);
+                });
+            }
+
+            thread::sleep(Duration::from_millis(25));
+            drop(first);
+        });
+        drop(result_tx);
+
+        let results = result_rx.into_iter().collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|acquired| **acquired).count(), 1);
+        assert_eq!(results.iter().filter(|acquired| !**acquired).count(), 1);
+        assert_eq!(gate.snapshot().expect("gate counters").total_agents, 2);
+    }
+
+    #[test]
+    fn workflow_execution_gate_stops_new_agents_at_run_token_budget() {
+        let gate = Arc::new(WorkflowExecutionGate::with_token_budget_and_spent(100, 0));
+        let mut first = gate.begin_agent(10, 2, None).expect("first agent");
+        first.settle_usage(80, None).expect("record first usage");
+        drop(first);
+
+        let mut second = gate
+            .begin_agent(10, 2, None)
+            .expect("80 percent warning threshold must not stop work");
+        second.settle_usage(20, None).expect("record second usage");
+        drop(second);
+
+        let error = gate
+            .begin_agent(10, 2, None)
+            .expect_err("exhausted token budget must stop new agents");
+        assert!(error.to_string().contains("100 token budget exhausted"));
+        let budget = gate
+            .budget()
+            .expect("read budget snapshot")
+            .expect("budget snapshot");
+        assert_eq!(budget.total, 100);
+        assert_eq!(budget.spent, 100);
+        assert_eq!(budget.remaining, 0);
+    }
+
+    #[test]
+    fn workflow_execution_gate_reserves_budget_before_concurrent_start() {
+        let gate = Arc::new(WorkflowExecutionGate::with_token_budget_and_spent(100, 0));
+        let mut first = gate
+            .begin_agent(10, 2, Some(100))
+            .expect("first agent should reserve the run budget");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+
+        thread::scope(|scope| {
+            let gate = Arc::clone(&gate);
+            scope.spawn(move || {
+                let result = gate.begin_agent(10, 2, Some(100));
+                started_tx
+                    .send(result.is_ok())
+                    .expect("send reservation result");
+                drop(result);
+            });
+
+            assert!(started_rx.recv_timeout(Duration::from_millis(25)).is_err());
+            first
+                .settle_usage(40, None)
+                .expect("settle the first agent usage");
+            drop(first);
+
+            assert!(
+                started_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("second agent should start after reservation release")
+            );
+        });
+
+        let counters = gate.snapshot().expect("read gate counters");
+        assert_eq!(counters.settled_tokens, 40);
+        assert_eq!(counters.reserved_tokens, 0);
+    }
+
+    #[test]
+    fn workflow_parent_budget_waits_for_temporary_reservations_and_reuses_release() {
+        let gate = Arc::new(WorkflowExecutionGate::new().with_parent_budget(Some(
+            deepanvil_core::budget::BudgetSpec {
+                max_turns: Some(2),
+                ..Default::default()
+            },
+        )));
+        let mut first = gate.begin_agent(4, 4, None).unwrap();
+        let second = gate.begin_agent(4, 4, None).unwrap();
+        assert_eq!(first.budget_spec().unwrap().max_turns, Some(1));
+        assert_eq!(second.budget_spec().unwrap().max_turns, Some(1));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker_gate = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            let permit = worker_gate.begin_agent(4, 4, None).unwrap();
+            started_tx.send(permit.budget_spec()).unwrap();
+            permit
+        });
+        assert!(
+            started_rx
+                .recv_timeout(std::time::Duration::from_millis(25))
+                .is_err()
+        );
+        first.settle_usage(0, Some(Default::default())).unwrap();
+        drop(first);
+        assert_eq!(
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+                .max_turns,
+            Some(1)
+        );
+        drop(second);
+        drop(worker.join().unwrap());
+    }
+
+    #[test]
+    fn workflow_parent_budget_settles_exact_aggregate_and_keeps_missing_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = deepanvil_core::budget::BudgetSpec {
+            max_turns: Some(10),
+            max_tool_calls: Some(20),
+            max_cost_usd_micros: Some(30_000),
+            ..Default::default()
+        };
+        let limit = deepanvil_core::budget::BudgetSpec {
+            max_turns: Some(20),
+            max_tool_calls: Some(40),
+            max_cost_usd_micros: Some(60_000),
+            ..Default::default()
+        };
+        let settled_path = root.path().join("settled.json");
+        let settled = crate::child_budget_ledger::ChildBudgetReservation::reserve(
+            settled_path.clone(),
+            "workflow-settled".into(),
+            spec,
+            limit,
+            Default::default(),
+        )
+        .unwrap();
+        let runner = WorkflowRunner::new(
+            test_run_config(),
+            TaskRegistry::new("workflow-budget-aggregate".into()),
+            root.path().join("session"),
+        )
+        .with_parent_budget(Some(settled));
+        runner.record_parent_budget_usage(Some(deepanvil_core::budget::BudgetUsage {
+            turns: 2,
+            tool_calls: 3,
+            cost_usd_micros: 4_000,
+            wall_time_ms: 0,
+        }));
+        runner.record_parent_budget_usage(Some(deepanvil_core::budget::BudgetUsage {
+            turns: 1,
+            tool_calls: 2,
+            cost_usd_micros: 5_000,
+            wall_time_ms: 0,
+        }));
+        runner.settle_parent_budget().unwrap();
+        assert_eq!(
+            crate::child_budget_ledger::entries(&settled_path)
+                .unwrap()
+                .get("workflow-settled")
+                .unwrap()
+                .receipt,
+            Some(deepanvil_core::budget::BudgetUsage {
+                turns: 3,
+                tool_calls: 5,
+                cost_usd_micros: 9_000,
+                wall_time_ms: 0,
+            })
+        );
+
+        let missing_path = root.path().join("missing.json");
+        let missing = crate::child_budget_ledger::ChildBudgetReservation::reserve(
+            missing_path.clone(),
+            "workflow-missing".into(),
+            spec,
+            limit,
+            Default::default(),
+        )
+        .unwrap();
+        let runner = WorkflowRunner::new(
+            test_run_config(),
+            TaskRegistry::new("workflow-budget-missing".into()),
+            root.path().join("missing-session"),
+        )
+        .with_parent_budget(Some(missing));
+        runner.record_parent_budget_usage(None);
+        runner.settle_parent_budget().unwrap();
+        assert!(
+            crate::child_budget_ledger::entries(&missing_path)
+                .unwrap()
+                .get("workflow-missing")
+                .unwrap()
+                .receipt
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn workflow_child_execution_settles_its_receipt_into_the_parent_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(root.path().to_path_buf());
+        let spec = deepanvil_core::budget::BudgetSpec {
+            max_turns: Some(4),
+            max_tool_calls: Some(5),
+            max_cost_usd_micros: Some(6_000),
+            ..Default::default()
+        };
+        let ledger = root.path().join("children.json");
+        let reservation = crate::child_budget_ledger::ChildBudgetReservation::reserve(
+            ledger.clone(),
+            "workflow-e2e".into(),
+            spec,
+            spec,
+            Default::default(),
+        )
+        .unwrap();
+        let tasks = TaskRegistry::new("workflow-budget-e2e".into());
+        let workflow = tasks.create_workflow(
+            "workflow-run-e2e".into(),
+            "budgeted".into(),
+            "budgeted".into(),
+            1,
+        );
+        reservation.bind_task(&workflow.id).unwrap();
+        tasks
+            .bind_child_budget(&workflow.id, reservation.clone())
+            .unwrap();
+        let runner =
+            WorkflowRunner::new(config, tasks.clone(), root.path().join("workflow-session"))
+                .with_child_executor(budgeted_workflow_child_executor)
+                .with_parent_budget(Some(reservation.clone()));
+        let call = AgentCall {
+            call_id: "budgeted-call".into(),
+            call_path: "main.agent".into(),
+            phase: Some("main".into()),
+            prompt: "budgeted child".into(),
+            opts: Value::Null,
+        };
+        runner
+            .run_child_agent_call(
+                &workflow.id,
+                &call,
+                &WorkflowIpcContext::new(),
+                &WorkflowAgentExecutionPolicy {
+                    max_agent_retries: 0,
