@@ -4033,3 +4033,810 @@ fn run_with_completion_during_final_answer(
     RunStatus,
     usize,
 ) {
+    use deepanvil_core::event_schema::{EventEnvelope, EventType};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.budget.max_turns = Some(max_turns);
+    let mut thread = RuntimeThread::start(&config, "completion while answering").unwrap();
+    let extensions = thread.thread_extensions_handle();
+    let responses = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&responses);
+    let marker = cwd.path().join("release-final");
+    let command = command_after_release("release-final", "final-output");
+    let request = ThreadTurnRequest::new(format!("bash_wait 10 :: {command}"))
+        .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+            if event.event_type == EventType::AssistantMessageDelta && !marker.exists() {
+                assert_eq!(observed.load(Ordering::Relaxed), 1);
+                std::fs::write(&marker, "").unwrap();
+                let service = extensions.get::<TerminalService>().expect("bash ran");
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while service.pending_completions().is_empty() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "command did not finish"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if event.event_type == EventType::ModelResponseCompleted {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }));
+    let result = thread.run_request(&config, &request, io::sink()).unwrap();
+    assert!(
+        cwd.path().join("release-final").exists(),
+        "final answer did not release the command"
+    );
+    (
+        thread,
+        config,
+        cwd,
+        result,
+        responses.load(Ordering::Relaxed),
+    )
+}
+
+#[test]
+fn a_completion_during_the_final_answer_does_not_extend_the_turn() {
+    let (mut thread, config, _cwd, status, responses) =
+        run_with_completion_during_final_answer(2);
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(responses, 2);
+    let conversation = thread.session().conversation();
+    assert_eq!(shell_completion_messages(conversation).count(), 0);
+    assert!(matches!(conversation.messages.last(),
+        Some(Message::Assistant { content: Some(content), .. })
+            if content == "Mock completed after tool execution."
+    ));
+    let previous_messages = conversation.messages.len();
+    assert_eq!(
+        thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("mock_system_echo"),
+                io::sink()
+            )
+            .unwrap(),
+        RunStatus::Success
+    );
+    assert!(
+        matches!(&thread.session().conversation().messages[previous_messages],
+            Message::System { content, .. } if content.contains("final-output")
+        )
+    );
+}
+
+#[test]
+fn a_completion_during_the_final_answer_with_budget_left_does_not_add_a_request() {
+    let (_thread, _config, _cwd, status, responses) =
+        run_with_completion_during_final_answer(4);
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(responses, 2);
+}
+
+#[test]
+fn two_completions_are_delivered_at_the_next_boundary_in_order() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "two same-turn notices").unwrap();
+    let (result, tasks) =
+        run_turn_with_shell_completions(&mut thread, &config, cwd.path(), true, || Ok(()));
+    assert_eq!(result.unwrap(), RunStatus::Success);
+    assert_eq!(tasks.len(), 2);
+    assert_shell_completions_before_reply(&thread, &tasks);
+}
+
+#[test]
+fn a_delivered_notice_is_not_repeated_after_resume() {
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(
+        &crate::history::isolated_test_deepanvil_home_subdir("same-turn-notice-resume"),
+    );
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Record;
+    let mut thread = RuntimeThread::start(&config, "recorded same-turn notice").unwrap();
+    let (result, tasks) =
+        run_turn_with_shell_completions(&mut thread, &config, cwd.path(), false, || Ok(()));
+    assert_eq!(result.unwrap(), RunStatus::Success);
+    assert_shell_completions_before_reply(&thread, &tasks);
+    let session_id = thread.session().session_id().unwrap().to_string();
+    drop(thread);
+
+    config.history_mode = HistoryMode::Resume(session_id);
+    let mut resumed = RuntimeThread::start(&config, "resume same-turn notice").unwrap();
+    let notices =
+        shell_completion_messages(resumed.session().conversation()).collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&tasks[0]));
+    assert_eq!(
+        resumed
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("mock_system_echo"),
+                io::sink()
+            )
+            .unwrap(),
+        RunStatus::Success
+    );
+    let conversation = resumed.session().conversation();
+    assert_eq!(shell_completion_messages(conversation).count(), 1);
+    assert!(matches!(
+        conversation.messages.last(),
+        Some(Message::Assistant { content: Some(content), .. })
+            if content.matches("<task-notification>").count() == 1 && content.contains(&tasks[0])
+    ));
+}
+
+#[test]
+fn shell_completions_retry_in_order_after_a_transcript_write_failure() {
+    let cwd = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(cwd.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.history_mode = HistoryMode::Record;
+    let mut thread = RuntimeThread::start(&config, "retry notices").unwrap();
+    let path = thread
+        .session_mut()
+        .runtime_parts()
+        .writer
+        .unwrap()
+        .path()
+        .to_path_buf();
+    let backup = path.with_extension("backup");
+    let failure_path = path.clone();
+    let failure_backup = backup.clone();
+    let (result, tasks) =
+        run_turn_with_shell_completions(&mut thread, &config, cwd.path(), true, move || {
+            std::fs::rename(&failure_path, &failure_backup)?;
+            std::fs::create_dir(&failure_path)
+        });
+    assert!(result.is_err(), "{result:?}");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, path).unwrap();
+    assert_eq!(tasks.len(), 2);
+
+    let extensions = thread.thread_extensions_handle();
+    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
+    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
+    let notices =
+        shell_completion_messages(thread.session().conversation()).collect::<Vec<_>>();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].contains(&tasks[0]));
+    assert!(notices[1].contains(&tasks[1]));
+    let history = crate::history::load_session(thread.session().session_id().unwrap()).unwrap();
+    for task_id in tasks {
+        let count = history
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message, Message::System { content, .. }
+                if content.starts_with("<task-notification>") && content.contains(&task_id))
+            })
+            .count();
+        assert_eq!(count, 1, "{task_id}");
+    }
+}
+
+#[test]
+fn compressed_archive_resumes_through_headless_controller() {
+    use crate::thread_store::{archive_session, compress_session, load_session};
+
+    crate::history::with_redirected_deepanvil_home("compressed-exec-resume", |home| {
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(home.to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config.clone(), "saved exec conversation")
+            .unwrap();
+        let id = thread.session_id().unwrap().to_owned();
+        host.shutdown().unwrap();
+        let plain = archive_session(&id).unwrap();
+        let compressed = compress_session(&id).unwrap();
+        config.history_mode = HistoryMode::Resume(id.clone());
+        config.prompt = "mock_usage".into();
+        let status = run_inner(
+            config,
+            io::sink(),
+            ControllerRunOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let saved = load_session(&id).unwrap();
+        assert_eq!(saved.path, plain);
+        assert!(!compressed.exists());
+        assert!(saved.messages.iter().any(|message| {
+            matches!(message, Message::User { .. })
+                && message.content_str() == Some("mock_usage")
+        }));
+    });
+}
+
+#[test]
+fn headless_controller_propagates_borrowed_writer_failure() {
+    struct BrokenWriter;
+
+    impl io::Write for BrokenWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "borrowed writer disconnected",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut config = config(SubagentConfig::default());
+    config.prompt = "inspect repo".to_string();
+    config.output_format = OutputFormat::Jsonl;
+    let error = run_inner(
+        config,
+        BrokenWriter,
+        ControllerRunOptions::default(),
+        None,
+        false,
+    )
+    .expect_err("borrowed writer failure");
+
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "borrowed writer disconnected");
+}
+
+#[test]
+fn headless_controller_hides_unanswerable_questions() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(home.path().to_path_buf());
+    config.prompt = "mock_offered_tools".into();
+    config.output_format = OutputFormat::Jsonl;
+    let mut output = Vec::new();
+    let status = run_to_writer(config, &mut output);
+    assert_eq!(status, 0);
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("Mock offered tools: "));
+    assert!(output.contains("read_file"));
+    assert!(!output.contains("ask_user_question"));
+}
+
+#[test]
+fn headless_controller_keeps_questions_with_an_input_transport() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(home.path().to_path_buf());
+    config.prompt = "mock_offered_tools".into();
+    config.output_format = OutputFormat::Jsonl;
+    let transport = HeadlessInteractionTransport::new(|_: &HeadlessInteractionCheckpoint| {
+        Err(io::Error::other("no question expected"))
+    });
+    let mut output = Vec::new();
+    let status = run_to_writer_with_headless_transport(
+        config,
+        &mut output,
+        ControllerRunOptions::default(),
+        transport,
+    );
+    assert_eq!(status, 0);
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("ask_user_question")
+    );
+}
+
+#[test]
+fn headless_run_to_writer_preserves_individual_deltas() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.prompt = "mock_stream_delay_ms 0".to_string();
+    config.output_format = OutputFormat::Jsonl;
+    let mut output = Vec::new();
+    assert_eq!(run_to_writer(config, &mut output), 0);
+    let written: Vec<serde_json::Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let deltas: Vec<_> = written
+        .iter()
+        .filter(|event| event["type"] == "assistant.message.delta")
+        .collect();
+    assert_eq!(deltas.len(), 2);
+    assert_eq!(deltas[0]["payload"]["text"], "Mock slow stream started.");
+    assert_eq!(deltas[1]["payload"]["text"], "Mock slow stream completed.");
+}
+
+#[test]
+fn headless_controller_emits_one_contiguous_session_lifecycle() {
+    let mut config = config(SubagentConfig::default());
+    config.prompt = "inspect repo".to_string();
+    config.output_format = OutputFormat::Jsonl;
+    let mut output = Vec::new();
+
+    let status = run_inner(
+        config,
+        &mut output,
+        ControllerRunOptions::default(),
+        None,
+        false,
+    )
+    .expect("headless controller run");
+
+    assert_eq!(status, RunStatus::Success.exit_code());
+    let events = String::from_utf8(output)
+        .expect("utf8 events")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json event"))
+        .collect::<Vec<_>>();
+    assert_eq!(events.first().unwrap()["type"], "session.started");
+    assert_eq!(events.last().unwrap()["type"], "session.completed");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "session.started")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "session.completed")
+            .count(),
+        1
+    );
+    for (sequence, event) in events.iter().enumerate() {
+        assert_eq!(event["seq"], sequence);
+        assert_eq!(event["run_id"], events[0]["run_id"]);
+    }
+}
+
+/// A test that raises a signal does so in a process of its own: a signal
+/// reaches every handler in the process, so raised in the test process
+/// it could stop another test's headless run, or be that run's second
+/// signal and end the process. Returns whether this is that process, where
+/// the test goes on; anywhere else it runs the test there, with an DeepAnvil
+/// home of its own, and checks that it passed.
+#[cfg(unix)]
+fn in_a_process_of_its_own(test: &str) -> bool {
+    const CHILD_ENV: &str = "DEEPANVIL_TEST_SIGNAL_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return true;
+    }
+    let home = tempfile::tempdir().expect("an DeepAnvil home for the child");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", &format!("controller::tests::{test}")])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .env("DEEPANVIL_HOME", home.path())
+        .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .output()
+        .expect("run the test in a process of its own");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{test} failed in a process of its own ({}): {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// Raises SIGTERM in this process, which ends it unless a handler is in
+/// effect, and waits up to a second for `interrupted` to record it.
+#[cfg(unix)]
+fn raise_sigterm(interrupted: &AtomicI32) -> bool {
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0, "raise SIGTERM");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while interrupted.load(Ordering::SeqCst) != libc::SIGTERM {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn the_signal_handler_is_in_effect_once_install_returns() {
+    if !in_a_process_of_its_own("the_signal_handler_is_in_effect_once_install_returns") {
+        return;
+    }
+    let interrupted = Arc::new(AtomicI32::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let handler =
+        TerminationSignalHandler::install(Arc::clone(&interrupted), Arc::clone(&finished));
+
+    // Still running to check: the handler, not the default, took it.
+    let recorded = raise_sigterm(&interrupted);
+    // Before any assertion: the grace period must not end the process.
+    finished.store(true, Ordering::SeqCst);
+    drop(handler);
+
+    assert!(
+        recorded,
+        "the handler did not record SIGTERM within a second"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_before_attach_stops_the_run_when_it_is_attached() {
+    if !in_a_process_of_its_own("a_signal_before_attach_stops_the_run_when_it_is_attached") {
+        return;
+    }
+    let interrupted = Arc::new(AtomicI32::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let handler =
+        TerminationSignalHandler::install(Arc::clone(&interrupted), Arc::clone(&finished));
+    let recorded = raise_sigterm(&interrupted);
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    handler.attach(Box::new({
+        let stopped = Arc::clone(&stopped);
+        move || stopped.store(true, Ordering::SeqCst)
+    }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !stopped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    finished.store(true, Ordering::SeqCst);
+    drop(handler);
+
+    assert!(
+        recorded,
+        "the handler did not record SIGTERM within a second"
+    );
+    assert!(
+        stopped.load(Ordering::SeqCst),
+        "what stops the run, attached after the signal, was not called"
+    );
+}
+
+#[test]
+fn a_turn_stops_once_whether_the_signal_comes_before_it_starts_or_after() {
+    for signal_first in [true, false] {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let turn_stop = TurnStop::new({
+            let stops = Arc::clone(&stops);
+            move || {
+                stops.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        if signal_first {
+            turn_stop.request();
+            assert_eq!(stops.load(Ordering::SeqCst), 0, "no turn to stop yet");
+            turn_stop.turn_started();
+        } else {
+            turn_stop.turn_started();
+            assert_eq!(stops.load(Ordering::SeqCst), 0, "no signal yet");
+            turn_stop.request();
+        }
+        turn_stop.request();
+        turn_stop.turn_started();
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "signal first: {signal_first}"
+        );
+    }
+}
+
+/// A signal that comes while the runtime starts is recorded before the
+/// run's thread is up: the run never sends its prompt, and still ends
+/// its stream and its session with a cancelled terminal record.
+#[cfg(unix)]
+#[test]
+fn a_run_signalled_before_its_thread_starts_never_sends_its_prompt() {
+    const PROMPT: &str = "a prompt the signal came before";
+    if !in_a_process_of_its_own(
+        "a_run_signalled_before_its_thread_starts_never_sends_its_prompt",
+    ) {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let interrupted = Arc::new(AtomicI32::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let handler =
+        TerminationSignalHandler::install(Arc::clone(&interrupted), Arc::clone(&finished));
+    let recorded = raise_sigterm(&interrupted);
+
+    let mut config = config(SubagentConfig::default());
+    config.prompt = PROMPT.to_string();
+    config.cwd = Some(workspace.path().to_path_buf());
+    config.output_format = OutputFormat::Jsonl;
+    config.history_mode = HistoryMode::Record;
+    let mut output = Vec::new();
+    let exit_code = run_headless(config, &mut output, None, &handler, &interrupted, false);
+    finished.store(true, Ordering::SeqCst);
+    drop(handler);
+
+    assert!(
+        recorded,
+        "the handler did not record SIGTERM within a second"
+    );
+    assert_eq!(exit_code.expect("the stopped run"), 143);
+    let events = String::from_utf8(output)
+        .expect("utf8 events")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json event"))
+        .collect::<Vec<_>>();
+    let kinds = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        ["session.started", "session.completed"],
+        "{events:?}"
+    );
+    assert_eq!(events[1]["payload"]["status"], "cancelled");
+    let session_id = events[1]["payload"]["session_id"]
+        .as_str()
+        .expect("the recorded session's id");
+    let transcript = crate::history::load_session(session_id).expect("the recorded session");
+    assert!(
+        !transcript.messages.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content.contains(PROMPT)
+        )),
+        "the prompt reached the session: {:?}",
+        transcript.messages
+    );
+    assert_eq!(transcript.completion_status.as_deref(), Some("cancelled"));
+}
+
+/// A resumed run that a signal stops before its turn goes on with its
+/// session's event sequence, as a resumed turn does: starting it over
+/// would repeat (run_id, seq) pairs the session's first run published.
+#[cfg(unix)]
+#[test]
+fn a_resumed_run_signalled_before_its_turn_continues_its_event_sequence() {
+    if !in_a_process_of_its_own(
+        "a_resumed_run_signalled_before_its_turn_continues_its_event_sequence",
+    ) {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let interrupted = Arc::new(AtomicI32::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let handler =
+        TerminationSignalHandler::install(Arc::clone(&interrupted), Arc::clone(&finished));
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(workspace.path().to_path_buf());
+    config.output_format = OutputFormat::Jsonl;
+    config.history_mode = HistoryMode::Record;
+    let events = |output: Vec<u8>| {
+        String::from_utf8(output)
+            .expect("utf8 events")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json event"))
+            .collect::<Vec<_>>()
+    };
+
+    config.prompt = "the first run".to_string();
+    let mut first = Vec::new();
+    assert_eq!(
+        run_headless(
+            config.clone(),
+            &mut first,
+            None,
+            &handler,
+            &interrupted,
+            false
+        )
+        .expect("the first run"),
+        0
+    );
+    let first = events(first);
+    let session_id = first
+        .last()
+        .and_then(|event| event["payload"]["session_id"].as_str())
+        .expect("the recorded session's id")
+        .to_string();
+    let first_seqs = first
+        .iter()
+        .map(|event| event["seq"].as_u64().expect("seq"))
+        .collect::<Vec<_>>();
+
+    let recorded = raise_sigterm(&interrupted);
+    config.prompt = "a prompt the signal came before".to_string();
+    config.history_mode = HistoryMode::Resume(session_id);
+    let mut stopped = Vec::new();
+    let exit_code = run_headless(config, &mut stopped, None, &handler, &interrupted, false);
+    finished.store(true, Ordering::SeqCst);
+    drop(handler);
+
+    assert!(
+        recorded,
+        "the handler did not record SIGTERM within a second"
+    );
+    assert_eq!(exit_code.expect("the stopped run"), 143);
+    let stopped = events(stopped);
+    for event in &stopped {
+        let seq = event["seq"].as_u64().expect("seq");
+        assert!(
+            !first_seqs.contains(&seq),
+            "seq {seq} repeats the first run's {first_seqs:?}: {stopped:?}"
+        );
+    }
+}
+
+/// Text output tells how to continue a session a signal stopped before its
+/// turn, as it does for a turn that did not succeed.
+#[cfg(unix)]
+#[test]
+fn a_run_signalled_before_its_turn_says_how_to_continue_its_session() {
+    if !in_a_process_of_its_own(
+        "a_run_signalled_before_its_turn_says_how_to_continue_its_session",
+    ) {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let interrupted = Arc::new(AtomicI32::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let handler =
+        TerminationSignalHandler::install(Arc::clone(&interrupted), Arc::clone(&finished));
+    let recorded = raise_sigterm(&interrupted);
+
+    let mut config = config(SubagentConfig::default());
+    config.prompt = "a prompt the signal came before".to_string();
+    config.cwd = Some(workspace.path().to_path_buf());
+    config.history_mode = HistoryMode::Record;
+    let mut output = Vec::new();
+    let exit_code = run_headless(config, &mut output, None, &handler, &interrupted, false);
+    finished.store(true, Ordering::SeqCst);
+    drop(handler);
+
+    assert!(
+        recorded,
+        "the handler did not record SIGTERM within a second"
+    );
+    assert_eq!(exit_code.expect("the stopped run"), 143);
+    let session_id = crate::history::list_sessions(1)
+        .expect("the session list")
+        .first()
+        .expect("the recorded session")
+        .session_id
+        .clone();
+    let output = String::from_utf8(output).expect("utf8 output");
+    assert!(
+        output.contains(&format!(
+            "To continue this session, run: {} {session_id}",
+            exec_resume_command()
+        )),
+        "{output}"
+    );
+}
+
+#[test]
+fn root_turn_refreshes_plan_mode_context_after_runtime_mode_changes() {
+    let mut config = config(SubagentConfig::default());
+    config.history_mode = HistoryMode::Disabled;
+    let mut thread = RuntimeThread::start(&config, "dynamic plan context").expect("thread");
+
+    config.approval_mode = ApprovalMode::Plan;
+    thread
+        .run_request(
+            &config,
+            &ThreadTurnRequest::new("inspect the implementation"),
+            Vec::new(),
+        )
+        .expect("plan turn");
+    let plan_context = thread
+        .session()
+        .conversation()
+        .internal_context
+        .get(deepanvil_core::conversation::MODE_CONTEXT_FRAGMENT_ID)
+        .expect("plan mode context");
+    assert!(plan_context.content.contains("[Mode context]"));
+    assert!(
+        plan_context
+            .content
+            .contains("exactly one `<proposed_plan>` block")
+    );
+
+    config.approval_mode = ApprovalMode::AutoEdit;
+    thread
+        .run_request(
+            &config,
+            &ThreadTurnRequest::new("implement the approved plan"),
+            Vec::new(),
+        )
+        .expect("implementation turn");
+    let mode_context = thread
+        .session()
+        .conversation()
+        .internal_context
+        .get(deepanvil_core::conversation::MODE_CONTEXT_FRAGMENT_ID);
+    if crate::shell_readiness_warning(&config).is_some() {
+        let mode_context = mode_context.expect("shell readiness context");
+        assert!(mode_context.content.contains("Shell availability"));
+        assert!(!mode_context.content.contains("<proposed_plan>"));
+    } else {
+        assert!(mode_context.is_none());
+    }
+}
+
+#[test]
+fn a_switch_into_or_out_of_plan_mode_is_noted_where_it_happens() {
+    let mut config = config(SubagentConfig::default());
+    config.history_mode = HistoryMode::Disabled;
+    let mut thread = RuntimeThread::start(&config, "mid-session plan").expect("thread");
+    let notes_before = |thread: &RuntimeThread, prompt: &str| {
+        let messages = &thread.session().conversation().messages;
+        let at = messages
+            .iter()
+            .position(
+                |message| matches!(message, Message::User { content, .. } if content == prompt),
+            )
+            .expect("the turn's prompt");
+        messages[..at]
+            .iter()
+            .rev()
+            .take_while(|message| !matches!(message, Message::User { .. }))
+            .filter_map(|message| match message {
+                Message::System { content, .. } if content.starts_with("[Plan mode") => {
+                    Some(content.lines().next().unwrap_or_default().to_string())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    config.approval_mode = ApprovalMode::AutoEdit;
+    thread
+        .run_request(&config, &ThreadTurnRequest::new("edit it"), Vec::new())
+        .expect("edit turn");
+    assert!(notes_before(&thread, "edit it").is_empty());
+
+    // The plan-mode instructions sit in the mode context ahead of the
+    // whole history, so a model that sees earlier edit turns after them
+    // takes plan mode for over: the switch is noted before the prompt.
+    config.approval_mode = ApprovalMode::Plan;
+    thread
+        .run_request(&config, &ThreadTurnRequest::new("plan it"), Vec::new())
+        .expect("plan turn");
+    assert_eq!(notes_before(&thread, "plan it"), ["[Plan mode on]"]);
+    thread
+        .run_request(&config, &ThreadTurnRequest::new("plan more"), Vec::new())
+        .expect("second plan turn");
+    assert!(notes_before(&thread, "plan more").is_empty());
+
+    config.approval_mode = ApprovalMode::AutoEdit;
+    thread
+        .run_request(
+            &config,
+            &ThreadTurnRequest::new("implement the approved plan"),
+            Vec::new(),
+        )
+        .expect("implementation turn");
+    assert_eq!(
+        notes_before(&thread, "implement the approved plan"),
+        ["[Plan mode off]"]
+    );
+}
+
+fn assert_controller_failure_persists_error(use_event_factory: bool) {
+    let mut config = config(SubagentConfig::default());
+    config.history_mode = HistoryMode::Record;
