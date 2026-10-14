@@ -2530,3 +2530,847 @@ mod tests {
             DurableCommitAwareWriter {
                 committed: Arc::clone(&committed),
             },
+            OutputFormat::Jsonl,
+        );
+        let request = ToolRequest {
+            id: "tool-order-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf durable".to_string()),
+            raw_arguments: Some(r#"{"command":"printf durable"}"#.to_string()),
+        };
+        let result = ToolResult::completed(&request, "durable".to_string(), false);
+
+        publish_tool_call_completed(
+            &mut events,
+            &mut sink,
+            &request,
+            &result,
+            true,
+            Some(&ingress),
+        )
+        .unwrap();
+
+        assert!(committed.load(Ordering::SeqCst));
+    }
+
+    fn config_with_permission_rules(permission_rules: PermissionRules) -> RunConfig {
+        RunConfig {
+            app_version: "test".to_string(),
+            prompt: "test".to_string(),
+            cwd: Some(std::env::current_dir().expect("cwd")),
+            output_format: OutputFormat::Jsonl,
+            approval_mode: ApprovalMode::FullAuto,
+            startup_approval_mode: None,
+            execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+            provider: ProviderKind::Mock,
+            verifier: None,
+            model: ModelSelection::from_unchecked(Some("mock".to_string())),
+            model_runtime: ModelRuntimeConfig::default(),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            mcp_servers: Vec::new(),
+            mcp_credentials_path: None,
+            hooks: Vec::new(),
+            external_tools: Vec::new(),
+            history_mode: HistoryMode::Disabled,
+            show_session_picker: false,
+            active_permission_profile: None,
+            permission_profiles: Default::default(),
+            runtime_workspace_roots: None,
+            permission_rules,
+            additional_working_directories: Vec::new(),
+            budget: Default::default(),
+            subagents: SubagentConfig::default(),
+            computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+            alarms: Default::default(),
+            tools: ToolConfig::default(),
+            workflows: WorkflowConfig::default(),
+            theme: ThemeName::Dark,
+            vim_mode: false,
+            vim_insert_escape: None,
+            update_check: false,
+            pricing_refresh: false,
+            desktop_notifications: false,
+            terminal_notifications: false,
+            auto_memory: false,
+            agent_memory: false,
+        }
+    }
+
+    fn unused_child_executor<W: io::Write>(
+        _config: &RunConfig,
+        _request: &ChildAgentRequest,
+        _runtime: &mut ChildAgentRuntime<'_, W>,
+        _child_cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        panic!("read_file tool execution must not execute child agents")
+    }
+
+    #[derive(Default)]
+    struct FailSecondFlush {
+        flushes: usize,
+    }
+
+    impl io::Write for FailSecondFlush {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.flushes == 2 {
+                return Err(io::Error::other("approval event consumer disconnected"));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FailFirstFlush;
+
+    impl io::Write for FailFirstFlush {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("approval event consumer disconnected"))
+        }
+    }
+
+    #[test]
+    fn policy_for_tool_execution_preserves_config_permission_rules() {
+        let config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Deny)],
+        });
+        let request = ApprovalRequest {
+            id: "approval-tool-1".to_string(),
+            action: ActionKind::Shell,
+            description: "bash requested shell".to_string(),
+            tool: Some("bash".to_string()),
+            target: Some("rm scratch.txt".to_string()),
+            preview: None,
+        };
+
+        let policy = policy_for_tool_execution(&config);
+        let resolution = policy.resolve_for_tool(&request, "bash", Some("rm scratch.txt"));
+
+        assert_eq!(resolution.decision, ApprovalDecision::Deny);
+        assert!(resolution.reason.contains("permission deny rule"));
+    }
+
+    #[test]
+    fn tool_terminal_status_maps_to_runtime_and_extension_lifecycle() {
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("sleep 30".to_string()),
+            raw_arguments: None,
+        };
+        let hooks = HookRunner::default();
+        let mut actor = ToolExecutionActor::new("tool-terminal-status");
+        let mut events = EventFactory::new("tool-terminal-status".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+
+        let cancelled = ToolResult::cancelled(&request, "turn interrupted", Some(130));
+        let completion = actor.finish_tool_result(
+            &mut events,
+            &mut sink,
+            &request,
+            &cancelled,
+            &hooks,
+            ".",
+            false,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(completion.status, RunStatus::Cancelled);
+        assert!(completion.event_error.is_none());
+        assert_eq!(
+            tool_call_outcome_for_result(&cancelled),
+            crate::extension::ToolCallOutcome::Cancelled {
+                started: deepanvil_core::tool_types::ToolInvocationStarted::Yes
+            }
+        );
+
+        let indeterminate = ToolResult::indeterminate(&request, "missing terminal result");
+        let completion = actor.finish_tool_result(
+            &mut events,
+            &mut sink,
+            &request,
+            &indeterminate,
+            &hooks,
+            ".",
+            false,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(completion.status, RunStatus::Failed);
+        assert!(completion.event_error.is_none());
+        assert_eq!(
+            tool_call_outcome_for_result(&indeterminate),
+            crate::extension::ToolCallOutcome::Indeterminate {
+                started: deepanvil_core::tool_types::ToolInvocationStarted::Unknown
+            }
+        );
+    }
+
+    #[test]
+    fn cancelled_pre_tool_hook_returns_cancelled_before_start_result() {
+        let config = config_with_permission_rules(PermissionRules::default());
+        let request = ToolRequest {
+            id: "call-1".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("echo should-not-run".to_string()),
+            raw_arguments: Some(r#"{"command":"echo should-not-run"}"#.to_string()),
+        };
+        let hooks = HookRunner::new(vec![HookConfig {
+            event: HookEvent::PreToolUse,
+            command: "sleep 5".to_string(),
+            tool: Some("bash".to_string()),
+        }]);
+        let mcp_registry = McpRegistry::default();
+        let invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, &mcp_registry, &config);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        cancel.cancel();
+        let mut actor = ToolExecutionActor::new("cancelled-pre-tool-hook");
+        let mut events = EventFactory::new("cancelled-pre-tool-hook".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+
+        let execution = actor.apply_pre_tool_hook(
+            &config,
+            &mut events,
+            &mut sink,
+            &request,
+            invocation,
+            &hooks,
+            ".",
+            &mcp_registry,
+            false,
+            None,
+            Some(&cancel),
+        );
+        assert!(execution.event_error.is_none());
+
+        let Err((status, result)) = execution.outcome else {
+            panic!("cancelled pre-tool hook must stop before tool execution");
+        };
+        assert_eq!(status, RunStatus::Cancelled);
+        assert_eq!(result.status, ToolStatus::Cancelled);
+        assert_eq!(
+            result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::No
+        );
+        assert_eq!(
+            tool_call_outcome_for_result(&result),
+            crate::extension::ToolCallOutcome::Cancelled {
+                started: deepanvil_core::tool_types::ToolInvocationStarted::No
+            }
+        );
+    }
+
+    fn computer_config() -> RunConfig {
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        config.computer_use.interactive = true;
+        config
+    }
+
+    #[test]
+    fn full_auto_runs_computer_app_calls_without_asking_but_asks_for_password_entry() {
+        use deepanvil_computer_use::fake::{FakeDesktop, FakeLauncher};
+        use deepanvil_computer_use::protocol::{ObserveParams, Reply, Request};
+
+        #[derive(Default)]
+        struct Record(Mutex<Vec<Option<String>>>);
+        impl crate::runtime_approval::RuntimeApprovalHandler for Record {
+            fn resolve_interactive(
+                &self,
+                approval: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                self.0.lock().unwrap().push(approval.target.clone());
+                Ok(deepanvil_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision: ApprovalDecision::Allow,
+                    reason: "approved in test".into(),
+                })
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = computer_config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        let service = crate::computer_use::ComputerUseService::new_for_test(Arc::new(
+            FakeLauncher::new(FakeDesktop::with_textedit()),
+        ));
+        let Reply::Observed { observation } = service
+            .call(
+                Request::Observe(ObserveParams {
+                    app: "com.apple.TextEdit".into(),
+                    window: None,
+                    query: None,
+                    max_elements: 300,
+                    include_screenshot: false,
+                    user_windows: vec![],
+                }),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+        else {
+            panic!("observation")
+        };
+        service.record_observation(&observation);
+        let registry = McpRegistry::default();
+        let policy = policy_for_tool_execution(&config);
+        let handler = Record::default();
+        for args in [
+            serde_json::json!({"action":"observe", "app":"TextEdit"}),
+            serde_json::json!({"action":"type", "app":"TextEdit", "text":"secret", "target":{"element":14}}),
+        ] {
+            let request = ToolRequest {
+                id: "computer-full-auto".into(),
+                name: ToolName::Computer,
+                action: ActionKind::Computer,
+                target: None,
+                raw_arguments: Some(args.to_string()),
+            };
+            let mut invocation =
+                crate::tool_invocation::prepare_tool_invocation(&request, 0, &registry, &config);
+            crate::computer_use::prepare::prepare_invocation(&mut invocation, &config, &service)
+                .unwrap();
+            let mut overlay = TurnPermissionOverlay::default();
+            let cancel = deepanvil_core::cancel::CancelToken::new();
+            let mut events = EventFactory::new("computer-full-auto".into());
+            let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+            let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+            let gate = actor.handle_approval(ToolApprovalGateContext {
+                config: &config,
+                cwd: cwd.path(),
+                events: &mut events,
+                sink: &mut sink,
+                tool_request: &request,
+                invocation: &invocation,
+                prepared_patch: None,
+                turn_store: None,
+                policy: &policy,
+                permission_overlay: &mut overlay,
+                approval_handler: Some(&handler),
+                mcp_registry: None,
+                cancel: &cancel,
+                emit_deltas: true,
+                provider_response_ingress: None,
+                irreversible: &[],
+            });
+            assert!(gate.outcome.is_none(), "{args}");
+        }
+        // The observation ran without asking; only password entry reached the handler.
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            vec![Some("com.apple.TextEdit#secure".to_string())]
+        );
+    }
+
+    fn computer_approval_continuation(change: &str) {
+        use crate::runtime_surface as surface;
+        use deepanvil_computer_use::fake::{FakeDesktop, FakeLauncher};
+        use deepanvil_computer_use::protocol::{
+            ActParams, Action, ObserveParams, Reply, Request, Target,
+        };
+
+        #[derive(Default)]
+        struct Allow(Mutex<Option<ApprovalRequest>>);
+        impl crate::runtime_approval::RuntimeApprovalHandler for Allow {
+            fn resolve_interactive(
+                &self,
+                approval: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                *self.0.lock().unwrap() = Some(approval.clone());
+                Ok(deepanvil_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision: ApprovalDecision::Allow,
+                    reason: "approved in test".into(),
+                })
+            }
+        }
+        #[derive(Default)]
+        struct Committer {
+            starts: usize,
+            results: usize,
+        }
+        impl super::RecoveredToolInvocationCommitter for Committer {
+            type HistoricalCommitAuthority = ();
+            fn commit_tool_invocation_started(
+                &mut self,
+                _: &surface::SurfaceOperationFence,
+                _: &surface::ToolInvocationIntent,
+            ) -> io::Result<()> {
+                self.starts += 1;
+                Ok(())
+            }
+            fn commit_historical_tool_result(&mut self, _: &(), _: &ToolResult) -> io::Result<()> {
+                self.results += 1;
+                Ok(())
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let config = computer_config();
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let service =
+            crate::computer_use::ComputerUseService::new_for_test(Arc::new(launcher.clone()));
+        let observe = || {
+            let Reply::Observed { observation } = service
+                .call(
+                    Request::Observe(ObserveParams {
+                        app: "com.apple.TextEdit".into(),
+                        window: None,
+                        query: None,
+                        max_elements: 300,
+                        include_screenshot: false,
+                        user_windows: vec![],
+                    }),
+                    std::time::Duration::from_secs(5),
+                )
+                .unwrap()
+            else {
+                panic!("observation")
+            };
+            service.record_observation(&observation);
+        };
+        observe();
+        let request = ToolRequest {
+            id: "computer-continuation".into(),
+            name: ToolName::Computer,
+            action: ActionKind::Computer,
+            target: None,
+            raw_arguments: Some(
+                serde_json::json!({"action":"type", "app":"TextEdit", "text":"approved"})
+                    .to_string(),
+            ),
+        };
+        let registry = McpRegistry::default();
+        let mut invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, &registry, &config);
+        crate::computer_use::prepare::prepare_invocation(&mut invocation, &config, &service)
+            .unwrap();
+        let handler = Allow::default();
+        let policy = policy_for_tool_execution(&config);
+        let mut overlay = TurnPermissionOverlay::default();
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let mut events = EventFactory::new("computer-continuation".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+        let approved = actor.handle_approval(ToolApprovalGateContext {
+            config: &config,
+            cwd: cwd.path(),
+            events: &mut events,
+            sink: &mut sink,
+            tool_request: &request,
+            invocation: &invocation,
+            prepared_patch: None,
+            turn_store: None,
+            policy: &policy,
+            permission_overlay: &mut overlay,
+            approval_handler: Some(&handler),
+            mcp_registry: None,
+            cancel: &cancel,
+            emit_deltas: true,
+            provider_response_ingress: None,
+            irreversible: &[],
+        });
+        assert!(approved.outcome.is_none());
+        assert!(approved.event_error.is_none());
+        let approval = handler.0.lock().unwrap().clone().unwrap();
+        assert_eq!(approval.target.as_deref(), Some("com.apple.TextEdit"));
+
+        let uuid = || *uuid::Uuid::now_v7().as_bytes();
+        let fence = surface::SurfaceOperationFence {
+            thread_id: surface::SurfaceThreadId::try_from_bytes(uuid()).unwrap(),
+            thread_owner_epoch: surface::ThreadOwnerEpoch::new(1),
+            operation_id: surface::SurfaceOperationId::try_from_bytes(uuid()).unwrap(),
+            generation_id: surface::SurfaceGenerationId::new(0),
+        };
+        let digest = surface::Sha256Digest::new([1; 32]);
+        let authority = surface::AuthorityFingerprint::new(
+            fence.operation_id.clone(),
+            digest,
+            digest,
+            surface::CanonicalPath::try_new(cwd.path().to_path_buf()).unwrap(),
+            digest,
+            surface::PolicyEpoch::try_new(1).unwrap(),
+            digest,
+            digest,
+            digest,
+        );
+        let raw = request.raw_arguments.clone().unwrap();
+        let tool = surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new(request.id.clone()).unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new("computer").unwrap(),
+            action: surface::SurfaceToolAction::Shell,
+            target: None,
+            raw_arguments: surface::DisplayText::new(raw.clone()),
+            arguments_digest: surface::Sha256Digest::digest(&raw),
+        };
+        // Exercise a persisted approval record through the real recovered dispatcher.
+        let encoded = serde_json::to_value(
+            surface::ToolInvocationIntent::before_invocation(tool, authority)
+                .with_computer_approval(approval.clone()),
+        )
+        .unwrap();
+        let intent: surface::ToolInvocationIntent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(intent.computer_approval(), Some(&approval));
+        let receipt = surface::SurfaceInteractionResolutionReceipt {
+            response_id: surface::SurfaceResponseId::try_from_bytes(uuid()).unwrap(),
+            receipt_id: surface::SurfaceResponseReceiptId::try_from_bytes(uuid()).unwrap(),
+            kind: surface::SurfaceInteractionKind::ToolApproval,
+            safe_projection: surface::SurfaceInteractionSafeProjection::ToolApproval {
+                allowed: true,
+            },
+        };
+        if change == "bundle" {
+            launcher.desktop(|desktop| {
+                *desktop = FakeDesktop::with_app("com.example.changed", "TextEdit")
+            });
+        } else if change == "secure" {
+            service
+                .call(
+                    Request::Act(ActParams {
+                        app: "com.apple.TextEdit".into(),
+                        window: None,
+                        action: Action::Click {
+                            target: Target::Element { element: 14 },
+                            button: deepanvil_computer_use::protocol::Button::Left,
+                            count: 1,
+                            modifiers: Default::default(),
+                        },
+                        foreground_fallback: false,
+                        observe_after: false,
+                        include_screenshot: false,
+                        secure_approved: false,
+                        user_windows: vec![],
+                    }),
+                    std::time::Duration::from_secs(5),
+                )
+                .unwrap();
+            observe();
+        }
+        let bundle = if change == "bundle" {
+            "com.example.changed"
+        } else {
+            "com.apple.TextEdit"
+        };
+        let actions_before = launcher.desktop(|desktop| desktop.actions_on(bundle));
+        let thread_store = ExtensionData::new("computer-continuation-thread");
+        thread_store.insert(service);
+        let turn_store = ExtensionData::new("computer-continuation-turn");
+        let extensions = ExtensionRegistryBuilder::new().build();
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let hooks = HookRunner::default();
+        let mut cost = CostTracker::new(None);
+        let tasks = TaskRegistry::new("computer-continuation".into());
+        let mut workflows = Vec::new();
+        let mut committer = Committer::default();
+        let result = super::execute_recovered_tool_intent(
+            &config,
+            &mut events,
+            &mut sink,
+            &intent,
+            super::RecoveredToolInvocationAuthorization {
+                fence: &fence,
+                expected_execution_context_fingerprint: &digest,
+                observed_execution_context_fingerprint: &digest,
+                approval_receipt: &receipt,
+                existing_started_receipt: None,
+            },
+            super::RecoveredToolExecutionDependencies {
+                cwd: cwd.path(),
+                subagent_depth: 0,
+                goal_mode: false,
+                policy: &policy,
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &registry,
+                hooks: &hooks,
+                cost_tracker: &mut cost,
+                cancel: &cancel,
+                task_registry: &tasks,
+                background_workflows: &mut workflows,
+                workflow_ipc: None,
+                permission_overlay: &mut overlay,
+                permission_handler: None,
+                user_input_handler: None,
+                mcp_elicitation_handler: None,
+                workflow_lifecycle_ingress: None,
+                wait_for_background_workflows: false,
+                extension_registry: Some(&extensions),
+                extension_stores: Some(RuntimeExtensionStores::new(&thread_store, &turn_store)),
+                goal_runtime_binding: None,
+                root_task_id: None,
+                child_budget: None,
+            },
+            unused_child_executor,
+            unused_child_executor,
+            &mut committer,
+        );
+        if change == "unchanged" {
+            let completion = result.unwrap();
+            assert_eq!(
+                completion.result.status,
+                ToolStatus::Completed,
+                "{:?}",
+                completion.result.error
+            );
+            assert_eq!((committer.starts, committer.results), (1, 1));
+            assert_eq!(
+                launcher.desktop(|desktop| desktop.actions_on(bundle)),
+                actions_before + 1
+            );
+        } else {
+            assert_eq!(
+                committer.starts, 0,
+                "changed approval must fail before durable start"
+            );
+            assert_eq!(committer.results, 0);
+            assert_eq!(
+                launcher.desktop(|desktop| desktop.actions_on(bundle)),
+                actions_before,
+                "no driver action may run under stale approval"
+            );
+            let message = result
+                .err()
+                .expect("changed approval must fail")
+                .to_string();
+            assert!(
+                message.contains("app or field changed since approval"),
+                "{message}"
+            );
+            assert!(message.contains("try again"), "{message}");
+        }
+    }
+
+    #[test]
+    fn computer_approval_continuation_rejects_changed_bundle() {
+        computer_approval_continuation("bundle");
+    }
+    #[test]
+    fn computer_approval_continuation_rejects_new_secure_field() {
+        computer_approval_continuation("secure");
+    }
+    #[test]
+    fn computer_approval_continuation_runs_unchanged_request() {
+        computer_approval_continuation("unchanged");
+    }
+
+    fn execute_computer_for_approval(
+        config: &RunConfig,
+        desktop: deepanvil_computer_use::fake::FakeDesktop,
+        use_extension_stores: bool,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    ) -> (RunStatus, ToolResult, Vec<serde_json::Value>) {
+        execute_computer_arguments_for_approval(
+            config,
+            desktop,
+            use_extension_stores,
+            handler,
+            serde_json::json!({"action":"observe", "app":"TextEdit"}),
+        )
+    }
+
+    fn execute_computer_arguments_for_approval(
+        config: &RunConfig,
+        desktop: deepanvil_computer_use::fake::FakeDesktop,
+        use_extension_stores: bool,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+        arguments: serde_json::Value,
+    ) -> (RunStatus, ToolResult, Vec<serde_json::Value>) {
+        execute_computer_with_launcher(
+            config,
+            deepanvil_computer_use::fake::FakeLauncher::new(desktop),
+            use_extension_stores,
+            handler,
+            arguments,
+            0,
+        )
+    }
+
+    fn execute_computer_with_launcher(
+        config: &RunConfig,
+        launcher: deepanvil_computer_use::fake::FakeLauncher,
+        use_extension_stores: bool,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+        arguments: serde_json::Value,
+        depth: u32,
+    ) -> (RunStatus, ToolResult, Vec<serde_json::Value>) {
+        let cwd = tempfile::tempdir().unwrap();
+        let request = ToolRequest {
+            id: "computer-1".into(),
+            name: ToolName::Computer,
+            action: ActionKind::Computer,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        };
+        let policy = policy_for_tool_execution(config);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("computer-approval".into());
+        let mut background_workflows = Vec::new();
+        let mut overlay = TurnPermissionOverlay::default();
+        let mut events = EventFactory::new("computer-approval".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let extension_registry = ExtensionRegistryBuilder::new().build();
+        let thread_store = ExtensionData::new("computer-thread");
+        let turn_store = ExtensionData::new("computer-turn");
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+        let test_service =
+            crate::computer_use::ComputerUseService::new_for_test(Arc::new(launcher));
+        if arguments["action"] == "type" || arguments["action"] == "key" {
+            let deepanvil_computer_use::protocol::Reply::Observed { observation } = test_service
+                .call(
+                    deepanvil_computer_use::protocol::Request::Observe(
+                        deepanvil_computer_use::protocol::ObserveParams {
+                            app: "com.apple.TextEdit".into(),
+                            window: None,
+                            query: None,
+                            max_elements: 300,
+                            include_screenshot: false,
+                            user_windows: vec![],
+                        },
+                    ),
+                    std::time::Duration::from_secs(30),
+                )
+                .unwrap()
+            else {
+                panic!("observation")
+            };
+            test_service.record_observation(&observation);
+        }
+        if use_extension_stores {
+            thread_store.insert(test_service);
+        } else {
+            actor.runtime.thread_extensions.insert(test_service);
+        }
+        let mut context = ToolExecutionContext::new(cwd.path(), depth, true, &policy)
+            .with_services(&instructions, &memory, &registry, &hooks)
+            .with_runtime(
+                &mut cost_tracker,
+                &cancel,
+                &task_registry,
+                &mut background_workflows,
+                None,
+            )
+            .with_permission_overlay(&mut overlay)
+            .with_approval_handler(Some(handler));
+        if use_extension_stores {
+            context = context.with_extensions(
+                &extension_registry,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+            );
+        }
+        let (status, result) = actor
+            .execute(
+                config,
+                &mut events,
+                &mut sink,
+                &request,
+                context,
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .unwrap();
+        let emitted = String::from_utf8(sink.writer_mut().clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (status, result, emitted)
+    }
+
+    #[test]
+    fn computer_window_denial_keeps_the_window_and_continues_the_turn() {
+        for use_extension_stores in [false, true] {
+            let mut desktop = deepanvil_computer_use::fake::FakeDesktop::with_textedit();
+            desktop.snapshots_see_windows = true;
+            let handler = ComputerApprovalRecording::default();
+            let (status, result, emitted) = execute_computer_arguments_for_approval(
+                &computer_config(),
+                desktop,
+                use_extension_stores,
+                &handler,
+                serde_json::json!({"action":"observe", "app":"TextEdit", "window":1}),
+            );
+            assert_eq!(result.status, ToolStatus::Denied);
+            assert_eq!(
+                result.error.as_deref(),
+                Some(
+                    "The user kept their window \"probe.rtf\" to themselves. Leave it alone: open a new window instead (for example with key cmd+n, or launch_app with open), or ask the user."
+                )
+            );
+            assert_eq!(status, RunStatus::Success);
+            assert_eq!(
+                handler.0.lock().unwrap()[0].target.as_deref(),
+                Some("com.apple.TextEdit#window:1")
+            );
+            assert_eq!(
+                emitted
+                    .iter()
+                    .filter(|event| event["type"] == "tool.call.completed")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn computer_window_denial_without_a_snapshot_omits_the_title() {
+        let store = ExtensionData::new("missing-window-snapshot");
+        let mut approval = ApprovalRequest {
+            id: "computer-1".into(),
+            action: ActionKind::Computer,
+            description: "observe".into(),
+            tool: Some("computer".into()),
+            target: Some("com.apple.TextEdit#window:1".into()),
+            preview: None,
+        };
+        assert_eq!(
+            computer_window_denial_reason(&approval, &store).as_deref(),
+            Some(
+                "The user kept their window to themselves. Leave it alone: open a new window instead (for example with key cmd+n, or launch_app with open), or ask the user."
+            )
+        );
+        for target in [
+            "com.apple.TextEdit",
+            "com.apple.TextEdit#window:bad",
+            "com.apple.TextEdit#window:1#secure",
+        ] {
+            approval.target = Some(target.into());
+            assert!(computer_window_denial_reason(&approval, &store).is_none());
+        }
+        approval.target = Some("com.apple.TextEdit#window:1".into());
+        approval.tool = Some("bash".into());
+        assert!(computer_window_denial_reason(&approval, &store).is_none());
+    }
+
+    #[test]
+    fn computer_app_and_password_denials_still_require_approval() {
+        for arguments in [
+            serde_json::json!({"action":"observe", "app":"TextEdit"}),
+            serde_json::json!({"action":"type", "app":"TextEdit", "text":"secret", "target":{"element":14}}),
+        ] {
