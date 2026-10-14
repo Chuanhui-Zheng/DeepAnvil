@@ -739,3 +739,743 @@ fn child_effort(
     assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
     effort.expect("the executor ran")
 }
+
+#[test]
+fn a_child_agent_runs_at_the_requested_reasoning_effort_or_the_parents() {
+    use deepanvil_core::config::ReasoningEffort;
+
+    let mut parent = config(Some(PRO_MODEL));
+    parent.reasoning_effort = ReasoningEffort::Max;
+    let mut request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::Explorer,
+        None,
+        1,
+        false,
+    );
+    assert_eq!(request.reasoning_effort, None);
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Max);
+
+    request.reasoning_effort = Some(ReasoningEffort::Low);
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Low);
+
+    parent.reasoning_effort = ReasoningEffort::High;
+    request.reasoning_effort = None;
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::High);
+}
+
+#[test]
+fn a_custom_agent_runs_at_the_effort_frozen_in_its_definition() {
+    use deepanvil_core::config::ReasoningEffort;
+    use deepanvil_core::subagent_types::agent_definition::EffectiveAgentDefinition;
+
+    let mut parent = config(Some(PRO_MODEL));
+    parent.reasoning_effort = ReasoningEffort::Max;
+    let definition = |effort| EffectiveAgentDefinition {
+        name: "finder".into(),
+        description: "Search quickly".into(),
+        system_prompt: "Search the tree.".into(),
+        allowed_tools: vec!["read_file".into()],
+        model: None,
+        reasoning_effort: effort,
+    };
+    let mut request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::Custom("finder".into()),
+        None,
+        1,
+        false,
+    );
+
+    parent.subagents.effective_definition = Some(definition(Some(ReasoningEffort::Low)));
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Low);
+    // The frozen choice is the agent's identity; a later call cannot change it.
+    request.reasoning_effort = Some(ReasoningEffort::High);
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Low);
+
+    // An agent frozen without an effort runs like a built-in child.
+    parent.subagents.effective_definition = Some(definition(None));
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::High);
+    request.reasoning_effort = None;
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Max);
+}
+
+#[test]
+fn compact_child_agent_conversation_uses_runtime_compaction_step() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mut runtime_config = config(None);
+    runtime_config.model_runtime.context_window = Some(128);
+    runtime_config.model_runtime.auto_compact_token_limit = Some(64);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    for index in 0..20 {
+        setup.conversation.add_user(format!(
+            "child message {index}: {}",
+            "important context ".repeat(20)
+        ));
+        setup.conversation.add_assistant(
+            Some(format!(
+                "child answer {index}: {}",
+                "detailed response ".repeat(20)
+            )),
+            None,
+            vec![],
+        );
+    }
+    let before_messages = setup.conversation.messages.len();
+
+    let compacted = compact_child_agent_conversation_if_needed(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+    )
+    .expect("child compaction should not fail");
+
+    assert!(compacted);
+    assert!(setup.conversation.messages.len() < before_messages);
+}
+
+#[test]
+fn compact_child_agent_conversation_uses_soft_compaction_limit() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mut runtime_config = config(None);
+    runtime_config.model_runtime.context_window = Some(1_000_000);
+    runtime_config.model_runtime.auto_compact_token_limit = None;
+    runtime_config.model_runtime.soft_compact_token_limit = Some(64);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    for index in 0..20 {
+        setup.conversation.add_user(format!(
+            "child message {index}: {}",
+            "important context ".repeat(20)
+        ));
+        setup.conversation.add_assistant(
+            Some(format!(
+                "child answer {index}: {}",
+                "detailed response ".repeat(20)
+            )),
+            None,
+            vec![],
+        );
+    }
+    let before_messages = setup.conversation.messages.len();
+
+    let compacted = compact_child_agent_conversation_if_needed(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+    )
+    .expect("child compaction should not fail");
+
+    assert!(compacted);
+    assert!(setup.conversation.messages.len() < before_messages);
+}
+
+#[test]
+fn handle_child_agent_provider_error_retries_prompt_too_long_once() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mut runtime_config = config(None);
+    runtime_config.model_runtime.context_window = Some(128);
+    runtime_config.model_runtime.auto_compact_token_limit = Some(64);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    for index in 0..20 {
+        setup.conversation.add_user(format!(
+            "child message {index}: {}",
+            "important context ".repeat(20)
+        ));
+        setup.conversation.add_assistant(
+            Some(format!(
+                "child answer {index}: {}",
+                "detailed response ".repeat(20)
+            )),
+            None,
+            vec![],
+        );
+    }
+    let before_messages = setup.conversation.messages.len();
+    let response = ProviderResponse {
+        steps: vec![ProviderStep::Error(ProviderError::new(
+            ProviderErrorKind::ContextExceeded,
+            "prompt_too_long",
+        ))],
+        assistant_content: None,
+        assistant_reasoning: None,
+        tool_calls: vec![],
+        usage: None,
+    };
+
+    let decision = handle_child_agent_provider_error(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+        &response,
+    )
+    .expect("provider-error handling should not fail")
+    .expect("prompt-too-long should produce a decision");
+
+    assert!(matches!(
+        decision,
+        ChildAgentProviderErrorDecision::RetryAfterCompaction
+    ));
+    assert!(setup.compaction_retry.has_prompt_too_long_retry());
+    assert!(setup.conversation.messages.len() < before_messages);
+
+    let decision = handle_child_agent_provider_error(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+        &response,
+    )
+    .expect("provider-error handling should not fail")
+    .expect("repeated prompt-too-long should fail");
+
+    match decision {
+        ChildAgentProviderErrorDecision::Fail(result) => {
+            assert_eq!(result.status, RunStatus::Failed);
+            assert_eq!(result.error.as_deref(), Some("prompt_too_long"));
+        }
+        ChildAgentProviderErrorDecision::RetryAfterCompaction => {
+            panic!("repeated prompt-too-long should not retry")
+        }
+    }
+}
+
+#[test]
+fn child_that_cannot_fit_a_reply_fails_without_sending_the_user_to_new() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mut runtime_config = config(None);
+    // No window this small leaves room for a minimal reply, and a child's
+    // opening request holds nothing compaction could remove.
+    runtime_config.model_runtime.context_window = Some(1_000);
+    let mut tracker = CostTracker::new(None);
+
+    let result = run_child_agent_loop_with_tool_executor(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        |_setup, _cancel, _tool_request| unreachable!("the child sends no request"),
+    )
+    .expect("child loop runner should return a result");
+
+    assert_eq!(result.status, RunStatus::Failed);
+    let error = result.error.expect("the child reports why it stopped");
+    assert!(error.contains("sub-agent"), "{error}");
+    assert!(!error.contains("/new"), "{error}");
+}
+
+#[test]
+fn child_prompt_too_long_that_cannot_shrink_fails_without_sending_the_user_to_new() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    // Only the system prompt and the task: nothing compaction could remove.
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let response = ProviderResponse {
+        steps: vec![ProviderStep::Error(ProviderError::new(
+            ProviderErrorKind::ContextExceeded,
+            "prompt_too_long",
+        ))],
+        assistant_content: None,
+        assistant_reasoning: None,
+        tool_calls: vec![],
+        usage: None,
+    };
+
+    let decision = handle_child_agent_provider_error(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+        &response,
+    )
+    .expect("provider-error handling should not fail")
+    .expect("prompt-too-long should produce a decision");
+
+    let ChildAgentProviderErrorDecision::Fail(result) = decision else {
+        panic!("an unshrinkable child must not retry");
+    };
+    assert_eq!(result.status, RunStatus::Failed);
+    let error = result.error.expect("the child reports why it stopped");
+    assert!(error.starts_with("prompt_too_long"), "{error}");
+    assert!(error.contains("sub-agent"), "{error}");
+    assert!(!error.contains("/new"), "{error}");
+}
+
+#[test]
+fn a_child_reply_at_the_output_limit_is_kept() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = config(None);
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        request.read_exact(&mut vec![0; content_length]).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(br#"data: {"choices":[{"delta":{"content":"Child text","reasoning_content":"Child reasoning","tool_calls":[{"index":0,"id":"call_1","function":{"name":"task_list","arguments":"{"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+data: [DONE]
+
+"#).unwrap();
+    });
+    let cwd = tempfile::tempdir().unwrap();
+    let request =
+        ChildAgentRequest::new("inspect repo".into(), SubagentType::General, None, 2, false);
+    let mut checkpoint = Vec::new();
+    let observer = crate::child_agent_types::ChildAgentCheckpointObserver::new_with_tool_boundary(
+        |observation| {
+            checkpoint = observation.conversation.messages.clone();
+            Ok(())
+        },
+        |_| panic!("an unfinished tool must not start"),
+    );
+    let result =
+        crate::child_agent_loop_runner::run_child_agent_loop_with_tool_executor_checkpointed(
+            &config,
+            ChildAgentLoopContext {
+                request: &request,
+                cwd: cwd.path(),
+                instructions: &ProjectInstructions::default(),
+                memory: &MemoryBlock::default(),
+                hooks: &HookRunner::default(),
+                child_cost_tracker: &mut CostTracker::new(None),
+                lease: None,
+            },
+            Some(&observer),
+            |_, _, _| panic!("an unfinished tool must not execute"),
+        )
+        .unwrap();
+    drop(observer);
+    server.join().unwrap();
+    assert_eq!(result.status, RunStatus::Failed);
+    assert!(result.error.unwrap().contains("finish_reason=length"));
+    assert!(matches!(checkpoint.last(), Some(Message::Assistant {
+        content: Some(content), reasoning_content: Some(reasoning), tool_calls,
+        cut_short: Some(deepanvil_core::conversation::CutShort::OutputLimit), ..
+    }) if content == "Child text" && reasoning == "Child reasoning" && tool_calls.is_empty()));
+}
+
+#[test]
+fn child_agent_provider_error_records_usage_before_failure() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let response = ProviderResponse {
+        steps: vec![ProviderStep::Error(ProviderError::other("quota exhausted"))],
+        assistant_content: None,
+        assistant_reasoning: None,
+        tool_calls: vec![],
+        usage: Some(Usage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_tokens: 10,
+        }),
+    };
+    let mut tracker = CostTracker::new(None);
+
+    let decision = crate::child_agent_loop_runner::handle_child_agent_provider_error_with_usage(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+        &response,
+        &mut tracker,
+        None,
+        None,
+    )
+    .expect("provider-error handling should not fail")
+    .expect("provider error should produce a decision");
+
+    assert!(matches!(
+        decision,
+        ChildAgentProviderErrorDecision::Fail(ChildAgentResult {
+            status: RunStatus::Failed,
+            ..
+        })
+    ));
+    let totals = tracker.totals();
+    assert_eq!(totals.input_tokens, 120);
+    assert_eq!(totals.output_tokens, 30);
+    assert_eq!(totals.cache_tokens, 10);
+}
+
+#[test]
+fn fold_child_agent_provider_response_records_usage_and_terminal_assistant() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let response = ProviderResponse {
+        steps: vec![ProviderStep::MessageDelta("done".to_string())],
+        assistant_content: Some("done".to_string()),
+        assistant_reasoning: Some("reasoned".to_string()),
+        tool_calls: vec![],
+        usage: Some(Usage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_tokens: 10,
+        }),
+    };
+    let mut tracker = CostTracker::new(Some(deepanvil_core::model::PRO_MODEL));
+
+    let decision = crate::child_agent_loop_runner::handle_child_agent_provider_error_with_usage(
+        &runtime_config,
+        &mut setup,
+        std::env::temp_dir().as_path(),
+        &HookRunner::default(),
+        &response,
+        &mut tracker,
+        None,
+        None,
+    )
+    .expect("provider-error handling should not fail");
+    assert!(decision.is_none());
+    let fold = fold_child_agent_provider_response(&mut setup, &response, &mut tracker);
+
+    match fold {
+        ChildAgentProviderResponseFold::Complete(result) => {
+            assert_eq!(result.status, RunStatus::Success);
+            assert_eq!(result.final_message.as_deref(), Some("done"));
+        }
+        ChildAgentProviderResponseFold::ContinueToTools => {
+            panic!("terminal response should complete child run")
+        }
+    }
+    let totals = tracker.totals();
+    assert_eq!(totals.input_tokens, 120);
+    assert_eq!(totals.output_tokens, 30);
+    assert_eq!(totals.cache_tokens, 10);
+    assert!(matches!(
+        setup.conversation.messages.last(),
+        Some(Message::Assistant {
+            content: Some(content),
+            reasoning_content: Some(reasoning),
+            tool_calls,
+            ..
+        }) if content == "done" && reasoning == "reasoned" && tool_calls.is_empty()
+    ));
+}
+
+#[test]
+fn fold_child_agent_provider_response_records_assistant_before_tools() {
+    let request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut setup = prepare_child_agent_loop(
+        &runtime_config,
+        &request,
+        std::env::temp_dir().as_path(),
+        &instructions,
+        &memory,
+    );
+    let response = ProviderResponse {
+        steps: vec![],
+        assistant_content: Some("I need a tool".to_string()),
+        assistant_reasoning: None,
+        tool_calls: vec![RawToolCall {
+            id: "tool-1".to_string(),
+            function_name: "bash".to_string(),
+            arguments: "{\"command\":\"echo hi\"}".to_string(),
+        }],
+        usage: None,
+    };
+    let mut tracker = CostTracker::new(None);
+
+    let fold = fold_child_agent_provider_response(&mut setup, &response, &mut tracker);
+
+    assert!(matches!(
+        fold,
+        ChildAgentProviderResponseFold::ContinueToTools
+    ));
+    assert!(matches!(
+        setup.conversation.messages.last(),
+        Some(Message::Assistant {
+            content: Some(content),
+            tool_calls,
+            ..
+        }) if content == "I need a tool" && tool_calls.len() == 1
+    ));
+}
+
+#[test]
+fn child_agent_tool_requests_extracts_only_provider_tool_calls() {
+    let first = ToolRequest {
+        id: "tool-1".to_string(),
+        name: ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("echo one".to_string()),
+        raw_arguments: None,
+    };
+    let second = ToolRequest {
+        id: "tool-2".to_string(),
+        name: ToolName::ReadFile,
+        action: ActionKind::Read,
+        target: Some("Cargo.toml".to_string()),
+        raw_arguments: None,
+    };
+    let response = ProviderResponse {
+        steps: vec![
+            ProviderStep::MessageDelta("before".to_string()),
+            ProviderStep::ToolCall(first.clone()),
+            ProviderStep::Error(ProviderError::other("ignored here")),
+            ProviderStep::ToolCall(second.clone()),
+        ],
+        assistant_content: Some("tool please".to_string()),
+        assistant_reasoning: None,
+        tool_calls: vec![],
+        usage: None,
+    };
+
+    let requests = child_agent_tool_requests(&response);
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].id, first.id);
+    assert_eq!(requests[1].id, second.id);
+}
+
+#[test]
+fn run_child_agent_loop_with_tool_executor_runs_tools_until_provider_completes() {
+    let request = ChildAgentRequest::new(
+        "bash echo child".to_string(),
+        SubagentType::General,
+        None,
+        2,
+        false,
+    );
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let runtime_config = config(None);
+    let mut tracker = CostTracker::new(None);
+    let mut tool_count = 0;
+
+    let result = run_child_agent_loop_with_tool_executor(
+        &runtime_config,
+        ChildAgentLoopContext {
+            request: &request,
+            cwd: std::env::temp_dir().as_path(),
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &HookRunner::default(),
+            child_cost_tracker: &mut tracker,
+            lease: None,
+        },
+        |_setup, _cancel, tool_request| {
+            tool_count += 1;
+            assert_eq!(tool_request.name, ToolName::Bash);
+            assert_eq!(tool_request.target.as_deref(), Some("echo child"));
+            ChildAgentToolExecution {
+                should_stop: false,
+                result: ToolResult::completed(tool_request, "child tool ran".to_string(), false),
+                child_cost: None,
+            }
+        },
+    )
+    .expect("child loop runner should complete");
+
+    assert_eq!(result.status, RunStatus::Success);
+    assert_eq!(
+        result.final_message.as_deref(),
+        Some("Mock completed after tool execution.")
+    );
+    assert_eq!(tool_count, 1);
+    let budget_usage = result
+        .budget_usage
+        .expect("child loop returns an exact budget receipt");
+    assert_eq!(budget_usage.turns, 2);
+    assert_eq!(budget_usage.tool_calls, 1);
+}
+
+#[test]
+fn child_compaction_allows_the_last_admitted_turn_in_both_loops() {
+    use crate::budget_controller::BudgetController;
+    use deepanvil_core::budget::BudgetSpec;
+
+    for observed in [false, true] {
+        let config = config(None);
+        let request =
+            ChildAgentRequest::new("mock_usage".into(), SubagentType::General, None, 2, false);
+        let mut lease = BudgetController::new(BudgetSpec::default())
+            .child_lease(BudgetSpec {
+                max_turns: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut tracker = CostTracker::new(None);
+        let cwd = std::env::temp_dir();
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let hooks = HookRunner::default();
+        let context = ChildAgentLoopContext {
+            request: &request,
+            cwd: &cwd,
+            instructions: &instructions,
+            memory: &memory,
+            hooks: &hooks,
+            child_cost_tracker: &mut tracker,
+            lease: Some(&mut lease),
+        };
+        let result = if observed {
+            run_child_agent_loop_with_tool_executor_observed(
+                &config,
+                context,
+                None,
+                |_, _, _| unreachable!(),
+            )
+        } else {
+            run_child_agent_loop_with_tool_executor(&config, context, |_, _, _| unreachable!())
+        }
+        .unwrap();
+        assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+        assert_eq!(tracker.totals().input_tokens, 120);
+        assert!(lease.admit_turn().is_err());
+    }
+}
+
+fn run_child_compaction_fixture(
+    retry: bool,
+    expire: bool,
+) -> (io::Result<ChildAgentResult>, usize, u64, u64) {
+    use crate::budget_controller::{BudgetClock, BudgetController};
+    use deepanvil_core::budget::BudgetSpec;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const LEASE_LIMIT_MS: u64 = 1_000;
+    let clock = expire.then(BudgetClock::new);
+    let server_clock = clock.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
