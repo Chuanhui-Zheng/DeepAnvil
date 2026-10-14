@@ -2959,3 +2959,743 @@ fn assert_hosted_fork_stop(with_sibling: bool) {
     let (mut outputs, event_error) = batch.finish(&mut |_, _, _, _| Ok(()));
     host.shutdown().unwrap();
 
+    assert!(event_error.is_none());
+    outputs.sort_by_key(|(index, _)| *index);
+    let stopped = &outputs[0].1;
+    assert_eq!(
+        stopped.status,
+        RunStatus::Cancelled,
+        "{:?}",
+        stopped.event_error
+    );
+    assert_eq!(registry.get(&task_id).unwrap().status, TaskStatus::Stopped);
+    if with_sibling {
+        let sibling = &outputs[1].1;
+        assert_eq!(
+            sibling.status,
+            RunStatus::Success,
+            "{:?}",
+            sibling.event_error
+        );
+        assert!(!parent_cancel.is_cancelled());
+        assert_eq!(
+            registry.get(&parent.id).unwrap().status,
+            TaskStatus::Running
+        );
+    }
+}
+
+fn assert_hosted_fork_inherits(parent: &[u8], child: &[u8]) {
+    let parent = recorded_wire_messages(parent);
+    let child = recorded_wire_messages(child);
+    let cut = parent
+        .iter()
+        .position(|message| message.get().contains("Active parent turn."))
+        .unwrap();
+    assert!(cut < child.len(), "first child request: {child:?}");
+    for (expected, inherited) in parent[..cut].iter().zip(&child[..cut]) {
+        assert_eq!(inherited.get(), expected.get());
+    }
+    assert!(child[cut].get().contains("Report the relevant evidence."));
+}
+
+fn recorded_hosted_fork(
+    restart: bool,
+    remove_prefix: bool,
+    lease_duration_ms: Option<i64>,
+) -> (Vec<u8>, Vec<u8>) {
+    use crate::agent_controller::AgentController;
+    use crate::runtime_host::RuntimeHost;
+    use crate::runtime_subagent_call::{
+        RuntimeSubagentInvocation, recover_queued_subagent_launches,
+    };
+    use crate::runtime_tool_call::RuntimeToolCallRuntime;
+    use crate::subagent::{SubagentMode, create_subagent_request, prepare_fork_request};
+    use crate::tasks::{QueuedSubagentLaunchIntent, TaskRegistry};
+    use deepanvil_core::config::DelegationSnapshot;
+    use deepanvil_core::conversation::Conversation;
+    use deepanvil_core::task_types::TaskStatus;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let tasks = home.path().join("tasks");
+    let session = "hosted-fork";
+    let mut registry = TaskRegistry::new_persistent(session.into(), tasks.clone()).unwrap();
+    registry.continuation_lease_duration_ms = lease_duration_ms;
+    let (base_url, server) = recorded_provider(
+        vec![
+            json!({"content": "parent reply"}),
+            json!({"content": "child reply"}),
+        ],
+        move |index, _, _| {
+            if index == 1
+                && let Some(lease_duration_ms) = lease_duration_ms
+            {
+                std::thread::sleep(Duration::from_millis(lease_duration_ms as u64 + 200));
+            }
+        },
+    );
+    let mut config = config(Some(PRO_MODEL));
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.provider = ProviderKind::DeepSeek;
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.api_key = Some("local-fixture".into());
+    config.base_url = Some(base_url);
+    let mut parent = Conversation::new();
+    parent.add_system("Hosted parent system prompt.".into());
+    parent.add_user("Earlier parent evidence.".into());
+    parent.add_assistant(Some("Earlier parent report.".into()), None, vec![]);
+    parent.add_user("Active parent turn.".into());
+    parent.start_provider_turn("hosted-parent-turn");
+    let cancel = CancelToken::new();
+    let recorded = deepanvil_provider::call_streaming(
+        ProviderKind::DeepSeek,
+        &parent,
+        &deepanvil_provider::ProviderConfig {
+            api_key: config.api_key.clone(),
+            base_url: config.base_url.clone(),
+            model: Some(PRO_MODEL.into()),
+            reasoning_effort: deepanvil_core::config::ReasoningEffort::High,
+            tools_override: Some(vec![]),
+            mcp_registry: None,
+            external_tools: vec![],
+            max_output_tokens: None,
+        },
+        &cancel,
+        &mut |_| {},
+    );
+    assert_eq!(recorded.assistant_content.as_deref(), Some("parent reply"));
+    let tool_request = fork_tool_request(Some("fork"));
+    let mut request = create_subagent_request(&tool_request);
+    request.mode = SubagentMode::Sync;
+    request.delegation = Some(DelegationSnapshot::from_config(&config));
+    assert_eq!(
+        prepare_fork_request(&mut request, &config, Some(&parent), &registry).unwrap(),
+        None
+    );
+    assert!(request.fork_prefix_ref.is_some());
+    if remove_prefix {
+        let prefix_dir = tasks.join(session).join("fork-prefixes");
+        let mut entries = std::fs::read_dir(prefix_dir).unwrap();
+        std::fs::remove_file(entries.next().unwrap().unwrap().path()).unwrap();
+        assert!(entries.next().is_none());
+    }
+
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config.clone(), "Fork parent").unwrap();
+    let controller = Arc::new(AgentController::new(
+        host.handle(),
+        thread.thread_id().into(),
+        thread.thread_id().into(),
+        0,
+    ));
+    let mcp = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let executor = crate::agent_loop::execute_child_agent_loop;
+    if restart {
+        let submission = registry
+            .execution_scope(&config.subagents.limits)
+            .submit_subagent_with_intent(
+                request.description.clone(),
+                Some("explorer".into()),
+                None,
+                0,
+                Some(QueuedSubagentLaunchIntent {
+                    schema_version: QueuedSubagentLaunchIntent::SCHEMA_VERSION,
+                    tool_request,
+                    request,
+                    cwd: cwd.path().to_path_buf(),
+                    child_depth: 1,
+                    batch_id: "fork-batch".into(),
+                    batch_size: 1,
+                }),
+                false,
+            )
+            .unwrap();
+        drop(registry);
+        let registry = TaskRegistry::new_persistent(session.into(), tasks).unwrap();
+        let queued = registry.queued_subagent_launches(None).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].1.request.fork_prefix_ref.is_some());
+        assert!(queued[0].1.request.captured_fork_prefix.is_none());
+        assert_eq!(
+            recover_queued_subagent_launches(
+                &config,
+                &mcp,
+                &hooks,
+                executor,
+                None,
+                None,
+                &registry,
+                None,
+                Some(controller),
+            )
+            .unwrap(),
+            1
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = registry.get(&submission.task_id).unwrap();
+            if !task.status.is_active() {
+                assert_eq!(task.status, TaskStatus::Completed, "{:?}", task.error);
+                break;
+            }
+            assert!(Instant::now() < deadline, "recovered fork did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        let invocation = RuntimeSubagentInvocation::snapshot(
+            tool_request,
+            request,
+            &config,
+            cwd.path(),
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &mcp,
+            &hooks,
+            None,
+            1,
+            executor,
+            None,
+            None,
+            &registry,
+            None,
+            Some(controller),
+            "fork-batch".into(),
+            1,
+        );
+        let result = RuntimeToolCallRuntime::for_normal_execution().execute_subagent(
+            invocation,
+            &cancel,
+            |_| Ok(()),
+        );
+        assert_eq!(
+            result.output.status,
+            RunStatus::Success,
+            "{:?}",
+            result.output.result.error
+        );
+    }
+    host.shutdown().unwrap();
+    let [parent, child] = server
+        .join()
+        .unwrap()
+        .try_into()
+        .expect("parent and first child requests");
+    (parent, child)
+}
+
+#[test]
+fn the_in_flight_turn_is_not_inherited() {
+    let (bodies, _) = run_recorded_fork(Some("fork"), RecordedHistory::Ordinary, false);
+    let child = std::str::from_utf8(&bodies[1]).unwrap();
+    assert!(child.contains("parent completed report"));
+    for marker in ["in-flight", "active-tool", "pending-tool"] {
+        assert!(!child.contains(marker), "child inherited {marker}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkResumeChange {
+    None,
+    InstructionsChanged,
+    TrustRevoked,
+}
+
+#[test]
+fn a_resumed_fork_child_keeps_its_prefix() {
+    assert_dispatched_fork_resume(ForkResumeChange::None);
+    assert_dispatched_fork_resume(ForkResumeChange::InstructionsChanged);
+}
+
+#[test]
+fn a_fork_child_drops_inherited_instructions_whose_trust_was_revoked() {
+    assert_dispatched_fork_resume(ForkResumeChange::TrustRevoked);
+}
+
+fn assert_dispatched_fork_resume(change: ForkResumeChange) {
+    use crate::lifecycle::{AgentLoopContext, AgentLoopOutcome};
+    use crate::runtime_conversation_bootstrap::AgentConversationContext;
+    use crate::tasks::TaskRegistry;
+    use crate::tool_invocation::AgentToolPolicyContext;
+    use deepanvil_core::config::folder_trust::{TrustLevel, set_trust};
+    use deepanvil_core::conversation::Conversation;
+    use deepanvil_core::task_types::TaskStatus;
+    use serde_json::{Value, json};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("sibling.txt"), "active sibling evidence").unwrap();
+    let instruction_path = cwd.path().join("AGENTS.md");
+    std::fs::write(&instruction_path, "Follow the original workspace runbook.").unwrap();
+    set_trust(cwd.path(), TrustLevel::Trusted).unwrap();
+    let registry =
+        TaskRegistry::new_persistent("fork-dispatch".into(), home.path().join("task-sessions"))
+            .unwrap();
+    let parent = registry.create_main_session("fork dispatch parent".into());
+    registry.mark_running(&parent.id).unwrap();
+    let blocker = registry.create_subagent("occupy the child slot".into(), None);
+    registry.mark_running(&blocker.id).unwrap();
+
+    let tool = |index: usize, id: &str, name: &str, arguments: Value| {
+        json!({"index": index, "id": id, "type": "function", "function": {
+            "name": name, "arguments": arguments.to_string()
+        }})
+    };
+    let mut replies = vec![
+        json!({"content": "completed parent evidence"}),
+        json!({"reasoning_content": "dispatch two calls", "tool_calls": [
+            tool(0, "sibling-read", "read_file", json!({"path": "sibling.txt"})),
+            tool(1, "fork-launch", "subagent", json!({
+                "context": "fork", "mode": "async", "subagent_type": "explorer",
+                "description": "queued fork child", "prompt": "Report the completed evidence."
+            }))
+        ]}),
+        json!({"content": "waiting for the fork report"}),
+        json!({"content": "initial fork child report"}),
+        json!({"content": "integrated the fork report"}),
+        json!({"reasoning_content": "resume the child", "tool_calls": [
+            tool(0, "fork-resume", "subagent", json!({}))
+        ]}),
+        json!({"content": "resumed fork child report"}),
+        json!({"content": "parent resume report"}),
+    ];
+    if change == ForkResumeChange::InstructionsChanged {
+        replies.extend([
+            json!({"reasoning_content": "resume again", "tool_calls": [
+                tool(0, "fork-resume-again", "subagent", json!({}))
+            ]}),
+            json!({"content": "second resumed child report"}),
+            json!({"content": "second parent resume report"}),
+        ]);
+    }
+    let mut fork_task = None;
+    let worker_registry = registry.clone();
+    let parent_id = parent.id.clone();
+    let mut first_resume_source = None;
+    let (base_url, server) = recorded_provider(replies, move |index, body, delta| match index {
+        2 => {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            let messages = request["messages"].as_array().unwrap();
+            let tool_result = |id: &str| {
+                messages
+                    .iter()
+                    .find(|message| message["tool_call_id"] == id)
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert!(tool_result("sibling-read").contains("active sibling evidence"));
+            let launch: Value = serde_json::from_str(tool_result("fork-launch")).unwrap();
+            assert_eq!(launch["status"], "queued");
+            let task_id = launch["task_id"].as_str().unwrap();
+            let queued = worker_registry
+                .queued_subagent_launches(Some(&parent_id))
+                .unwrap();
+            assert!(queued.iter().any(|(id, _)| id == task_id));
+            fork_task = Some(task_id.to_owned());
+            worker_registry
+                .complete(&blocker.id, "slot released".into())
+                .unwrap();
+        }
+        5 => {
+            let task_id = fork_task.as_deref().unwrap();
+            let task = worker_registry.get(task_id).unwrap();
+            assert_eq!(task.status, TaskStatus::Completed, "{:?}", task.error);
+            delta["tool_calls"][0]["function"]["arguments"] = json!({
+                "description": "resume the fork child", "prompt": "Continue your report.",
+                "resume_from": task_id, "mode": "sync"
+            })
+            .to_string()
+            .into();
+        }
+        7 if change == ForkResumeChange::InstructionsChanged => {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            let resume = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["tool_call_id"] == "fork-resume")
+                .unwrap();
+            first_resume_source = resume["content"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("resume_from="))
+                .map(str::to_owned);
+        }
+        8 => {
+            let task_id = first_resume_source.as_deref().unwrap();
+            delta["tool_calls"][0]["function"]["arguments"] = json!({
+                "description": "resume again", "prompt": "Add a final detail.",
+                "resume_from": task_id, "mode": "sync"
+            })
+            .to_string()
+            .into();
+        }
+        _ => {}
+    });
+    let mut config = config(Some(PRO_MODEL));
+    config.provider = ProviderKind::DeepSeek;
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.api_key = Some("local-fixture".into());
+    config.base_url = Some(base_url);
+    config.subagents.limits.max_running = 1;
+
+    let mut conversation = Conversation::new();
+    let parent_instructions = crate::instructions::load_for_cwd(cwd.path()).unwrap();
+    conversation.messages.push(
+        crate::agent_common::build_agent_system_prompt_sections(
+            cwd.path(),
+            &config,
+            0,
+            &SubagentType::General,
+            Some(&parent_instructions),
+            None,
+            None,
+        )
+        .into_message(),
+    );
+    let mut run_turn = |prompt: &str, expected: &str| {
+        conversation.add_user(prompt.into());
+        let outcome = crate::agent_loop::run_agent_loop(
+            &config,
+            AgentLoopContext::new(cwd.path(), prompt, 0, false, &SubagentType::General)
+                .with_root_task_id(Some(&parent.id))
+                .with_services(
+                    &ProjectInstructions::default(),
+                    &MemoryBlock::default(),
+                    &McpRegistry::default(),
+                    &HookRunner::default(),
+                )
+                .with_runtime(&mut CostTracker::new(None), &CancelToken::new(), &registry)
+                .with_execution(&mut Vec::new(), None, None),
+            &mut EventFactory::new("fork-dispatch".into()),
+            &mut EventSink::new(io::sink(), OutputFormat::Jsonl),
+            AgentConversationContext::borrowed(&mut conversation, None, false),
+            AgentToolPolicyContext::new(None, None),
+        )
+        .unwrap();
+        let AgentLoopOutcome::Completed(result) = outcome else {
+            panic!("parent turn did not complete");
+        };
+        assert_eq!(
+            result.status,
+            RunStatus::Success,
+            "{prompt}: {:?}",
+            result.error
+        );
+        assert_eq!(result.final_message.as_deref(), Some(expected));
+    };
+    run_turn("Gather earlier evidence.", "completed parent evidence");
+    run_turn(
+        "Active parent turn: dispatch the fork.",
+        "integrated the fork report",
+    );
+    match change {
+        ForkResumeChange::None => {}
+        ForkResumeChange::InstructionsChanged => {
+            std::fs::write(&instruction_path, "Follow the updated workspace runbook.").unwrap();
+        }
+        ForkResumeChange::TrustRevoked => {
+            set_trust(cwd.path(), TrustLevel::Untrusted).unwrap();
+        }
+    }
+    run_turn("Resume the fork.", "parent resume report");
+
+    if change == ForkResumeChange::InstructionsChanged {
+        run_turn("Resume again.", "second parent resume report");
+    }
+    let bodies = server.join().unwrap();
+    assert_eq!(
+        bodies.len(),
+        if change == ForkResumeChange::InstructionsChanged {
+            11
+        } else {
+            8
+        }
+    );
+    if change == ForkResumeChange::InstructionsChanged {
+        let request = recorded_wire_messages(&bodies[9]);
+        let update_positions: Vec<_> = request
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message
+                    .get()
+                    .contains("Follow the updated workspace runbook.")
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let first_resume = request
+            .iter()
+            .position(|message| message.get().contains("Continue your report."))
+            .unwrap();
+        assert_eq!(update_positions.len(), 1);
+        assert!(
+            update_positions[0] < first_resume,
+            "the second resume moved the previous notice"
+        );
+    }
+    let parent = recorded_wire_messages(&bodies[1]);
+    let cut = parent
+        .iter()
+        .position(|message| message.get().contains("Active parent turn"))
+        .unwrap();
+    for index in [3, 6] {
+        let child = recorded_wire_messages(&bodies[index]);
+        let body = std::str::from_utf8(&bodies[index]).unwrap();
+        if index == 6 && change == ForkResumeChange::TrustRevoked {
+            assert!(!body.contains("completed parent evidence"));
+            assert!(!body.contains("Follow the original workspace runbook."));
+            assert!(body.contains("inherited instruction sources no longer apply"));
+            assert!(child[0].get().contains("read-only"));
+        } else {
+            assert!(body.contains("completed parent evidence"));
+            assert!(body.contains("Follow the original workspace runbook."));
+            for (parent, inherited) in parent[..cut].iter().zip(&child[..cut]) {
+                assert_eq!(parent.get(), inherited.get());
+            }
+        }
+        let updates: Vec<_> = child
+            .iter()
+            .filter(|message| {
+                message
+                    .get()
+                    .contains("instructions changed; they now read")
+            })
+            .collect();
+        if index == 6 && change == ForkResumeChange::InstructionsChanged {
+            assert_eq!(updates.len(), 1);
+            assert!(
+                updates[0]
+                    .get()
+                    .contains("Follow the updated workspace runbook.")
+            );
+        } else {
+            assert!(updates.is_empty());
+        }
+        for marker in [
+            "Active parent turn",
+            "sibling-read",
+            "active sibling evidence",
+            "fork-launch",
+        ] {
+            assert!(!body.contains(marker), "child inherited {marker}");
+        }
+        assert_eq!(body.contains("initial fork child report"), index == 6);
+    }
+}
+
+#[test]
+fn a_fork_childs_role_limits_are_enforced_at_execution() {
+    let (bodies, result) = run_recorded_fork(Some("fork"), RecordedHistory::Ordinary, true);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "write_file")
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let continued: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let call = continued["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .find(|call| call["id"] == "child-write")
+        .unwrap();
+    let arguments: serde_json::Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments["path"], "fork-write.txt");
+    assert!(
+        continued
+            .to_string()
+            .contains("role 'explorer' tool policy disallows tool 'write_file'")
+    );
+    assert_eq!(continued["tools"], first["tools"]);
+    assert_eq!(result.final_message.as_deref(), Some("child report"));
+}
+
+#[test]
+fn a_replayed_fork_child_returns_the_memory_write_refusal_to_the_model() {
+    let (bodies, result) = run_recorded_fork_with(
+        Some("fork"),
+        RecordedHistory::Ordinary,
+        vec![
+            serde_json::json!({"reasoning_content": "save a note", "tool_calls": [{
+                "index": 0,
+                "id": "child-remember",
+                "function": {
+                    "name": "memory_write",
+                    "arguments": serde_json::json!({
+                        "action": "create",
+                        "name": "unexpected",
+                        "description": "Test",
+                        "type": "user",
+                        "project": "none",
+                        "body": "Test"
+                    }).to_string()
+                }
+            }]}),
+        ],
+        |_, config| {
+            config.agent_memory = true;
+            config.alarms.interactive = true;
+        },
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "memory_write" })
+    );
+    let continued: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let reply = continued["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "child-remember")
+        .unwrap();
+    assert_eq!(
+        reply["content"],
+        "ERROR: Memory can be changed only in the main conversation of the terminal UI."
+    );
+}
+
+#[test]
+fn a_fork_childs_final_report_request_sends_no_tools() {
+    let (bodies, result) = run_recorded_fork_with(
+        Some("fork"),
+        RecordedHistory::Ordinary,
+        vec![
+            serde_json::json!({"reasoning_content":"read the evidence", "tool_calls":[{
+                "index":0,"id":"child-read","function":{"name":"read_file", "arguments":"{\"path\":\"evidence.txt\"}"}
+            }]}),
+        ],
+        |cwd, config| {
+            std::fs::write(cwd.join("evidence.txt"), "child evidence").unwrap();
+            config.subagents.max_investigation_tool_calls = 1;
+        },
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let report: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    assert!(
+        report
+            .to_string()
+            .contains("Read-only investigation finalization")
+    );
+    assert!(report.to_string().contains("child evidence"));
+    assert_eq!(report["tools"], serde_json::json!([]));
+    assert!(report.to_string().contains("parent completed report"));
+}
+
+#[test]
+fn a_fork_child_uses_the_parents_model() {
+    let (bodies, _) = run_recorded_fork(Some("fork"), RecordedHistory::Ordinary, false);
+    let child: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(child["model"], PRO_MODEL);
+    assert_eq!(child["reasoning_effort"], "high");
+}
+
+#[test]
+fn fresh_children_are_unchanged() {
+    for context in [None, Some("fresh")] {
+        let (bodies, _) = run_recorded_fork(context, RecordedHistory::Ordinary, false);
+        let child: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        assert_eq!(child["model"], FLASH_MODEL);
+        assert_eq!(child["messages"][0]["role"], "system");
+        assert!(
+            child["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        assert_eq!(
+            child["messages"][1]["content"],
+            "Report the relevant evidence."
+        );
+        assert!(
+            !std::str::from_utf8(&bodies[1])
+                .unwrap()
+                .contains("Recorded parent system prompt")
+        );
+    }
+}
+
+#[test]
+fn a_fork_before_any_completed_turn_starts_fresh_with_a_note() {
+    let (bodies, _) = run_recorded_fork(Some("fork"), RecordedHistory::Empty, false);
+    let child: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(child["model"], FLASH_MODEL);
+    let prompt = child["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("no completed parent turn"), "{prompt}");
+    assert!(prompt.contains("Report the relevant evidence"));
+}
+
+#[test]
+fn the_subagent_schema_exposes_fork_with_a_fresh_default() {
+    let registry = deepanvil_tools::registry::default_tool_registry();
+    let context = &registry.get("subagent").unwrap().spec().input_schema["properties"]["context"];
+    assert_eq!(context["enum"], serde_json::json!(["fresh", "fork"]));
+    assert_eq!(context["default"], "fresh");
+}
+
+fn assert_recorded_history_is_inherited(history: RecordedHistory, marker: &str) {
+    let (bodies, result) = run_recorded_fork(Some("fork"), history, false);
+    let parent = recorded_wire_messages(&bodies[0]);
+    let child = recorded_wire_messages(&bodies[1]);
+    let inherited = parent
+        .iter()
+        .position(|message| message.get().contains("in-flight parent prompt"))
+        .unwrap();
+    assert!(
+        parent[..inherited]
+            .iter()
+            .any(|message| message.get().contains(marker))
+    );
+    assert!(
+        child.len() > inherited && child[0].get() == parent[0].get(),
+        "child started fresh or lost history"
+    );
+    assert_eq!(
+        child[..inherited]
+            .iter()
+            .map(|message| message.get())
+            .collect::<Vec<_>>(),
+        parent[..inherited]
+            .iter()
+            .map(|message| message.get())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.status, RunStatus::Success);
+}
+
+#[test]
+fn a_fork_after_opening_compaction_inherits_the_summary() {
+    assert_recorded_history_is_inherited(RecordedHistory::OpeningCompaction, "[Summary baseline]");
+}
+
+#[test]
+fn a_fork_after_an_image_rewrite_still_inherits() {
+    assert_recorded_history_is_inherited(
+        RecordedHistory::ImageRewrite,
+        TOOL_IMAGE_UNAVAILABLE_NOTE,
+    );
+}
+
+#[test]
+fn an_interrupted_earlier_turn_is_inherited_as_the_parent_sent_it() {
+    assert_recorded_history_is_inherited(
+        RecordedHistory::Interrupted,
+        "Describe the recorded evidence",
+    );
+}
