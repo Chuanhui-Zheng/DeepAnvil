@@ -1,0 +1,771 @@
+use std::fs;
+use std::io;
+use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use deepanvil_core::cancel::CancelToken;
+use deepanvil_core::config::{DelegationSnapshot, OutputFormat, RunConfig};
+use deepanvil_core::cost_types::UsageTotals;
+use deepanvil_core::event_schema::EventFactory;
+use deepanvil_core::event_schema::RunStatus;
+use deepanvil_core::event_sink::EventSink;
+use deepanvil_core::provider_types::{ProviderRetry, ProviderStep};
+use deepanvil_core::subagent_types::SubagentType;
+use deepanvil_core::task_types::{
+    TaskContinuationSummary, TaskStatus, TaskType, WorkflowPhaseTaskSummary, WorkflowTaskProgress,
+};
+use deepanvil_core::workflow_types::{
+    WorkflowAgentStatus, WorkflowEvidenceIdentity, WorkflowEvidenceToolEvent, WorkflowInput,
+    WorkflowOutput, WorkflowPhaseRecord, WorkflowRunState, WorkflowRunStatus,
+    WorkflowTaskLifecycleEvidence, WorkflowTokenBudget,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::agent_child::{
+    ChildAgentExecutor, ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext,
+    run_child_agent,
+};
+use crate::agent_continuation::{
+    AgentContinuationError, AgentContinuationId, AgentPromptId, AgentTerminal,
+    ChildAgentCoordinator, ContinuationCompatibility, ContinuationProjection,
+    CreateContinuationInput, PreparedContinuation, ResumeContinuationInput, WorktreeBinding,
+    compute_resumable_model_compatibility,
+};
+use crate::agent_loop::execute_child_agent_loop;
+use crate::child_agent_types::{ChildAgentCompatibilityIdentity, ChildAgentContinuationStart};
+use crate::hooks::HookRunner;
+use crate::instructions;
+use crate::lifecycle::{
+    RuntimeSessionLifecycle, RuntimeTaskKind, RuntimeTaskLifecycle, RuntimeTaskStatus,
+};
+use crate::memory;
+use crate::runtime_subagent_call::{
+    build_checkpoint_observer, commit_continuation_write_with_retry, continuation_error,
+    continuation_footer,
+};
+use crate::runtime_surface::{
+    RuntimeProviderResponseIngress, RuntimeWorkflowAgentProgress, RuntimeWorkflowProgress,
+    RuntimeWorkflowProgressIngress, SurfaceHub, SurfaceOperationId, SurfaceTaskId,
+    SurfaceWorkflowRunId,
+};
+use crate::schema_validation::validate_json_schema_subset;
+use crate::tasks::{TaskRecord, TaskRegistry};
+use crate::worktree::{WorktreeGuard, WorktreeOutcome};
+
+use super::host::{AgentCall, HostCommand, HostEvent, WorkflowHost, WorkflowHostIpcPaths};
+use super::ipc::WorkflowIpcContext;
+use super::script::{
+    ResolvedWorkflowScript, ScriptPathAccess, resolve_workflow_script_for_launch,
+    validate_workflow_args,
+};
+use super::state::{
+    WorkflowAgentRecord, WorkflowAgentStatusCounts, WorkflowStateStore, WorkflowWorkerRecord,
+    input_hash, workflow_agent_min_hold_ms, workflow_agent_team,
+};
+
+const STOP_REQUESTED_ERROR: &str = "__deepanvil_workflow_stop_requested__";
+const STOPPED_SUMMARY: &str = "Workflow stopped";
+
+#[derive(Clone, Debug, Default)]
+pub struct WorkflowLaunchRequest {
+    input: WorkflowInput,
+}
+
+impl WorkflowLaunchRequest {
+    pub fn from_draft_id(draft_id: String) -> Self {
+        Self {
+            input: WorkflowInput {
+                draft_id: Some(draft_id),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn from_script_path(script_path: String) -> Self {
+        Self {
+            input: WorkflowInput {
+                script_path: Some(script_path),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn with_resume_from(mut self, run_id: String) -> Self {
+        self.input.resume_from_run_id = Some(run_id);
+        self
+    }
+}
+
+impl From<WorkflowInput> for WorkflowLaunchRequest {
+    fn from(input: WorkflowInput) -> Self {
+        Self { input }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkflowLaunchResult {
+    pub task_id: String,
+    pub output: WorkflowOutput,
+    pub summary: String,
+    pub status_line: String,
+}
+
+#[derive(Debug)]
+pub struct WorkflowBackgroundLaunch {
+    pub task_id: String,
+    pub run_id: String,
+    pub workflow_name: String,
+    pub phases: Vec<String>,
+    pub output: WorkflowOutput,
+    handle: thread::JoinHandle<io::Result<WorkflowLaunchResult>>,
+}
+
+impl WorkflowBackgroundLaunch {
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    pub fn join(self) -> thread::Result<io::Result<WorkflowLaunchResult>> {
+        self.handle.join()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        task_id: String,
+        run_id: String,
+        workflow_name: String,
+        phases: Vec<String>,
+        handle: thread::JoinHandle<io::Result<WorkflowLaunchResult>>,
+    ) -> Self {
+        let output = WorkflowOutput {
+            status: "async_launched".to_string(),
+            task_id: task_id.clone(),
+            task_type: Some("local_workflow".to_string()),
+            workflow_name: Some(workflow_name.clone()),
+            run_id: Some(run_id.clone()),
+            summary: Some("Workflow launched".to_string()),
+            transcript_dir: None,
+            script_path: None,
+            session_url: None,
+            budget: None,
+        };
+        Self {
+            task_id,
+            run_id,
+            workflow_name,
+            phases,
+            output,
+            handle,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkflowRunner {
+    config: RunConfig,
+    delegation: DelegationSnapshot,
+    tasks: TaskRegistry,
+    session_dir: PathBuf,
+    state: WorkflowStateStore,
+    child_executor: ChildAgentExecutor<SharedEventBuffer>,
+    progress_ingress: Option<Arc<dyn RuntimeWorkflowProgressIngress>>,
+    provider_retries: Option<Arc<WorkflowProviderRetries>>,
+    parent_budget: Option<crate::child_budget_ledger::ChildBudgetReservation>,
+    parent_budget_receipt: Arc<Mutex<WorkflowParentBudgetReceipt>>,
+}
+
+struct WorkflowProviderRetries {
+    hub: SurfaceHub,
+    operation_id: SurfaceOperationId,
+    waiting: Mutex<Vec<(String, ProviderRetry)>>,
+}
+
+impl std::fmt::Debug for WorkflowProviderRetries {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkflowProviderRetries")
+            .field("operation_id", &self.operation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct WorkflowChildRetryIngress<'a> {
+    retries: &'a WorkflowProviderRetries,
+    task_id: &'a str,
+}
+
+impl WorkflowChildRetryIngress<'_> {
+    fn publish(&self, retry: Option<&ProviderRetry>) {
+        let mut waiting = self
+            .retries
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let was_visible = waiting.last().is_some_and(|(id, _)| id == self.task_id);
+        waiting.retain(|(id, _)| id != self.task_id);
+        if let Some(retry) = retry {
+            waiting.push((self.task_id.to_owned(), retry.clone()));
+        } else if !was_visible {
+            return;
+        }
+        self.retries.hub.publish_provider_retry(
+            &self.retries.operation_id,
+            waiting.last().map(|(_, retry)| retry.clone()),
+        );
+    }
+}
+
+impl RuntimeProviderResponseIngress for WorkflowChildRetryIngress<'_> {
+    fn commit_response(
+        &self,
+        _: &mut crate::model_response::RuntimeModelResponse,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn commit_provider_attempt_failure(
+        &self,
+        _: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        retry: &ProviderRetry,
+    ) -> io::Result<()> {
+        self.publish(Some(retry));
+        Ok(())
+    }
+
+    fn commit_provider_step(
+        &self,
+        _: &deepanvil_core::thread_item_projection::ModelResponseIdentity,
+        step: &ProviderStep,
+    ) -> io::Result<()> {
+        if let ProviderStep::Retry(retry) = step {
+            self.publish(retry.as_ref());
+        }
+        Ok(())
+    }
+
+    fn commit_tool_results(&self, _: &[deepanvil_core::tool_types::ToolResult]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for WorkflowChildRetryIngress<'_> {
+    fn drop(&mut self) {
+        self.publish(None);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkflowParentBudgetReceipt {
+    usage: deepanvil_core::budget::BudgetUsage,
+    complete: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WorkflowExecutionCounters {
+    total_agents: u32,
+    active_agents: usize,
+    max_observed_concurrent_agents: usize,
+    settled_tokens: u64,
+    reserved_tokens: u64,
+    token_budget: Option<u64>,
+    settled_budget: deepanvil_core::budget::BudgetUsage,
+    reserved_budget: deepanvil_core::budget::BudgetUsage,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedWorkflowRun {
+    request: WorkflowLaunchRequest,
+    resolved: ResolvedWorkflowScript,
+    task_id: String,
+    run_id: String,
+    transcript_dir: PathBuf,
+    state: WorkflowRunState,
+    created_at_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedWorkflowBackgroundLaunch {
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
+    pub(crate) workflow_name: String,
+    pub(crate) workflow_description: String,
+    pub(crate) phases: Vec<String>,
+    pub(crate) created_at_ms: i64,
+    prepared: PreparedWorkflowRun,
+}
+
+#[derive(Clone, Debug)]
+struct WorkflowChildAgentCallOutput {
+    message: String,
+    usage: UsageTotals,
+    worktree: Option<WorktreeOutcome>,
+    tool_events: Vec<WorkflowEvidenceToolEvent>,
+    task: Option<WorkflowTaskLifecycleEvidence>,
+    continuation: TaskContinuationSummary,
+    budget_usage: Option<deepanvil_core::budget::BudgetUsage>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkflowChildAgentCallError {
+    message: String,
+    usage: Option<UsageTotals>,
+    retryable: bool,
+    cancelled: bool,
+    tool_events: Vec<WorkflowEvidenceToolEvent>,
+    task: Option<WorkflowTaskLifecycleEvidence>,
+    continuation: Option<TaskContinuationSummary>,
+    budget_usage: Option<deepanvil_core::budget::BudgetUsage>,
+}
+
+enum WorkflowChildWorktree {
+    Plain(PathBuf),
+    Fresh(WorktreeGuard),
+    Inherited(WorktreeBinding),
+}
+
+impl WorkflowChildWorktree {
+    fn cwd(&self) -> &std::path::Path {
+        match self {
+            Self::Plain(path) => path,
+            Self::Fresh(guard) => guard.path(),
+            Self::Inherited(binding) => std::path::Path::new(&binding.path),
+        }
+    }
+
+    fn binding(&self) -> Option<WorktreeBinding> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Fresh(guard) => Some(WorktreeBinding {
+                repo_root: guard.repo_root().display().to_string(),
+                path: guard.path().display().to_string(),
+            }),
+            Self::Inherited(binding) => Some(binding.clone()),
+        }
+    }
+
+    fn finish(self) -> io::Result<Option<WorktreeOutcome>> {
+        match self {
+            Self::Plain(_) => Ok(None),
+            Self::Fresh(guard) => guard.finish().map(Some),
+            Self::Inherited(binding) => Ok(Some(WorktreeOutcome {
+                path: PathBuf::from(binding.path),
+                preserved: true,
+            })),
+        }
+    }
+
+    fn preserve(self) -> Option<WorktreeOutcome> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Fresh(guard) => Some(WorktreeOutcome {
+                path: guard.path().to_path_buf(),
+                preserved: true,
+            }),
+            Self::Inherited(binding) => Some(WorktreeOutcome {
+                path: PathBuf::from(binding.path),
+                preserved: true,
+            }),
+        }
+    }
+}
+
+struct WorkflowContinuationHeartbeat {
+    stop: std::sync::mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorkflowContinuationHeartbeat {
+    fn start(
+        coordinator: ChildAgentCoordinator,
+        lease: crate::agent_continuation::ContinuationLease,
+        revision: Arc<Mutex<crate::agent_continuation::ContinuationRevision>>,
+    ) -> Self {
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            loop {
+                match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let Ok(mut revision) = revision.lock() else {
+                    break;
+                };
+                match coordinator.renew(&lease, *revision) {
+                    Ok(projection) => *revision = projection.revision,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn stop(mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WorkflowAgentExecutionPolicy {
+    max_agent_retries: u32,
+    max_agent_tokens: Option<u64>,
+    allowed_tools: Option<Vec<String>>,
+    tool_policy_label: Option<String>,
+}
+
+impl From<io::Error> for WorkflowChildAgentCallError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            usage: None,
+            retryable: true,
+            cancelled: false,
+            tool_events: Vec::new(),
+            task: None,
+            continuation: None,
+            budget_usage: None,
+        }
+    }
+}
+
+impl From<AgentContinuationError> for WorkflowChildAgentCallError {
+    fn from(error: AgentContinuationError) -> Self {
+        workflow_continuation_error(continuation_error(
+            "workflow continuation commit failed",
+            &error,
+        ))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedEventBuffer {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SharedEventBuffer {
+    fn content(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .map(|bytes| bytes.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Write for SharedEventBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut bytes = self
+            .bytes
+            .lock()
+            .map_err(|_| io::Error::other("workflow child event buffer poisoned"))?;
+        bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct WorkflowExecutionGate {
+    token_budget: Option<u64>,
+    parent_budget: Option<deepanvil_core::budget::BudgetSpec>,
+    counters: Mutex<WorkflowExecutionCounters>,
+    condvar: Condvar,
+}
+
+impl WorkflowExecutionGate {
+    fn new() -> Self {
+        Self {
+            token_budget: None,
+            parent_budget: None,
+            counters: Mutex::new(WorkflowExecutionCounters::default()),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn with_token_budget_and_spent(token_budget: u64, spent: u64) -> Self {
+        let token_budget = token_budget.max(1);
+        let counters = WorkflowExecutionCounters {
+            settled_tokens: spent,
+            token_budget: Some(token_budget),
+            ..Default::default()
+        };
+        Self {
+            token_budget: Some(token_budget),
+            parent_budget: None,
+            counters: Mutex::new(counters),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn with_parent_budget(mut self, budget: Option<deepanvil_core::budget::BudgetSpec>) -> Self {
+        self.parent_budget = budget;
+        self
+    }
+
+    fn begin_agent(
+        self: &Arc<Self>,
+        max_agents_per_run: u32,
+        max_concurrent_agents: usize,
+        max_agent_tokens: Option<u64>,
+    ) -> io::Result<WorkflowAgentPermit> {
+        let max_concurrent_agents = max_concurrent_agents.max(1);
+        let mut counters = self
+            .counters
+            .lock()
+            .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+        let (reservation_tokens, budget_spec) = loop {
+            if counters.total_agents >= max_agents_per_run {
+                return Err(io::Error::other(format!(
+                    "maximum workflow agent count {max_agents_per_run} exceeded"
+                )));
+            }
+            if counters.active_agents >= max_concurrent_agents {
+                counters = self
+                    .condvar
+                    .wait(counters)
+                    .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+                continue;
+            }
+
+            let budget_spec = match self.reserve_parent_budget(&counters, max_agents_per_run) {
+                Ok(spec) => spec,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    counters = self
+                        .condvar
+                        .wait(counters)
+                        .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(token_budget) = self.token_budget else {
+                break (0, budget_spec);
+            };
+            let settled_remaining = token_budget.saturating_sub(counters.settled_tokens);
+            if settled_remaining == 0 {
+                return Err(io::Error::other(format!(
+                    "workflow run {token_budget} token budget exhausted after {} tokens",
+                    counters.settled_tokens
+                )));
+            }
+            let available = settled_remaining.saturating_sub(counters.reserved_tokens);
+            let requested = max_agent_tokens
+                .unwrap_or(settled_remaining)
+                .max(1)
+                .min(settled_remaining);
+            if requested <= available {
+                break (requested, budget_spec);
+            }
+
+            counters = self
+                .condvar
+                .wait(counters)
+                .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+        };
+        counters.total_agents += 1;
+        counters.active_agents += 1;
+        counters.reserved_tokens = counters.reserved_tokens.saturating_add(reservation_tokens);
+        if let Some(spec) = budget_spec {
+            counters
+                .reserved_budget
+                .merge(crate::child_budget_ledger::reserved(spec));
+        }
+        counters.max_observed_concurrent_agents = counters
+            .max_observed_concurrent_agents
+            .max(counters.active_agents);
+        Ok(WorkflowAgentPermit {
+            gate: Arc::clone(self),
+            reservation_tokens,
+            budget_spec,
+            settled: false,
+        })
+    }
+
+    fn reserve_parent_budget(
+        &self,
+        counters: &WorkflowExecutionCounters,
+        max_agents_per_run: u32,
+    ) -> io::Result<Option<deepanvil_core::budget::BudgetSpec>> {
+        let Some(limit) = self.parent_budget else {
+            return Ok(None);
+        };
+        let budget_state = |max: Option<u64>, settled: u64, reserved: u64| match max {
+            Some(max) if settled >= max => 2,
+            Some(max) if settled.saturating_add(reserved) >= max => 1,
+            _ => 0,
+        };
+        let states = [
+            budget_state(
+                limit.max_turns.map(u64::from),
+                u64::from(counters.settled_budget.turns),
+                u64::from(counters.reserved_budget.turns),
+            ),
+            budget_state(
+                limit.max_tool_calls.map(u64::from),
+                u64::from(counters.settled_budget.tool_calls),
+                u64::from(counters.reserved_budget.tool_calls),
+            ),
+            budget_state(
+                limit.max_cost_usd_micros,
+                counters.settled_budget.cost_usd_micros,
+                counters.reserved_budget.cost_usd_micros,
+            ),
+        ];
+        if states.contains(&2) {
+            return Err(io::Error::other("workflow parent budget is exhausted"));
+        }
+        if states.contains(&1) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workflow parent budget is temporarily reserved",
+            ));
+        }
+        let slots = u64::from(
+            max_agents_per_run
+                .saturating_sub(counters.total_agents)
+                .max(1),
+        );
+        let share = |max: Option<u64>, settled: u64, reserved: u64| {
+            max.map(|max| {
+                let remaining = max.saturating_sub(settled.saturating_add(reserved));
+                if remaining == 0 {
+                    0
+                } else {
+                    (remaining / slots).max(1)
+                }
+            })
+        };
+        let spec = deepanvil_core::budget::BudgetSpec {
+            max_turns: share(
+                limit.max_turns.map(u64::from),
+                u64::from(counters.settled_budget.turns),
+                u64::from(counters.reserved_budget.turns),
+            )
+            .map(|value| value as u32),
+            max_tool_calls: share(
+                limit.max_tool_calls.map(u64::from),
+                u64::from(counters.settled_budget.tool_calls),
+                u64::from(counters.reserved_budget.tool_calls),
+            )
+            .map(|value| value as u32),
+            max_cost_usd_micros: share(
+                limit.max_cost_usd_micros,
+                counters.settled_budget.cost_usd_micros,
+                counters.reserved_budget.cost_usd_micros,
+            ),
+            max_wall_time_ms: limit.max_wall_time_ms,
+        };
+        Ok(Some(spec))
+    }
+
+    fn finish_agent(&self) {
+        if let Ok(mut counters) = self.counters.lock() {
+            if counters.active_agents > 0 {
+                counters.active_agents -= 1;
+            }
+            self.condvar.notify_one();
+        }
+    }
+
+    fn snapshot(&self) -> io::Result<WorkflowExecutionCounters> {
+        self.counters
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| io::Error::other("workflow execution counters poisoned"))
+    }
+
+    fn settle_agent(&self, reservation_tokens: u64, tokens: u64) -> io::Result<()> {
+        let mut counters = self
+            .counters
+            .lock()
+            .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+        counters.reserved_tokens = counters.reserved_tokens.saturating_sub(reservation_tokens);
+        counters.settled_tokens = counters.settled_tokens.saturating_add(tokens);
+        self.condvar.notify_all();
+        Ok(())
+    }
+
+    fn settle_agent_budget(
+        &self,
+        spec: Option<deepanvil_core::budget::BudgetSpec>,
+        usage: deepanvil_core::budget::BudgetUsage,
+    ) -> io::Result<()> {
+        let mut counters = self
+            .counters
+            .lock()
+            .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+        if let Some(spec) = spec {
+            let reserved = crate::child_budget_ledger::reserved(spec);
+            counters.reserved_budget.turns = counters
+                .reserved_budget
+                .turns
+                .saturating_sub(reserved.turns);
+            counters.reserved_budget.tool_calls = counters
+                .reserved_budget
+                .tool_calls
+                .saturating_sub(reserved.tool_calls);
+            counters.reserved_budget.cost_usd_micros = counters
+                .reserved_budget
+                .cost_usd_micros
+                .saturating_sub(reserved.cost_usd_micros);
+            counters.settled_budget.merge(usage);
+        }
+        self.condvar.notify_all();
+        Ok(())
+    }
+
+    fn is_exhausted(&self) -> io::Result<bool> {
+        let counters = self
+            .counters
+            .lock()
+            .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+        Ok(self
+            .token_budget
+            .is_some_and(|total| counters.settled_tokens >= total))
+    }
+
+    fn budget(&self) -> io::Result<Option<WorkflowTokenBudget>> {
+        let counters = self
+            .counters
+            .lock()
+            .map_err(|_| io::Error::other("workflow execution counters poisoned"))?;
+        Ok(self
+            .token_budget
+            .map(|total| WorkflowTokenBudget::from_total_and_spent(total, counters.settled_tokens)))
+    }
+}
+
+#[derive(Debug)]
+struct WorkflowAgentPermit {
+    gate: Arc<WorkflowExecutionGate>,
+    reservation_tokens: u64,
+    budget_spec: Option<deepanvil_core::budget::BudgetSpec>,
+    settled: bool,
+}
+
+impl WorkflowAgentPermit {
+    fn budget_cap(&self) -> Option<u64> {
+        (self.reservation_tokens > 0).then_some(self.reservation_tokens)
+    }
+
+    fn budget_spec(&self) -> Option<deepanvil_core::budget::BudgetSpec> {
+        self.budget_spec
+    }
+
+    fn settle_usage(
+        &mut self,
+        tokens: u64,
