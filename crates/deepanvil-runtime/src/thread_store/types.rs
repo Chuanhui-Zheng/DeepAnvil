@@ -698,3 +698,703 @@ impl StoredToolTerminalWire {
                 self.exit_code,
                 self.truncated,
                 self.kind,
+                self.terminal_source.unwrap_or_default(),
+                self.invocation_started.unwrap_or_default(),
+            )
+            .map(|mut terminal| {
+                terminal.spill = self.spill;
+                terminal.mcp_tool_load = self.mcp_tool_load;
+                Some(terminal)
+            });
+        }
+        if self.kind.is_some()
+            || self.terminal_source.is_some()
+            || self.invocation_started.is_some()
+            || self.spill.is_some()
+            || self.mcp_tool_load.is_some()
+        {
+            return Err(
+                "stored tool terminal kind/source/start metadata requires status".to_string(),
+            );
+        }
+        if self.error.is_none() && self.exit_code.is_none() && !self.truncated {
+            return Ok(None);
+        }
+        ToolTerminal::try_from_parts(
+            ToolStatus::Indeterminate,
+            self.error,
+            self.exit_code,
+            self.truncated,
+            Some(ToolResultKind::Indeterminate),
+            ToolTerminalSource::CompatibilityRepair,
+            ToolInvocationStarted::Unknown,
+        )
+        .map(Some)
+    }
+}
+
+pub(crate) fn validate_stored_tool_terminal_fields(message: &Value) -> Option<Result<(), String>> {
+    let fields = [
+        "status",
+        "error",
+        "exit_code",
+        "truncated",
+        "kind",
+        "terminal_source",
+        "invocation_started",
+        "spill",
+        "mcp_tool_load",
+    ];
+    let object = message.as_object()?;
+    if !fields.iter().any(|field| object.contains_key(*field)) {
+        return None;
+    }
+    Some(
+        serde_json::from_value::<StoredToolTerminalWire>(message.clone())
+            .map_err(|error| error.to_string())
+            .and_then(|wire| wire.into_terminal().map(|_| ())),
+    )
+}
+
+impl Serialize for StoredToolTerminal {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(terminal) = &self.terminal {
+            map.serialize_entry("status", &terminal.status)?;
+            if let Some(error) = &terminal.error {
+                map.serialize_entry("error", error)?;
+            }
+            if let Some(exit_code) = terminal.exit_code {
+                map.serialize_entry("exit_code", &exit_code)?;
+            }
+            if terminal.truncated {
+                map.serialize_entry("truncated", &true)?;
+            }
+            map.serialize_entry("kind", &terminal.kind)?;
+            if let Some(spill) = &terminal.spill {
+                map.serialize_entry("spill", spill)?;
+            }
+            if terminal.source != ToolTerminalSource::Observed {
+                map.serialize_entry("terminal_source", &terminal.source)?;
+            }
+            if terminal.started != ToolInvocationStarted::Unknown {
+                map.serialize_entry("invocation_started", &terminal.started)?;
+            }
+            if let Some(load) = &terminal.mcp_tool_load {
+                map.serialize_entry("mcp_tool_load", load)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn deserialize_prompt_metadata<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<deepanvil_core::conversation::SystemPromptRecord>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).ok())
+}
+
+/// A record of the typed parts this build cannot read loads as none: the
+/// message comes back whole.
+fn deserialize_typed_parts<'de, D>(deserializer: D) -> Result<Option<TypedParts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).ok())
+}
+
+/// An origin this build does not know, written by a newer one, reads as
+/// not recorded, so the message still loads.
+fn deserialize_user_origin<'de, D>(deserializer: D) -> Result<UserOrigin, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "role")]
+enum StoredMessageWire {
+    System {
+        content: String,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nested_instruction: Option<Box<NestedInstructionSource>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_fragments: Vec<deepanvil_core::conversation::ContextFragmentChange>,
+        #[serde(default, deserialize_with = "deserialize_prompt_metadata")]
+        system_prompt: Option<Box<deepanvil_core::conversation::SystemPromptRecord>>,
+    },
+    User {
+        content: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default, deserialize_with = "deserialize_user_origin")]
+        origin: UserOrigin,
+        #[serde(default, deserialize_with = "deserialize_typed_parts")]
+        typed: Option<TypedParts>,
+    },
+    Assistant {
+        content: Option<String>,
+        reasoning_content: Option<String>,
+        tool_calls: Vec<RawToolCall>,
+        #[serde(default)]
+        cut_short: Option<deepanvil_core::conversation::CutShort>,
+        #[serde(default)]
+        pinned: bool,
+    },
+    Tool {
+        tool_call_id: String,
+        content: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
+        #[serde(flatten)]
+        terminal: StoredToolTerminalWire,
+        #[serde(default)]
+        pinned: bool,
+    },
+}
+
+impl<'de> Deserialize<'de> for StoredMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match StoredMessageWire::deserialize(deserializer)? {
+            StoredMessageWire::System {
+                content,
+                pinned,
+                nested_instruction,
+                context_fragments,
+                system_prompt,
+            } => Ok(Self::System {
+                content,
+                pinned,
+                nested_instruction,
+                context_fragments,
+                system_prompt,
+            }),
+            StoredMessageWire::User {
+                content,
+                images,
+                pinned,
+                origin,
+                typed,
+            } => Ok(Self::User {
+                content,
+                images,
+                pinned,
+                origin,
+                typed,
+            }),
+            StoredMessageWire::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                cut_short,
+                pinned,
+            } => Ok(Self::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                cut_short,
+                pinned,
+            }),
+            StoredMessageWire::Tool {
+                tool_call_id,
+                content,
+                images,
+                terminal,
+                pinned,
+            } => {
+                let terminal = terminal.into_terminal().map_err(serde::de::Error::custom)?;
+                Ok(Self::Tool {
+                    tool_call_id,
+                    content,
+                    images,
+                    terminal: StoredToolTerminal { terminal },
+                    pinned,
+                })
+            }
+        }
+    }
+}
+
+impl From<&Message> for StoredMessage {
+    fn from(message: &Message) -> Self {
+        match message {
+            Message::System {
+                content,
+                pinned,
+                context_fragments,
+                system_prompt,
+            } => Self::System {
+                content: content.clone(),
+                pinned: *pinned,
+                nested_instruction: None,
+                context_fragments: context_fragments.clone(),
+                system_prompt: system_prompt.clone(),
+            },
+            Message::User {
+                content,
+                images,
+                pinned,
+                origin,
+                typed,
+            } => Self::User {
+                content: content.clone(),
+                images: images.clone(),
+                pinned: *pinned,
+                origin: *origin,
+                typed: typed.clone(),
+            },
+            Message::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                cut_short,
+                pinned,
+            } => Self::Assistant {
+                content: content.clone(),
+                reasoning_content: reasoning_content.clone(),
+                tool_calls: tool_calls.clone(),
+                cut_short: *cut_short,
+                pinned: *pinned,
+            },
+            Message::Tool {
+                tool_call_id,
+                content,
+                images,
+                terminal,
+                pinned,
+            } => Self::Tool {
+                tool_call_id: tool_call_id.clone(),
+                content: content.clone(),
+                images: images.clone(),
+                terminal: StoredToolTerminal::from_terminal(terminal.as_ref()),
+                pinned: *pinned,
+            },
+        }
+    }
+}
+
+impl From<StoredMessage> for Message {
+    fn from(message: StoredMessage) -> Self {
+        match message {
+            StoredMessage::System {
+                content,
+                pinned,
+                nested_instruction,
+                context_fragments,
+                system_prompt,
+            } => Self::System {
+                content: match nested_instruction {
+                    Some(identity) => {
+                        crate::instructions::render_nested_record(&identity, &content)
+                    }
+                    None => content,
+                },
+                pinned,
+                context_fragments,
+                system_prompt,
+            },
+            StoredMessage::User {
+                content,
+                images,
+                pinned,
+                origin,
+                typed,
+            } => Self::User {
+                content,
+                images,
+                pinned,
+                origin,
+                typed,
+            },
+            StoredMessage::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                cut_short,
+                pinned,
+            } => Self::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                cut_short,
+                pinned,
+            },
+            StoredMessage::Tool {
+                tool_call_id,
+                content,
+                images,
+                terminal,
+                pinned,
+            } => Self::Tool {
+                tool_call_id,
+                content,
+                images,
+                terminal: terminal.terminal(),
+                pinned,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ThreadMetadataPatch {
+    pub title: Option<String>,
+    pub active_permission_profile: Option<ActivePermissionProfile>,
+    pub clear_active_permission_profile: bool,
+    pub approval_mode: Option<ApprovalMode>,
+    pub runtime_workspace_roots: Option<Vec<PathBuf>>,
+    pub permission_rules: Option<PermissionRules>,
+    pub additional_working_directories: Option<Vec<AdditionalWorkingDirectory>>,
+    pub metadata_writable_directories: Option<Vec<PathBuf>>,
+    pub network_domain_permissions: Option<HashMap<String, PermissionProfileNetworkAccess>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadProjection {
+    pub thread_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub health: StoredSessionHealth,
+    pub health_issue: Option<StoredSessionHealthIssue>,
+    pub source_fingerprint: Option<String>,
+    pub storage_identity: String,
+    pub runtime_workspace_roots: Vec<PathBuf>,
+    pub active_permission_profile: Option<ActivePermissionProfile>,
+    pub additional_working_directories: Vec<AdditionalWorkingDirectory>,
+    pub metadata_writable_directories: Vec<PathBuf>,
+    pub network_domain_permissions: HashMap<String, PermissionProfileNetworkAccess>,
+    pub message_count: usize,
+    pub messages: Vec<Value>,
+    pub turns: Vec<StoredThreadTurn>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadSearchHit {
+    pub thread: StoredThreadSummary,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadTurn {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub index: usize,
+    pub role: String,
+    pub items_view: TurnItemsView,
+    pub items: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadItem {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub index: usize,
+    pub item: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadTurnPage {
+    pub data: Vec<StoredThreadTurn>,
+    pub next_cursor: Option<String>,
+    pub backwards_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadItemPage {
+    pub data: Vec<StoredThreadItem>,
+    pub next_cursor: Option<String>,
+    pub backwards_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadSummaryPage {
+    pub data: Vec<StoredThreadSummary>,
+    pub next_cursor: Option<String>,
+    pub backwards_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadSearchPage {
+    pub data: Vec<StoredThreadSearchHit>,
+    pub next_cursor: Option<String>,
+    pub backwards_cursor: Option<String>,
+    pub diagnostics: Vec<StoredThreadSearchDiagnostic>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadSearchDiagnostic {
+    pub storage_identity: String,
+    pub health: StoredSessionHealth,
+    pub issue: Option<StoredSessionHealthIssue>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadSortKey {
+    CreatedAt,
+    UpdatedAt,
+    RecencyAt,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ThreadListFilters {
+    pub archived: bool,
+    pub model_providers: Option<Vec<String>>,
+    pub model_names: Option<Vec<String>>,
+    pub cwd_filters: Vec<String>,
+    pub relation: Option<ThreadRelationFilter>,
+}
+
+impl ThreadListFilters {
+    pub fn active() -> Self {
+        Self::default()
+    }
+
+    pub fn archived() -> Self {
+        Self {
+            archived: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThreadRelationFilter {
+    DirectChildrenOf(String),
+    DescendantsOf(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TurnItemsView {
+    NotLoaded,
+    Summary,
+    Full,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredThreadSummary {
+    pub thread_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub archived: bool,
+    pub parent_id: Option<String>,
+    pub forked: bool,
+    pub approval_mode: Option<ApprovalMode>,
+    pub active_permission_profile: Option<ActivePermissionProfile>,
+    pub permission_rule_count: usize,
+    pub runtime_workspace_roots: Vec<PathBuf>,
+    pub additional_working_directories: Vec<AdditionalWorkingDirectory>,
+    pub network_domain_permissions: HashMap<String, PermissionProfileNetworkAccess>,
+    pub health: StoredSessionHealth,
+    pub health_issue: Option<StoredSessionHealthIssue>,
+    pub source_fingerprint: Option<String>,
+    pub storage_identity: String,
+}
+
+pub trait ThreadStore {
+    fn create_live_thread(
+        &self,
+        cwd: &Path,
+        provider: &str,
+        model: Option<String>,
+        prompt: &str,
+    ) -> io::Result<LiveThread>;
+
+    fn create_live_thread_with_permissions(
+        &self,
+        cwd: &Path,
+        provider: &str,
+        model: Option<String>,
+        prompt: &str,
+        active_permission_profile: Option<ActivePermissionProfile>,
+        approval_mode: ApprovalMode,
+        permission_rules: PermissionRules,
+        additional_working_directories: Vec<AdditionalWorkingDirectory>,
+    ) -> io::Result<LiveThread>;
+
+    fn update_thread_metadata(
+        &self,
+        thread_id: &str,
+        patch: ThreadMetadataPatch,
+    ) -> io::Result<SessionSummary>;
+
+    fn read_thread(
+        &self,
+        thread_id: &str,
+        include_messages: bool,
+        include_turns: bool,
+    ) -> io::Result<StoredThreadProjection>;
+
+    fn list_threads(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        filters: ThreadListFilters,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        search_term: Option<&str>,
+    ) -> io::Result<StoredThreadSummaryPage>;
+
+    fn search_threads(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        include_archived: bool,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadSearchPage>;
+
+    fn list_thread_turns(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+        items_view: TurnItemsView,
+    ) -> io::Result<StoredThreadTurnPage>;
+
+    fn list_thread_items(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        sort_direction: SortDirection,
+    ) -> io::Result<StoredThreadItemPage>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionMeta;
+
+    #[test]
+    fn legacy_session_metadata_defaults_metadata_write_escalations_to_empty() {
+        let metadata: SessionMeta = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "session_id": "legacy-session",
+            "cwd": "/workspace",
+            "provider": "mock",
+            "model": null,
+            "title": "legacy",
+            "created_at": "2026-07-28T00:00:00Z"
+        }))
+        .expect("legacy session metadata");
+
+        assert!(metadata.metadata_writable_directories.is_empty());
+        assert!(metadata.agent_scope.is_none());
+    }
+
+    #[test]
+    fn subagent_scope_round_trips_in_session_metadata() {
+        let value = serde_json::json!({
+            "schema_version": 1,
+            "session_id": "child-thread",
+            "cwd": "/workspace",
+            "provider": "mock",
+            "model": null,
+            "title": "child",
+            "created_at": "2026-07-28T00:00:00Z",
+            "parent_id": "parent-thread",
+            "agent_scope": {
+                "root_thread_id": "root-thread",
+                "depth": 2,
+                "subagent_type": "general",
+                "task_id": "task-child",
+                "task_registry_session_id": "parent-session"
+            }
+        });
+        let metadata: SessionMeta = serde_json::from_value(value).unwrap();
+        let scope = metadata.agent_scope.as_ref().unwrap();
+        assert_eq!(scope.depth, 2);
+        assert_eq!(scope.task_id, "task-child");
+        assert_eq!(scope.task_registry_session_id, "parent-session");
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap()["agent_scope"]["root_thread_id"],
+            "root-thread"
+        );
+    }
+
+    #[test]
+    fn a_user_message_keeps_who_wrote_it_and_older_or_newer_files_still_load() {
+        use super::{Message, StoredMessage, UserOrigin};
+        let origin_of = |value: serde_json::Value| match Message::from(
+            serde_json::from_value::<StoredMessage>(value).unwrap(),
+        ) {
+            Message::User {
+                content, origin, ..
+            } => (content, origin),
+            other => panic!("a user message: {other:?}"),
+        };
+        for origin in [UserOrigin::Prompt, UserOrigin::Steer, UserOrigin::DeepAnvil] {
+            let message = Message::user("hello".into()).with_user_origin(origin);
+            let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
+            assert_eq!(origin_of(saved), ("hello".into(), origin));
+        }
+        // Not recorded: saved as before, and a file without it loads.
+        let saved = serde_json::to_value(StoredMessage::from(&Message::user("hi".into()))).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"role": "user", "content": "hi", "pinned": false})
+        );
+        assert_eq!(origin_of(saved), ("hi".into(), UserOrigin::Unrecorded));
+        // An origin a newer build wrote reads as not recorded.
+        let newer = serde_json::json!({"role": "user", "content": "hi", "origin": "someday"});
+        assert_eq!(origin_of(newer), ("hi".into(), UserOrigin::Unrecorded));
+    }
+
+    #[test]
+    fn a_user_message_keeps_what_was_typed_of_it_and_older_files_still_load() {
+        use super::{Message, StoredMessage, TypedParts};
+        let typed_of = |value: serde_json::Value| match Message::from(
+            serde_json::from_value::<StoredMessage>(value).unwrap(),
+        ) {
+            Message::User { typed, .. } => typed,
+            other => panic!("a user message: {other:?}"),
+        };
+        let typed = TypedParts::one(0..5);
+        let message = Message::user("hello\n\n<file>".into()).with_typed_parts(Some(typed.clone()));
+        let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
+        assert_eq!(saved["typed"], serde_json::json!([[0, 5]]));
+        assert_eq!(typed_of(saved), Some(typed));
+        // Typed whole: saved as before, and a file without it loads.
+        let saved = serde_json::to_value(StoredMessage::from(&Message::user("hi".into()))).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"role": "user", "content": "hi", "pinned": false})
+        );
+        assert_eq!(typed_of(saved), None);
+        // A record this build cannot read loads as none.
+        let newer = serde_json::json!({"role": "user", "content": "hi", "typed": {"from": 0}});
+        assert_eq!(typed_of(newer), None);
+    }
+}
