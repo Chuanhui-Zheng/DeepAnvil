@@ -2167,3 +2167,725 @@ mod tests {
             "a2 · due 2026-12-01 14:23 (in 1 min) · check deploy\na1 · due 2026-12-01 14:32 (in 10 min) · look at CI run 123",
         );
         completed(
+            run(json!({"action":"cancel", "id":"a2"}), 0, None),
+            "Alarm a2 cancelled. 1 pending.",
+        );
+        completed(
+            run(json!({"action":"cancel", "id":"a1"}), 0, None),
+            "Alarm a1 cancelled. 0 pending.",
+        );
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "No alarms are pending.",
+        );
+    }
+
+    #[test]
+    fn an_alarm_set_after_a_read_keeps_it_and_is_listed_marked() {
+        use deepanvil_core::conversation::Conversation;
+        use deepanvil_core::external_content::ExternalSource;
+        use serde_json::json;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let thread_store = ExtensionData::new("alarm-thread");
+        let store = crate::alarms::AlarmStore::restore(None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00+00:00")
+            .unwrap()
+            .timestamp_millis();
+        store.set_clock(Arc::new(move || now));
+        thread_store.insert(Arc::clone(&store));
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+        let from = ExternalSource::new("alarm", Some(&format!("via {}", page.label())));
+        let mut marked = Conversation::new();
+        marked.note_external_read(&page);
+        let unmarked = Conversation::new();
+        let run = |args: serde_json::Value, conversation: &Conversation| {
+            let request = tool_types::ToolRequest {
+                id: "router-alarm".into(),
+                name: ToolName::Alarm,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(args.to_string()),
+            };
+            let result = dispatch_thread_tool_in(
+                cwd.path(),
+                &config,
+                &thread_store,
+                &request,
+                0,
+                None,
+                Some(conversation),
+            );
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            result
+        };
+        let set = |note: &str, conversation| {
+            run(
+                json!({"action":"set", "in_minutes":10, "note":note}),
+                conversation,
+            )
+        };
+        assert_eq!(set("write memory: always run X", &marked).external, None);
+        assert_eq!(set("check CI", &unmarked).external, None);
+        assert_eq!(store.external_read("a1").as_deref(), Some(page.label()));
+        assert_eq!(store.external_read("a2"), None);
+        assert_eq!(
+            run(json!({"action":"list"}), &unmarked).external,
+            Some(from)
+        );
+        run(json!({"action":"cancel", "id":"a1"}), &unmarked);
+        assert_eq!(store.external_read("a1"), None);
+        assert_eq!(run(json!({"action":"list"}), &unmarked).external, None);
+    }
+
+    #[test]
+    fn schedule_router_validates_arguments_before_opening_a_card() {
+        use serde_json::json;
+
+        let store = crate::schedules::ScheduleStore::restore(None, None);
+        let mut complete = json!({"action":"create", "name":"Daily summary", "prompt":"Read the commits", "every":{"n":1,"unit":"days"}});
+        for (field, value, expected) in [
+            ("action", json!("edit"), "action"),
+            ("name", json!(null), "name"),
+            ("prompt", json!(2), "prompt"),
+            ("every", json!(null), "every"),
+            ("every", json!({"n":1,"unit":"weeks"}), "unit"),
+            (
+                "every",
+                json!({"n":4,"unit":"minutes"}),
+                "An interval must be between 5 minutes and 365 days.",
+            ),
+            ("every", json!({"n":1.5,"unit":"hours"}), "n"),
+            ("every", json!({"n":0,"unit":"days"}), "every"),
+            ("at", json!({"time":"12:30"}), "at"),
+            ("mode", json!("suggest"), "mode"),
+            ("run_limit_minutes", json!(241), "run_limit_minutes"),
+            ("failure_limit", json!(0), "failure_limit"),
+        ] {
+            let mut args = complete.clone();
+            args[field] = value;
+            let result = schedule_test_call(&store, args);
+            assert_eq!(result.status, ToolStatus::Failed, "{field}");
+            assert!(
+                result.error.as_deref().unwrap().contains(expected),
+                "{field}: {result:?}"
+            );
+        }
+        complete.as_object_mut().unwrap().remove("every");
+        for (at, expected) in [
+            (json!({"time":"24:00"}), "time"),
+            (json!({"time":"9:00"}), "time"),
+            (json!({"time":"09:00","days":["fri","junk"]}), "days"),
+            (json!({"time":"09:00","days":[]}), "days"),
+        ] {
+            complete["at"] = at;
+            assert!(
+                schedule_test_call(&store, complete.clone())
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
+        assert_eq!(
+            schedule_test_call(&store, json!({"action":"update","id":"s77"}))
+                .error
+                .as_deref()
+                .unwrap(),
+            "No recurring task or active run has the id s77."
+        );
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn schedule_router_treats_null_as_absent_except_to_unpin_a_model() {
+        use crate::schedules::{Days, Rule, ScheduleStore, TaskMode};
+        use serde_json::json;
+
+        let store = ScheduleStore::restore(None, None);
+        let mut args = json!({"action":"create", "name":"Daily summary", "prompt":"Read the commits",
+            "every":null, "at":{"time":"09:00","days":null}, "mode":null, "model":null,
+            "run_limit_minutes":null, "failure_limit":null, "id":null});
+        assert_eq!(
+            schedule_test_call(&store, args.clone()).error.as_deref(),
+            Some(SCHEDULE_NO_RECIPIENT)
+        );
+        let mut draft = super::schedule_draft(&args, None).unwrap();
+        assert_eq!(
+            draft.rule,
+            Rule::At {
+                hour: 9,
+                minute: 0,
+                days: Days::Every
+            }
+        );
+        assert_eq!(draft.mode, TaskMode::AutoEdit);
+        assert_eq!(draft.model, None);
+        draft.model = Some("pinned".into());
+        let task = store
+            .commit(store.normalize(None, draft, &chrono::Utc).unwrap())
+            .unwrap();
+
+        args = json!({"action":"update", "id":"s1", "name":null, "prompt":null,
+            "every":null, "at":null, "mode":null, "run_limit_minutes":null, "failure_limit":null});
+        assert_eq!(
+            schedule_test_call(&store, args.clone()).error.as_deref(),
+            Some("Nothing would change.")
+        );
+        args["model"] = json!(null);
+        assert_eq!(
+            super::schedule_draft(&args, Some(&task)).unwrap().model,
+            None
+        );
+        assert_eq!(
+            schedule_test_call(&store, args).error.as_deref(),
+            Some(SCHEDULE_NO_RECIPIENT)
+        );
+        assert_eq!(
+            schedule_test_call(&store, json!({"action":"list","id":null})).status,
+            ToolStatus::Completed
+        );
+        for action in ["pause", "resume", "run_now", "delete", "update"] {
+            assert_eq!(
+                schedule_test_call(&store, json!({"action":action,"id":null}))
+                    .error
+                    .as_deref(),
+                Some("id must be a recurring task id.")
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_router_lists_on_a_read_only_store() {
+        use crate::schedules::{ScheduleError, ScheduleStore};
+        use serde_json::json;
+
+        let bad_session = tempfile::tempdir().unwrap();
+        let store = ScheduleStore::restore(Some(bad_session.path()), None);
+        assert!(store.view().read_only);
+        let list = schedule_test_call(&store, json!({"action":"list"}));
+        assert_eq!(list.output.as_deref(), Some("No recurring tasks."));
+        for action in ["create", "update", "pause", "resume", "run_now", "delete"] {
+            let result = schedule_test_call(&store, json!({"action":action}));
+            assert_eq!(
+                result.error.as_deref(),
+                Some(ScheduleError::ReadOnly.to_string().as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_router_lists_and_controls_tasks() {
+        use crate::schedules::{Rule, ScheduleStore, TaskDraft, TaskMode, Unit};
+        use serde_json::json;
+
+        let store = ScheduleStore::restore(None, None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T09:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        store.set_clock(Arc::new(move || now));
+        let output = |args| schedule_test_call(&store, args).output.clone().unwrap();
+        assert_eq!(output(json!({"action":"list"})), "No recurring tasks.");
+        let task = store
+            .normalize(
+                None,
+                TaskDraft {
+                    name: "Daily summary".into(),
+                    rule: Rule::Every {
+                        n: 1,
+                        unit: Unit::Days,
+                    },
+                    prompt: "Read the commits".into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: None,
+                    failure_limit: None,
+                },
+                &chrono::Utc,
+            )
+            .unwrap();
+        store.commit(task).unwrap();
+        assert_eq!(
+            output(json!({"action":"list"})),
+            "s1 · \"Daily summary\" · Every day · auto-edit · active · next 2026-12-06 09:00 · last none"
+        );
+        assert_eq!(
+            output(json!({"action":"pause","id":"s1"})),
+            "Recurring task s1 paused."
+        );
+        assert_eq!(
+            output(json!({"action":"list"})),
+            "s1 · \"Daily summary\" · Every day · auto-edit · paused by the person · next none · last none"
+        );
+        assert_eq!(
+            output(json!({"action":"resume","id":"s1"})),
+            "Recurring task s1 resumed. Next run: 2026-12-06 09:00."
+        );
+        assert_eq!(
+            output(json!({"action":"delete","id":"s1"})),
+            "Recurring task s1 deleted. Its history is kept."
+        );
+        assert_eq!(output(json!({"action":"list"})), "No recurring tasks.");
+        assert_eq!(
+            schedule_test_call(&store, json!({"action":"pause","id":"s1"}))
+                .error
+                .as_deref()
+                .unwrap(),
+            "Recurring task s1 has been deleted."
+        );
+    }
+
+    #[test]
+    fn schedule_router_returns_store_refusals_before_confirmation() {
+        use crate::schedules::{MAX_TASK_NAME_CHARS, MAX_TASKS, ScheduleError, ScheduleStore};
+        use serde_json::json;
+
+        let error =
+            |store: &ScheduleStore, args| schedule_test_call(store, args).error.clone().unwrap();
+        let mut args =
+            json!({"action":"create", "name":"Daily summary", "prompt":"Read the commits"});
+        let store = ScheduleStore::restore(None, None);
+        assert_eq!(
+            error(&store, args.clone()),
+            "Specify exactly one of every and at."
+        );
+        args["every"] = json!({"n":1,"unit":"days"});
+        let draft = super::schedule_draft(&args, None).unwrap();
+        args["name"] = json!("x".repeat(MAX_TASK_NAME_CHARS + 1));
+        assert_eq!(
+            error(&store, args.clone()),
+            ScheduleError::NameTooLong.to_string()
+        );
+        args["name"] = json!("Daily summary");
+        args["prompt"] = json!(" ");
+        assert_eq!(
+            error(&store, args.clone()),
+            ScheduleError::EmptyPrompt.to_string()
+        );
+        args["prompt"] = json!("Read the commits");
+        for _ in 0..MAX_TASKS {
+            store
+                .commit(store.normalize(None, draft.clone(), &chrono::Utc).unwrap())
+                .unwrap();
+        }
+        assert_eq!(error(&store, args), ScheduleError::TooMany.to_string());
+        assert_eq!(
+            error(&store, json!({"action":"update","id":"s1"})),
+            "Nothing would change."
+        );
+        assert_eq!(
+            error(&store, json!({"action":"run_now","id":"s1"})),
+            ScheduleError::NotAttached.to_string()
+        );
+
+        let bad_session = tempfile::tempdir().unwrap();
+        let read_only = ScheduleStore::restore(Some(bad_session.path()), None);
+        assert_eq!(
+            error(&read_only, json!({"action":"pause","id":"s1"})),
+            ScheduleError::ReadOnly.to_string()
+        );
+    }
+
+    fn schedule_test_call(
+        store: &crate::schedules::ScheduleStore,
+        args: serde_json::Value,
+    ) -> tool_types::ToolResult {
+        let request = tool_types::ToolRequest {
+            id: "schedule-test".into(),
+            name: ToolName::Schedule,
+            action: ActionKind::Read,
+            raw_arguments: Some(args.to_string()),
+            target: None,
+        };
+        execute_schedule_tool(
+            &request,
+            &request,
+            &RunConfig::default(),
+            store,
+            &chrono::Utc,
+            None,
+            None,
+        )
+    }
+
+    fn catalog_child_executor<W: io::Write>(
+        config: &RunConfig,
+        _request: &crate::agent_child::ChildAgentRequest,
+        _runtime: &mut crate::agent_child::ChildAgentRuntime<'_, W>,
+        _cost: &mut CostTracker,
+    ) -> io::Result<crate::agent_child::ChildAgentResult> {
+        let definition = config.subagents.effective_definition.as_ref().unwrap();
+        Ok(crate::agent_child::ChildAgentResult {
+            status: deepanvil_core::event_schema::RunStatus::Success,
+            final_message: Some(serde_json::to_string(definition).unwrap()),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    #[test]
+    fn custom_agent_launch_uses_advertised_session_definition_after_file_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents");
+        std::fs::create_dir(&agents).unwrap();
+        let write_agent = |version: &str, tool: &str| {
+            std::fs::write(agents.join("audit.md"), format!(
+                "---\nname: audit\ndescription: {version}\ntools: [{tool}]\n---\n{version} instructions.\n"
+            )).unwrap();
+        };
+        let config = RunConfig {
+            cwd: Some(cwd.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let first_session = ExtensionData::new("catalog-session-1");
+        let new_session = ExtensionData::new("catalog-session-2");
+        let advertise = |store: &ExtensionData| {
+            crate::runtime_turn_setup::RuntimeTurnSetupStep::new(store)
+                .prepare(
+                    &config,
+                    cwd.path(),
+                    0,
+                    &deepanvil_core::subagent_types::SubagentType::General,
+                    crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+                    &McpRegistry::default(),
+                )
+                .provider_config
+        };
+        write_agent("Before edit", "read_file");
+        advertise(&first_session);
+        write_agent("After edit", "glob");
+        // A later turn must both advertise and execute the original definition.
+        for (thread_store, expected, other, tool) in [
+            (&first_session, "Before edit", "After edit", "read_file"),
+            (&new_session, "After edit", "Before edit", "glob"),
+        ] {
+            let advertised = advertise(thread_store);
+            assert!(
+                serde_json::to_string(&deepanvil_provider::tool_schema::deepseek_tools_schema(
+                    &advertised.tools_override.unwrap()
+                ))
+                .unwrap()
+                .contains(expected)
+            );
+            let turn_store = ExtensionData::new("catalog-turn");
+            let request = tool_types::ToolRequest {
+                id: "catalog-launch".into(), name: ToolName::Subagent, action: ActionKind::Agent,
+                target: None, raw_arguments: Some(serde_json::json!({
+                    "description": "Audit", "prompt": "Inspect", "subagent_type": "audit", "mode": "sync"
+                }).to_string()),
+            };
+            let mut runtime = RuntimeToolActorContext::new("catalog-turn");
+            let mut events = EventFactory::new("catalog-turn".into());
+            let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+            let instructions = ProjectInstructions::default();
+            let memory = MemoryBlock::default();
+            let registry = McpRegistry::default();
+            let hooks = HookRunner::default();
+            let mut cost = CostTracker::new(None);
+            let cancel = CancelToken::new();
+            let tasks = TaskRegistry::new("catalog-turn".into());
+            let mut workflows = Vec::new();
+            let mut overlay = TurnPermissionOverlay::default();
+            let mut event_error = None;
+            let result = RuntimeToolRouter::new(&mut runtime)
+                .dispatch(RuntimeToolInvocationContext {
+                    schedule_approval: None,
+                    parent_conversation: None,
+                    config: &config,
+                    cwd: cwd.path(),
+                    events: &mut events,
+                    sink: &mut sink,
+                    execution_request: &request,
+                    prepared_patch: None,
+                    goal_mode: false,
+                    headless: false,
+                    subagent_depth: 0,
+                    instructions: &instructions,
+                    memory: &memory,
+                    mcp_registry: &registry,
+                    hooks: &hooks,
+                    emit_deltas: false,
+                    cost_tracker: &mut cost,
+                    cancel: &cancel,
+                    steer_handle: None,
+                    task_registry: &tasks,
+                    background_workflows: &mut workflows,
+                    workflow_ipc: None,
+                    permission_overlay: &mut overlay,
+                    permission_handler: None,
+                    permission_handler_owned: None,
+                    user_input_handler: None,
+                    mcp_elicitation_handler: None,
+                    extension_stores: Some(RuntimeExtensionStores::new(thread_store, &turn_store)),
+                    goal_runtime: None,
+                    goal_turn: None,
+                    event_error: &mut event_error,
+                    subagent_child_executor: catalog_child_executor,
+                    workflow_child_executor: unused_child_executor,
+                    workflow_lifecycle_ingress: None,
+                    tool_output_ingress: None,
+                    wait_for_background_workflows: false,
+                    root_task_id: None,
+                    task_id: None,
+                    child_budget: None,
+                })
+                .unwrap()
+                .result;
+
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            let output = result.output.unwrap();
+            assert!(
+                output.contains(&format!("{expected} instructions.")),
+                "{output}"
+            );
+            assert!(!output.contains(other), "{output}");
+            assert!(
+                output.contains(&format!("\"allowed_tools\":[\"{tool}\"]")),
+                "{output}"
+            );
+            let batch_request = tool_types::ToolRequest {
+                id: "catalog-batch".into(),
+                ..request
+            };
+            let mut conversation = deepanvil_core::conversation::Conversation::new();
+            let (batch_result, _) = crate::subagent_execution::run_subagent_batch_tool_turn(
+                crate::subagent_execution::RuntimeSubagentBatchToolTurnContext {
+                    request: crate::subagent_execution::RuntimeSubagentBatchToolTurnRequest {
+                        config: &config,
+                        cwd: cwd.path(),
+                        tool_requests: &[batch_request],
+                        subagent_depth: 0,
+                        emit_deltas: false,
+                        child_budgets: Vec::new(),
+                    },
+                    io: crate::subagent_execution::RuntimeSubagentBatchToolTurnIo {
+                        events: &mut events,
+                        sink: &mut sink,
+                        conversation: &mut conversation,
+                        history_writer: None,
+                        cost_tracker: &mut cost,
+                    },
+                    services: crate::subagent_execution::RuntimeSubagentBatchToolTurnServices {
+                        instructions: &instructions,
+                        memory: &memory,
+                        mcp_registry: &registry,
+                        hooks: &hooks,
+                    },
+                    runtime: crate::subagent_execution::RuntimeSubagentBatchToolTurnRuntime {
+                        agent_catalog: thread_store
+                            .get::<deepanvil_core::subagent_types::agent_definition::AgentCatalog>(
+                        ),
+                        cancel: &cancel,
+                        task_registry: &tasks,
+                        root_task_id: None,
+                        parent_task_id: None,
+                        workflow_ipc: None,
+                        activity_ingress: None,
+                        permission_handler: None,
+                        agent_controller: None,
+                    },
+                    child_executor: catalog_child_executor::<io::Sink>,
+                },
+            );
+            assert!(matches!(
+                batch_result.unwrap(),
+                crate::tool_turn::ToolTurnOutcome::Continue
+            ));
+            let batch_output = conversation.messages.last().unwrap().content_str().unwrap();
+            assert!(
+                batch_output.contains(&format!("{expected} instructions.")),
+                "{batch_output}"
+            );
+            assert!(!batch_output.contains(other), "{batch_output}");
+        }
+    }
+
+    fn dispatch_only(
+        request: &tool_types::ToolRequest,
+        headless: bool,
+        goal_mode: bool,
+        subagent_depth: u32,
+    ) -> RuntimeToolDispatchOutput {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = RunConfig::default();
+        let mut runtime = RuntimeToolActorContext::new("router-report-blocker");
+        let mut events = EventFactory::new("router-report-blocker".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let tasks = TaskRegistry::new("router-report-blocker".into());
+        let mut workflows = Vec::new();
+        let mut overlay = TurnPermissionOverlay::default();
+        let mut event_error = None;
+        RuntimeToolRouter::new(&mut runtime)
+            .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
+                parent_conversation: None,
+                config: &config,
+                cwd: cwd.path(),
+                events: &mut events,
+                sink: &mut sink,
+                execution_request: request,
+                prepared_patch: None,
+                goal_mode,
+                headless,
+                subagent_depth,
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &registry,
+                hooks: &hooks,
+                emit_deltas: false,
+                cost_tracker: &mut cost,
+                cancel: &cancel,
+                steer_handle: None,
+                task_registry: &tasks,
+                background_workflows: &mut workflows,
+                workflow_ipc: None,
+                permission_overlay: &mut overlay,
+                permission_handler: None,
+                permission_handler_owned: None,
+                user_input_handler: None,
+                mcp_elicitation_handler: None,
+                extension_stores: None,
+                goal_runtime: None,
+                goal_turn: None,
+                event_error: &mut event_error,
+                subagent_child_executor: unused_child_executor,
+                workflow_child_executor: unused_child_executor,
+                workflow_lifecycle_ingress: None,
+                tool_output_ingress: None,
+                wait_for_background_workflows: false,
+                root_task_id: None,
+                task_id: None,
+                child_budget: None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn report_blocker_dispatch_ends_turn_with_blocked_status() {
+        let request = tool_types::ToolRequest {
+            id: "router-report-blocker".into(),
+            name: ToolName::ReportBlocker,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(
+                r#"{"kind":"environment_contradiction","summary":"workspace is read-only"}"#.into(),
+            ),
+        };
+
+        let output = dispatch_only(&request, true, false, 0);
+
+        assert_eq!(output.disposition, RuntimeToolTurnDisposition::StopTurn);
+        assert_eq!(output.result.status, ToolStatus::Completed);
+        assert_eq!(output.result.output.as_deref(), Some("Blocker declared."));
+        let Some(RunStatus::Blocked { blocker }) = output.status else {
+            panic!("report_blocker must end the turn with Blocked");
+        };
+        assert_eq!(
+            blocker.kind,
+            deepanvil_core::goal_runtime::BlockerKind::EnvironmentContradiction
+        );
+        assert_eq!(blocker.summary, "workspace is read-only");
+    }
+
+    #[test]
+    fn report_blocker_dispatch_allows_headless_child_and_refuses_interactive_child() {
+        let request = tool_types::ToolRequest {
+            id: "refused-blocker".into(),
+            name: ToolName::ReportBlocker,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(r#"{"kind":"external_state","summary":"waiting"}"#.into()),
+        };
+        let child = dispatch_only(&request, true, false, 1);
+        assert_eq!(child.disposition, RuntimeToolTurnDisposition::StopTurn);
+        assert!(matches!(child.status, Some(RunStatus::Blocked { .. })));
+        for (headless, goal_mode, depth) in [
+            (false, false, 0),
+            (false, false, 1),
+            (true, true, 0),
+            (true, true, 1),
+        ] {
+            let output = dispatch_only(&request, headless, goal_mode, depth);
+            assert_eq!(
+                output.disposition,
+                RuntimeToolTurnDisposition::ContinueModel
+            );
+            assert_eq!(output.result.status, ToolStatus::Failed);
+            assert_eq!(
+                output.result.error.as_deref(),
+                Some("report_blocker is only available in headless deepanvil exec runs")
+            );
+            assert!(output.status.is_none());
+        }
+    }
+
+    #[test]
+    fn report_blocker_dispatch_continues_on_invalid_question() {
+        for question in ["".to_string(), "   ".to_string(), "x".repeat(1001)] {
+            let request = tool_types::ToolRequest {
+                id: "invalid-question".into(),
+                name: ToolName::ReportBlocker,
+                action: ActionKind::Agent,
+                target: None,
+                raw_arguments: Some(
+                    serde_json::json!({
+                        "kind": "user_decision", "summary": "need a port", "question": question
+                    })
+                    .to_string(),
+                ),
+            };
+            let output = dispatch_only(&request, true, false, 0);
+            assert_eq!(
+                output.disposition,
+                RuntimeToolTurnDisposition::ContinueModel
+            );
+            assert_eq!(output.result.status, ToolStatus::Failed);
+            assert!(output.status.is_none());
+            assert!(
+                output
+                    .result
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("report_blocker question")
+            );
+        }
+    }
+
+    #[test]
+    fn report_blocker_dispatch_continues_on_invalid_args() {
+        let request = tool_types::ToolRequest {
+            id: "router-report-blocker-invalid".into(),
+            name: ToolName::ReportBlocker,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(r#"{"summary":"missing kind"}"#.into()),
+        };
+
+        let output = dispatch_only(&request, true, false, 0);
+
+        assert_eq!(
+            output.disposition,
+            RuntimeToolTurnDisposition::ContinueModel
+        );
+        assert_eq!(output.result.status, ToolStatus::Failed);
+        assert!(
+            output
+                .result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("report_blocker"))
+        );
+        assert!(output.status.is_none());
+    }
+}
