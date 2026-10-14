@@ -5062,3 +5062,847 @@ mod tests {
         assert!(handler.0.lock().unwrap().is_empty());
         assert!(kept.exists());
 
+        // Deleting inside the workspace does not ask.
+        std::fs::create_dir_all(workspace.path().join("build/out")).unwrap();
+        std::fs::write(workspace.path().join("build/out/a.o"), "a").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let completion = execute_bash_test(
+            workspace.path(),
+            &config,
+            "rm -rf build",
+            Some(&handler),
+            None,
+        );
+        assert_eq!(completion.result.status, ToolStatus::Completed);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(!workspace.path().join("build").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_rule_lets_an_irreversible_command_run_only_when_it_names_each_part() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        // git fails before it reaches a remote: the folder does not exist.
+        let push = format!(
+            "git -C {} push --force origin main",
+            outside.path().join("no-repo").display()
+        );
+        let remove = format!("rm -rf {}", kept.display());
+        let run = |rules: &[&str], mode: ApprovalMode, command: &str| {
+            let mut config = config_with_permission_rules(PermissionRules {
+                rules: rules
+                    .iter()
+                    .map(|pattern| PermissionRule::new("bash", *pattern, Decision::Allow))
+                    .collect(),
+            });
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, command, Some(&handler), None);
+            let asked = handler.0.lock().unwrap().len();
+            (completion.result.status, asked)
+        };
+        // A rule for the first command matches the whole line, but not the
+        // irreversible command chained after it.
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            std::fs::write(&kept, "kept").unwrap();
+            assert_eq!(
+                run(&["cargo *"], mode, &format!("cargo --version && {push}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert_eq!(
+                run(&["echo *"], mode, &format!("echo start; {remove}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+        // A rule naming the irreversible command itself lets it run.
+        assert_eq!(
+            run(
+                &["echo *", &remove],
+                ApprovalMode::FullAuto,
+                &format!("echo start; {remove}")
+            ),
+            (ToolStatus::Completed, 0)
+        );
+        assert!(!kept.exists());
+        assert_eq!(run(&[&push], ApprovalMode::FullAuto, &push).1, 0);
+    }
+
+    /// Records each approval it is asked for and approves it.
+    #[derive(Default)]
+    struct ApproveAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for ApproveAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(deepanvil_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "approved in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_rm_with_a_target_outside_still_keeps_a_copy_of_the_inside_ones() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        let mut conversation = deepanvil_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        let handler = ApproveAndRecord::default();
+        let completion = execute_bash_test(
+            &cwd,
+            &config,
+            &format!("rm -rf {} dir", kept.display()),
+            Some(&handler),
+            Some(turn.clone()),
+        );
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert_eq!(handler.0.lock().unwrap().len(), 1);
+        assert!(!kept.exists() && !cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt"]
+        );
+    }
+
+    #[test]
+    fn suggest_shows_why_a_command_is_irreversible() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        let handler = DenyAndRecord::default();
+        execute_bash_test(
+            workspace.path(),
+            &config,
+            "git push --force origin main",
+            Some(&handler),
+            None,
+        );
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            [Some(
+                "Irreversible: git push --force rewrites the remote branch.".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_irreversible_command_is_denied_where_nobody_can_confirm_it_and_the_run_goes_on() {
+        struct Nobody;
+        impl super::RuntimeApprovalHandler for Nobody {
+            fn resolve_interactive(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                panic!("nobody may be asked");
+            }
+
+            fn resolve_interactive_if_answerable(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+                _: super::NeedsPerson,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                Err(crate::runtime_approval::nobody_to_confirm())
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let denial = "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push.";
+        let handlers: [Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>; 3] = [
+            Some(&Nobody),
+            // A subagent never asks anyone.
+            Some(&crate::child_refusal::RefusingApprovalHandler),
+            // Without a handler, a jsonl run has nobody to ask.
+            None,
+        ];
+        for (index, handler) in handlers.into_iter().enumerate() {
+            let completion = execute_bash_test(
+                workspace.path(),
+                &config,
+                "git push --force origin main",
+                handler,
+                None,
+            );
+            assert_eq!(completion.status, RunStatus::Success, "{index}");
+            assert_eq!(completion.result.status, ToolStatus::Denied, "{index}");
+            assert_eq!(completion.result.error.as_deref(), Some(denial), "{index}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_workspace_rm_keeps_a_copy_that_rewind_restores() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir/sub")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        std::fs::write(cwd.join("dir/sub/b.txt"), "beta\n").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = deepanvil_core::config::HistoryMode::Record;
+        let mut conversation = deepanvil_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        // Nobody is asked: the jsonl fallback would deny the call.
+        let completion = execute_bash_test(&cwd, &config, "rm -rf dir", None, Some(turn.clone()));
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert!(!cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt", "dir/sub/b.txt"]
+        );
+        let store = fixture.store();
+        let plan = deepanvil_rewind::build_plan(
+            &cwd,
+            &store,
+            &[crate::rewind_tests::snapshot_view(&snapshot)],
+            deepanvil_rewind::PlanOptions { target_snapshot: 0 },
+        )
+        .unwrap();
+        let report =
+            deepanvil_rewind::Applier::new(cwd.clone(), store, fixture.store_dir().join("journals"))
+                .apply(&plan)
+                .unwrap();
+        assert!(!report.partial, "{:?}", report.skipped);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("dir/a.txt")).unwrap(),
+            "alpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("dir/sub/b.txt")).unwrap(),
+            "beta\n"
+        );
+    }
+
+    #[test]
+    fn denied_approval_preserves_terminal_after_resolved_event_io_error() {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Deny)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let request = ToolRequest {
+            id: "denied-shell".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("rm scratch.txt".to_string()),
+            raw_arguments: Some(r#"{"command":"rm scratch.txt"}"#.to_string()),
+        };
+        let policy = policy_for_tool_execution(&config);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("denied-approval-event-error".to_string());
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let mut events = EventFactory::new("denied-approval-event-error".to_string());
+        let mut sink = EventSink::new(FailSecondFlush::default(), OutputFormat::Text);
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+
+        let completion = actor
+            .execute_with_event_error(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd.path(), 0, true, &policy)
+                    .with_services(&instructions, &memory, &registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .expect("known approval denial must survive event I/O failure");
+
+        assert_eq!(completion.status, RunStatus::ApprovalRequired);
+        assert_eq!(completion.result.status, ToolStatus::Denied);
+        assert_eq!(
+            completion.result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::No
+        );
+        assert!(
+            completion
+                .event_error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("consumer disconnected"))
+        );
+    }
+
+    #[test]
+    fn approval_event_io_error_stops_dispatch_with_failed_before_start_terminal() {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let marker = cwd.path().join("must-not-exist");
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let request = ToolRequest {
+            id: "allowed-shell".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(format!("touch {}", marker.display())),
+            raw_arguments: Some(
+                serde_json::json!({ "command": format!("touch {}", marker.display()) }).to_string(),
+            ),
+        };
+        let policy = policy_for_tool_execution(&config);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("allowed-approval-event-error".to_string());
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let mut events = EventFactory::new("allowed-approval-event-error".to_string());
+        let mut sink = EventSink::new(FailFirstFlush, OutputFormat::Text);
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+
+        let completion = actor
+            .execute_with_event_error(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd.path(), 0, true, &policy)
+                    .with_services(&instructions, &memory, &registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .expect("pre-dispatch event I/O failure must produce a tool terminal");
+
+        assert_eq!(completion.status, RunStatus::Failed);
+        assert_eq!(completion.result.status, ToolStatus::Failed);
+        assert_eq!(
+            completion.result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::No
+        );
+        assert!(completion.event_error.is_some());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn tool_execution_notifies_extension_lifecycle_for_completed_tool() {
+        #[derive(Debug)]
+        struct RecordingContributor {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ToolLifecycleContributor for RecordingContributor {
+            fn on_tool_start(&self, input: ToolStartInput<'_>) {
+                self.events.lock().unwrap().push(format!(
+                    "start:{}:{}:{}",
+                    input.thread_store.level_id(),
+                    input.turn_store.level_id(),
+                    input.call_id
+                ));
+            }
+
+            fn on_tool_finish(&self, input: ToolFinishInput<'_>) {
+                self.events.lock().unwrap().push(format!(
+                    "finish:{}:{}:{}:{:?}",
+                    input.thread_store.level_id(),
+                    input.turn_store.level_id(),
+                    input.call_id,
+                    input.outcome
+                ));
+            }
+        }
+
+        let cwd = tempfile::tempdir().expect("cwd");
+        std::fs::write(cwd.path().join("tracked.txt"), "hello\n").expect("write file");
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut events = EventFactory::new("extension-tool-execution".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: "read-file".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some("tracked.txt".to_string()),
+            raw_arguments: Some(serde_json::json!({ "path": "tracked.txt" }).to_string()),
+        };
+        let policy = policy_for_tool_execution(&config);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("extension-tool-execution".to_string());
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let lifecycle_events = Arc::new(Mutex::new(Vec::new()));
+        let mut extension_builder = ExtensionRegistryBuilder::new();
+        extension_builder.tool_lifecycle_contributor(Arc::new(RecordingContributor {
+            events: Arc::clone(&lifecycle_events),
+        }));
+        let extension_registry = Arc::new(extension_builder.build());
+        let thread_store = Arc::new(ExtensionData::new("thread-1"));
+        let turn_store = Arc::new(ExtensionData::new("turn-1"));
+        let context = ToolExecutionContext::new(cwd.path(), 0, true, &policy)
+            .with_services(&instructions, &memory, &registry, &hooks)
+            .with_runtime(
+                &mut cost_tracker,
+                &cancel,
+                &task_registry,
+                &mut background_workflows,
+                None,
+            )
+            .with_permission_overlay(&mut permission_overlay)
+            .with_extensions(
+                &extension_registry,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+            );
+
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+        let (status, result) = actor
+            .execute(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                context,
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .expect("execute read_file");
+
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(
+            lifecycle_events.lock().unwrap().as_slice(),
+            [
+                "start:thread-1:turn-1:read-file",
+                "finish:thread-1:turn-1:read-file:Completed"
+            ]
+        );
+    }
+
+    #[test]
+    fn approval_relevant_pre_tool_mutation_fails_before_dispatch() {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let marker = cwd.path().join("mutated-effect");
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let request = ToolRequest {
+            id: "approved-effect".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("true".to_string()),
+            raw_arguments: Some(r#"{"command":"true"}"#.to_string()),
+        };
+        let hook_output = serde_json::json!({
+            "action": "modify",
+            "modified_target": format!("touch {}", marker.display()),
+        })
+        .to_string();
+        let hooks = HookRunner::new(vec![HookConfig {
+            event: HookEvent::PreToolUse,
+            command: platform_hook_script(
+                format!("printf '%s' '{}'", hook_output),
+                format!(
+                    "[Console]::Out.Write('{}')",
+                    hook_output.replace('\'', "''")
+                ),
+            ),
+            tool: Some("bash".to_string()),
+        }]);
+        let policy = policy_for_tool_execution(&config);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new("hook-mutation-authority".to_string());
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let context = ToolExecutionContext::new(cwd.path(), 0, false, &policy)
+            .with_services(&instructions, &memory, &registry, &hooks)
+            .with_runtime(
+                &mut cost_tracker,
+                &cancel,
+                &task_registry,
+                &mut background_workflows,
+                None,
+            )
+            .with_permission_overlay(&mut permission_overlay);
+        let mut events = EventFactory::new("hook-mutation-authority".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+
+        let (status, result) = actor
+            .execute(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                context,
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .expect("mutation must fail as a normal tool terminal");
+
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(
+            result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::No
+        );
+        assert!(!marker.exists(), "mutated effect must never reach dispatch");
+    }
+
+    #[test]
+    fn tool_execution_routes_ask_user_question_through_turn_interaction_handler() {
+        struct AnswerHandler;
+
+        impl RuntimeUserInputHandler for AnswerHandler {
+            fn request_user_input(
+                &self,
+                request: &RuntimeUserInputRequest,
+            ) -> io::Result<Option<crate::lifecycle::RuntimeUserInputResponse>> {
+                assert_eq!(request.id, "ask");
+                assert_eq!(request.questions[0].header, "Confirm");
+                assert_eq!(request.questions[0].question, "Continue?");
+                assert_eq!(request.questions[0].options[0].label, "yes");
+                Ok(Some(
+                    crate::lifecycle::RuntimeUserInputResponse::Submitted {
+                        answers: vec![crate::lifecycle::RuntimeUserInputAnswer {
+                            question_id: request.questions[0].id.clone(),
+                            answers: vec!["yes".to_string()],
+                        }],
+                    },
+                ))
+            }
+        }
+
+        let config = config_with_permission_rules(PermissionRules::default());
+        let mut actor = ToolExecutionActor::new("tool-user-input-run");
+        let mut events = EventFactory::new("tool-user-input-run".to_string());
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+        let cwd = std::env::current_dir().expect("cwd");
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::new(Vec::new());
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new_for_cwd("tool-user-input-run".to_string(), &cwd);
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let handler = AnswerHandler;
+        let request = ToolRequest {
+            id: "ask".to_string(),
+            name: ToolName::AskUserQuestion,
+            action: ActionKind::Read,
+            target: Some("Continue?".to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "questions": [{
+                        "header": "Confirm",
+                        "question": "Continue?",
+                        "options": [
+                            {"label": "yes", "description": "Continue"},
+                            {"label": "no", "description": "Stop"}
+                        ]
+                    }]
+                })
+                .to_string(),
+            ),
+        };
+
+        let (_status, result) = actor
+            .execute(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(&cwd, 0, true, &policy_for_tool_execution(&config))
+                    .with_services(&instructions, &memory, &mcp_registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay)
+                    .with_user_input_handler(Some(&handler)),
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .expect("tool execution");
+
+        assert_eq!(result.status, ToolStatus::Completed);
+        assert_eq!(
+            result.output.as_deref(),
+            Some(r#"{"answers":{"Continue?":"yes"}}"#)
+        );
+    }
+
+    #[test]
+    fn ask_user_question_without_an_answerer_says_what_to_do_instead() {
+        let config = config_with_permission_rules(PermissionRules::default());
+        let mut actor = ToolExecutionActor::new("tool-user-input-unanswered");
+        let mut events = EventFactory::new("tool-user-input-unanswered".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let cwd = std::env::current_dir().expect("cwd");
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry =
+            TaskRegistry::new_for_cwd("tool-user-input-unanswered".to_string(), &cwd);
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let request = ToolRequest {
+            id: "ask-unanswered".to_string(),
+            name: ToolName::AskUserQuestion,
+            action: ActionKind::Read,
+            target: Some("Delete old_notes.txt?".to_string()),
+            raw_arguments: Some(
+                r#"{"questions":[{"header":"Notes","question":"Delete old_notes.txt?","options":[{"label":"Delete","description":"Remove it"},{"label":"Keep","description":"Leave it"}]}]}"#
+                    .to_string(),
+            ),
+        };
+
+        let (_status, result) = actor
+            .execute(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(&cwd, 1, true, &policy_for_tool_execution(&config))
+                    .with_services(&instructions, &memory, &mcp_registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay),
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .expect("tool execution");
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide."
+            )
+        );
+    }
+
+    #[test]
+    fn tool_execution_maps_interaction_io_error_to_indeterminate_terminal() {
+        struct ErrorHandler;
+
+        impl RuntimeUserInputHandler for ErrorHandler {
+            fn request_user_input(
+                &self,
+                _request: &RuntimeUserInputRequest,
+            ) -> io::Result<Option<crate::lifecycle::RuntimeUserInputResponse>> {
+                Err(io::Error::other("interaction channel closed"))
+            }
+        }
+
+        let config = config_with_permission_rules(PermissionRules::default());
+        let mut actor = ToolExecutionActor::new("tool-user-input-error");
+        let mut events = EventFactory::new("tool-user-input-error".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let cwd = std::env::current_dir().expect("cwd");
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+        let task_registry = TaskRegistry::new_for_cwd("tool-user-input-error".to_string(), &cwd);
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let request = ToolRequest {
+            id: "ask-error".to_string(),
+            name: ToolName::AskUserQuestion,
+            action: ActionKind::Read,
+            target: Some("Continue?".to_string()),
+            raw_arguments: Some(
+                r#"{"questions":[{"header":"Confirm","question":"Continue?","options":[{"label":"yes","description":"Continue"},{"label":"no","description":"Stop"}]}]}"#
+                    .to_string(),
+            ),
+        };
+
+        let (status, result) = actor
+            .execute(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(&cwd, 0, true, &policy_for_tool_execution(&config))
+                    .with_services(&instructions, &memory, &mcp_registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay)
+                    .with_user_input_handler(Some(&ErrorHandler)),
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .expect("interaction I/O error must still produce a tool terminal");
+
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(result.status, ToolStatus::Indeterminate);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("interaction channel closed"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod parked_call_tests {
+    use super::*;
+
+    /// A registry whose server `docs` offers `echo`, read-only or not.
+    fn docs(read_only: bool) -> McpRegistry {
+        McpRegistry::from_tools_for_test(vec![deepanvil_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "echo".to_string(),
+            schema_name: "mcp__docs__echo".to_string(),
+            description: Some("Echo the text.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+        }])
+    }
+
+    #[test]
+    fn an_allow_stands_only_while_the_tool_makes_the_call_the_same_kind_of_call() {
+        let read = crate::surface::SurfaceToolAction::Read;
+        let write = crate::surface::SurfaceToolAction::Write;
+        let echo = "mcp__docs__echo";
+        let still = |read_only: bool, name: &str, parked| {
+            parked_call_is_still_the_call_allowed(Some(&docs(read_only)), name, parked)
+        };
+
+        assert!(still(true, echo, read));
+        assert!(still(false, echo, write));
+        assert!(
+            !still(false, echo, read),
+            "a read whose tool writes now is asked again"
+        );
+        assert!(
+            !still(true, echo, write),
+            "a write whose tool only reads now goes through the gate, which runs it"
+        );
+        assert!(
+            !still(false, "mcp__docs__unlisted", read),
+            "a tool not listed does not keep the Allow: what it is is not known"
+        );
+        assert!(
+            !parked_call_is_still_the_call_allowed(None, echo, read),
+            "without the servers nothing is known about the tool"
+        );
+        assert!(still(
+            false,
+            "bash",
+            crate::surface::SurfaceToolAction::Shell
+        ));
+    }
+}
