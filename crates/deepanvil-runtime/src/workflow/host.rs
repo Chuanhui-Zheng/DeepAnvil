@@ -816,3 +816,821 @@ impl WorkflowHostChild {
         let deadline = Instant::now()
             .checked_add(grace)
             .unwrap_or_else(Instant::now);
+        loop {
+            match self.child_mut()?.try_wait() {
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
+                    self.terminate_process_group();
+                    return Ok(WorkflowHostExit {
+                        status,
+                        forced: false,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = self.force_terminate_and_wait();
+                    return Err(error);
+                }
+            }
+            if Instant::now() >= deadline {
+                let status = self.terminate_and_wait()?;
+                return Ok(WorkflowHostExit {
+                    status,
+                    forced: true,
+                });
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for WorkflowHostChild {
+    fn drop(&mut self) {
+        if self.exit_status.is_none() {
+            let _ = self.terminate_and_wait();
+        }
+    }
+}
+
+fn spawn_workflow_frame_reader<R>(
+    mut reader: R,
+    sender: mpsc::SyncSender<WorkflowHostFrame>,
+) -> thread::JoinHandle<io::Result<()>>
+where
+    R: BufRead + Send + 'static,
+{
+    thread::spawn(move || {
+        loop {
+            match read_bounded_workflow_frame(&mut reader, MAX_WORKFLOW_HOST_FRAME_BYTES) {
+                Ok(Some(frame)) => {
+                    if sender.send(WorkflowHostFrame::Data(frame)).is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => {
+                    let _ = sender.send(WorkflowHostFrame::Eof);
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = sender.send(WorkflowHostFrame::Error(error));
+                    return Ok(());
+                }
+            }
+        }
+    })
+}
+
+fn read_bounded_workflow_frame<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::with_capacity(max_bytes.min(8 * 1024));
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if frame.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workflow host stdout ended with a partial frame",
+            ));
+        }
+
+        if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
+            let consumed = newline + 1;
+            if frame.len().saturating_add(consumed) > max_bytes {
+                return Err(workflow_frame_too_large(max_bytes));
+            }
+            frame.extend_from_slice(&available[..newline]);
+            reader.consume(consumed);
+            return Ok(Some(frame));
+        }
+
+        if frame.len().saturating_add(available.len()) > max_bytes {
+            return Err(workflow_frame_too_large(max_bytes));
+        }
+        let consumed = available.len();
+        frame.extend_from_slice(available);
+        reader.consume(consumed);
+    }
+}
+
+fn workflow_frame_too_large(max_bytes: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("workflow host frame exceeded {max_bytes} bytes"),
+    )
+}
+
+fn spawn_retained_reader<R>(
+    mut reader: R,
+    retained_bytes: usize,
+    stream: &'static str,
+) -> thread::JoinHandle<io::Result<RetainedOutputSnapshot>>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut output = RetainedOutput::new(retained_bytes);
+        let mut chunk = [0_u8; 8 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => return Ok(output.into_snapshot()),
+                Ok(read) => output.append(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("workflow host {stream} read failed: {error}"),
+                    ));
+                }
+            }
+        }
+    })
+}
+
+fn join_host_thread<T>(handle: thread::JoinHandle<io::Result<T>>, label: &str) -> io::Result<T> {
+    handle
+        .join()
+        .map_err(|_| io::Error::other(format!("workflow host {label} panicked")))?
+}
+
+fn run_workflow_agent_worker<F>(
+    receiver: crossbeam_channel::Receiver<AgentCall>,
+    writer: Arc<Mutex<impl Write>>,
+    error_slot: Arc<Mutex<Option<String>>>,
+    fatal_error_slot: Arc<Mutex<Option<String>>>,
+    abort: Arc<AtomicBool>,
+    on_agent_call: &F,
+) where
+    F: Fn(AgentCall) -> io::Result<HostCommand> + Send + Sync,
+{
+    loop {
+        let received = receiver.recv();
+        let Ok(call) = received else {
+            return;
+        };
+        if abort.load(Ordering::Acquire) {
+            return;
+        }
+
+        let call_id = call.call_id.clone();
+        let command =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_agent_call(call))) {
+                Err(_) => {
+                    record_first_agent_error(
+                        &fatal_error_slot,
+                        "workflow host agent callback panicked".to_string(),
+                    );
+                    return;
+                }
+                Ok(Ok(command)) => command,
+                Ok(Err(error)) => {
+                    record_first_agent_error(&error_slot, error.to_string());
+                    HostCommand::AgentError {
+                        call_id,
+                        error: "workflow host failed to answer agent call".to_string(),
+                    }
+                }
+            };
+        if abort.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Err(error) = write_host_command(&writer, &command) {
+            record_first_agent_error(&fatal_error_slot, error.to_string());
+            return;
+        }
+    }
+}
+
+fn read_recorded_error(error_slot: &Arc<Mutex<Option<String>>>) -> io::Result<Option<String>> {
+    error_slot
+        .lock()
+        .map(|error| error.clone())
+        .map_err(|_| io::Error::other("workflow host error lock poisoned"))
+}
+
+fn format_stderr(stderr: RetainedOutputSnapshot) -> String {
+    let mut message = String::from_utf8_lossy(&stderr.bytes).trim().to_string();
+    if stderr.omitted_bytes > 0 {
+        message.push_str(&format!(
+            "\n[{} workflow stderr bytes omitted]",
+            stderr.omitted_bytes
+        ));
+    }
+    message
+}
+
+fn write_host_command(writer: &Arc<Mutex<impl Write>>, command: &HostCommand) -> io::Result<()> {
+    let command_json = serialize_bounded_json(
+        command,
+        MAX_WORKFLOW_HOST_FRAME_BYTES.saturating_sub(1),
+        "workflow host command frame",
+    )?;
+    let mut writer = writer
+        .lock()
+        .map_err(|_| io::Error::other("workflow host stdin lock poisoned"))?;
+    writer.write_all(&command_json)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+struct BoundedJsonWriter {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    label: &'static str,
+}
+
+impl BoundedJsonWriter {
+    fn new(max_bytes: usize, label: &'static str) -> Self {
+        Self {
+            bytes: Vec::with_capacity(max_bytes.min(8 * 1024)),
+            max_bytes,
+            label,
+        }
+    }
+}
+
+impl Write for BoundedJsonWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buffer.len()) > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} exceeded {} bytes", self.label, self.max_bytes),
+            ));
+        }
+        self.bytes.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_bounded_json<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+    label: &'static str,
+) -> io::Result<Vec<u8>> {
+    let mut writer = BoundedJsonWriter::new(max_bytes, label);
+    serde_json::to_writer(&mut writer, value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(writer.bytes)
+}
+
+fn record_first_agent_error(error_slot: &Arc<Mutex<Option<String>>>, error: String) {
+    if let Ok(mut slot) = error_slot.lock() {
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCall {
+    pub call_id: String,
+    pub call_path: String,
+    pub phase: Option<String>,
+    pub prompt: String,
+    pub opts: Value,
+}
+
+fn workflow_host_bootstrap(command: &mut Command) {
+    command.args([
+        "--input-type=module",
+        "--eval",
+        WORKFLOW_HOST_BOOTSTRAP,
+        "--",
+        "deepanvil-workflow-host.mjs",
+    ]);
+}
+
+/// `path` as Node can load it as its entry module under the permission model.
+/// Node resolves the links in an entry module's path, and needs read access
+/// to each one it follows; a path with no links needs access to the file only.
+fn node_entry_path(path: PathBuf) -> PathBuf {
+    if cfg!(unix) {
+        fs::canonicalize(&path).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+fn node_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        node_windows_path(&std::path::absolute(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+fn node_windows_path(path: &Path) -> io::Result<PathBuf> {
+    let text = path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "workflow host cannot use this Windows path: {}",
+                path.display()
+            ),
+        )
+    })?;
+    deepanvil_platform::fs::ordinary_windows_path(text)
+        .map(|ordinary| PathBuf::from(ordinary.as_ref()))
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("workflow host requires ordinary Windows paths: {error}"),
+            )
+        })
+}
+
+fn node_cwd() -> io::Result<PathBuf> {
+    let cwd = env::current_dir()?;
+    #[cfg(windows)]
+    {
+        let cwd = cwd.canonicalize()?;
+        node_path(&cwd)?;
+        Ok(cwd)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(cwd)
+    }
+}
+
+/// The same paths supply the Node grants and the host's IPC arguments.
+#[derive(Debug, Default)]
+struct NodeIpcPaths {
+    mailbox: Option<PathBuf>,
+    mailbox_replacement: Option<PathBuf>,
+    task_list_reply: Option<PathBuf>,
+}
+
+impl NodeIpcPaths {
+    fn new(
+        mailbox: Option<&Path>,
+        task_list_reply: Option<&Path>,
+        node_path: impl Fn(&Path) -> io::Result<PathBuf>,
+    ) -> io::Result<Self> {
+        let mailbox = mailbox.map(&node_path).transpose()?;
+        let mailbox_replacement = mailbox
+            .as_deref()
+            .map(|path| node_path(&host_replacement_path(path)))
+            .transpose()?;
+        let task_list_reply = task_list_reply.map(node_path).transpose()?;
+        Ok(Self {
+            mailbox,
+            mailbox_replacement,
+            task_list_reply,
+        })
+    }
+
+    fn append_host_args(&self, command: &mut Command) {
+        for path in [&self.mailbox, &self.task_list_reply] {
+            command.arg(path.as_deref().unwrap_or_else(|| Path::new("")));
+        }
+    }
+}
+
+/// The Node flags the workflow host is started with. A workflow script runs in
+/// a realm of its own inside the host and is given nothing of the host's; these
+/// flags are for the script that gets something anyway.
+///
+/// - The host's own realm cannot compile code from text, so an object of that
+///   realm in a script's hands does not become code running there.
+/// - Where Node has a permission model, the process reads its mailbox and task
+///   list replies and can only write the mailbox. Code arrives over stdin.
+///
+/// A Node without a permission model is given the first flag only.
+fn node_confinement_args(
+    node: &Path,
+    read_paths: &[&Path],
+    ipc_paths: &NodeIpcPaths,
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("--disallow-code-generation-from-strings")];
+    if node_has_permission_model(node) {
+        args.extend(permission_model_args(read_paths, ipc_paths));
+    }
+    args
+}
+
+/// Allow the host to read its IPC files and replace its mailbox.
+fn permission_model_args(read_paths: &[&Path], ipc_paths: &NodeIpcPaths) -> Vec<OsString> {
+    let allow = |access: &str, path: &Path| {
+        let mut flag = OsString::from(format!("--allow-fs-{access}="));
+        flag.push(path);
+        flag
+    };
+    let mut args = vec![OsString::from("--permission")];
+    args.extend(read_paths.iter().map(|path| allow("read", path)));
+    // Node asks for read access to a file it renames.
+    for path in [&ipc_paths.mailbox, &ipc_paths.mailbox_replacement]
+        .into_iter()
+        .flatten()
+    {
+        args.push(allow("read", path));
+        args.push(allow("write", path));
+    }
+    if let Some(path) = &ipc_paths.task_list_reply {
+        args.push(allow("read", path));
+    }
+    args
+}
+
+/// Where the host writes an IPC file's next contents before renaming them into
+/// place. `host.mjs` builds the same name.
+fn host_replacement_path(path: &Path) -> PathBuf {
+    let mut replacement = path.as_os_str().to_os_string();
+    replacement.push(".host-tmp");
+    PathBuf::from(replacement)
+}
+
+/// Whether `node` can be started with `--permission`. Asked of each executable
+/// until it answers: an older Node refuses to start when given a flag it does
+/// not know.
+fn node_has_permission_model(node: &Path) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+    if let Some(known) = KNOWN.lock().ok().and_then(|known| known.get(node).copied()) {
+        return known;
+    }
+    let answer = probe_node_permission_model(node);
+    if let (Some(answer), Ok(mut known)) = (answer, KNOWN.lock()) {
+        known.insert(node.to_path_buf(), answer);
+    }
+    answer.unwrap_or(false)
+}
+
+/// Starts `node` the way the workflow host is started, on a module that does
+/// what the host does with its files and says whether it may start a process.
+/// "No" is the permission model at work. Anything else — an older Node, a
+/// platform where a permitted file still cannot be loaded or replaced — means
+/// the host runs without the permission model rather than not at all. `None`
+/// is a `node` that said nothing in time.
+fn probe_node_permission_model(node: &Path) -> Option<bool> {
+    const ANSWER: &[u8] = b"false";
+    const MODULE: &str = r#"import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+const file = process.argv[2];
+writeFileSync(`${file}.host-tmp`, "{}");
+renameSync(`${file}.host-tmp`, file);
+readFileSync(file);
+rmSync(file);
+process.stdout.write(String(process.permission.has("child")));
+"#;
+
+    let directory = tempfile::Builder::new()
+        .prefix("deepanvil-workflow-permission-probe-")
+        .tempdir()
+        .ok()?;
+    let root = node_entry_path(directory.path().to_path_buf());
+    let ipc_paths = NodeIpcPaths::new(Some(&root.join("mailbox")), None, node_path).ok()?;
+
+    let mut command = Command::new(node);
+    command
+        .args(permission_model_args(&[], &ipc_paths))
+        .args([
+            "--input-type=module",
+            "--eval",
+            MODULE,
+            "--",
+            "deepanvil-workflow-permission-probe",
+        ])
+        .arg(ipc_paths.mailbox.as_deref()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    let cwd = node_cwd().ok()?;
+    let broker = ExecutionBroker::with_backend(
+        deepanvil_core::capability::EnforcementState::Advisory,
+        "workflow-node-probe",
+    );
+    let launched = broker
+        .launch_user_trusted(
+            command,
+            "workflow-node-permission-probe",
+            cwd,
+            CapabilitySet::read_only(),
+        )
+        .ok()?;
+    // Whatever this is, it does not outlive the question: the child and
+    // anything it started are stopped when `child` is dropped.
+    let mut child = WorkflowHostChild::new(launched.child, launched.process_job);
+    let stdout = child.child_mut().ok()?.stdout.take()?;
+
+    // A Node with the permission model prints the answer and exits. Reading a
+    // little past it tells anything that prints more from Node without
+    // waiting for it to finish.
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut printed = Vec::new();
+        let _ = stdout
+            .take(ANSWER.len() as u64 + 1)
+            .read_to_end(&mut printed);
+        let _ = sender.send(printed);
+    });
+    receiver
+        .recv_timeout(NODE_PERMISSION_PROBE_DEADLINE)
+        .ok()
+        .map(|printed| printed == ANSWER)
+}
+
+fn node_command() -> PathBuf {
+    for suffix in ["NODE_PATH", "NODE"] {
+        if let Some(path) = deepanvil_core::brand::env_var_os(suffix).filter(|path| !path.is_empty()) {
+            return PathBuf::from(path);
+        }
+    }
+
+    if let Some(path) = node_from_npm_package_root() {
+        return path;
+    }
+
+    if let Some(path) = node_from_path_sibling() {
+        return path;
+    }
+
+    PathBuf::from("node")
+}
+
+fn node_from_npm_package_root() -> Option<PathBuf> {
+    let package_root = deepanvil_core::brand::env_var_os("MANAGED_PACKAGE_ROOT")?;
+    let package_root = PathBuf::from(package_root);
+    for candidate in [
+        package_root.join("node").join("bin").join("node"),
+        package_root
+            .join("..")
+            .join("node")
+            .join("bin")
+            .join("node"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn node_from_path_sibling() -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join("..").join("node").join("bin").join("node");
+        if candidate.is_file() {
+            Some(candidate)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    struct TestEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl TestEnvVar {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = env::var_os(key);
+            unsafe {
+                env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestEnvVar {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(previous) = &self.previous {
+                    env::set_var(self.key, previous);
+                } else {
+                    env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_old_host_module_name_is_left_untouched() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let sentinel = fixture.path().join("sentinel");
+        fs::write(&sentinel, "keep this file").unwrap();
+        let old = env::temp_dir().join(format!("deepanvil-workflow-host-{}-0.mjs", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &old).unwrap();
+        let script = fixture.path().join("workflow.js");
+        fs::write(&script, "export const meta = {}; export default true;").unwrap();
+        let result = WorkflowHost::run_collecting_events(&script, Value::Null);
+        fs::remove_file(old).unwrap();
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep this file");
+        assert!(
+            matches!(result.unwrap().last(), Some(HostEvent::WorkflowCompleted { result }) if result == &Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn a_modified_host_module_is_refused() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let replacement = b"console.log('replacement ran')";
+        let mut command = Command::new(WorkflowHost::node_executable());
+        workflow_host_bootstrap(&mut command);
+        command
+            .args(["script.js", "null", "", "", "1024", ""])
+            .arg(replacement.len().to_string())
+            .arg(super::super::script::sha256_hex(WORKFLOW_HOST_MODULE))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(replacement).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("replacement ran"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("workflow host module changed before launch")
+        );
+    }
+
+    #[test]
+    fn workflow_bootstrap_retries_stdin_and_delivers_agent_results() {
+        // Keep Node discovery and launch in the same environment scope.
+        let _guard = crate::history::lock_test_env();
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let command = node_with_preload(
+            fixture.path(),
+            r#"
+const fs = require('node:fs');
+const { readSync } = fs;
+let attempts = 0;
+fs.readSync = (fd, buffer, offset, length, position) => {
+  if (fd === 0) {
+    attempts++;
+    if (attempts <= 2) throw Object.assign(new Error('pipe has no data yet'), { code: 'EAGAIN' });
+    if (attempts === 3) length = Math.min(length, 7);
+  }
+  return readSync(fd, buffer, offset, length, position);
+};
+require('node:module').syncBuiltinESMExports();
+"#,
+        );
+        let script = fixture.path().join("workflow.js");
+        fs::write(
+            &script,
+            "export const meta = { name: 'pipe', description: 'Pipe test', phases: [] };\r\n\
+             export default await agent('check');\r\n",
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let events = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
+            command,
+            &script,
+            Value::Null,
+            None,
+            WorkflowHostRunPolicy::collecting(),
+            |call| {
+                Ok(HostCommand::AgentResult {
+                    call_id: call.call_id,
+                    result: serde_json::json!({"reply": "received ✓"}),
+                })
+            },
+            |_| Ok(()),
+            || Ok(Instant::now() >= deadline),
+            || {},
+        )
+        .expect("read startup payload and agent reply");
+
+        assert!(
+            matches!(events.last(), Some(HostEvent::WorkflowCompleted { result })
+                if *result == serde_json::json!({"reply": "received ✓"}))
+        );
+    }
+
+    #[test]
+    fn workflow_bootstrap_reports_eof_as_short_input() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let mut command = node_with_preload(
+            fixture.path(),
+            r#"
+const fs = require('node:fs');
+const { readSync } = fs;
+fs.readSync = (fd, ...args) => {
+  if (fd === 0) throw Object.assign(new Error('pipe closed'), { code: 'EOF' });
+  return readSync(fd, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+"#,
+        );
+        workflow_host_bootstrap(&mut command);
+        let output = command
+            .args(["workflow.js", "null", "", "", "1024", "", "1"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("Error: workflow host input ended early"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn workflow_host_early_exit_includes_redacted_stderr_tail() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let command = node_with_preload(
+            fixture.path(),
+            r#"
+const { writeFileSync } = require('node:fs');
+writeFileSync(2, 'start of log\n' + '界'.repeat(23_000) + '\n');
+writeFileSync(2, 'api_key=' + 'opaque-demo-value'.repeat(180) + '\n');
+writeFileSync(2, 'workflow startup failed: token=opaque-test-token\n');
+process.exit(7);
+"#,
+        );
+        let script = fixture.path().join("workflow.js");
+        fs::write(&script, "").unwrap();
+
+        let error = WorkflowHost::run_collecting_events_with_agent_and_event_callback_inner(
+            command,
+            &script,
+            Value::Null,
+            None,
+            WorkflowHostRunPolicy::collecting(),
+            |_| unreachable!("fixture exits before sending events"),
+            |_| Ok(()),
+            || Ok(false),
+            || {},
+        )
+        .expect_err("host exits before a terminal event");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let message = error.to_string();
+        let stderr = message
+            .strip_prefix("workflow host stdout closed before a terminal event: ")
+            .expect(&message);
+        assert!(stderr.len() <= 2 * 1024);
+        assert!(
+            stderr.ends_with("workflow startup failed: token=<redacted>"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("start of log"));
+        assert!(!stderr.contains("opaque-demo-value"));
+    }
+
+    fn node_with_preload(directory: &Path, source: &str) -> Command {
+        let preload = directory.join("preload.cjs");
+        fs::write(&preload, source).unwrap();
+        let mut command = Command::new(WorkflowHost::node_executable());
+        command
+            .arg("--require")
+            .arg(node_path(&node_entry_path(preload)).unwrap());
+        command
+    }
+
+    #[test]
+    fn host_emitter_uses_blocking_stdout_writes() {
+        let source = include_str!("host.mjs");
+
+        assert!(source.contains("writeFileSync(1,"));
+        assert!(!source.contains("process.stdout.write"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn node_available_accepts_explicit_node_path_env() {
+        let _guard = crate::history::lock_test_env();
+        let previous_path = env::var_os("PATH");
+        let previous_node_path = env::var_os("DEEPANVIL_NODE_PATH");
+        let previous_node = env::var_os("DEEPANVIL_NODE");
+        let previous_package_root = env::var_os("DEEPANVIL_MANAGED_PACKAGE_ROOT");
+        let temp = tempfile::tempdir().expect("tempdir");
