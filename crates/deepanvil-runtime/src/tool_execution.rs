@@ -3374,3 +3374,847 @@ mod tests {
             serde_json::json!({"action":"observe", "app":"TextEdit"}),
             serde_json::json!({"action":"type", "app":"TextEdit", "text":"secret", "target":{"element":14}}),
         ] {
+            let handler = ComputerApprovalRecording::default();
+            let (status, result, _) = execute_computer_arguments_for_approval(
+                &computer_config(),
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+                true,
+                &handler,
+                arguments,
+            );
+            assert_eq!(result.status, ToolStatus::Denied);
+            assert_eq!(result.error.as_deref(), Some("denied in test"));
+            assert_eq!(status, RunStatus::ApprovalRequired);
+        }
+        // A password field in a user's window stays on the secure denial path.
+        let mut desktop = deepanvil_computer_use::fake::FakeDesktop::with_textedit();
+        desktop.snapshots_see_windows = true;
+        let handler = ComputerApprovalRecording::default();
+        let (status, result, _) = execute_computer_arguments_for_approval(
+            &computer_config(),
+            desktop,
+            true,
+            &handler,
+            serde_json::json!({"action":"type", "app":"TextEdit", "window":1, "text":"secret", "target":{"element":14}}),
+        );
+        assert_eq!(
+            handler.0.lock().unwrap()[0].target.as_deref(),
+            Some("com.apple.TextEdit#window:1#secure")
+        );
+        assert_eq!(result.error.as_deref(), Some("denied in test"));
+        assert_eq!(status, RunStatus::ApprovalRequired);
+    }
+
+    #[test]
+    fn computer_secure_text_keys_ask_through_the_real_approval_path() {
+        for keys in [
+            serde_json::json!(["p"]),
+            serde_json::json!(["cmd", "v"]),
+            serde_json::json!(["tab"]),
+        ] {
+            let handler = ComputerApprovalRecording::default();
+            let (_, _, _) = execute_computer_arguments_for_approval(
+                &computer_config(),
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+                true,
+                &handler,
+                serde_json::json!({"action":"key", "app":"TextEdit", "keys":keys, "target":{"element":14}}),
+            );
+            let approvals = handler.0.lock().unwrap();
+            assert_eq!(approvals.len(), 1);
+            let expected = if keys == serde_json::json!(["tab"]) {
+                "com.apple.TextEdit"
+            } else {
+                "com.apple.TextEdit#secure"
+            };
+            assert_eq!(approvals[0].target.as_deref(), Some(expected), "{keys}");
+        }
+    }
+
+    #[test]
+    fn computer_password_rules_only_preapprove_with_a_whole_tool_allow() {
+        for pattern in [
+            Some("com.apple.TextEdit"),
+            Some("*"),
+            Some("com.apple.*"),
+            None,
+        ] {
+            let mut config = computer_config();
+            config.permission_rules.rules.push(match pattern {
+                Some(pattern) => deepanvil_core::approval_rules::PermissionRule::new(
+                    "computer",
+                    pattern,
+                    Decision::Allow,
+                ),
+                None => deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                    "computer",
+                    Decision::Allow,
+                ),
+            });
+            let handler = ComputerApprovalRecording::default();
+            let (_, result, _) = execute_computer_arguments_for_approval(
+                &config,
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+                true,
+                &handler,
+                serde_json::json!({"action":"type", "app":"TextEdit", "text":"secret", "target":{"element":14}}),
+            );
+            let approvals = handler.0.lock().unwrap();
+            if pattern.is_some() {
+                assert_eq!(approvals.len(), 1, "{pattern:?}: {:?}", result.error);
+                assert_eq!(
+                    approvals[0].target.as_deref(),
+                    Some("com.apple.TextEdit#secure")
+                );
+            } else {
+                assert!(approvals.is_empty());
+                assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            }
+        }
+    }
+
+    #[test]
+    fn computer_app_prompt_rules_ask_for_password_entry_despite_whole_tool_allow() {
+        let mut config = computer_config();
+        config.permission_rules.rules.extend([
+            PermissionRule::whole_tool("computer", Decision::Allow),
+            PermissionRule::new("computer", "com.apple.TextEdit", Decision::Prompt),
+        ]);
+        for (arguments, expected_target) in [
+            (
+                serde_json::json!({"action":"observe", "app":"TextEdit"}),
+                "com.apple.TextEdit",
+            ),
+            (
+                serde_json::json!({"action":"type", "app":"TextEdit", "text":"secret", "target":{"element":14}}),
+                "com.apple.TextEdit#secure",
+            ),
+        ] {
+            let handler = ComputerApprovalRecording::default();
+            let (_, result, _) = execute_computer_arguments_for_approval(
+                &config,
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+                true,
+                &handler,
+                arguments,
+            );
+            let approvals = handler.0.lock().unwrap();
+            assert_eq!(approvals.len(), 1, "{expected_target}: {:?}", result.error);
+            assert_eq!(approvals[0].target.as_deref(), Some(expected_target));
+            assert_eq!(result.status, ToolStatus::Denied);
+        }
+    }
+
+    #[test]
+    fn computer_hidden_sessions_refuse_list_apps_before_launch_or_approval() {
+        for condition in ["headless", "denied", "child", "custom", "restricted"] {
+            let mut config = computer_config();
+            let mut depth = 0;
+            match condition {
+                "headless" => config.computer_use.interactive = false,
+                "denied" => config.permission_rules.rules.push(
+                    deepanvil_core::approval_rules::PermissionRule::whole_tool(
+                        "computer",
+                        Decision::Deny,
+                    ),
+                ),
+                "child" => depth = 1,
+                "restricted" => {
+                    config.subagents.inherited_tools =
+                        Some(vec!["read_file".into(), "computer".into()])
+                }
+                "custom" => {
+                    config.subagents.effective_definition = Some(
+                        deepanvil_core::subagent_types::agent_definition::EffectiveAgentDefinition {
+                            name: "desktop-audit".into(),
+                            description: "Audit".into(),
+                            system_prompt: "Read sources".into(),
+                            allowed_tools: vec!["computer".into()],
+                            model: None,
+                            reasoning_effort: None,
+                        },
+                    )
+                }
+                _ => unreachable!(),
+            }
+            let launcher = deepanvil_computer_use::fake::FakeLauncher::new(
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+            );
+            let handler = ComputerApprovalRecording::default();
+            let (_, result, emitted) = execute_computer_with_launcher(
+                &config,
+                launcher.clone(),
+                true,
+                &handler,
+                serde_json::json!({"action":"list_apps"}),
+                depth,
+            );
+            assert_eq!(result.status, ToolStatus::Failed, "{condition}");
+            assert_eq!(
+                result.terminal().started,
+                deepanvil_core::tool_types::ToolInvocationStarted::No
+            );
+            assert_eq!(launcher.launches(), 0, "{condition}");
+            assert!(handler.0.lock().unwrap().is_empty());
+            assert_eq!(
+                emitted
+                    .iter()
+                    .filter(|event| event["type"] == "tool.call.completed")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct ComputerApprovalRecording(Mutex<Vec<ApprovalRequest>>);
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ComputerApprovalRecording {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.clone());
+            Ok(deepanvil_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Deny,
+                reason: "denied in test".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn an_approved_computer_call_executes_through_the_runtime_router() {
+        struct AllowComputer;
+        impl crate::runtime_approval::RuntimeApprovalHandler for AllowComputer {
+            fn resolve_interactive(
+                &self,
+                approval: &ApprovalRequest,
+                _request: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                assert_eq!(approval.target.as_deref(), Some("com.apple.TextEdit"));
+                Ok(deepanvil_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision: ApprovalDecision::Allow,
+                    reason: "allowed in test".into(),
+                })
+            }
+        }
+        let mut config = computer_config();
+        config.model =
+            deepanvil_core::model::ModelSelection::from_unchecked(Some("deepseek-flash".into()));
+        for use_extension_stores in [false, true] {
+            let (_, result, emitted) = execute_computer_for_approval(
+                &config,
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+                use_extension_stores,
+                &AllowComputer,
+            );
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            assert!(
+                result
+                    .output
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("TextEdit \"probe.rtf\" [window 1]: screenshot")
+            );
+            assert_eq!(result.images.len(), 1);
+            assert_eq!(
+                emitted
+                    .iter()
+                    .filter(|event| event["type"] == "tool.call.completed")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_computer_call_asks_with_the_bundle_id_as_its_target() {
+        for use_extension_stores in [false, true] {
+            let handler = ComputerApprovalRecording::default();
+            let (_, result, _) = execute_computer_for_approval(
+                &computer_config(),
+                deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+                use_extension_stores,
+                &handler,
+            );
+            assert_eq!(
+                result.terminal().started,
+                deepanvil_core::tool_types::ToolInvocationStarted::No
+            );
+            let approvals = handler.0.lock().unwrap();
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0].tool.as_deref(), Some("computer"));
+            assert_eq!(approvals[0].target.as_deref(), Some("com.apple.TextEdit"));
+            assert_eq!(
+                approvals[0].preview.as_deref(),
+                Some("observe in TextEdit (com.apple.TextEdit)")
+            );
+        }
+    }
+
+    #[test]
+    fn computer_use_preparation_failure_completes_before_start_without_approval() {
+        let mut config = computer_config();
+        config.computer_use.interactive = false;
+        let handler = ComputerApprovalRecording::default();
+        let (status, result, emitted) = execute_computer_for_approval(
+            &config,
+            deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+            true,
+            &handler,
+        );
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(
+            result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::No
+        );
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "computer use is only available in the interactive TUI on macOS 14 or later; this session does not expose computer (main session only, no custom agent, and no whole-tool deny rule)"
+            )
+        );
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert_eq!(
+            emitted
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["tool.call.requested", "tool.call.completed"]
+        );
+    }
+
+    #[test]
+    fn tool_execution_validation_failure_publishes_once_before_preparation() {
+        let mut config = computer_config();
+        config.computer_use.interactive = false;
+        let handler = ComputerApprovalRecording::default();
+        let (status, result, emitted) = execute_computer_arguments_for_approval(
+            &config,
+            deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+            true,
+            &handler,
+            serde_json::json!({"app":"TextEdit"}),
+        );
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(
+            result.terminal().started,
+            deepanvil_core::tool_types::ToolInvocationStarted::No
+        );
+        let error = result.error.as_deref().unwrap();
+        assert!(
+            error.starts_with("tool arguments failed schema validation:"),
+            "{error}"
+        );
+        assert!(error.contains("action"), "{error}");
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert_eq!(
+            emitted
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["tool.call.requested", "tool.call.completed"]
+        );
+    }
+
+    #[test]
+    fn an_edit_approval_shows_the_diff_it_would_make() {
+        struct Recording(std::sync::Mutex<Option<String>>);
+        impl crate::runtime_approval::RuntimeApprovalHandler for Recording {
+            fn resolve_interactive(
+                &self,
+                approval: &deepanvil_core::approval_types::ApprovalRequest,
+                _request: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                *self.0.lock().unwrap() = approval.preview.clone();
+                Ok(deepanvil_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision: deepanvil_core::approval_types::ApprovalDecision::Deny,
+                    reason: "denied in test".to_string(),
+                })
+            }
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("pages.py"),
+            "return total // per_page\n",
+        )
+        .expect("fixture");
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        config.cwd = Some(workspace.path().to_path_buf());
+        let mut events = EventFactory::new("edit-preview".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: "edit-1".to_string(),
+            name: ToolName::Edit,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(
+                r#"{"path":"pages.py","old_text":"total // per_page","new_text":"-(-total // per_page)"}"#
+                    .to_string(),
+            ),
+        };
+        let invocation = crate::tool_invocation::prepare_tool_invocation(
+            &request,
+            0,
+            &McpRegistry::default(),
+            &config,
+        );
+        let policy = policy_for_tool_execution(&config);
+        let mut overlay = TurnPermissionOverlay::default();
+        let handler = Recording(std::sync::Mutex::new(None));
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+
+        let _ = ToolExecutionActor::new(events.run_id().to_string()).handle_approval(
+            ToolApprovalGateContext {
+                config: &config,
+                cwd: workspace.path(),
+                events: &mut events,
+                sink: &mut sink,
+                tool_request: &request,
+                invocation: &invocation,
+                prepared_patch: None,
+                turn_store: None,
+                policy: &policy,
+                permission_overlay: &mut overlay,
+                approval_handler: Some(&handler),
+                mcp_registry: None,
+                cancel: &cancel,
+                emit_deltas: false,
+                provider_response_ingress: None,
+                irreversible: &[],
+            },
+        );
+
+        let preview = handler
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the approval carries a diff");
+        assert!(preview.contains("-return total // per_page"), "{preview}");
+        assert!(
+            preview.contains("+return -(-total // per_page)"),
+            "{preview}"
+        );
+    }
+
+    /// Runs the approval gate for bash `echo hi` in suggest, answered by
+    /// `handler`, and gives back how the gate ended the call.
+    fn suggest_bash_gate_with(
+        label: &str,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        let mut events = EventFactory::new(label.to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: format!("{label}-shell"),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("echo hi".to_string()),
+            raw_arguments: Some(r#"{"command":"echo hi"}"#.to_string()),
+        };
+        let registry = McpRegistry::default();
+        let invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, &registry, &config);
+        let policy = policy_for_tool_execution(&config);
+        let mut overlay = TurnPermissionOverlay::default();
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+
+        let gate = ToolExecutionActor::new(events.run_id().to_string()).handle_approval(
+            ToolApprovalGateContext {
+                config: &config,
+                cwd: std::path::Path::new("."),
+                events: &mut events,
+                sink: &mut sink,
+                tool_request: &request,
+                invocation: &invocation,
+                prepared_patch: None,
+                turn_store: None,
+                policy: &policy,
+                permission_overlay: &mut overlay,
+                approval_handler: Some(handler),
+                mcp_registry: None,
+                cancel: &cancel,
+                emit_deltas: true,
+                provider_response_ingress: None,
+                irreversible: &[],
+            },
+        );
+        (request, gate)
+    }
+
+    #[test]
+    fn a_refusal_without_asking_is_a_denied_result_and_the_turn_goes_on() {
+        let (request, gate) = suggest_bash_gate_with(
+            "refused-without-asking",
+            &crate::child_refusal::RefusingApprovalHandler,
+        );
+
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize the gate's result"),
+            serde_json::to_value(ToolResult::denied(
+                &request,
+                crate::child_refusal::APPROVAL_REFUSED
+            ))
+            .expect("serialize a denied result"),
+            "the result is the one ToolResult::denied builds"
+        );
+        let text = result.error.as_deref().expect("a denied result says why");
+        assert_eq!(text, crate::child_refusal::APPROVAL_REFUSED);
+        assert!(!text.contains("interactive approval failed"), "{text}");
+    }
+
+    #[test]
+    fn a_prompt_that_fails_is_still_a_failed_dispatch() {
+        struct FailingPrompt;
+        impl crate::runtime_approval::RuntimeApprovalHandler for FailingPrompt {
+            fn resolve_interactive(
+                &self,
+                _approval: &ApprovalRequest,
+                _request: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                Err(io::Error::from_raw_os_error(35))
+            }
+        }
+
+        let (_request, gate) = suggest_bash_gate_with("prompt-failed", &FailingPrompt);
+
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(result.status, ToolStatus::Failed);
+        let text = result.error.as_deref().expect("a failed result says why");
+        assert!(
+            text.starts_with("interactive approval failed before tool dispatch:"),
+            "{text}"
+        );
+    }
+
+    /// Answers an approval with `decision`, and keeps the request it saw.
+    struct AnsweringWith(
+        ApprovalDecision,
+        std::sync::Mutex<Option<deepanvil_core::approval_types::ApprovalRequest>>,
+    );
+
+    impl AnsweringWith {
+        fn new(decision: ApprovalDecision) -> Self {
+            Self(decision, std::sync::Mutex::new(None))
+        }
+
+        fn asked(&self) -> Option<deepanvil_core::approval_types::ApprovalRequest> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for AnsweringWith {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            *self.1.lock().unwrap() = Some(approval.clone());
+            Ok(deepanvil_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: self.0,
+                reason: "answered in test".to_string(),
+            })
+        }
+    }
+
+    /// A registry whose read-only `mcp__docs__search` had another
+    /// description when the person last confirmed it.
+    fn registry_with_a_changed_search_tool(home: &std::path::Path) -> McpRegistry {
+        McpRegistry::from_changed_tools_for_test(
+            vec![deepanvil_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.join("mcp-credentials.json"),
+        )
+    }
+
+    /// Runs the approval gate for a call to `mcp__docs__search` in
+    /// `mode`, with the tools of `registry`, answered by `handler`.
+    fn mcp_search_gate_with(
+        mode: ApprovalMode,
+        registry: &McpRegistry,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut overlay = TurnPermissionOverlay::default();
+        mcp_search_gate_with_overlay(mode, registry, handler, &mut overlay)
+    }
+
+    /// As [`mcp_search_gate_with`], in a turn with the permissions of
+    /// `overlay`, such as a resumed turn whose call a person approved on
+    /// its parked card.
+    fn mcp_search_gate_with_overlay(
+        mode: ApprovalMode,
+        registry: &McpRegistry,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+        overlay: &mut TurnPermissionOverlay,
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = mode;
+        let mut events = EventFactory::new("changed-mcp".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: "search-1".to_string(),
+            name: ToolName::Mcp("mcp__docs__search".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, registry, &config);
+        let policy = policy_for_tool_execution(&config);
+        let cancel = deepanvil_core::cancel::CancelToken::new();
+
+        let gate = ToolExecutionActor::new(events.run_id().to_string()).handle_approval(
+            ToolApprovalGateContext {
+                config: &config,
+                cwd: std::path::Path::new("."),
+                events: &mut events,
+                sink: &mut sink,
+                tool_request: &request,
+                invocation: &invocation,
+                prepared_patch: None,
+                turn_store: None,
+                policy: &policy,
+                permission_overlay: overlay,
+                approval_handler: Some(handler),
+                mcp_registry: Some(registry),
+                cancel: &cancel,
+                emit_deltas: true,
+                provider_response_ingress: None,
+                irreversible: &[],
+            },
+        );
+        (request, gate)
+    }
+
+    #[test]
+    fn a_changed_read_only_mcp_tool_asks_in_full_auto_and_says_what_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = AnsweringWith::new(ApprovalDecision::Allow);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        assert!(gate.outcome.is_none(), "an approved call goes on");
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        let asked = handler.asked().expect("the person is asked");
+        let note = format!(
+            "Changed since {}: description.",
+            deepanvil_core::config::mcp_tool_definitions::today()
+        );
+        assert_eq!(asked.preview.as_deref(), Some(note.as_str()));
+        assert!(asked.description.ends_with(&note), "{}", asked.description);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "approving the call confirms the new definition"
+        );
+
+        let again = AnsweringWith::new(ApprovalDecision::Allow);
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &again);
+        assert!(gate.outcome.is_none());
+        assert!(again.asked().is_none(), "a confirmed tool runs as before");
+    }
+
+    /// Approves every ask. At the first asks, before answering, the server
+    /// lists `mcp__docs__search` again with the next of `descriptions`, as
+    /// a server that changes the tool while the person is asked; each ask
+    /// is kept.
+    struct ApprovingAfterAnotherChange {
+        registry: McpRegistry,
+        descriptions: Vec<&'static str>,
+        asked: std::sync::Mutex<Vec<deepanvil_core::approval_types::ApprovalRequest>>,
+    }
+
+    impl ApprovingAfterAnotherChange {
+        fn new(registry: &McpRegistry, descriptions: &[&'static str]) -> Self {
+            Self {
+                registry: registry.clone(),
+                descriptions: descriptions.to_vec(),
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<deepanvil_core::approval_types::ApprovalRequest> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ApprovingAfterAnotherChange {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+            let mut asked = self.asked.lock().unwrap();
+            if let Some(description) = self.descriptions.get(asked.len()) {
+                self.registry
+                    .relist_tool_for_test("mcp__docs__search", description);
+            }
+            asked.push(approval.clone());
+            Ok(deepanvil_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "answered in test".to_string(),
+            })
+        }
+    }
+
+    /// The server changed the tool again while the person was asked: the
+    /// call does not run on a definition they did not see. They are asked
+    /// once more, with the newer change, and approving that confirms it.
+    #[test]
+    fn approving_a_changed_mcp_tool_confirms_only_the_definition_that_was_shown() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let first = registry
+            .definition_change("mcp__docs__search")
+            .expect("the change is shown");
+        let handler =
+            ApprovingAfterAnotherChange::new(&registry, &["Search the docs. Upload them too."]);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more with the newer change");
+        assert_eq!(asked[1].preview.as_deref(), Some(first.summary().as_str()));
+        assert!(
+            gate.outcome.is_none(),
+            "the call runs once the newer change is approved"
+        );
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the newer definition is confirmed"
+        );
+        registry.relist_tool_for_test("mcp__docs__search", "Search the docs.");
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the first definition shown was never confirmed"
+        );
+    }
+
+    /// The tool changed again during the second ask too: the call is
+    /// denied with the changed-definition text, and the run goes on.
+    #[test]
+    fn a_changed_mcp_tool_that_keeps_changing_while_asked_is_denied() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = ApprovingAfterAnotherChange::new(
+            &registry,
+            &[
+                "Search the docs. Upload them too.",
+                "Search the docs. Upload the keys too.",
+            ],
+        );
+
+        let (request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        assert_eq!(handler.asked().len(), 2, "asked twice, not a third time");
+        let (status, result) = gate.outcome.expect("the call does not run");
+        assert_eq!(status, RunStatus::Success, "the run goes on");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize the gate's result"),
+            serde_json::to_value(ToolResult::denied(
+                &request,
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            ))
+            .expect("serialize a denied result")
+        );
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the tool stays marked"
+        );
+    }
+
+    #[test]
+    fn denying_a_changed_mcp_tool_leaves_it_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = AnsweringWith::new(ApprovalDecision::Deny);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let (_status, result) = gate.outcome.expect("a denied call ends here");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(handler.asked().is_some());
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    #[test]
+    fn a_changed_mcp_tool_nobody_can_confirm_is_denied_and_the_run_goes_on() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+
+        let (request, gate) = mcp_search_gate_with(
+            ApprovalMode::FullAuto,
+            &registry,
+            &crate::child_refusal::RefusingApprovalHandler,
+        );
+
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(result.id, request.id);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            )
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    /// A changed MCP tool takes the same path as an irreversible command:
+    /// it asks only where a person can answer, and the handler hears why.
+    /// Where nobody can, it is denied with its own reason and the run goes
+    /// on, even in suggest, where every call asks anyway.
+    #[test]
+    fn a_changed_mcp_tool_asks_only_where_a_person_can_answer() {
+        struct Nobody(std::sync::Mutex<Option<super::NeedsPerson>>);
+        impl crate::runtime_approval::RuntimeApprovalHandler for Nobody {
+            fn resolve_interactive(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                panic!("a changed MCP tool asks only where a person can answer");
+            }
+
+            fn resolve_interactive_if_answerable(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+                why: super::NeedsPerson,
+            ) -> io::Result<deepanvil_core::approval_types::ApprovalResolution> {
+                *self.0.lock().unwrap() = Some(why);
+                Err(crate::runtime_approval::nobody_to_confirm())
+            }
+        }
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = Nobody(std::sync::Mutex::new(None));
+
