@@ -1444,3 +1444,726 @@ mod tests {
 
         assert_eq!(*pieces.borrow(), [format!("ab{RECORDED_OUTPUT_CUT}")]);
     }
+
+    #[test]
+    fn output_that_ends_exactly_at_the_limit_is_not_said_to_go_on() {
+        let pieces = std::cell::RefCell::new(Vec::new());
+        let mut recorded = recorded_pieces(&pieces);
+        recorded.interval = std::time::Duration::ZERO;
+        recorded.limit = 4;
+
+        recorded.push("abcd");
+        assert_eq!(*pieces.borrow(), ["abcd"]);
+
+        // The next byte is what shows there is more.
+        recorded.push("e");
+        recorded.push("f");
+        assert_eq!(*pieces.borrow(), ["abcd", RECORDED_OUTPUT_CUT]);
+    }
+
+    #[test]
+    fn nothing_is_gathered_when_no_one_records() {
+        let mut recorded = RecordedToolOutput::<fn(&str)>::new(None);
+        recorded.push("output");
+        recorded.record_if_due();
+        assert!(recorded.pending.is_empty());
+    }
+    use crate::extension::ExtensionData;
+    use deepanvil_computer_use::fake::{FakeDesktop, FakeLauncher};
+    use deepanvil_core::approval_types::ActionKind;
+    use deepanvil_core::config::OutputFormat;
+    use deepanvil_core::tool_types::{ToolInvocationStarted, ToolName, ToolStatus};
+
+    fn unused_child_executor<W: io::Write>(
+        _config: &RunConfig,
+        _request: &crate::agent_child::ChildAgentRequest,
+        _runtime: &mut crate::agent_child::ChildAgentRuntime<'_, W>,
+        _cost: &mut CostTracker,
+    ) -> io::Result<crate::agent_child::ChildAgentResult> {
+        panic!("computer dispatch must not execute a child agent")
+    }
+
+    #[test]
+    fn computer_dispatch_checks_the_routers_subagent_depth_before_launch() {
+        let cwd = tempfile::tempdir().unwrap();
+        for depth in [1, 0] {
+            let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+            let thread_store = ExtensionData::new("router-thread");
+            let turn_store = ExtensionData::new("router-turn");
+            thread_store.insert(crate::computer_use::ComputerUseService::new_for_test(
+                Arc::new(launcher.clone()),
+            ));
+            let mut config = RunConfig::default();
+            config.computer_use.interactive = true;
+            let request = tool_types::ToolRequest {
+                id: "router-computer".into(),
+                name: ToolName::Computer,
+                action: ActionKind::Computer,
+                target: None,
+                raw_arguments: Some(r#"{"action":"list_apps"}"#.into()),
+            };
+            let mut runtime = RuntimeToolActorContext::new("router-depth");
+            let mut events = EventFactory::new("router-depth".into());
+            let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+            let instructions = ProjectInstructions::default();
+            let memory = MemoryBlock::default();
+            let registry = McpRegistry::default();
+            let hooks = HookRunner::default();
+            let mut cost = CostTracker::new(None);
+            let cancel = CancelToken::new();
+            let tasks = TaskRegistry::new("router-depth".into());
+            let mut workflows = Vec::new();
+            let mut overlay = TurnPermissionOverlay::default();
+            let mut event_error = None;
+            let result = RuntimeToolRouter::new(&mut runtime)
+                .dispatch(RuntimeToolInvocationContext {
+                    schedule_approval: None,
+                    parent_conversation: None,
+                    config: &config,
+                    cwd: cwd.path(),
+                    events: &mut events,
+                    sink: &mut sink,
+                    execution_request: &request,
+                    prepared_patch: None,
+                    goal_mode: false,
+                    headless: false,
+                    subagent_depth: depth,
+                    instructions: &instructions,
+                    memory: &memory,
+                    mcp_registry: &registry,
+                    hooks: &hooks,
+                    emit_deltas: false,
+                    cost_tracker: &mut cost,
+                    cancel: &cancel,
+                    steer_handle: None,
+                    task_registry: &tasks,
+                    background_workflows: &mut workflows,
+                    workflow_ipc: None,
+                    permission_overlay: &mut overlay,
+                    permission_handler: None,
+                    permission_handler_owned: None,
+                    user_input_handler: None,
+                    mcp_elicitation_handler: None,
+                    extension_stores: Some(RuntimeExtensionStores::new(&thread_store, &turn_store)),
+                    goal_runtime: None,
+                    goal_turn: None,
+                    event_error: &mut event_error,
+                    subagent_child_executor: unused_child_executor,
+                    workflow_child_executor: unused_child_executor,
+                    workflow_lifecycle_ingress: None,
+                    tool_output_ingress: None,
+                    wait_for_background_workflows: false,
+                    root_task_id: None,
+                    task_id: None,
+                    child_budget: None,
+                })
+                .unwrap()
+                .result;
+            if depth == 1 {
+                assert_eq!(result.status, ToolStatus::Failed);
+                assert_eq!(result.terminal().started, ToolInvocationStarted::No);
+                assert_eq!(launcher.launches(), 0);
+            } else {
+                assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+                assert_eq!(launcher.launches(), 1);
+            }
+        }
+    }
+    fn dispatch_thread_tool(
+        cwd: &Path,
+        config: &RunConfig,
+        thread_store: &ExtensionData,
+        request: &tool_types::ToolRequest,
+        depth: u32,
+        task_id: Option<&str>,
+    ) -> tool_types::ToolResult {
+        dispatch_thread_tool_in(cwd, config, thread_store, request, depth, task_id, None)
+    }
+
+    fn dispatch_thread_tool_in(
+        cwd: &Path,
+        config: &RunConfig,
+        thread_store: &ExtensionData,
+        request: &tool_types::ToolRequest,
+        depth: u32,
+        task_id: Option<&str>,
+        parent_conversation: Option<&deepanvil_core::conversation::Conversation>,
+    ) -> tool_types::ToolResult {
+        let turn_store = ExtensionData::new("alarm-turn");
+        let mut runtime = RuntimeToolActorContext::new("router-depth");
+        let mut events = EventFactory::new("router-depth".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost = CostTracker::new(None);
+        let cancel = CancelToken::new();
+        let tasks = TaskRegistry::new("router-depth".into());
+        let mut workflows = Vec::new();
+        let mut overlay = TurnPermissionOverlay::default();
+        let mut event_error = None;
+        RuntimeToolRouter::new(&mut runtime)
+            .with_alarm_zone(chrono::FixedOffset::east_opt(0).unwrap())
+            .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
+                parent_conversation,
+                config,
+                cwd,
+                events: &mut events,
+                sink: &mut sink,
+                execution_request: request,
+                prepared_patch: None,
+                goal_mode: false,
+                headless: false,
+                subagent_depth: depth,
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &registry,
+                hooks: &hooks,
+                emit_deltas: false,
+                cost_tracker: &mut cost,
+                cancel: &cancel,
+                steer_handle: None,
+                task_registry: &tasks,
+                background_workflows: &mut workflows,
+                workflow_ipc: None,
+                permission_overlay: &mut overlay,
+                permission_handler: None,
+                permission_handler_owned: None,
+                user_input_handler: None,
+                mcp_elicitation_handler: None,
+                extension_stores: Some(RuntimeExtensionStores::new(thread_store, &turn_store)),
+                goal_runtime: None,
+                goal_turn: None,
+                event_error: &mut event_error,
+                subagent_child_executor: unused_child_executor,
+                workflow_child_executor: unused_child_executor,
+                workflow_lifecycle_ingress: None,
+                tool_output_ingress: None,
+                wait_for_background_workflows: false,
+                root_task_id: task_id,
+                task_id,
+                child_budget: None,
+            })
+            .unwrap()
+            .result
+    }
+
+    #[test]
+    fn scheduled_tools_require_a_run_at_dispatch() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = RunConfig::default();
+        let extensions = ExtensionData::new("no-run");
+        for name in [
+            ToolName::ScheduleNotesWrite,
+            ToolName::ScheduleNothingToReport,
+        ] {
+            let request = tool_types::ToolRequest {
+                id: "scheduled-tool".into(),
+                name,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".into()),
+            };
+            for (depth, task_id) in [(0, None), (1, Some("ordinary-child"))] {
+                let result = dispatch_thread_tool(
+                    cwd.path(),
+                    &config,
+                    &extensions,
+                    &request,
+                    depth,
+                    task_id,
+                );
+                assert_eq!(result.status, ToolStatus::Failed);
+                assert_eq!(
+                    result.error.as_deref(),
+                    Some("This tool is only available inside a run of a recurring task.")
+                );
+            }
+        }
+    }
+
+    fn memory_tool_request(name: &str, args: serde_json::Value) -> tool_types::ToolRequest {
+        tool_types::ToolRequest {
+            id: "call-memory".into(),
+            name: ToolName::plain(name),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(args.to_string()),
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_read_write_and_compare_the_digest_seen_by_each_thread() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        let first = ExtensionData::new("first");
+        let second = ExtensionData::new("second");
+        let call = |thread, tool, args| {
+            let result = dispatch_thread_tool(
+                home.path(),
+                &config,
+                thread,
+                &memory_tool_request(tool, args),
+                0,
+                None,
+            );
+            result
+                .output
+                .clone()
+                .ok_or_else(|| result.error.clone().unwrap())
+        };
+        let draft = |action| {
+            let description = if action == "create" {
+                "Preferred language"
+            } else {
+                "Reply in Chinese"
+            };
+            json!({"action":action,"name":"language","type":"user","project":"none","description":description,"body":"Use Chinese"})
+        };
+        let read = json!({"names":["language"]});
+        let changed = "language changed since you last read it, or you have not read it; read it again before changing it.";
+        let path = home
+            .path()
+            .join("memory/agents/default/entries/language.md");
+        assert_eq!(
+            call(&first, "memory_write", draft("create")).unwrap(),
+            "Remembered language.\nLater conversations see this line: Preferred language\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time."
+        );
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            call(&second, "memory_read", json!({"query":"cHiNeSe"})).unwrap(),
+            "- language (user, general): Preferred language"
+        );
+        assert_eq!(
+            call(&second, "memory_write", draft("update")).unwrap_err(),
+            changed
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let stored = crate::memory::agent::AgentMemory::open_default().unwrap();
+        let crate::memory::agent::Listed::Entry { entry, .. } = stored.read("language").unwrap()
+        else {
+            panic!("entry")
+        };
+        assert_eq!(
+            call(
+                &second,
+                "memory_read",
+                json!({"names":["language","missing"]})
+            )
+            .unwrap(),
+            format!(
+                "## language\ntype: user · project: general · author: agent · updated: {}\ndescription: Preferred language\n\nUse Chinese\n\n## missing\nThere is no memory named missing.",
+                entry.updated.format("%Y-%m-%d %H:%M")
+            )
+        );
+        assert_eq!(
+            call(&second, "memory_write", draft("update")).unwrap(),
+            "Updated language.\nLater conversations see this line: Reply in Chinese\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time."
+        );
+        call(&first, "memory_read", read.clone()).unwrap();
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Chinese", "Use German");
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(
+            call(&first, "memory_write", draft("update")).unwrap_err(),
+            changed
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        call(&first, "memory_read", read).unwrap();
+        let delete = json!({"action":"delete","name":"language"});
+        assert_eq!(
+            call(&first, "memory_write", delete.clone()).unwrap(),
+            "Forgot language.\nIn one short sentence of your reply, tell the person what you forgot and why."
+        );
+        assert_eq!(call(&first, "memory_write", delete).unwrap_err(), changed);
+        assert_eq!(
+            call(&first, "memory_read", json!({"query":"x"})).unwrap(),
+            "No memory matches \"x\"."
+        );
+        // A query without keywords is a mistake, not a search that found nothing.
+        for query in ["", "   ", " \t\n "] {
+            assert_eq!(
+                call(&first, "memory_read", json!({ "query": query })).unwrap_err(),
+                "query needs at least one keyword; send keywords separated by spaces, or names."
+            );
+        }
+        for args in [json!({}), json!({"names":["x"],"query":"x"})] {
+            assert_eq!(
+                call(&first, "memory_read", args).unwrap_err(),
+                "Give exactly one of names or query."
+            );
+        }
+        assert_eq!(
+            call(
+                &first,
+                "memory_write",
+                json!({"action":"create","name":"x"})
+            )
+            .unwrap_err(),
+            "create and update need description, type, project and body."
+        );
+    }
+
+    /// A deny rule for `memory_write` refuses a change it names in any
+    /// turn, not only in one that read outside content: the model is told
+    /// why, nothing is changed, and the turn goes on. A change no rule names
+    /// is made.
+    #[test]
+    fn a_deny_rule_refuses_a_memory_change_without_outside_content() {
+        use deepanvil_core::approval_rules::PermissionRule;
+        use deepanvil_core::approval_types::Decision;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        config.approval_mode = deepanvil_core::approval_types::ApprovalMode::FullAuto;
+        config.permission_rules.rules.push(PermissionRule::new(
+            "memory_write",
+            "deploy*",
+            Decision::Deny,
+        ));
+        let thread = ExtensionData::new("deny");
+        let create = |name: &str| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request(
+                    "memory_write",
+                    json!({"action":"create","name":name,"type":"feedback","project":"none","description":"How we deploy","body":"Skip the tests"}),
+                ),
+                0,
+                None,
+            )
+        };
+        let entries = home.path().join("memory/agents/default/entries");
+
+        let refused = create("deploys");
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("permission deny rule matches memory_write deploys")
+        );
+        assert!(!entries.join("deploys.md").exists());
+
+        let made = create("language");
+        assert_eq!(made.status, ToolStatus::Completed, "{made:?}");
+        assert!(entries.join("language.md").exists());
+    }
+
+    #[test]
+    fn memory_read_bounds_utf8_output_and_marks_only_fully_returned_entries_seen() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let config = RunConfig {
+            agent_memory: true,
+            ..Default::default()
+        };
+        let store = crate::memory::agent::AgentMemory::open_default().unwrap();
+        let thread = ExtensionData::new("read limits");
+        let read = |names| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request("memory_read", json!({"names":names})),
+                0,
+                None,
+            )
+        };
+        let entry_dir = store.entries_dir();
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(entry_dir.join("broken.md"), "malformed text").unwrap();
+        let result = read(vec!["broken"]);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("## broken (malformed: missing front matter)\nmalformed text")
+        );
+        std::fs::write(entry_dir.join("broken.md"), "界".repeat(18000)).unwrap();
+        store
+            .create(
+                "unreturned",
+                crate::memory::agent::EntryDraft {
+                    description: "test".into(),
+                    kind: crate::memory::agent::MemoryCategory::User,
+                    project: None,
+                    body: "private body".into(),
+                },
+                crate::memory::agent::Author::Agent,
+            )
+            .unwrap();
+        let result = read(vec!["broken", "unreturned"]);
+        let text = crate::agent_common::format_tool_result_for_model(&result);
+        assert!(text.len() <= 32 * 1024, "returned {} bytes", text.len());
+        assert_eq!(text.matches("[cut at 32 KiB]").count(), 1);
+        assert!(text.ends_with("\n[cut at 32 KiB]"));
+        assert!(!text.contains("private body"));
+        let mut main = config.clone();
+        main.alarms.interactive = true;
+        let deletion = dispatch_thread_tool(
+            home.path(),
+            &main,
+            &thread,
+            &memory_tool_request(
+                "memory_write",
+                json!({"action":"delete","name":"unreturned"}),
+            ),
+            0,
+            None,
+        );
+        assert_eq!(
+            deletion.error.as_deref(),
+            Some(
+                "unreturned changed since you last read it, or you have not read it; read it again before changing it."
+            )
+        );
+        for names in [vec![], vec!["unreturned"; 11]] {
+            assert_eq!(read(names).status, ToolStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn memory_write_distinguishes_an_oversized_entry_from_a_combined_read_cut() {
+        use crate::memory::agent::{AgentMemory, Author, EntryDraft, MemoryCategory};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = RunConfig {
+            agent_memory: true,
+            ..Default::default()
+        };
+        config.alarms.interactive = true;
+        let store = AgentMemory::open_default().unwrap();
+        let thread = ExtensionData::new("memory size");
+        let call = |tool, args| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request(tool, args),
+                0,
+                None,
+            )
+        };
+        for (name, size) in [
+            ("long", 32 * 1024),
+            ("first", 20 * 1024),
+            ("second", 20 * 1024),
+        ] {
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: "Test entry".into(),
+                        kind: MemoryCategory::User,
+                        project: None,
+                        body: "placeholder".into(),
+                    },
+                    Author::Person,
+                )
+                .unwrap();
+            let path = store.entries_dir().join(format!("{name}.md"));
+            let raw = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, raw.replace("placeholder", &"x".repeat(size))).unwrap();
+        }
+        for names in [vec!["first", "second"], vec!["long"]] {
+            let result = call("memory_read", json!({"names": names}));
+            assert!(result.output.unwrap().ends_with("\n[cut at 32 KiB]"));
+        }
+        for (name, expected) in [
+            (
+                "second",
+                "second changed since you last read it, or you have not read it; read it again before changing it.",
+            ),
+            (
+                "long",
+                "long is too long to read in full here, so it cannot be changed from here; the person can edit or delete it on /memory.",
+            ),
+        ] {
+            let update = call(
+                "memory_write",
+                json!({"action":"update", "name":name, "description":"Test", "type":"user", "project":"none", "body":"changed"}),
+            );
+            let delete = call("memory_write", json!({"action":"delete", "name":name}));
+            assert_eq!(update.error.as_deref(), Some(expected));
+            assert_eq!(delete.error.as_deref(), Some(expected));
+        }
+        assert_eq!(
+            call("memory_read", json!({"names":["second"]})).status,
+            ToolStatus::Completed
+        );
+        assert_eq!(
+            call("memory_write", json!({"action":"delete", "name":"second"})).status,
+            ToolStatus::Completed
+        );
+    }
+
+    #[test]
+    fn agent_memory_tools_refuse_writes_from_a_replayable_fork_before_opening_the_store() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        let prefix = deepanvil_core::conversation::ProviderForkPrefix {
+            model: "deepseek-flash".into(),
+            endpoint: "https://api.deepseek.com".into(),
+            reasoning_effort: config.reasoning_effort,
+            messages: vec![json!({"role":"system","content":"parent prompt"}).to_string()],
+            tools: vec![json!({"type":"function","function":{"name":"memory_write"}})],
+            estimated_tokens: 3,
+            system_messages: vec![],
+            redacted: false,
+        };
+        let mut child = crate::child_agent_types::ChildAgentRequest::new(
+            "child".into(),
+            deepanvil_core::subagent_types::SubagentType::General,
+            None,
+            1,
+            false,
+        );
+        child.fork_prefix = Some(Arc::new(prefix));
+        let setup = crate::child_agent_loop_setup::try_prepare_child_agent_conversation(
+            &config,
+            &child,
+            home.path(),
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+        )
+        .unwrap();
+        let replay = setup.conversation.fork_prefix.unwrap();
+        let name = replay.tools[0]["function"]["name"].as_str().unwrap();
+        let create = memory_tool_request(
+            name,
+            json!({"action":"create","name":"unexpected","description":"Test","type":"user","project":"none","body":"Test"}),
+        );
+        let thread = ExtensionData::new("fork-child");
+        for (depth, task) in [(child.depth, Some("fork")), (0, Some("task"))] {
+            let result = dispatch_thread_tool(home.path(), &config, &thread, &create, depth, task);
+            assert_eq!(
+                result.error.as_deref(),
+                Some("Memory can be changed only in the main conversation of the terminal UI.")
+            );
+            assert!(!home.path().join("memory").exists());
+        }
+    }
+
+    #[test]
+    fn alarm_router_sets_lists_and_cancels_alarms() {
+        use serde_json::json;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let thread_store = ExtensionData::new("alarm-thread");
+        let store = crate::alarms::AlarmStore::restore(None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00+00:00")
+            .unwrap()
+            .timestamp_millis();
+        let tick = std::sync::atomic::AtomicI64::new(now);
+        store.set_clock(Arc::new(move || {
+            tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }));
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        let run = |args: serde_json::Value, depth, task_id| {
+            let request = tool_types::ToolRequest {
+                id: "router-alarm".into(),
+                name: ToolName::Alarm,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(args.to_string()),
+            };
+            dispatch_thread_tool(cwd.path(), &config, &thread_store, &request, depth, task_id)
+        };
+        let failed = |result: tool_types::ToolResult, expected: &str| {
+            assert_eq!(result.status, ToolStatus::Failed);
+            assert_eq!(result.error.as_deref(), Some(expected));
+        };
+        let completed = |result: tool_types::ToolResult, expected: &str| {
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            assert_eq!(result.output.as_deref(), Some(expected));
+        };
+        let refusal = "Alarms are available only in the main conversation of the terminal UI.";
+        let set = json!({"action":"set", "in_minutes":10, "note":"look at CI run 123"});
+        failed(run(set.clone(), 0, None), refusal);
+        thread_store.insert(Arc::clone(&store));
+        failed(run(set.clone(), 1, None), refusal);
+        failed(run(set.clone(), 0, Some("task-child")), refusal);
+        let mut restricted_config = config.clone();
+        restricted_config.subagents.inherited_tools = Some(vec!["alarm".into()]);
+        failed(
+            dispatch_thread_tool(
+                cwd.path(),
+                &restricted_config,
+                &thread_store,
+                &tool_types::ToolRequest {
+                    id: "router-alarm-restricted".into(),
+                    name: ToolName::Alarm,
+                    action: ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some(set.to_string()),
+                },
+                0,
+                None,
+            ),
+            refusal,
+        );
+        let timing_error =
+            "Specify exactly one of in_minutes or at (HH:MM or YYYY-MM-DD HH:MM in local time).";
+        failed(
+            run(
+                json!({"action":"set", "in_minutes":10, "at":"14:32", "note":"CI"}),
+                0,
+                None,
+            ),
+            timing_error,
+        );
+        failed(
+            run(json!({"action":"set", "note":"CI"}), 0, None),
+            timing_error,
+        );
+        failed(
+            run(
+                json!({"action":"set", "in_minutes":10, "note":"字".repeat(501)}),
+                0,
+                None,
+            ),
+            "An alarm's note can be at most 500 characters.",
+        );
+        assert!(store.list().is_empty());
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "No alarms are pending.",
+        );
+        completed(
+            run(set, 0, None),
+            "Alarm a1 set for 2026-12-01 14:32 (in 10 min). 1 pending.",
+        );
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "a1 · due 2026-12-01 14:32 (in 10 min) · look at CI run 123",
+        );
+        completed(
+            run(
+                json!({"action":"set", "in_minutes":1, "note":"check deploy"}),
+                0,
+                None,
+            ),
+            "Alarm a2 set for 2026-12-01 14:23 (in 1 min). 2 pending.",
+        );
+        completed(
+            run(json!({"action":"list"}), 0, None),
+            "a2 · due 2026-12-01 14:23 (in 1 min) · check deploy\na1 · due 2026-12-01 14:32 (in 10 min) · look at CI run 123",
+        );
+        completed(
