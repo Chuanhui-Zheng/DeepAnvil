@@ -702,3 +702,707 @@ pub(crate) fn command_execution_completed_item(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProjectedCommandExecutionCompletion {
+    id: String,
+    tool: String,
+    command: Option<String>,
+    status: Value,
+    aggregated_output: Value,
+    error: Value,
+    exit_code: Value,
+    truncated: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type")]
+pub(crate) enum ProjectedCommandExecutionThreadItem {
+    #[serde(rename = "commandExecution")]
+    Started {
+        id: String,
+        tool: String,
+        command: Option<String>,
+        status: String,
+    },
+    #[serde(rename = "commandExecution")]
+    Completed {
+        id: String,
+        tool: String,
+        command: Option<String>,
+        status: Value,
+        #[serde(rename = "aggregatedOutput")]
+        aggregated_output: Value,
+        error: Value,
+        #[serde(rename = "exitCode")]
+        exit_code: Value,
+        truncated: Value,
+    },
+}
+
+impl ProjectedCommandExecutionThreadItem {
+    pub(crate) fn started(
+        id: impl Into<String>,
+        tool: impl Into<String>,
+        command: Option<impl Into<String>>,
+    ) -> Self {
+        Self::Started {
+            id: id.into(),
+            tool: tool.into(),
+            command: command.map(Into::into),
+            status: "in_progress".to_string(),
+        }
+    }
+
+    pub(crate) fn completed(completion: ProjectedCommandExecutionCompletion) -> Self {
+        Self::Completed {
+            id: completion.id,
+            tool: completion.tool,
+            command: completion.command,
+            status: completion.status,
+            aggregated_output: completion.aggregated_output,
+            error: completion.error,
+            exit_code: completion.exit_code,
+            truncated: completion.truncated,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_value(self) -> Value {
+        serde_json::to_value(self).expect("projected command execution thread item serializes")
+    }
+}
+
+pub(crate) fn persisted_command_execution_started_item(
+    id: impl Into<String>,
+    tool: impl Into<String>,
+    command: Value,
+) -> Value {
+    json!({
+        "id": id.into(),
+        "type": "commandExecution",
+        "tool": tool.into(),
+        "command": command,
+        "cwd": Value::Null,
+        "processId": Value::Null,
+        "source": Value::Null,
+        "status": "in_progress",
+        "commandActions": [],
+        "aggregatedOutput": Value::Null,
+        "error": Value::Null,
+        "exitCode": Value::Null,
+        "durationMs": Value::Null,
+    })
+}
+
+pub(crate) fn persisted_command_execution_completed_item(
+    started: &Value,
+    status: Value,
+    aggregated_output: Value,
+    error: Value,
+    truncated: Value,
+) -> Value {
+    let mut item = started.clone();
+    item["status"] = status;
+    item["aggregatedOutput"] = aggregated_output;
+    item["error"] = error;
+    if !truncated.is_null() {
+        item["truncated"] = truncated;
+    }
+    item
+}
+
+pub(crate) fn file_change_started_item(
+    id: impl Into<String>,
+    path: Option<impl Into<String>>,
+    kind: impl Into<String>,
+    diff: Value,
+) -> Value {
+    ProjectedThreadItem::from(ProjectedFileChangeThreadItem::started(id, path, kind, diff))
+        .into_value()
+}
+
+pub(crate) fn file_change_completed_item(
+    id: impl Into<String>,
+    path: Option<impl Into<String>>,
+    kind: impl Into<String>,
+    status: Value,
+    diff: Value,
+) -> Value {
+    ProjectedThreadItem::from(ProjectedFileChangeThreadItem::completed(
+        ProjectedFileChangeCompletion {
+            id: id.into(),
+            path: path.map(Into::into),
+            kind: kind.into(),
+            status,
+            diff,
+        },
+    ))
+    .into_value()
+}
+
+pub(crate) fn persisted_file_change_started_item(
+    tool_call_id: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Option<Value> {
+    Some(file_change_started_item(
+        format!("{tool_call_id}:file-change"),
+        file_change_path(tool, arguments),
+        file_change_kind(tool)?,
+        Value::from(String::new()),
+    ))
+}
+
+pub(crate) fn persisted_file_change_completed_item(started: &Value, status: Value) -> Value {
+    let mut item = started.clone();
+    item["status"] = status;
+    item
+}
+
+pub(crate) fn complete_projected_tool_item(item: &mut Value, result: &Value) {
+    let content = result["content"].as_str().unwrap_or_default();
+    if let Some((status, failure)) = tool_failure_from_result(result)
+        .or_else(|| parse_tool_failure_content(content).map(|failure| ("failed", failure)))
+    {
+        rebuild_completed_projected_tool_item(item, status, result, Value::Null, failure);
+        return;
+    }
+
+    rebuild_completed_projected_tool_item(
+        item,
+        "completed",
+        result,
+        mcp_result_from_content(content),
+        Value::Null,
+    );
+}
+
+fn file_change_kind(tool: &str) -> Option<&'static str> {
+    match tool {
+        "edit" => Some("edit"),
+        "write_file" => Some("write"),
+        _ => None,
+    }
+}
+
+fn file_change_path(tool: &str, arguments: &Value) -> Option<String> {
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("target").and_then(Value::as_str))?
+        .trim();
+    if path.is_empty() {
+        return None;
+    }
+    match tool {
+        "edit" | "write_file" => Some(path.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn workflow_started_item(
+    id: impl Into<String>,
+    task_id: impl Into<String>,
+    workflow_name: impl Into<String>,
+    task: Value,
+) -> Value {
+    ProjectedThreadItem::from(ProjectedWorkflowThreadItem::started(
+        id,
+        task_id,
+        workflow_name,
+        task,
+    ))
+    .into_value()
+}
+
+pub(crate) fn workflow_completed_item(
+    id: impl Into<String>,
+    task_id: impl Into<String>,
+    workflow_name: impl Into<String>,
+    status: impl Into<String>,
+    result: Value,
+    error: Value,
+    task: Value,
+) -> Value {
+    ProjectedThreadItem::from(ProjectedWorkflowThreadItem::completed(
+        ProjectedWorkflowCompletion {
+            id: id.into(),
+            task_id: task_id.into(),
+            workflow_name: workflow_name.into(),
+            status: status.into(),
+            result,
+            error,
+            task,
+        },
+    ))
+    .into_value()
+}
+
+pub(crate) fn tool_error_object(message: &str, exit_code: Option<i64>) -> Value {
+    let mut error =
+        serde_json::Map::from_iter([("message".to_string(), Value::from(message.to_string()))]);
+    if let Some(exit_code) = exit_code {
+        error.insert("exitCode".to_string(), Value::from(exit_code));
+    }
+    Value::Object(error)
+}
+
+pub(crate) fn tool_error_object_from_value(message: &str, value: &Value) -> Value {
+    tool_error_object(
+        message,
+        value
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .or_else(|| value.get("exitCode").and_then(Value::as_i64)),
+    )
+}
+
+pub(crate) fn tool_status_is_completed(payload: &Value) -> bool {
+    payload["status"].as_str() == Some("completed")
+}
+
+fn rebuild_completed_projected_tool_item(
+    item: &mut Value,
+    status: &str,
+    result: &Value,
+    mcp_result: Value,
+    error: Value,
+) {
+    if item["type"] == "mcpToolCall" {
+        *item = mcp_tool_completed_item(
+            item["id"].as_str().unwrap_or_default(),
+            item["server"].as_str().unwrap_or_default(),
+            item["tool"].as_str().unwrap_or_default(),
+            status,
+            item["arguments"].clone(),
+            mcp_result,
+            error,
+        );
+        copy_truncated_metadata(item, result);
+        copy_terminal_metadata(item, result);
+        return;
+    }
+
+    if item["type"] == "dynamicToolCall" {
+        let content_items = if status == "completed" {
+            json!([{
+                "type": "text",
+                "text": result["content"].as_str().unwrap_or_default(),
+            }])
+        } else {
+            Value::Null
+        };
+        *item = dynamic_tool_completed_item(
+            item["id"].as_str().unwrap_or_default(),
+            item["tool"].as_str().unwrap_or_default(),
+            status,
+            item["arguments"].clone(),
+            content_items,
+            status == "completed",
+            error,
+        );
+        copy_truncated_metadata(item, result);
+        copy_terminal_metadata(item, result);
+        return;
+    }
+
+    if item["type"] == "commandExecution" {
+        let content = result["content"].as_str().unwrap_or_default();
+        let unified_exec =
+            unified_exec_projection(item["tool"].as_str().unwrap_or_default(), content);
+        let projected_status = unified_exec
+            .as_ref()
+            .map(|projection| projection.status.clone())
+            .unwrap_or_else(|| Value::from(status.to_string()));
+        let projected_output = unified_exec
+            .as_ref()
+            .map(|projection| projection.output.clone())
+            .unwrap_or_else(|| {
+                if status == "completed" {
+                    Value::from(content.to_string())
+                } else {
+                    Value::Null
+                }
+            });
+        let projected_error = unified_exec
+            .as_ref()
+            .map(|projection| projection.error.clone())
+            .unwrap_or_else(|| {
+                if status == "completed" {
+                    Value::Null
+                } else {
+                    error
+                }
+            });
+        let projected_truncated = unified_exec
+            .as_ref()
+            .map(|projection| projection.truncated.clone())
+            .unwrap_or_else(|| truncated_metadata(result));
+        *item = persisted_command_execution_completed_item(
+            item,
+            projected_status,
+            projected_output,
+            projected_error,
+            projected_truncated,
+        );
+        if let Some(projection) = unified_exec {
+            item["exitCode"] = projection.exit_code;
+        }
+        copy_terminal_metadata(item, result);
+        return;
+    }
+
+    if item["type"] == "fileChange" {
+        *item = persisted_file_change_completed_item(item, Value::from(status.to_string()));
+        if matches!(status, "cancelled" | "indeterminate") {
+            item["error"] = error;
+        }
+        copy_terminal_metadata(item, result);
+        return;
+    }
+
+    let content = result["content"].as_str().unwrap_or_default();
+    item["status"] = Value::from(status.to_string());
+    copy_truncated_metadata(item, result);
+    item["result"] = if status == "completed" {
+        Value::from(content.to_string())
+    } else {
+        Value::Null
+    };
+    item["error"] = error;
+    copy_terminal_metadata(item, result);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnifiedExecProjection {
+    pub(crate) status: Value,
+    pub(crate) output: Value,
+    pub(crate) error: Value,
+    pub(crate) exit_code: Value,
+    pub(crate) truncated: Value,
+}
+
+/// Projects a command tool result into the terminal transcript item.
+///
+/// Every command now reports the same shape regardless of which task tool
+/// produced it, so one projection covers starts, reads, waits, and input.
+pub(crate) fn unified_exec_projection(tool: &str, content: &str) -> Option<UnifiedExecProjection> {
+    if !matches!(tool, "bash" | "task_read_output" | "task_send_input") {
+        return None;
+    }
+    let content = content
+        .strip_suffix("\n[output truncated]")
+        .unwrap_or(content);
+    let value: Value = serde_json::from_str(content).ok()?;
+    let status = value.get("status")?.as_str()?;
+    let output = value
+        .get("output")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let error = matches!(status, "failed" | "cancelled" | "stopped")
+        .then_some(output)
+        .filter(|error| !error.is_empty())
+        .map(|error| tool_error_object_from_value(error, &value))
+        .unwrap_or(Value::Null);
+    Some(UnifiedExecProjection {
+        status: Value::from(status.to_string()),
+        output: Value::from(output.to_string()),
+        error,
+        exit_code: value.get("exit_code").cloned().unwrap_or(Value::Null),
+        truncated: value
+            .get("truncated")
+            .cloned()
+            .filter(|value| value.as_bool() == Some(true))
+            .unwrap_or(Value::Null),
+    })
+}
+
+fn truncated_metadata(result: &Value) -> Value {
+    if result["truncated"].as_bool() == Some(true) {
+        Value::from(true)
+    } else {
+        Value::Null
+    }
+}
+
+fn copy_truncated_metadata(item: &mut Value, result: &Value) {
+    if result["truncated"].as_bool() == Some(true) {
+        item["truncated"] = Value::from(true);
+    }
+}
+
+fn copy_terminal_metadata(item: &mut Value, result: &Value) {
+    for field in ["kind", "terminalSource", "invocationStarted"] {
+        if let Some(value) = result.get(field) {
+            item[field] = value.clone();
+        }
+    }
+}
+
+fn tool_failure_from_result(result: &Value) -> Option<(&'static str, Value)> {
+    let status = match result["status"].as_str()? {
+        "completed" => return None,
+        "failed" => "failed",
+        "denied" => "denied",
+        "not_implemented" => "not_implemented",
+        "cancelled" => "cancelled",
+        "indeterminate" => "indeterminate",
+        _ => "failed",
+    };
+    let message = result["error"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .or_else(|| {
+            result["content"]
+                .as_str()
+                .filter(|message| !message.is_empty())
+        })
+        .unwrap_or("tool call failed");
+    Some((status, tool_error_object_from_value(message, result)))
+}
+
+fn parse_tool_failure_content(content: &str) -> Option<Value> {
+    if let Some(message) = content.strip_prefix("ERROR: ") {
+        return Some(json!({ "message": message }));
+    }
+
+    let value = serde_json::from_str::<Value>(content).ok()?;
+    if value.get("status").and_then(Value::as_str) != Some("failed") {
+        return None;
+    }
+    let message = value
+        .get("error")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .unwrap_or("tool call failed");
+    Some(tool_error_object_from_value(message, &value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_result_from_content_preserves_structured_payload_shape() {
+        let result = mcp_result_from_content(
+            r#"{"content":[{"type":"text","text":"ok"}],"structuredContent":{"answer":42},"_meta":{"trace":"abc"}}"#,
+        );
+
+        assert_eq!(result["content"][0]["text"], "ok");
+        assert_eq!(result["structuredContent"]["answer"], 42);
+        assert_eq!(result["_meta"]["trace"], "abc");
+    }
+
+    #[test]
+    fn tool_error_object_uses_camel_case_exit_code() {
+        let error = tool_error_object("failed", Some(42));
+
+        assert_eq!(error["message"], "failed");
+        assert_eq!(error["exitCode"], 42);
+        assert!(error.get("exit_code").is_none());
+    }
+
+    #[test]
+    fn tool_error_object_from_value_normalizes_exit_code_field_names() {
+        let snake_case = tool_error_object_from_value(
+            "failed",
+            &json!({
+                "exit_code": 17,
+            }),
+        );
+        let camel_case = tool_error_object_from_value(
+            "failed",
+            &json!({
+                "exitCode": 18,
+            }),
+        );
+
+        assert_eq!(snake_case["exitCode"], 17);
+        assert!(snake_case.get("exit_code").is_none());
+        assert_eq!(camel_case["exitCode"], 18);
+    }
+
+    #[test]
+    fn tool_status_is_completed_only_accepts_completed_status() {
+        assert!(tool_status_is_completed(&json!({ "status": "completed" })));
+        assert!(!tool_status_is_completed(&json!({ "status": "failed" })));
+        assert!(!tool_status_is_completed(&json!({ "status": Value::Null })));
+    }
+
+    #[test]
+    fn mcp_tool_started_item_projects_codex_style_shape() {
+        let item = mcp_tool_started_item("call-1", "server", "search", json!({ "q": "deepanvil" }));
+
+        assert_eq!(item["id"], "call-1");
+        assert_eq!(item["type"], "mcpToolCall");
+        assert_eq!(item["server"], "server");
+        assert_eq!(item["tool"], "search");
+        assert_eq!(item["status"], "in_progress");
+        assert_eq!(item["arguments"]["q"], "deepanvil");
+        assert!(item["result"].is_null());
+        assert!(item["error"].is_null());
+    }
+
+    #[test]
+    fn dynamic_tool_started_item_projects_codex_style_shape() {
+        let item = dynamic_tool_started_item("call-2", "web_search", json!({ "query": "deepanvil" }));
+
+        assert_eq!(item["id"], "call-2");
+        assert_eq!(item["type"], "dynamicToolCall");
+        assert!(item["namespace"].is_null());
+        assert_eq!(item["tool"], "web_search");
+        assert_eq!(item["status"], "in_progress");
+        assert_eq!(item["arguments"]["query"], "deepanvil");
+        assert!(item["contentItems"].is_null());
+        assert!(item["success"].is_null());
+        assert!(item["error"].is_null());
+    }
+
+    #[test]
+    fn persisted_message_thread_item_projects_existing_thread_store_shape() {
+        let system = persisted_message_thread_item(ProjectedPersistedMessageThreadItem::system(
+            "system context",
+        ));
+        let user =
+            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user("hello"));
+        let assistant =
+            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::assistant(
+                Some("answer".to_string()),
+                Some("reasoning".to_string()),
+                vec![json!({
+                    "id": "call-1",
+                    "function_name": "bash",
+                    "arguments": "{\"command\":\"cargo test\"}"
+                })],
+            ));
+        let tool = persisted_message_thread_item(ProjectedPersistedMessageThreadItem::tool(
+            "call-1", "ok",
+        ));
+
+        assert_eq!(
+            system,
+            json!({
+                "role": "system",
+                "content": "system context",
+            })
+        );
+        assert_eq!(
+            user,
+            json!({
+                "role": "user",
+                "content": "hello",
+            })
+        );
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["content"], "answer");
+        assert_eq!(assistant["reasoningContent"], "reasoning");
+        assert_eq!(assistant["toolCalls"][0]["id"], "call-1");
+        assert_eq!(
+            tool,
+            json!({
+                "role": "tool",
+                "toolCallId": "call-1",
+                "content": "ok",
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_tool_completed_item_projects_success_shape() {
+        let item = mcp_tool_completed_item(
+            "call-3",
+            "server",
+            "search",
+            "completed",
+            json!({ "q": "deepanvil" }),
+            mcp_result_from_content(
+                r#"{"content":[{"type":"text","text":"found"}],"structuredContent":{"count":1},"_meta":{"source":"test"}}"#,
+            ),
+            Value::Null,
+        );
+
+        assert_eq!(item["id"], "call-3");
+        assert_eq!(item["type"], "mcpToolCall");
+        assert_eq!(item["server"], "server");
+        assert_eq!(item["tool"], "search");
+        assert_eq!(item["status"], "completed");
+        assert_eq!(item["arguments"]["q"], "deepanvil");
+        assert_eq!(item["result"]["content"][0]["text"], "found");
+        assert_eq!(item["result"]["structuredContent"]["count"], 1);
+        assert_eq!(item["result"]["_meta"]["source"], "test");
+        assert!(item["error"].is_null());
+    }
+
+    #[test]
+    fn mcp_tool_completed_item_projects_failure_shape() {
+        let item = mcp_tool_completed_item(
+            "call-4",
+            "server",
+            "search",
+            "failed",
+            json!({ "q": "deepanvil" }),
+            Value::Null,
+            tool_error_object("timeout", Some(124)),
+        );
+
+        assert_eq!(item["id"], "call-4");
+        assert_eq!(item["type"], "mcpToolCall");
+        assert_eq!(item["status"], "failed");
+        assert_eq!(item["arguments"]["q"], "deepanvil");
+        assert!(item["result"].is_null());
+        assert_eq!(item["error"]["message"], "timeout");
+        assert_eq!(item["error"]["exitCode"], 124);
+    }
+
+    #[test]
+    fn projected_mcp_tool_thread_item_serializes_current_wire_shapes() {
+        assert_eq!(
+            ProjectedMcpToolThreadItem::started(
+                "call-1",
+                "server",
+                "search",
+                json!({ "q": "deepanvil" })
+            )
+            .into_value(),
+            mcp_tool_started_item("call-1", "server", "search", json!({ "q": "deepanvil" }))
+        );
+        assert_eq!(
+            ProjectedMcpToolThreadItem::completed(ProjectedMcpToolCompletion {
+                id: "call-4".to_string(),
+                server: "server".to_string(),
+                tool: "search".to_string(),
+                status: "failed".to_string(),
+                arguments: json!({ "q": "deepanvil" }),
+                result: Value::Null,
+                error: tool_error_object("timeout", Some(124)),
+            })
+            .into_value(),
+            mcp_tool_completed_item(
+                "call-4",
+                "server",
+                "search",
+                "failed",
+                json!({ "q": "deepanvil" }),
+                Value::Null,
+                tool_error_object("timeout", Some(124)),
+            )
+        );
+    }
+
+    #[test]
+    fn dynamic_tool_completed_item_projects_success_shape() {
+        let item = dynamic_tool_completed_item(
+            "call-5",
+            "deploy",
+            "completed",
+            json!({ "env": "staging" }),
+            json!([{ "type": "text", "text": "deployed" }]),
+            true,
+            Value::Null,
+        );
+
+        assert_eq!(item["id"], "call-5");
+        assert_eq!(item["type"], "dynamicToolCall");
+        assert!(item["namespace"].is_null());
+        assert_eq!(item["tool"], "deploy");
+        assert_eq!(item["status"], "completed");
+        assert_eq!(item["arguments"]["env"], "staging");
