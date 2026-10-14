@@ -3082,3 +3082,774 @@ fn workflow_phase_summaries(state: &WorkflowRunState) -> Vec<WorkflowPhaseTaskSu
 
 fn now_ms() -> i64 {
     SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn workflow_agent_uses_worktree(opts: &Value) -> bool {
+    opts.get("isolation").and_then(Value::as_str) == Some("worktree")
+}
+
+fn prepare_workflow_child_worktree(
+    source: Option<&PreparedContinuation>,
+    isolation: crate::subagent::SubagentIsolation,
+    parent_cwd: &std::path::Path,
+) -> Result<WorkflowChildWorktree, String> {
+    if let Some(source) = source {
+        let effective_cwd = PathBuf::from(&source.compatibility.effective_cwd);
+        if !effective_cwd.is_dir() {
+            return Err(
+                "continuation_incompatible: inherited workflow child cwd is missing or not a directory"
+                    .to_string(),
+            );
+        }
+        return match isolation {
+            crate::subagent::SubagentIsolation::None => {
+                Ok(WorkflowChildWorktree::Plain(effective_cwd))
+            }
+            crate::subagent::SubagentIsolation::Worktree => source
+                .compatibility
+                .worktree
+                .clone()
+                .map(WorkflowChildWorktree::Inherited)
+                .ok_or_else(|| {
+                    "continuation_incompatible: workflow worktree binding is missing".to_string()
+                }),
+        };
+    }
+    match isolation {
+        crate::subagent::SubagentIsolation::None => {
+            Ok(WorkflowChildWorktree::Plain(parent_cwd.to_path_buf()))
+        }
+        crate::subagent::SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd)
+            .map(WorkflowChildWorktree::Fresh)
+            .map_err(|error| format!("failed to create workflow child worktree: {error}")),
+    }
+}
+
+fn commit_workflow_terminal(
+    coordinator: &ChildAgentCoordinator,
+    lease: &crate::agent_continuation::ContinuationLease,
+    shared_revision: &Arc<Mutex<crate::agent_continuation::ContinuationRevision>>,
+    terminal: AgentTerminal,
+) -> Result<ContinuationProjection, AgentContinuationError> {
+    let mut revision = shared_revision
+        .lock()
+        .map_err(|_| AgentContinuationError::Persistence {
+            message: "workflow continuation revision lock is poisoned".to_string(),
+        })?;
+    let projection =
+        commit_continuation_write_with_retry(coordinator, lease, *revision, |revision| {
+            coordinator.commit_terminal(lease, revision, terminal.clone())
+        })?;
+    *revision = projection.revision;
+    Ok(projection)
+}
+
+fn task_continuation_summary(projection: &ContinuationProjection) -> TaskContinuationSummary {
+    TaskContinuationSummary {
+        continuation_id: projection.continuation_id.to_string(),
+        attempt_id: projection.attempt_id.to_string(),
+        checkpoint_id: projection.checkpoint_id.as_ref().map(ToString::to_string),
+        revision: projection.revision.get(),
+        resumable: projection.resumable,
+        indeterminate: projection.indeterminate,
+    }
+}
+
+fn workflow_continuation_error(message: String) -> WorkflowChildAgentCallError {
+    WorkflowChildAgentCallError {
+        message,
+        usage: None,
+        retryable: false,
+        cancelled: false,
+        tool_events: Vec::new(),
+        task: None,
+        continuation: None,
+        budget_usage: None,
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn workflow_agent_execution_policy(
+    call: &AgentCall,
+    workflow_limits: &deepanvil_core::config::WorkflowConfig,
+) -> WorkflowAgentExecutionPolicy {
+    let mut policy = WorkflowAgentExecutionPolicy {
+        max_agent_retries: workflow_limits.max_agent_retries,
+        max_agent_tokens: workflow_limits.max_agent_tokens,
+        allowed_tools: None,
+        tool_policy_label: None,
+    };
+
+    if let Some(team) = workflow_agent_team(&call.opts)
+        && let Some(team_policy) = workflow_limits.teams.get(&team)
+    {
+        policy.tool_policy_label = Some(format!("workflow team '{team}'"));
+        if let Some(max_agent_retries) = team_policy.max_agent_retries {
+            policy.max_agent_retries = max_agent_retries;
+        }
+        if let Some(max_agent_tokens) = team_policy.max_agent_tokens {
+            policy.max_agent_tokens = Some(max_agent_tokens);
+        }
+        if let Some(allowed_tools) = &team_policy.allowed_tools {
+            policy.allowed_tools = Some(allowed_tools.clone());
+        }
+    }
+
+    policy
+}
+
+/// Whether the tool `name` reads content from outside the workspace: the
+/// web, an MCP server, or the screen. Only a name is known here, and a server
+/// loaded eagerly can have a tool named like DeepAnvil's loader of on-demand
+/// tools, so every MCP tool counts.
+fn reads_outside(name: &str) -> bool {
+    matches!(
+        name,
+        "web_fetch"
+            | "web_search"
+            | "computer"
+            | "read_mcp_resource"
+            | "list_mcp_resources"
+            | "list_mcp_resource_templates"
+    ) || name.starts_with("mcp__")
+}
+
+/// The first tool a workflow agent with these options has that reads
+/// content from outside the workspace, or that starts an agent that can.
+fn workflow_agent_outside_tool(
+    call: &AgentCall,
+    workflow_limits: &deepanvil_core::config::WorkflowConfig,
+) -> Option<String> {
+    let policy = workflow_agent_execution_policy(call, workflow_limits);
+    let mut tools = crate::child_agent_entrypoints::role_tool_ceiling(&SubagentType::General);
+    if let Some(ceiling) = &policy.allowed_tools {
+        tools.retain(|tool| ceiling.contains(tool));
+    }
+    tools
+        .into_iter()
+        .find(|tool| reads_outside(tool) || tool == "subagent")
+}
+
+/// The first call in an agent's tool events that read content from outside
+/// the workspace, named as the marker names it.
+fn outside_read_in_tool_events(events: &[WorkflowEvidenceToolEvent]) -> Option<String> {
+    events
+        .iter()
+        .find(|event| reads_outside(&event.name))
+        .map(|event| match event.target.as_deref().map(str::trim) {
+            Some(target) if !target.is_empty() => format!("{} {target}", event.name),
+            _ => event.name.clone(),
+        })
+}
+
+fn validate_workflow_agent_schema(call: &AgentCall, result: &Value) -> Result<(), String> {
+    let Some(schema) = call.opts.get("schema") else {
+        return Ok(());
+    };
+    validate_json_schema_subset(schema, result, "$").map_err(|error| {
+        format!(
+            "workflow agent output schema validation failed for {}: {error}",
+            call.call_id
+        )
+    })
+}
+
+fn is_retryable_child_agent_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    !(error.contains("disallows tool")
+        || error.contains("tool")
+        || error.contains("command")
+        || error.contains("mcp__")
+        || error.contains("mcp")
+        || error.contains("token budget")
+        || error.contains("tokens exceeded")
+        || error.contains("schema validation"))
+}
+
+fn append_worktree_outcome(output: &mut String, outcome: Option<&WorktreeOutcome>) {
+    if let Some(outcome) = outcome {
+        let status = if outcome.preserved {
+            "preserved"
+        } else {
+            "cleaned"
+        };
+        output.push_str(&format!(
+            "\n\nWorktree {status}: {}",
+            outcome.path.display()
+        ));
+    }
+}
+
+fn finish_workflow_child_worktree(
+    worktree: WorkflowChildWorktree,
+    output: &mut String,
+) -> Option<WorktreeOutcome> {
+    match worktree.finish() {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            output.push_str(&format!(
+                "\n\nWorkflow child reached terminal state, but worktree cleanup failed: {error}"
+            ));
+            None
+        }
+    }
+}
+
+fn apply_host_event_to_state(
+    event: &HostEvent,
+    state: &mut WorkflowRunState,
+    phase_agent_baselines: &mut std::collections::HashMap<String, u32>,
+    agent_events_seen: &mut u32,
+    completed_result: &mut Option<String>,
+    failed_error: &mut Option<String>,
+) {
+    match event {
+        HostEvent::PhaseStarted { name } => {
+            phase_agent_baselines.insert(name.clone(), *agent_events_seen);
+            state.phases.push(WorkflowPhaseRecord {
+                name: name.clone(),
+                status: WorkflowRunStatus::Running,
+                started_at_ms: Some(now_ms()),
+                completed_at_ms: None,
+                agent_count: 0,
+                error: None,
+                fallback: None,
+            });
+        }
+        HostEvent::PhaseCompleted { name } => {
+            if let Some(phase) = state
+                .phases
+                .iter_mut()
+                .rev()
+                .find(|phase| phase.name == *name)
+            {
+                phase.status = WorkflowRunStatus::Completed;
+                phase.completed_at_ms = Some(now_ms());
+                let baseline = phase_agent_baselines.get(name).copied().unwrap_or(0);
+                phase.agent_count = agent_events_seen.saturating_sub(baseline);
+            }
+        }
+        HostEvent::PhaseFailed {
+            name,
+            error,
+            fallback,
+        } => {
+            if let Some(phase) = state
+                .phases
+                .iter_mut()
+                .rev()
+                .find(|phase| phase.name == *name)
+            {
+                phase.status = WorkflowRunStatus::Failed;
+                phase.completed_at_ms = Some(now_ms());
+                let baseline = phase_agent_baselines.get(name).copied().unwrap_or(0);
+                phase.agent_count = agent_events_seen.saturating_sub(baseline);
+                phase.error = Some(error.clone());
+                phase.fallback = fallback.clone();
+            }
+        }
+        HostEvent::AgentCall { phase, .. } => {
+            *agent_events_seen += 1;
+            state.total_agent_count = *agent_events_seen;
+            if let Some(phase_name) = phase
+                && let Some(phase) = state
+                    .phases
+                    .iter_mut()
+                    .rev()
+                    .find(|phase| phase.name == *phase_name)
+            {
+                let baseline = phase_agent_baselines.get(phase_name).copied().unwrap_or(0);
+                phase.agent_count = agent_events_seen.saturating_sub(baseline);
+            }
+        }
+        HostEvent::WorkflowCompleted { result } => {
+            *completed_result = Some(result_to_summary(result));
+        }
+        HostEvent::WorkflowFailed { error } => {
+            if is_stop_requested_error(error) {
+                finalize_open_phases_as_stopped(
+                    &mut state.phases,
+                    phase_agent_baselines,
+                    *agent_events_seen,
+                );
+            } else {
+                finalize_open_phases_as_failed(
+                    &mut state.phases,
+                    phase_agent_baselines,
+                    *agent_events_seen,
+                );
+            }
+            *failed_error = Some(error.clone());
+        }
+    }
+}
+
+fn write_agent_transcript(
+    transcript_dir: &std::path::Path,
+    call: &AgentCall,
+    output: &str,
+    cached: bool,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(transcript_dir)?;
+    let path = transcript_dir.join(format!("{}.json", call.call_id));
+    let content = serde_json::json!({
+        "callId": call.call_id,
+        "callPath": call.call_path,
+        "phase": call.phase,
+        "prompt": call.prompt,
+        "opts": call.opts,
+        "cached": cached,
+        "result": output,
+    });
+    let encoded = serde_json::to_string_pretty(&content)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    fs::write(&path, encoded)?;
+    Ok(path)
+}
+
+fn result_to_summary(result: &Value) -> String {
+    match result {
+        Value::String(value) => value.clone(),
+        Value::Object(map) => summary_from_object_phases(map.get("phases"))
+            .or_else(|| summary_from_dsl_phases(map.get("phases")))
+            .or_else(|| {
+                map.get("result").and_then(|value| match value {
+                    Value::String(text) => Some(text.clone()),
+                    other => Some(result_to_summary(other)),
+                })
+            })
+            .or_else(|| {
+                map.get("prompt")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| result.to_string()),
+        Value::Null => String::new(),
+        value => value.to_string(),
+    }
+}
+
+fn summary_from_object_phases(phases: Option<&Value>) -> Option<String> {
+    let phases = phases?.as_object()?;
+    let mut parts = Vec::new();
+    for (name, phase_value) in phases {
+        if let Some(obj) = phase_value.as_object() {
+            if let Some(error) = obj.get("error").and_then(Value::as_str) {
+                parts.push(format!("{name}: {error}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("; "))
+}
+
+fn summary_from_dsl_phases(phases: Option<&Value>) -> Option<String> {
+    let phases = phases?.as_array()?;
+    for phase in phases.iter().rev() {
+        let Some(results) = phase.get("results").and_then(Value::as_array) else {
+            continue;
+        };
+        for result in results.iter().rev() {
+            let summary = result_to_summary(result);
+            if !summary.trim().is_empty() {
+                return Some(summary);
+            }
+        }
+    }
+    None
+}
+
+fn finalize_open_phases_as_failed(
+    phases: &mut [WorkflowPhaseRecord],
+    phase_agent_baselines: &std::collections::HashMap<String, u32>,
+    agent_events_seen: u32,
+) {
+    let completed_at_ms = now_ms();
+    for phase in phases.iter_mut().filter(|phase| {
+        phase.status == WorkflowRunStatus::Running && phase.completed_at_ms.is_none()
+    }) {
+        phase.status = WorkflowRunStatus::Failed;
+        phase.completed_at_ms = Some(completed_at_ms);
+        let baseline = phase_agent_baselines.get(&phase.name).copied().unwrap_or(0);
+        phase.agent_count = agent_events_seen.saturating_sub(baseline);
+    }
+}
+
+fn finalize_open_phases_as_stopped(
+    phases: &mut [WorkflowPhaseRecord],
+    phase_agent_baselines: &std::collections::HashMap<String, u32>,
+    agent_events_seen: u32,
+) {
+    let completed_at_ms = now_ms();
+    for phase in phases.iter_mut().filter(|phase| {
+        phase.status == WorkflowRunStatus::Running && phase.completed_at_ms.is_none()
+    }) {
+        phase.status = WorkflowRunStatus::Stopped;
+        phase.completed_at_ms = Some(completed_at_ms);
+        let baseline = phase_agent_baselines.get(&phase.name).copied().unwrap_or(0);
+        phase.agent_count = agent_events_seen.saturating_sub(baseline);
+    }
+}
+
+fn is_stop_requested_error(error: &str) -> bool {
+    error.contains(STOP_REQUESTED_ERROR)
+}
+
+fn workflow_agent_result(call: &AgentCall, result: Value, cached: bool) -> Value {
+    serde_json::json!({
+        "callId": call.call_id,
+        "callPath": call.call_path,
+        "phase": call.phase,
+        "prompt": call.prompt,
+        "opts": call.opts,
+        "cached": cached,
+        "result": result,
+    })
+}
+
+fn normalize_cached_agent_result(call: &AgentCall, cached_value: Value) -> Value {
+    match cached_value {
+        Value::Object(map)
+            if map.contains_key("callId")
+                && map.contains_key("callPath")
+                && map.contains_key("prompt")
+                && map.contains_key("cached") =>
+        {
+            Value::Object(map)
+        }
+        Value::Object(map) => Value::Object(map),
+        other => workflow_agent_result(call, other, true),
+    }
+}
+
+fn child_agent_output(prompt: &str, final_message: &str) -> String {
+    if final_message.contains(prompt) {
+        final_message.to_string()
+    } else if final_message.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n\n{final_message}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::agent_child::ChildAgentResult;
+    use crate::cost::CostTracker;
+    use deepanvil_core::approval_rules::PermissionRule;
+    use deepanvil_core::approval_types::{ApprovalMode, Decision};
+    use deepanvil_core::config::{
+        ActivePermissionProfile, AdditionalWorkingDirectory, HistoryMode, OutputFormat,
+        ProviderKind, ToolConfig, WorkflowConfig,
+    };
+    use deepanvil_core::mcp_types::McpServerConfig;
+    use deepanvil_core::model::ModelSelection;
+    use tempfile::tempdir;
+
+    #[test]
+    fn inherited_workflow_worktree_is_preserved_on_finish() {
+        let worktree = WorkflowChildWorktree::Inherited(WorktreeBinding {
+            repo_root: "/missing/repo".to_string(),
+            path: "/missing/inherited-worktree".to_string(),
+        });
+
+        let outcome = worktree
+            .finish()
+            .expect("inherited worktree finish")
+            .expect("worktree outcome");
+
+        assert!(outcome.preserved);
+        assert_eq!(outcome.path, PathBuf::from("/missing/inherited-worktree"));
+    }
+
+    #[test]
+    fn workflow_child_config_preserves_parent_approval_mode() {
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::Suggest;
+        let delegation = DelegationSnapshot::from_config(&config);
+
+        let child_config = WorkflowRunner::workflow_child_config(&config, &delegation);
+        assert_eq!(child_config.approval_mode, ApprovalMode::Suggest);
+    }
+
+    #[test]
+    fn workflow_child_config_preserves_parent_plan_mode() {
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::Plan;
+        let delegation = DelegationSnapshot::from_config(&config);
+
+        let child_config = WorkflowRunner::workflow_child_config(&config, &delegation);
+        assert_eq!(child_config.approval_mode, ApprovalMode::Plan);
+    }
+
+    #[test]
+    fn workflow_child_config_applies_immutable_delegation_policy_snapshot() {
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::Plan;
+        config.active_permission_profile =
+            Some(ActivePermissionProfile::new("strict", None::<String>));
+        config.runtime_workspace_roots = Some(vec![PathBuf::from("/captured")]);
+        config
+            .permission_rules
+            .rules
+            .push(PermissionRule::new("bash", "cargo *", Decision::Allow));
+        config
+            .additional_working_directories
+            .push(AdditionalWorkingDirectory::new(
+                "/captured-extra",
+                "workflow",
+            ));
+        config.model = ModelSelection::parse(Some("deepseek-flash".to_string())).unwrap();
+        let delegation = DelegationSnapshot::from_config(&config);
+
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.active_permission_profile = None;
+        config.runtime_workspace_roots = Some(vec![PathBuf::from("/mutated")]);
+        config.permission_rules = Default::default();
+        config.additional_working_directories.clear();
+        config.model = ModelSelection::parse(Some("deepseek-v4-pro".to_string())).unwrap();
+
+        let child_config = WorkflowRunner::workflow_child_config(&config, &delegation);
+
+        assert_eq!(child_config.approval_mode, ApprovalMode::Plan);
+        assert_eq!(
+            child_config.active_permission_profile,
+            Some(ActivePermissionProfile::new("strict", None::<String>))
+        );
+        assert_eq!(
+            child_config.runtime_workspace_roots,
+            Some(vec![PathBuf::from("/captured")])
+        );
+        assert_eq!(child_config.permission_rules.rules.len(), 1);
+        assert_eq!(child_config.additional_working_directories.len(), 1);
+        assert_eq!(child_config.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(child_config.output_format, OutputFormat::Jsonl);
+    }
+
+    #[test]
+    fn workflow_child_config_disables_interactive_text_prompts() {
+        let mut config = test_run_config();
+        config.output_format = OutputFormat::Text;
+        let delegation = DelegationSnapshot::from_config(&config);
+
+        let child_config = WorkflowRunner::workflow_child_config(&config, &delegation);
+        assert_eq!(child_config.output_format, OutputFormat::Jsonl);
+    }
+
+    #[test]
+    fn workflow_child_registry_uses_configured_mcp_servers() {
+        let mut config = test_run_config();
+        config.mcp_servers = vec![McpServerConfig {
+            name: String::new(),
+            ..Default::default()
+        }];
+        let delegation = DelegationSnapshot::from_config(&config);
+
+        let (_, registry) = WorkflowRunner::workflow_child_runtime_parts(&config, &delegation);
+        let registry_error_count = registry.errors().len();
+        assert!(
+            registry_error_count > 0,
+            "workflow child runtime should use initialized MCP registry from config"
+        );
+    }
+
+    #[test]
+    fn workflow_child_runtime_parts_make_child_noninteractive_and_initialize_registry() {
+        let mut config = test_run_config();
+        config.approval_mode = ApprovalMode::Suggest;
+        config.output_format = OutputFormat::Text;
+        config.mcp_servers = vec![McpServerConfig {
+            name: String::new(),
+            ..Default::default()
+        }];
+        let delegation = DelegationSnapshot::from_config(&config);
+
+        let (child_config, registry) =
+            WorkflowRunner::workflow_child_runtime_parts(&config, &delegation);
+        assert_eq!(child_config.approval_mode, ApprovalMode::Suggest);
+        assert_eq!(child_config.output_format, OutputFormat::Jsonl);
+        assert!(
+            !registry.errors().is_empty(),
+            "workflow child runtime should initialize MCP registry from configured servers"
+        );
+    }
+
+    #[test]
+    fn prepared_background_workflow_has_no_live_worker_before_activation() {
+        let temp = tempdir().unwrap();
+        let workflow_dir = temp.path().join(".deepanvil").join("workflows");
+        fs::create_dir_all(&workflow_dir).unwrap();
+        fs::write(
+            workflow_dir.join("prepare-only.js"),
+            "export const meta = { name: 'prepare-only', description: 'prepare only', phases: ['main'] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let tasks = TaskRegistry::new("workflow-prepare-only".to_string());
+        let runner =
+            WorkflowRunner::new(config, tasks.clone(), temp.path().join("workflow-session"));
+
+        let prepared = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(workflow_dir.join("prepare-only.js").display().to_string()),
+                ..Default::default()
+            }))
+            .expect("prepare background workflow");
+
+        assert!(!runner.state.worker_path(&prepared.run_id).exists());
+        assert!(tasks.get(&prepared.task_id).is_none());
+        runner.abort_prepared_background(prepared.clone(), "surface commit failed".to_string());
+        assert!(!runner.state.worker_path(&prepared.run_id).exists());
+        assert!(tasks.get(&prepared.task_id).is_none());
+    }
+
+    #[derive(Debug)]
+    struct FailingWorkflowProgressIngress;
+
+    impl RuntimeWorkflowProgressIngress for FailingWorkflowProgressIngress {
+        fn commit_progress(&self, _progress: &RuntimeWorkflowProgress) -> io::Result<()> {
+            Err(io::Error::other("injected progress failure"))
+        }
+    }
+
+    #[test]
+    fn stopped_workflow_finishes_task_and_worker_when_progress_commit_fails() {
+        let temp = tempdir().unwrap();
+        let script_path = temp.path().join("stopped-progress.js");
+        fs::write(
+            &script_path,
+            "export const meta = { name: 'stopped-progress', description: 'stopped progress', phases: [] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let tasks = TaskRegistry::new("workflow-stopped-progress".to_string());
+        let runner =
+            WorkflowRunner::new(config, tasks.clone(), temp.path().join("workflow-session"))
+                .with_progress_ingress(Some(Arc::new(FailingWorkflowProgressIngress)));
+        let prepared = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(script_path.display().to_string()),
+                ..Default::default()
+            }))
+            .expect("prepare stopped workflow");
+        runner
+            .activate_prepared_run(&prepared.prepared)
+            .expect("activate stopped workflow");
+        runner
+            .state
+            .write_worker_record(
+                &prepared.run_id,
+                &WorkflowWorkerRecord {
+                    pid: std::process::id(),
+                    active: true,
+                    started_at_ms: now_ms(),
+                    completed_at_ms: None,
+                },
+            )
+            .expect("write active worker record");
+        let state = runner
+            .state
+            .load_run(&prepared.run_id)
+            .expect("load active workflow state");
+
+        let error = runner
+            .finish_stopped_run(
+                state,
+                prepared.workflow_name.clone(),
+                prepared.prepared.resolved.persisted_path.clone(),
+                prepared.prepared.transcript_dir.clone(),
+                prepared.task_id.clone(),
+                prepared.run_id.clone(),
+                WorkflowExecutionCounters::default(),
+            )
+            .expect_err("progress failure must remain visible");
+
+        assert!(error.to_string().contains("injected progress failure"));
+        assert_eq!(
+            tasks.get(&prepared.task_id).unwrap().status,
+            TaskStatus::Stopped
+        );
+        assert_eq!(
+            runner.state.load_run(&prepared.run_id).unwrap().status,
+            WorkflowRunStatus::Stopped
+        );
+        let worker = runner
+            .state
+            .load_worker_record(&prepared.run_id)
+            .expect("load terminal worker record");
+        assert!(!worker.active);
+        assert!(worker.completed_at_ms.is_some());
+    }
+
+    #[test]
+    fn resumed_background_workflow_reports_prior_token_spend() {
+        let _guard = crate::history::lock_test_env();
+        let temp = tempdir().unwrap();
+        let script_path = temp.path().join("resume-budget.js");
+        fs::write(
+            &script_path,
+            "export const meta = { name: 'resume-budget', description: 'resume budget', phases: [] };\nexport default 'done';",
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.path().to_path_buf());
+        let tasks = TaskRegistry::new("workflow-resume-budget".to_string());
+        let runner = WorkflowRunner::new(config, tasks, temp.path().join("workflow-session"));
+        let source = runner
+            .prepare_background(WorkflowLaunchRequest::from(WorkflowInput {
+                script_path: Some(script_path.display().to_string()),
+                token_budget: Some(100),
+                ..Default::default()
+            }))
+            .expect("prepare source workflow");
+        runner
+            .activate_prepared_run(&source.prepared)
+            .expect("activate source workflow");
+        runner
+            .state
+            .record_agent_completed(
+                &source.run_id,
+                WorkflowAgentRecord {
+                    call_id: "source-call".to_string(),
+                    call_path: "main.agent".to_string(),
+                    phase: Some("main".to_string()),
+                    prompt: "source".to_string(),
+                    opts: Value::Null,
+                    team: None,
+                    input_hash: "source-hash".to_string(),
+                    status: WorkflowAgentStatus::Completed,
+                    attempt: 1,
+                    max_attempts: 1,
+                    previous_errors: Vec::new(),
+                    output: Some(Value::String("source result".to_string())),
+                    error: None,
+                    transcript_path: None,
+                    started_at_ms: None,
+                    completed_at_ms: None,
+                    usage: Some(UsageTotals {
+                        input_tokens: 30,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }),
+                    task: None,
+                    tool_events: Vec::new(),
+                    continuation: None,
