@@ -3226,3 +3226,810 @@ impl SessionWriter {
         }
         let record = StoredConversationRecord::identified(
             ConversationItemId::new(),
+            TurnId::new(),
+            StoredMessage::from(&Message::system(content.to_owned())),
+        );
+        let line = encode_record_line(&self.path, &record.as_session_record())?;
+
+        file.write_all(&line)?;
+        file.flush()?;
+        file.sync_data()?;
+        records.push(record);
+        Ok(true)
+    }
+
+    pub(crate) fn append_delivery(
+        &mut self,
+        content: &str,
+        delivery: &PresentedDelivery,
+    ) -> io::Result<Delivered> {
+        let mut ledger = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        let message = Message::system(content.to_owned());
+        let mut stored = StoredMessage::from(&message);
+        redact_stored_message(&mut stored);
+        let StoredMessage::System {
+            content: saved_content,
+            ..
+        } = &stored
+        else {
+            unreachable!("system message")
+        };
+
+        let mut by_item = std::collections::HashMap::new();
+        let mut existing_item = None;
+        let mut presented_item = None;
+        for record in iter_records(&self.path, HydrateImages::NotToolMessages)? {
+            match record? {
+                SessionRecord::DeliveryPresented {
+                    id: existing,
+                    item,
+                    version: 1,
+                    surface_seq,
+                    ..
+                } if existing == delivery.id => presented_item = Some((item, surface_seq)),
+                SessionRecord::Message {
+                    id: Some(item),
+                    turn_id: Some(turn),
+                    message: message @ StoredMessage::System { .. },
+                } => {
+                    let key = item.as_str().to_owned();
+                    if matches!(&message, StoredMessage::System { content, .. } if content == saved_content)
+                        && existing_item.is_none()
+                    {
+                        existing_item = Some(key.clone());
+                    }
+                    by_item.insert(
+                        key,
+                        StoredConversationRecord::identified(item, turn, message),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some((item, surface_seq)) = presented_item {
+            let record = by_item.remove(&item).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "delivery's saved system message is missing",
+                )
+            })?;
+            let content = stored_message_text(&record.message);
+            self.restore_delivery_ledger_entry(&file, &mut ledger, record)?;
+            return Ok(Delivered {
+                item,
+                content,
+                surface_seq,
+            });
+        }
+
+        let content = saved_content.clone();
+        let item = match existing_item {
+            Some(item) => {
+                let record = by_item.remove(&item).expect("saved delivery was scanned");
+                self.restore_delivery_ledger_entry(&file, &mut ledger, record)?;
+                item
+            }
+            None => {
+                let item = ConversationItemId::new();
+                let record =
+                    StoredConversationRecord::identified(item.clone(), TurnId::new(), stored);
+                file.write_all(&encode_record_line(
+                    &self.path,
+                    &record.as_session_record(),
+                )?)?;
+                file.flush()?;
+                file.sync_data()?;
+                ledger.push(record);
+                item.as_str().to_owned()
+            }
+        };
+        let record = SessionRecord::DeliveryPresented {
+            ignorable: true,
+            version: 1,
+            id: delivery.id.clone(),
+            kind: delivery.kind.as_str().to_owned(),
+            label: delivery.label.clone(),
+            run_session: delivery.run_session.clone(),
+            at_ms: delivery.at_ms,
+            item: item.clone(),
+            surface_seq: delivery.surface_seq,
+        };
+        file.write_all(&encode_record_line(&self.path, &record)?)?;
+        file.flush()?;
+        file.sync_data()?;
+        Ok(Delivered {
+            item,
+            content,
+            surface_seq: delivery.surface_seq,
+        })
+    }
+
+    fn restore_delivery_ledger_entry(
+        &self,
+        file: &File,
+        ledger: &mut Vec<StoredConversationRecord>,
+        record: StoredConversationRecord,
+    ) -> io::Result<()> {
+        if ledger.iter().any(|entry| entry.item_id == record.item_id) {
+            return Ok(());
+        }
+        // Find the gap in file order. A later message may have committed while
+        // the delivery was pending and must remain the resume boundary.
+        let mut insert_at = 0;
+        for saved in iter_records(&self.path, HydrateImages::NotToolMessages)? {
+            let id = match saved? {
+                SessionRecord::Message { id, .. } => id,
+                SessionRecord::SemanticEvent { event } => {
+                    let Some(message) = conversation_record_from_semantic_event(&event)? else {
+                        continue;
+                    };
+                    message.item_id
+                }
+                _ => continue,
+            };
+            if id == record.item_id {
+                file.sync_data()?;
+                ledger.insert(insert_at, record);
+                return Ok(());
+            }
+            if ledger
+                .get(insert_at)
+                .is_some_and(|entry| entry.item_id == id)
+            {
+                insert_at += 1;
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "delivery's saved system message is missing",
+        ))
+    }
+
+    pub(crate) fn append_detached_message(&mut self, message: &Message) -> io::Result<()> {
+        self.append_conversation_record(StoredConversationRecord::identified(
+            ConversationItemId::new(),
+            TurnId::new(),
+            StoredMessage::from(message),
+        ))
+    }
+
+    pub fn append_tool_result_message(
+        &mut self,
+        result: &ToolResult,
+        content: String,
+        pinned: bool,
+    ) -> io::Result<()> {
+        let turn_id = self.turn_id.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool result append requires an active turn identity",
+            )
+        })?;
+        self.append_conversation_record(StoredConversationRecord::identified(
+            ConversationItemId::new(),
+            turn_id,
+            StoredMessage::Tool {
+                tool_call_id: result.id.clone(),
+                content,
+                images: result.images.clone(),
+                terminal: super::types::StoredToolTerminal::from_terminal(Some(result.terminal())),
+                pinned,
+            },
+        ))
+    }
+
+    fn append_conversation_record(&self, record: StoredConversationRecord) -> io::Result<()> {
+        let mut records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if append_record(&self.path, &record.as_session_record())? {
+            records.push(record);
+        }
+        Ok(())
+    }
+
+    pub fn complete(&mut self, status: &str) -> io::Result<()> {
+        self.complete_with_error(status, None)
+    }
+
+    pub fn complete_with_error(&mut self, status: &str, error: Option<&str>) -> io::Result<()> {
+        // Keep lock order identical to conversation appends (ledger, then file).
+        let records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let expected_boundary = records
+            .iter()
+            .rev()
+            .find_map(|record| record.item_id.as_ref().map(|id| id.as_str().to_string()));
+        // Completion may attest resumability only after checking the transcript
+        // under its append lock. Recreating a deleted/truncated log is insufficient.
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut file = open_completion_history_file(&self.path)?;
+        if let Some(expected_session) = &self.session_id {
+            let mut meta_matches = false;
+            let mut boundary_present = expected_boundary.is_none();
+            let snapshot =
+                super::reader::SessionRecordSnapshot::from_file(&self.path, file.try_clone()?)?;
+            for candidate in snapshot.records(HydrateImages::NotToolMessages)? {
+                match candidate? {
+                    SessionRecord::Meta(meta) => {
+                        if meta.session_id != *expected_session {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "history session metadata changed",
+                            ));
+                        }
+                        meta_matches = true;
+                    }
+                    SessionRecord::Message { id, .. } => {
+                        boundary_present |=
+                            id.as_ref().map(|id| id.as_str()) == expected_boundary.as_deref();
+                    }
+                    SessionRecord::SemanticEvent { event } => {
+                        if let Some(record) = conversation_record_from_semantic_event(&event)? {
+                            boundary_present |= record.item_id.as_ref().map(|id| id.as_str())
+                                == expected_boundary.as_deref();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !meta_matches || !boundary_present {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "history metadata or resume boundary missing",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let opened = file.metadata()?;
+                let current = open_regular_history_file(&self.path)?.metadata()?;
+                if opened.dev() != current.dev() || opened.ino() != current.ino() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "history file replaced during completion",
+                    ));
+                }
+            }
+        }
+        // Repair is a mutation: reject invalid recovery evidence first.
+        repair_incomplete_final_record(&mut file)?;
+        let line = encode_record_line(
+            &self.path,
+            &SessionRecord::Completed {
+                status: status.to_string(),
+                completed_at: Utc::now(),
+                error: error.map(str::to_string),
+            },
+        )?;
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&line)?;
+        file.flush()?;
+        file.sync_data()?;
+        #[cfg(not(test))]
+        let _ = session_index::touch_path_force(&self.path);
+        Ok(())
+    }
+
+    pub(crate) fn append_checkpoint(
+        &mut self,
+        checkpoint: super::types::SessionCheckpointRecord,
+    ) -> io::Result<()> {
+        write_record(&self.path, &SessionRecord::Checkpoint(checkpoint))
+    }
+
+    pub fn append_prompt_cache_checkpoint(
+        &mut self,
+        turn_id: deepanvil_core::thread_identity::TurnId,
+        checkpoint: deepanvil_provider::prompt_cache::PromptCacheCheckpoint,
+    ) -> io::Result<()> {
+        write_record(
+            &self.path,
+            &SessionRecord::PromptCacheCheckpoint(
+                super::types::SessionPromptCacheCheckpointRecord {
+                    turn_id,
+                    checkpoint,
+                    recorded_at: Utc::now(),
+                },
+            ),
+        )
+    }
+
+    /// Durably append a `session.snapshot` file-checkpoint record. Audit data:
+    /// it never changes the folded conversation.
+    pub(crate) fn append_file_snapshot(&mut self, record: FileSnapshotRecord) -> io::Result<()> {
+        write_durable_record(&self.path, &SessionRecord::FileSnapshot(record))
+    }
+
+    /// Durably append a `session.rewind` marker. Folding the transcript applies
+    /// its conversation cut (when one is present).
+    pub(crate) fn append_session_rewind(&mut self, record: SessionRewindRecord) -> io::Result<()> {
+        write_durable_record(&self.path, &SessionRecord::SessionRewind(record))
+    }
+
+    /// Alias for [`Self::append_session_rewind`].
+    #[allow(dead_code)]
+    pub(crate) fn append_rewind(&mut self, record: SessionRewindRecord) -> io::Result<()> {
+        self.append_session_rewind(record)
+    }
+
+    /// Durably append a `session.snapshot_retention` watermark. Audit data: it
+    /// never changes the folded conversation.
+    pub(crate) fn append_snapshot_retention(
+        &mut self,
+        record: SnapshotRetentionRecord,
+    ) -> io::Result<()> {
+        write_durable_record(&self.path, &SessionRecord::SnapshotRetention(record))
+    }
+
+    pub fn append_background_task_provider_response(
+        &mut self,
+        task_id: &str,
+        status: &str,
+        error: Option<&str>,
+        usage: Option<UsageTotals>,
+    ) -> io::Result<()> {
+        write_record(
+            &self.path,
+            &SessionRecord::BackgroundTaskProviderResponse {
+                task_id: task_id.to_string(),
+                status: status.to_string(),
+                completed_at: Utc::now(),
+                error: error.map(str::to_string),
+                usage,
+            },
+        )
+    }
+
+    pub fn append_compaction(
+        &mut self,
+        before_messages: usize,
+        after_messages: usize,
+    ) -> io::Result<()> {
+        write_record(
+            &self.path,
+            &SessionRecord::ContextCollapsed(CompactionRecord {
+                collapsed_at: Utc::now(),
+                before_messages,
+                after_messages,
+            }),
+        )
+    }
+
+    pub fn append_summary(
+        &mut self,
+        before_messages: usize,
+        after_messages: usize,
+        summary: impl Into<String>,
+    ) -> io::Result<()> {
+        write_record(
+            &self.path,
+            &SessionRecord::ContextSummary(ContextSummaryRecord {
+                summarized_at: Utc::now(),
+                before_messages,
+                after_messages,
+                summary: summary.into(),
+                summary_state: None,
+            }),
+        )
+    }
+
+    pub fn append_summary_state(
+        &mut self,
+        before_messages: usize,
+        after_messages: usize,
+        summary: impl Into<String>,
+        summary_state: &SummaryState,
+    ) -> io::Result<()> {
+        write_record(
+            &self.path,
+            &SessionRecord::ContextSummary(ContextSummaryRecord {
+                summarized_at: Utc::now(),
+                before_messages,
+                after_messages,
+                summary: summary.into(),
+                summary_state: Some(summary_state.clone()),
+            }),
+        )
+    }
+
+    /// Writes the post-compaction conversation as one atomic record.
+    ///
+    /// The record keeps only the newest `MAX_REQUEST_TOOL_IMAGES` tool images;
+    /// older ones become `SUPERSEDED_TOOL_IMAGE_NOTE`, as in the next request.
+    /// Nothing a model could see is lost: a superseded tool image is never sent
+    /// again, resume drops tool images anyway, and each tool result's own
+    /// record keeps its images. Without the trim, a screenshot-heavy
+    /// conversation could push this one record past `MAX_SESSION_LINE_BYTES`,
+    /// and every later compaction would fail the same way. The trim applies to
+    /// a copy; `conversation` is not changed.
+    pub(crate) fn append_manual_compaction_snapshot(
+        &mut self,
+        identity: &crate::session::ManualCompactionPersistenceIdentity,
+        before_messages: usize,
+        strategy: &str,
+        conversation: &deepanvil_core::conversation::Conversation,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if MANUAL_COMPACTION_SNAPSHOT_FAILURES
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.path)
+        {
+            return Err(io::Error::other(
+                "injected manual compaction snapshot failure",
+            ));
+        }
+        let mut messages = conversation.messages.clone();
+        // A retry saves each pending reply at its own place in the file.
+        for range in self
+            .unsaved_background_reply_ranges(&messages)?
+            .into_iter()
+            .rev()
+        {
+            messages.drain(range);
+        }
+        keep_newest_tool_images(&mut messages, MAX_REQUEST_TOOL_IMAGES);
+        let record = SessionRecord::ManualCompactionSnapshot(ManualCompactionSnapshotRecord {
+            snapshot_id: identity.snapshot_id.clone(),
+            operation_id: identity.operation_id.clone(),
+            strategy: strategy.to_string(),
+            compacted_at: Utc::now(),
+            before_messages,
+            messages: messages.iter().map(StoredMessage::from).collect(),
+            rolling_summary: conversation.rolling_summary.clone(),
+            summary_state: conversation.summary.clone(),
+            nested_instructions: conversation
+                .nested_instructions
+                .versions
+                .values()
+                .cloned()
+                .collect(),
+            written_instruction_sources: {
+                let mut sources = conversation
+                    .nested_instructions
+                    .written_sources
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                sources.sort();
+                sources
+            },
+            repeat_tool_streak: conversation.repeat_tool_streak.clone(),
+        });
+        let result = write_durable_record(&self.path, &record);
+        #[cfg(test)]
+        let result = if result.is_ok()
+            && MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.path)
+        {
+            Err(io::Error::other(
+                "injected manual compaction post-write failure",
+            ))
+        } else {
+            result
+        };
+        if result.is_ok() {
+            return Ok(());
+        }
+        let exact_record_present = iter_records(&self.path, HydrateImages::NotToolMessages)
+            .is_ok_and(|mut records| {
+                records.any(|candidate| {
+                    matches!(
+                        candidate,
+                        Ok(SessionRecord::ManualCompactionSnapshot(snapshot))
+                            if snapshot.snapshot_id == identity.snapshot_id
+                                && snapshot.operation_id == identity.operation_id
+                    )
+                })
+            });
+        if !exact_record_present {
+            return result;
+        }
+        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        file.sync_data()
+    }
+
+    pub fn append_usage(&mut self, usage: UsageTotals) -> io::Result<()> {
+        write_record(&self.path, &SessionRecord::Usage(usage))
+    }
+
+    fn reserve_event_sequence(&self, next_seq: u64) -> io::Result<()> {
+        let mut expected = self
+            .event_sequence_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lock = acquire_file_lock(&self.path)?;
+        let current = read_transcript(&self.path)?.next_event_seq;
+        if current != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "stale event sequence reservation: expected {}, current reservation is {current}; another process may be writing this session",
+                    *expected
+                ),
+            ));
+        }
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        write_record_line(
+            &mut file,
+            &SessionRecord::EventSequenceReserved { next_seq },
+        )?;
+        file.flush()?;
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        *expected = (*expected).max(next_seq);
+        Ok(())
+    }
+
+    fn append_semantic_event_record(&self, event: &EventEnvelope) -> io::Result<()> {
+        if let Some(context) = event.payload.get("background_reply_context") {
+            let mut event = event.clone();
+            let payload = event.payload.as_object_mut().expect("response payload");
+            payload.remove("background_reply_context");
+            let retry = payload
+                .remove("background_reply_retry")
+                .and_then(|value| value.as_bool());
+            payload.insert("background_reply".to_owned(), serde_json::Value::Bool(true));
+            self.append_background_reply(&event, context.as_str(), retry == Some(true))?;
+            let reply =
+                conversation_record_from_semantic_event(&event)?.expect("background response");
+            self.pending_background_replies
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|pending| {
+                    Some(pending.response.conversation_item_id()) != reply.item_id.as_ref()
+                });
+            return Ok(());
+        }
+        let record = conversation_record_from_semantic_event(event)?;
+        if let Some(record) = record {
+            let mut records = self
+                .conversation_records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            write_record(
+                &self.path,
+                &SessionRecord::SemanticEvent {
+                    event: event.clone(),
+                },
+            )?;
+            records.push(record);
+            return Ok(());
+        }
+        write_record(
+            &self.path,
+            &SessionRecord::SemanticEvent {
+                event: event.clone(),
+            },
+        )
+    }
+
+    fn append_background_reply(
+        &self,
+        event: &EventEnvelope,
+        context: Option<&str>,
+        retry: bool,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if BACKGROUND_REPLY_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .contains(&self.path)
+        {
+            return Err(io::Error::other("injected background reply write failure"));
+        }
+        let reply = conversation_record_from_semantic_event(event)?.expect("background response");
+        let mut records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if records.iter().any(|record| record.item_id == reply.item_id) {
+            return Ok(());
+        }
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut file = open_completion_history_file(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        let sync_parent = || {
+            sync_directory(self.path.parent().unwrap_or_else(|| Path::new(".")))
+                .map_err(io::Error::other)
+        };
+        let note = context.map(|text| {
+            StoredConversationRecord::identified(
+                ConversationItemId::new(),
+                reply.turn_id.clone().expect("background response turn"),
+                StoredMessage::from(&Message::system(text.to_owned())),
+            )
+        });
+        if retry {
+            // The prior write can be present after an unsuccessful sync.
+            let mut previous = None;
+            let mut insert_at = 0;
+            for record in iter_records(&self.path, HydrateImages::None)? {
+                let record = record?;
+                let semantic_message = match &record {
+                    SessionRecord::SemanticEvent { event } => {
+                        conversation_record_from_semantic_event(event)?
+                    }
+                    _ => None,
+                };
+                if let Some(existing) = &semantic_message
+                    && existing.item_id == reply.item_id
+                {
+                    file.sync_all()?;
+                    sync_parent()?;
+                    if let Some(SessionRecord::Message {
+                        id,
+                        turn_id,
+                        message,
+                    }) = previous
+                    {
+                        let preceding = StoredConversationRecord {
+                            item_id: id,
+                            turn_id,
+                            message,
+                            completed_model_items: None,
+                        };
+                        if background_reply_note(&preceding, existing).is_some()
+                            && !records
+                                .iter()
+                                .any(|entry| entry.item_id == preceding.item_id)
+                        {
+                            records.insert(insert_at, preceding);
+                            insert_at += 1;
+                        }
+                    }
+                    records.insert(insert_at, semantic_message.expect("matching reply"));
+                    return Ok(());
+                }
+                let id = match &record {
+                    SessionRecord::Message { id, .. } => Some(id),
+                    _ => semantic_message.as_ref().map(|entry| &entry.item_id),
+                };
+                if let Some(id) = id
+                    && records
+                        .get(insert_at)
+                        .is_some_and(|entry| &entry.item_id == id)
+                {
+                    insert_at += 1;
+                }
+                previous = Some(record);
+            }
+        }
+        let reply_line = encode_record_line(
+            &self.path,
+            &SessionRecord::SemanticEvent {
+                event: event.clone(),
+            },
+        )?;
+        let result = if let Some(note) = &note {
+            let note_line = encode_record_line(&self.path, &note.as_session_record())?;
+            // Both lines must survive together, including when killed during a write.
+            file.seek(SeekFrom::Start(0))?;
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |output| {
+                io::copy(&mut file, output)?;
+                drop(file);
+                output.write_all(&note_line)?;
+                output.write_all(&reply_line)
+            })
+            .map_err(io::Error::other)
+        } else {
+            file.write_all(&reply_line).and_then(|()| file.sync_data())
+        };
+        if let Err(error) = result {
+            // An error can follow a complete write or an atomic replacement.
+            // Check the last record under the append lock before retrying it.
+            let mut current = open_completion_history_file(&self.path)?;
+            let Ok(offset) = i64::try_from(reply_line.len()) else {
+                return Err(error);
+            };
+            let mut last_line = vec![0; reply_line.len()];
+            if current.seek(SeekFrom::End(-offset)).is_err()
+                || current.read_exact(&mut last_line).is_err()
+                || last_line != reply_line
+            {
+                return Err(error);
+            }
+            current.sync_all()?;
+            if note.is_some() {
+                sync_parent()?;
+            }
+        }
+        #[cfg(test)]
+        if BACKGROUND_REPLY_POST_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&self.path)
+        {
+            return Err(io::Error::other("injected background reply sync failure"));
+        }
+        if let Some(note) = note {
+            records.push(note);
+        }
+        records.push(reply);
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
+    }
+
+    pub fn append_plan_state(
+        &mut self,
+        explanation: Option<String>,
+        plan: Vec<PlanItem>,
+    ) -> io::Result<()> {
+        write_record(&self.path, &SessionRecord::PlanState { explanation, plan })
+    }
+}
+
+fn background_reply_note<'a>(
+    note: &'a StoredConversationRecord,
+    reply: &StoredConversationRecord,
+) -> Option<&'a str> {
+    let StoredMessage::System { content, .. } = &note.message else {
+        return None;
+    };
+    (note.turn_id == reply.turn_id
+        && Message::system(content.clone())
+            .background_reply_prompt()
+            .is_some())
+    .then_some(content)
+}
+
+impl EventPublicationStore for SessionWriter {
+    fn reserve_through(&self, next_seq_exclusive: u64) -> io::Result<()> {
+        self.reserve_event_sequence(next_seq_exclusive)
+    }
+
+    fn append_semantic_event(&self, event: &EventEnvelope) -> io::Result<()> {
+        self.append_semantic_event_record(event)
+    }
+}
+
+fn append_usage_baseline(path: &Path) -> io::Result<()> {
+    let _lock = acquire_file_lock(path)?;
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    // `append_to_existing` has already classified this as either healthy or
+    // a recoverable plaintext tail. Repair only that accepted tail while the
+    // append lock is held, before any new JSONL record can be written.
+    repair_incomplete_final_record(&mut file)?;
+    let result = (|| {
+        let Some(usage) = read_transcript(path)?.usage else {
+            return Ok(());
+        };
+        write_record_line(&mut file, &SessionRecord::UsageBaseline(usage))?;
+        file.flush()?;
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(path);
+        Ok(())
+    })();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_prepare_sync_leaves_no_unindexed_record() {
+        let (_dir, path, _writer) = new_transcript();
+        let prefix = fs::read(&path).unwrap();
+        PREPARE_SYNC_FAILURES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
