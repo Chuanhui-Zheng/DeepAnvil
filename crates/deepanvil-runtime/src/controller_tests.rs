@@ -5647,3 +5647,810 @@ fn max_parallel_one_uses_sequential_subagent_path() {
         .normalized(),
     );
     let request = subagent_request("a");
+
+    assert!(!should_run_subagent_batch(&config, &request, 0));
+}
+
+#[test]
+fn subagent_batch_stops_at_first_non_subagent_tool() {
+    let config = config(SubagentConfig::default());
+    let mut requests = vec![subagent_request("a"), subagent_request("b")];
+    requests.push(tool_types::ToolRequest {
+        id: "read".to_string(),
+        name: tool_types::ToolName::ReadFile,
+        action: ActionKind::Read,
+        target: Some("src/main.rs".to_string()),
+        raw_arguments: None,
+    });
+    requests.push(subagent_request("c"));
+
+    assert_eq!(collect_subagent_batch(&config, &requests, 0), 2);
+}
+
+#[test]
+fn subagent_batch_stops_at_first_async_subagent() {
+    let config = config(SubagentConfig::default());
+    let async_request = tool_types::ToolRequest {
+        id: "async".to_string(),
+        name: tool_types::ToolName::Subagent,
+        action: ActionKind::Agent,
+        target: Some("async task".to_string()),
+        raw_arguments: Some(
+            serde_json::json!({
+                "description": "async task",
+                "prompt": "inspect later",
+                "mode": "async"
+            })
+            .to_string(),
+        ),
+    };
+    let requests = vec![subagent_request("a"), async_request, subagent_request("b")];
+
+    assert_eq!(collect_subagent_batch(&config, &requests, 0), 1);
+}
+
+#[test]
+fn task_read_output_serves_a_child_agent_result() {
+    let registry = TaskRegistry::new("session-child-read".to_string());
+    let task =
+        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+    registry
+        .complete(&task.id, "finished async audit".to_string())
+        .unwrap();
+    let invocation = normal_invocation_with_registry(&registry);
+    let request = tool_types::ToolRequest {
+        id: "read".to_string(),
+        name: tool_types::ToolName::TaskReadOutput,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(serde_json::json!({ "task_id": task.id }).to_string()),
+    };
+
+    let result =
+        crate::runtime_normal_tool::execute_runtime_normal_tool_for_test(&invocation, &request);
+
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    let payload: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["task_id"], task.id);
+    assert_eq!(payload["kind"], "agent");
+    assert_eq!(payload["role"], "general");
+    assert_eq!(payload["state"], "terminal");
+    assert_eq!(payload["result"], "finished async audit");
+    assert_eq!(payload["error"], serde_json::Value::Null);
+    assert_eq!(payload["kind"], "agent");
+}
+
+/// A call DeepAnvil refused never reached the server, so its result is DeepAnvil's
+/// text: a changed MCP tool nobody can confirm, an irreversible command
+/// nobody can confirm, and an MCP tool a deny rule refuses are not marked,
+/// and the turn has read nothing from outside.
+#[test]
+fn a_call_deepanvil_denied_is_not_marked_and_leaves_the_turn_unmarked() {
+    use deepanvil_core::approval_rules::PermissionRule;
+    use deepanvil_core::approval_types::Decision;
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(dir.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(dir.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config
+        .permission_rules
+        .rules
+        .push(PermissionRule::whole_tool(
+            "mcp__docs__lookup",
+            Decision::Deny,
+        ));
+    // Rules are checked for a tool that is not read-only.
+    let tool = |name: &str, read_only: bool| deepanvil_core::mcp_types::McpTool {
+        server: "docs".to_string(),
+        name: name.to_string(),
+        schema_name: format!("mcp__docs__{name}"),
+        description: Some("Search the docs.".to_string()),
+        input_schema: serde_json::json!({"type": "object"}),
+        read_only,
+    };
+    let registry = McpRegistry::from_changed_tools_for_test(
+        vec![tool("search", true), tool("lookup", false)],
+        &["mcp__docs__search"],
+        dir.path().join("mcp-credentials.json"),
+    );
+    let mut session =
+        InteractiveSession::new_with_preloaded_and_mcp_registry(&config, "MCP", None, registry)
+            .unwrap();
+    let call = |index: usize, id: &str, name: &str, arguments: serde_json::Value| {
+        serde_json::json!({"index": index, "id": id, "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()}})
+    };
+    let calls = |calls: Vec<serde_json::Value>| {
+        serde_json::json!({"choices": [{
+            "delta": {"reasoning_content": "Call the tools.", "tool_calls": calls},
+            "finish_reason": "tool_calls"
+        }]})
+    };
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            calls(vec![
+                call(0, "changed", "mcp__docs__search", serde_json::json!({})),
+                call(
+                    1,
+                    "push",
+                    "bash",
+                    serde_json::json!({"command": "git push --force origin main"}),
+                ),
+            ]),
+            scripted_reply(),
+            calls(vec![call(
+                0,
+                "ruled-out",
+                "mcp__docs__lookup",
+                serde_json::json!({}),
+            )]),
+        ],
+    );
+    let run = |session: &mut InteractiveSession| {
+        run_thread_turn_to_writer(
+            &config,
+            session,
+            &mut RuntimeSessionLifecycle::new("denied-calls"),
+            "Find a record",
+            io::sink(),
+            ControllerRunOptions::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&mut session), RunStatus::Success);
+    assert!(session.conversation().external_reads().is_empty());
+    // A deny rule ends a run nobody attends, as it did before.
+    assert_eq!(run(&mut session), RunStatus::ApprovalRequired);
+    let requests = provider.join().unwrap();
+
+    let read = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            (
+                message["tool_call_id"].as_str().unwrap().to_string(),
+                message["content"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let ruled_out = session
+        .conversation()
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == "ruled-out" => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the denied call's result");
+    assert_eq!(
+        read.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["changed", "push"]
+    );
+    for (id, content) in read.iter().chain([&("ruled-out".to_string(), ruled_out)]) {
+        assert!(!content.contains("external-data"), "{id}: {content}");
+    }
+    assert!(
+        read[0].1.contains(
+            "Denied: the definition of mcp__docs__search changed since it was approved. \
+             Ask the person to review it in /mcp."
+        ),
+        "{}",
+        read[0].1
+    );
+    assert!(
+        read[1].1.contains("nobody is here to confirm it"),
+        "{}",
+        read[1].1
+    );
+    assert!(session.conversation().external_reads().is_empty());
+}
+
+#[test]
+fn a_child_result_read_through_a_task_tool_is_external_when_the_child_read_a_page() {
+    let registry = TaskRegistry::new("session-child-external".to_string());
+    let reader = registry.create_subagent("read the notes".to_string(), None);
+    let local = registry.create_subagent("count files".to_string(), None);
+    registry
+        .record_external_read(&reader.id, "web_fetch http://127.0.0.1/page")
+        .unwrap();
+    for task in [&reader, &local] {
+        registry
+            .complete(&task.id, "the report".to_string())
+            .unwrap();
+    }
+    let invocation = normal_invocation_with_registry(&registry);
+    let run = |name, arguments: serde_json::Value| {
+        let request = tool_types::ToolRequest {
+            id: "child".to_string(),
+            name,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        };
+        crate::runtime_normal_tool::execute_runtime_normal_tool_for_test(&invocation, &request)
+            .external
+            .map(|source| source.label().to_owned())
+    };
+
+    assert_eq!(
+        run(
+            tool_types::ToolName::TaskReadOutput,
+            serde_json::json!({ "task_id": reader.id })
+        )
+        .as_deref(),
+        Some("task_read_output via web_fetch http://127.0.0.1/page")
+    );
+    assert_eq!(
+        run(
+            tool_types::ToolName::TaskWait,
+            serde_json::json!({ "task_ids": [local.id, reader.id], "wait_ms": 0 })
+        )
+        .as_deref(),
+        Some("task_wait via web_fetch http://127.0.0.1/page")
+    );
+    assert_eq!(
+        run(
+            tool_types::ToolName::TaskReadOutput,
+            serde_json::json!({ "task_id": local.id })
+        ),
+        None
+    );
+}
+
+#[test]
+fn task_read_output_pages_a_child_result_on_character_boundaries() {
+    let registry = TaskRegistry::new("session-child-page".to_string());
+    let task = registry.create_subagent("inspect large output".to_string(), None);
+    // Multi-byte characters must not be split by a cursor boundary.
+    registry
+        .complete(&task.id, "0123中文结果".to_string())
+        .unwrap();
+    let invocation = normal_invocation_with_registry(&registry);
+    let request = tool_types::ToolRequest {
+        id: "read-page".to_string(),
+        name: tool_types::ToolName::TaskReadOutput,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(serde_json::json!({ "task_id": task.id, "cursor": 4 }).to_string()),
+    };
+
+    let result =
+        crate::runtime_normal_tool::execute_runtime_normal_tool_for_test(&invocation, &request);
+
+    let payload: serde_json::Value =
+        serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["result_total_chars"], 8);
+    assert_eq!(payload["result_offset"], 4);
+    assert!(
+        payload["result"].as_str().unwrap().starts_with('中'),
+        "a cursor must land on a character boundary: {payload}"
+    );
+}
+
+#[test]
+fn task_read_output_rejects_an_unknown_task() {
+    let registry = TaskRegistry::new("session-unknown-task".to_string());
+    let invocation = normal_invocation_with_registry(&registry);
+    let request = tool_types::ToolRequest {
+        id: "read-missing".to_string(),
+        name: tool_types::ToolName::TaskReadOutput,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(serde_json::json!({ "task_id": "task-missing" }).to_string()),
+    };
+
+    let result =
+        crate::runtime_normal_tool::execute_runtime_normal_tool_for_test(&invocation, &request);
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.terminal().kind,
+        tool_types::ToolResultKind::InvalidInput
+    );
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unknown task"),
+        "unexpected error: {:?}",
+        result.error
+    );
+}
+
+#[test]
+fn readonly_batch_respects_parallel_limit() {
+    let mut config = config(SubagentConfig::default());
+    config.tools.max_read_parallel = 2;
+    let requests = vec![
+        tool_request("a", tool_types::ToolName::ReadFile, ActionKind::Read),
+        tool_request("b", tool_types::ToolName::Grep, ActionKind::Read),
+        tool_request("c", tool_types::ToolName::ListFiles, ActionKind::Read),
+    ];
+
+    assert!(deepanvil_tools::should_run_readonly_batch(
+        config.tools.max_read_parallel,
+        &requests[0]
+    ));
+    assert_eq!(
+        deepanvil_tools::collect_readonly_batch(config.tools.max_read_parallel, &requests, 0),
+        2
+    );
+}
+
+#[test]
+fn readonly_batch_stops_at_first_mutating_tool() {
+    let config = config(SubagentConfig::default());
+    let requests = vec![
+        tool_request("a", tool_types::ToolName::ReadFile, ActionKind::Read),
+        tool_request("b", tool_types::ToolName::Bash, ActionKind::Shell),
+        tool_request("c", tool_types::ToolName::Grep, ActionKind::Read),
+    ];
+
+    assert_eq!(
+        deepanvil_tools::collect_readonly_batch(config.tools.max_read_parallel, &requests, 0),
+        1
+    );
+    assert!(!deepanvil_tools::should_run_readonly_batch(
+        config.tools.max_read_parallel,
+        &requests[1]
+    ));
+}
+
+#[test]
+fn readonly_batch_uses_spec_not_request_action() {
+    let config = config(SubagentConfig::default());
+    let request = tool_request("a", tool_types::ToolName::ReadFile, ActionKind::Write);
+
+    assert!(deepanvil_tools::should_run_readonly_batch(
+        config.tools.max_read_parallel,
+        &request
+    ));
+}
+
+#[test]
+fn readonly_batch_rejects_shell_by_capability() {
+    let config = config(SubagentConfig::default());
+    let request = tool_request("bash", tool_types::ToolName::Bash, ActionKind::Read);
+
+    assert!(!deepanvil_tools::should_run_readonly_batch(
+        config.tools.max_read_parallel,
+        &request
+    ));
+}
+
+#[test]
+fn approval_action_rejects_caller_supplied_read_for_shell() {
+    let request = tool_request("bash", tool_types::ToolName::Bash, ActionKind::Read);
+    let registry = McpRegistry::default();
+
+    assert_eq!(
+        canonical_action_for_tool(&request, &registry, &[]),
+        ActionKind::Shell
+    );
+}
+
+#[test]
+fn readonly_batch_skips_network_actions() {
+    let config = config(SubagentConfig::default());
+    let request = tool_request("a", tool_types::ToolName::WebSearch, ActionKind::Network);
+
+    assert!(!deepanvil_tools::should_run_readonly_batch(
+        config.tools.max_read_parallel,
+        &request
+    ));
+}
+
+#[test]
+fn readonly_batch_executes_results_in_request_order() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "bravo").unwrap();
+    let requests = vec![
+        tool_types::ToolRequest {
+            target: Some("a.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"a.txt"}"#.to_string()),
+            ..tool_request("first", tool_types::ToolName::ReadFile, ActionKind::Read)
+        },
+        tool_types::ToolRequest {
+            target: Some("b.txt".to_string()),
+            raw_arguments: Some(r#"{"path":"b.txt"}"#.to_string()),
+            ..tool_request("second", tool_types::ToolName::ReadFile, ActionKind::Read)
+        },
+    ];
+    let mut events = EventFactory::new("test-run".to_string());
+    let mut output = Vec::new();
+    let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+
+    let cancel = CancelToken::new();
+    let results = crate::runtime_readonly_tool_turn::execute_readonly_batch(
+        crate::runtime_readonly_tool_turn::RuntimeReadonlyBatchContext {
+            spill_directory: None,
+            cwd: dir.path(),
+            workspace_read_root: None,
+            events: &mut events,
+            sink: &mut sink,
+            tool_requests: &requests,
+            emit_deltas: true,
+            mcp_registry: &registry,
+            hooks: &hooks,
+            cancel: &cancel,
+            output_truncation: tool_types::ToolOutputTruncation::default(),
+            max_parallel: 2,
+            network: None,
+            provider_response_ingress: None,
+        },
+    )
+    .unwrap()
+    .results;
+
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first", "second"]
+    );
+    assert_eq!(results[0].output.as_deref(), Some("alpha"));
+    assert_eq!(results[1].output.as_deref(), Some("bravo"));
+}
+
+#[test]
+fn pre_model_hook_context_is_added_as_pinned_system_message() {
+    let mut conversation = Conversation::new();
+    conversation.add_system("base system".to_string());
+    conversation.add_user("do work".to_string());
+    let outcome = HookOutcome {
+        modified_target: None,
+        injected_context: vec!["policy hint".to_string(), "repo hint".to_string()],
+    };
+
+    let model_conversation = conversation_with_hook_context(&conversation, &outcome);
+
+    assert_eq!(conversation.messages.len(), 2);
+    assert_eq!(model_conversation.messages.len(), 3);
+    assert!(matches!(
+        model_conversation.messages.last(),
+        Some(deepanvil_core::conversation::Message::System { content, pinned: true, .. })
+            if content.contains("policy hint") && content.contains("repo hint")
+    ));
+}
+
+#[test]
+fn agent_tool_policy_context_groups_child_tool_policy() {
+    let allowed_tools = vec!["read".to_string(), "edit".to_string()];
+    let context =
+        AgentToolPolicyContext::new(Some(allowed_tools.as_slice()), Some("review-only"));
+
+    assert_eq!(context.allowed_tools().unwrap(), allowed_tools.as_slice());
+    assert_eq!(context.label(), Some("review-only"));
+}
+
+#[test]
+fn tool_execution_context_groups_tool_services() {
+    let cwd = std::env::temp_dir().join("deepanvil-tool-execution-services");
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let policy = ApprovalPolicy::new(ApprovalMode::FullAuto);
+
+    let context = ToolExecutionContext::new(&cwd, 1, true, &policy).with_services(
+        &instructions,
+        &memory,
+        &registry,
+        &hooks,
+    );
+
+    assert_eq!(context.cwd(), cwd.as_path());
+    assert_eq!(context.subagent_depth(), 1);
+    assert!(context.emit_deltas());
+    assert!(std::ptr::eq(context.policy(), &policy));
+    assert!(std::ptr::eq(context.instructions(), &instructions));
+    assert!(std::ptr::eq(context.memory(), &memory));
+    assert!(std::ptr::eq(context.mcp_registry(), &registry));
+    assert!(std::ptr::eq(context.hooks(), &hooks));
+}
+
+#[test]
+fn tool_execution_context_groups_runtime_state() {
+    let cwd = std::env::temp_dir().join("deepanvil-tool-execution-runtime");
+    let policy = ApprovalPolicy::new(ApprovalMode::FullAuto);
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-execution-runtime".to_string());
+    let mut background_workflows = Vec::new();
+
+    let context = ToolExecutionContext::new(&cwd, 0, false, &policy).with_runtime(
+        &mut cost_tracker,
+        &cancel,
+        &task_registry,
+        &mut background_workflows,
+        None,
+    );
+
+    assert_eq!(context.cost_tracker().totals().total_tokens(), 0);
+    assert!(std::ptr::eq(context.cancel(), &cancel));
+    assert!(std::ptr::eq(context.task_registry(), &task_registry));
+    assert_eq!(context.background_workflow_count(), 0);
+    assert!(context.workflow_ipc().is_none());
+}
+
+#[test]
+fn tool_execution_actor_owns_runtime_tool_actor_state() {
+    let actor = ToolExecutionActor::new("tool-actor-run");
+    let task = actor.active_task().expect("active task");
+
+    assert_eq!(task.kind(), RuntimeTaskKind::Agent);
+    assert_eq!(task.status(), RuntimeTaskStatus::Running);
+}
+
+#[test]
+fn tool_execution_actor_executes_normal_tool_from_context() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("tracked.txt"), "hello\n").unwrap();
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("tool-actor-execute".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        id: "read-file".to_string(),
+        name: tool_types::ToolName::ReadFile,
+        action: ActionKind::Read,
+        target: Some("tracked.txt".to_string()),
+        raw_arguments: Some(serde_json::json!({ "path": "tracked.txt" }).to_string()),
+    };
+    let policy = ApprovalPolicy::new(ApprovalMode::FullAuto);
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let registry = McpRegistry::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-actor-execute".to_string());
+    let mut background_workflows = Vec::new();
+    let mut permission_overlay = crate::lifecycle::TurnPermissionOverlay::default();
+    let context = ToolExecutionContext::new(cwd.path(), 0, true, &policy)
+        .with_services(&instructions, &memory, &registry, &hooks)
+        .with_runtime(
+            &mut cost_tracker,
+            &cancel,
+            &task_registry,
+            &mut background_workflows,
+            None,
+        )
+        .with_permission_overlay(&mut permission_overlay);
+
+    let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+    let (status, result) = actor
+        .execute(
+            &config,
+            &mut events,
+            &mut sink,
+            &request,
+            context,
+            execute_child_agent_loop,
+            execute_child_agent_loop,
+        )
+        .unwrap();
+
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(result.status, tool_types::ToolStatus::Completed);
+    assert_eq!(result.id, "read-file");
+}
+
+#[test]
+fn tool_execution_actor_approval_allows_read_tool_to_continue() {
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("tool-actor-approval".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        id: "read-file".to_string(),
+        name: tool_types::ToolName::ReadFile,
+        action: ActionKind::Read,
+        target: Some("tracked.txt".to_string()),
+        raw_arguments: Some(serde_json::json!({ "path": "tracked.txt" }).to_string()),
+    };
+    let registry = McpRegistry::default();
+    let invocation = prepare_tool_invocation(&request, 0, &registry, &config);
+    let policy = ApprovalPolicy::new(ApprovalMode::FullAuto);
+    let mut permission_overlay = crate::lifecycle::TurnPermissionOverlay::default();
+    let cancel = CancelToken::new();
+
+    let mut actor = ToolExecutionActor::new(events.run_id().to_string());
+    let execution = actor.handle_approval(ToolApprovalGateContext {
+        config: &config,
+        cwd: std::path::Path::new("."),
+        events: &mut events,
+        sink: &mut sink,
+        tool_request: &request,
+        invocation: &invocation,
+        prepared_patch: None,
+        turn_store: None,
+        policy: &policy,
+        permission_overlay: &mut permission_overlay,
+        approval_handler: None,
+        mcp_registry: None,
+        cancel: &cancel,
+        emit_deltas: true,
+        provider_response_ingress: None,
+        irreversible: &[],
+    });
+
+    assert!(execution.outcome.is_none());
+    assert!(execution.event_error.is_none());
+}
+
+#[test]
+fn runtime_tool_router_dispatches_normal_tool() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("tracked.txt"), "hello\n").unwrap();
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("tool-actor-dispatch".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let request = tool_types::ToolRequest {
+        id: "read-file".to_string(),
+        name: tool_types::ToolName::ReadFile,
+        action: ActionKind::Read,
+        target: Some("tracked.txt".to_string()),
+        raw_arguments: Some(serde_json::json!({ "path": "tracked.txt" }).to_string()),
+    };
+    let registry = McpRegistry::default();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("tool-actor-dispatch".to_string());
+    let mut background_workflows = Vec::new();
+    let mut permission_overlay = crate::lifecycle::TurnPermissionOverlay::default();
+    let mut event_error = None;
+
+    let mut runtime = RuntimeToolActorContext::new(events.run_id().to_string());
+    let result = RuntimeToolRouter::new(&mut runtime)
+        .dispatch(RuntimeToolInvocationContext {
+            schedule_approval: None,
+            parent_conversation: None,
+            config: &config,
+            cwd: cwd.path(),
+            events: &mut events,
+            sink: &mut sink,
+            execution_request: &request,
+            prepared_patch: None,
+            goal_mode: false,
+            headless: false,
+            subagent_depth: 0,
+            instructions: &instructions,
+            memory: &memory,
+            mcp_registry: &registry,
+            hooks: &hooks,
+            emit_deltas: true,
+            cost_tracker: &mut cost_tracker,
+            cancel: &cancel,
+            steer_handle: None,
+            task_registry: &task_registry,
+            background_workflows: &mut background_workflows,
+            workflow_ipc: None,
+            permission_overlay: &mut permission_overlay,
+            permission_handler: None,
+            permission_handler_owned: None,
+            user_input_handler: None,
+            mcp_elicitation_handler: None,
+            extension_stores: None,
+            goal_runtime: None,
+            goal_turn: None,
+            event_error: &mut event_error,
+            subagent_child_executor: execute_child_agent_loop,
+            workflow_child_executor: execute_child_agent_loop,
+            workflow_lifecycle_ingress: None,
+            tool_output_ingress: None,
+            wait_for_background_workflows: true,
+            root_task_id: None,
+            task_id: None,
+            child_budget: None,
+        })
+        .unwrap();
+
+    assert_eq!(result.result.status, tool_types::ToolStatus::Completed);
+    assert!(event_error.is_none());
+}
+
+#[test]
+fn runtime_tool_router_merges_normal_permission_delta_before_next_call() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let config = config(SubagentConfig::default());
+    let mut events = EventFactory::new("normal-permission-carry".to_string());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let requests = ["grant", "observe"].map(|id| tool_types::ToolRequest {
+        id: id.to_string(),
+        name: tool_types::ToolName::Bash,
+        action: ActionKind::Shell,
+        target: Some("printf unused".to_string()),
+        raw_arguments: None,
+    });
+    let registry = McpRegistry::default();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let hooks = HookRunner::default();
+    let mut cost_tracker = CostTracker::new(None);
+    let cancel = CancelToken::new();
+    let task_registry = TaskRegistry::new("normal-permission-carry".to_string());
+    let mut background_workflows = Vec::new();
+    let mut permission_overlay = crate::lifecycle::TurnPermissionOverlay::default();
+    let permission_handler = AllowTurnPermission;
+    let normal_handler = Arc::new(PermissionCarryNormalHandler {
+        calls: AtomicUsize::new(0),
+    });
+    let mut runtime = RuntimeToolActorContext::new(events.run_id().to_string());
+
+    for request in &requests {
+        let tool_calls = RuntimeToolCallRuntime::with_normal_handler(normal_handler.clone())
+            .expect("normal tool runtime");
+        let mut event_error = None;
+        let result = RuntimeToolRouter::with_tool_call_runtime(&mut runtime, tool_calls)
+            .dispatch(RuntimeToolInvocationContext {
+                schedule_approval: None,
+                parent_conversation: None,
+                config: &config,
+                cwd: cwd.path(),
+                events: &mut events,
+                sink: &mut sink,
+                execution_request: request,
+                prepared_patch: None,
+                goal_mode: false,
+                headless: false,
+                subagent_depth: 0,
+                instructions: &instructions,
+                memory: &memory,
+                mcp_registry: &registry,
+                hooks: &hooks,
+                emit_deltas: false,
+                cost_tracker: &mut cost_tracker,
+                cancel: &cancel,
+                steer_handle: None,
+                task_registry: &task_registry,
+                background_workflows: &mut background_workflows,
+                workflow_ipc: None,
+                permission_overlay: &mut permission_overlay,
+                permission_handler: Some(&permission_handler),
+                permission_handler_owned: None,
+                user_input_handler: None,
+                mcp_elicitation_handler: None,
+                extension_stores: None,
+                goal_runtime: None,
+                goal_turn: None,
+                event_error: &mut event_error,
+                subagent_child_executor: execute_child_agent_loop,
+                workflow_child_executor: execute_child_agent_loop,
+                workflow_lifecycle_ingress: None,
+                tool_output_ingress: None,
+                wait_for_background_workflows: true,
+                root_task_id: None,
+                task_id: None,
+                child_budget: None,
+            })
+            .expect("dispatch normal call");
+
+        assert_eq!(result.result.status, tool_types::ToolStatus::Completed);
+        assert!(event_error.is_none());
+    }
+
+    assert_eq!(
+        permission_overlay.additional_working_directories(),
+        &[PathBuf::from("/sibling-grant")]
+    );
+    assert_eq!(normal_handler.calls.load(Ordering::Acquire), 2);
+}
+
+#[path = "deny_rule_tests.rs"]
+mod deny_rule_tests;
