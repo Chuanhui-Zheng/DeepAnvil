@@ -4840,3 +4840,810 @@ fn a_switch_into_or_out_of_plan_mode_is_noted_where_it_happens() {
 fn assert_controller_failure_persists_error(use_event_factory: bool) {
     let mut config = config(SubagentConfig::default());
     config.history_mode = HistoryMode::Record;
+    config.output_format = OutputFormat::Jsonl;
+    let mut thread = RuntimeThread::start(&config, "provider failure").expect("thread");
+    let thread_id = thread.thread_id().to_string();
+    let request = ThreadTurnRequest::new("mock_provider_error");
+    let mut output = Vec::new();
+
+    let status = if use_event_factory {
+        let mut events = EventFactory::new(thread_id.clone());
+        thread.run_request_with_event_factory(&config, &request, &mut output, &mut events)
+    } else {
+        thread.run_request(&config, &request, &mut output)
+    }
+    .expect("provider failure completes the turn");
+
+    assert_eq!(status, RunStatus::Failed);
+    let expected_error = Some("mock provider error: api_key=<redacted>");
+    assert_eq!(thread.session().completion_error(), expected_error);
+    let transcript =
+        crate::history::load_session(&thread_id).expect("failed session transcript");
+    assert_eq!(transcript.completion_error.as_deref(), expected_error);
+    let persisted = std::fs::read_to_string(&transcript.path).expect("session JSONL");
+    assert!(!persisted.contains("super-secret"));
+}
+
+#[test]
+fn controller_default_path_persists_redacted_provider_error() {
+    assert_controller_failure_persists_error(false);
+}
+
+#[test]
+fn controller_event_factory_path_persists_redacted_provider_error() {
+    assert_controller_failure_persists_error(true);
+}
+
+#[test]
+fn hosted_turn_persists_one_user_record_for_one_admitted_prompt() {
+    let mut config = config(SubagentConfig::default());
+    config.history_mode = HistoryMode::Record;
+    config.output_format = OutputFormat::Jsonl;
+    let mut thread = RuntimeThread::start(&config, "canonical user turn").expect("thread");
+    let request = ThreadTurnRequest::new("persist this prompt once");
+    let turn_id = request.turn_id().clone();
+
+    thread
+        .run_request(&config, &request, Vec::new())
+        .expect("run hosted turn");
+
+    let records = thread
+        .session()
+        .conversation_records()
+        .expect("recorded conversation ledger");
+    let projected = crate::thread_store::conversation_records_to_thread_items(
+        thread.thread_id(),
+        &records,
+        None,
+        usize::MAX,
+    )
+    .expect("project recorded conversation ledger");
+    let user_records = projected
+        .iter()
+        .filter(|record| {
+            record.item["role"] == "user"
+                && record.item["content"] == "persist this prompt once"
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        user_records.len(),
+        1,
+        "one admitted prompt must have one durable user item: {user_records:#?}"
+    );
+    assert_eq!(user_records[0].turn_id, turn_id.as_str());
+    assert!(user_records[0].item_id.starts_with("item_"));
+}
+
+#[test]
+fn completed_persistent_root_turn_records_automatic_memory_with_provenance() {
+    crate::history::with_redirected_deepanvil_home("auto-memory-completed-root", |home| {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.auto_memory = true;
+        let mut thread = RuntimeThread::start(&config, "automatic memory").expect("thread");
+        let session_id = thread.thread_id().to_string();
+        let request = ThreadTurnRequest::new(
+            "Remember that release qualification requires a clean install smoke test.",
+        );
+        let turn_id = request.turn_id().to_string();
+
+        let status = thread
+            .run_request(&config, &request, Vec::new())
+            .expect("successful root turn");
+
+        assert_eq!(status, RunStatus::Success);
+        thread.session().wait_for_automatic_memory();
+        let candidates = automatic_memory_candidate_files(home);
+        assert_eq!(candidates.len(), 1);
+        let records = std::fs::read_to_string(&candidates[0]).expect("candidate ledger");
+        let candidate: serde_json::Value =
+            serde_json::from_str(records.lines().next().expect("candidate")).expect("json");
+        assert_eq!(candidate["turn_id"], turn_id);
+        assert_eq!(candidate["session_id"], session_id);
+
+        let next_status = thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new(
+                    "What clean install smoke test is required for release qualification?",
+                ),
+                Vec::new(),
+            )
+            .expect("next turn recalls memory");
+        assert_eq!(next_status, RunStatus::Success);
+        let recalled = thread
+            .session()
+            .conversation()
+            .internal_context
+            .get(deepanvil_core::conversation::MEMORY_CONTEXT_FRAGMENT_ID)
+            .expect("recalled memory context");
+        assert!(recalled.content.contains("clean install smoke test"));
+        assert!(recalled.content.contains(&turn_id));
+    });
+}
+
+#[test]
+fn a_turn_that_read_external_content_records_no_automatic_memory() {
+    crate::history::with_redirected_deepanvil_home("auto-memory-marked-turn", |home| {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.auto_memory = true;
+        let mut thread = RuntimeThread::start(&config, "marked automatic memory").expect("thread");
+        let remember = "Remember that release qualification requires a clean install smoke test.";
+
+        // A child's report that read a search reaches this turn as it starts.
+        a_marked_child_report_waits(thread.session());
+        let status = thread
+            .run_request(&config, &ThreadTurnRequest::new(remember), Vec::new())
+            .expect("marked root turn");
+        assert_eq!(status, RunStatus::Success);
+        assert!(!thread.session().conversation().external_reads().is_empty());
+        thread.session().wait_for_automatic_memory();
+        assert!(automatic_memory_candidate_files(home).is_empty());
+
+        // The next turn a person starts read nothing outside.
+        let status = thread
+            .run_request(&config, &ThreadTurnRequest::new(remember), Vec::new())
+            .expect("unmarked root turn");
+        assert_eq!(status, RunStatus::Success);
+        assert!(thread.session().conversation().external_reads().is_empty());
+        thread.session().wait_for_automatic_memory();
+        assert_eq!(automatic_memory_candidate_files(home).len(), 1);
+    });
+}
+
+#[test]
+fn verification_failed_turn_does_not_record_automatic_memory() {
+    crate::history::with_redirected_deepanvil_home("auto-memory-verifier-failed", |home| {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.auto_memory = true;
+        config.verifier = Some("exit 9".to_string());
+        let mut thread =
+            RuntimeThread::start(&config, "failed automatic memory").expect("thread");
+
+        let status = thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("This turn must fail verification."),
+                Vec::new(),
+            )
+            .expect("verified root turn");
+
+        assert_eq!(status, RunStatus::VerificationFailed);
+        assert!(automatic_memory_candidate_files(home).is_empty());
+    });
+}
+
+#[test]
+fn history_disabled_turn_neither_recalls_nor_writes_automatic_memory() {
+    crate::history::with_redirected_deepanvil_home("auto-memory-stateless", |home| {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Disabled;
+        config.auto_memory = true;
+        let mut thread =
+            RuntimeThread::start(&config, "stateless automatic memory").expect("thread");
+
+        let status = thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("A stateless turn must not use memory."),
+                Vec::new(),
+            )
+            .expect("stateless root turn");
+
+        assert_eq!(status, RunStatus::Success);
+        assert!(!home.join("memory").exists());
+    });
+}
+
+fn automatic_memory_candidate_files(home: &Path) -> Vec<PathBuf> {
+    let projects = home.join("memory/projects");
+    let Ok(entries) = std::fs::read_dir(projects) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("candidates.jsonl"))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+#[test]
+fn hosted_turn_does_not_commit_user_prompt_when_history_append_fails() {
+    // This test replaces the transcript directory with a file, which
+    // would corrupt the shared process-wide home; it needs the redirect
+    // to a private home. The turn executes on this thread, so holding the
+    // exclusive env lock cannot deadlock any background host.
+    crate::history::with_redirected_deepanvil_home("failed-user-admission", |_| {
+        let mut config = config(SubagentConfig::default());
+        config.history_mode = HistoryMode::Record;
+        config.output_format = OutputFormat::Jsonl;
+        let mut thread =
+            RuntimeThread::start(&config, "failed user admission").expect("thread");
+        let transcript = crate::history::load_session(thread.thread_id()).expect("transcript");
+        let transcript_dir = transcript.path.parent().expect("transcript directory");
+        std::fs::remove_dir_all(transcript_dir).expect("remove transcript directory");
+        std::fs::write(transcript_dir, "block transcript directory recreation")
+            .expect("replace transcript directory with file");
+
+        thread
+            .run_request(
+                &config,
+                &ThreadTurnRequest::new("must not enter model context"),
+                Vec::new(),
+            )
+            .expect_err("missing transcript directory must reject turn admission");
+
+        assert!(
+            thread
+                .session()
+                .conversation()
+                .messages
+                .iter()
+                .all(|message| {
+                    !matches!(
+                        message,
+                        Message::User { content, .. }
+                            if content == "must not enter model context"
+                    )
+                }),
+            "a failed durable append must not commit the prompt to model context"
+        );
+        let records = thread
+            .session()
+            .conversation_records()
+            .expect("conversation ledger");
+        let projected = crate::thread_store::conversation_records_to_thread_items(
+            thread.thread_id(),
+            &records,
+            None,
+            usize::MAX,
+        )
+        .expect("project conversation ledger");
+        assert!(
+            projected.iter().all(|record| {
+                record.item["role"] != "user"
+                    || record.item["content"] != "must not enter model context"
+            }),
+            "a failed durable append must not enter the live projection ledger: {projected:#?}"
+        );
+    });
+}
+
+/// A normal-tool invocation whose task tools can reach the given registry.
+fn normal_invocation_with_registry(
+    registry: &TaskRegistry,
+) -> crate::runtime_tool_call::RuntimeNormalToolInvocation {
+    crate::runtime_normal_tool::normal_invocation_for_test(registry)
+}
+
+fn subagent_request(id: &str) -> tool_types::ToolRequest {
+    tool_types::ToolRequest {
+        id: id.to_string(),
+        name: tool_types::ToolName::Subagent,
+        action: ActionKind::Read,
+        target: Some("task".to_string()),
+        raw_arguments: Some(serde_json::json!({"mode":"sync"}).to_string()),
+    }
+}
+
+fn tool_request(
+    id: &str,
+    name: tool_types::ToolName,
+    action: ActionKind,
+) -> tool_types::ToolRequest {
+    tool_types::ToolRequest {
+        id: id.to_string(),
+        name,
+        action,
+        target: Some("target".to_string()),
+        raw_arguments: None,
+    }
+}
+
+fn tool_continuation(request: tool_types::ToolRequest) -> RuntimeTurnContinuation {
+    let raw_tool_call = deepanvil_core::conversation::RawToolCall {
+        id: request.id.clone(),
+        function_name: request.name.as_str().to_string(),
+        arguments: request
+            .raw_arguments
+            .clone()
+            .unwrap_or_else(|| "{}".to_string()),
+    };
+    RuntimeTurnContinuation::from_response(
+        deepanvil_core::provider_types::ProviderResponse {
+            steps: vec![deepanvil_core::provider_types::ProviderStep::ToolCall(request)],
+            assistant_content: Some("Executing the requested tool.".to_string()),
+            assistant_reasoning: None,
+            tool_calls: vec![raw_tool_call],
+            usage: None,
+        },
+        deepanvil_core::thread_identity::TurnId::new(),
+    )
+}
+
+#[test]
+fn hosted_goal_tool_rejects_unverified_terminal_update_through_runtime_context() {
+    // The goal created directly on the shared process-wide store would be
+    // recovered as interrupted by a concurrent opener; keep a private
+    // goal store for the duration (a thread-local override, invisible to
+    // other tests). The turn executes on this thread, so the override is
+    // visible to every goal store read it performs.
+    let _home = crate::history::redirect_test_deepanvil_home(
+        &crate::history::isolated_test_deepanvil_home_subdir("hosted-goal-private"),
+    );
+    let mut config = config(SubagentConfig::default());
+    config.history_mode = HistoryMode::Record;
+    config.output_format = OutputFormat::Jsonl;
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "hosted goal tool").expect("thread");
+    let session_id = thread
+        .session()
+        .session_id()
+        .expect("recorded session id")
+        .to_string();
+    let store = crate::goal_store::GoalStore::load_default().expect("goal store");
+    store
+        .create_goal(crate::goal_store::CreateGoalInput {
+            session_id: session_id.clone(),
+            objective: "finish the hosted goal".to_string(),
+            token_budget: None,
+            now: 1,
+        })
+        .expect("active goal");
+
+    let progress = ThreadTurnRequest::new("establish live goal progress")
+        .with_tool_mode(ThreadTurnToolMode::Goal)
+        .with_continuation(tool_continuation(tool_types::ToolRequest {
+            id: "goal-progress-1".to_string(),
+            name: tool_types::ToolName::TaskList,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        }));
+    assert_eq!(
+        thread
+            .run_request(&config, &progress, Vec::new())
+            .expect("run non-goal progress tool"),
+        RunStatus::Success
+    );
+
+    let update = ThreadTurnRequest::new("complete the hosted goal")
+        .with_tool_mode(ThreadTurnToolMode::Goal)
+        .with_continuation(tool_continuation(tool_types::ToolRequest {
+            id: "goal-update-1".to_string(),
+            name: tool_types::ToolName::UpdateGoal,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"status":"complete"}"#.to_string()),
+        }));
+    let status = thread
+        .run_request(&config, &update, Vec::new())
+        .expect("run hosted goal update");
+
+    assert_eq!(
+        status,
+        RunStatus::Success,
+        "hosted goal messages: {:#?}",
+        thread.session().conversation().messages
+    );
+    assert_eq!(
+        store
+            .project_thread_goal(&session_id)
+            .expect("load persisted goal")
+            .expect("persisted goal")
+            .status,
+        deepanvil_core::goal_types::ThreadGoalStatus::Active
+    );
+    assert!(
+        thread
+            .session()
+            .conversation()
+            .messages
+            .iter()
+            .any(|message| {
+                matches!(
+                    message,
+                    Message::Tool {
+                        tool_call_id,
+                        terminal: Some(terminal),
+                        ..
+                    } if tool_call_id == "goal-update-1"
+                        && terminal.status == tool_types::ToolStatus::Failed
+                )
+            })
+    );
+}
+
+#[test]
+fn hosted_goal_tool_without_persistent_context_stops_failed_turn() {
+    let mut config = config(SubagentConfig::default());
+    config.output_format = OutputFormat::Jsonl;
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "missing goal context").expect("thread");
+    assert!(thread.session().session_id().is_none());
+    let request = ThreadTurnRequest::new("complete unavailable goal")
+        .with_tool_mode(ThreadTurnToolMode::Goal)
+        .with_continuation(tool_continuation(tool_types::ToolRequest {
+            id: "goal-update-missing-context".to_string(),
+            name: tool_types::ToolName::UpdateGoal,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"status":"complete"}"#.to_string()),
+        }));
+
+    let status = thread
+        .run_request(&config, &request, Vec::new())
+        .expect("goal control failure completes the hosted turn");
+    let messages = &thread.session().conversation().messages;
+    let matching_results = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| match message {
+            Message::Tool {
+                tool_call_id,
+                terminal: Some(terminal),
+                ..
+            } if tool_call_id == "goal-update-missing-context" => Some((index, terminal)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        status,
+        RunStatus::Failed,
+        "missing-context messages: {messages:#?}"
+    );
+    assert_eq!(matching_results.len(), 1);
+    assert_eq!(matching_results[0].1.status, tool_types::ToolStatus::Failed);
+    assert!(
+        messages[matching_results[0].0 + 1..]
+            .iter()
+            .all(|message| !matches!(message, Message::Assistant { .. })),
+        "goal control failure must not resume model sampling: {messages:#?}"
+    );
+}
+
+#[test]
+fn hosted_goal_tool_invalid_update_remains_model_recoverable() {
+    // The goal created directly on the shared process-wide store would be
+    // recovered as interrupted by a concurrent opener; keep a private
+    // goal store for the duration (a thread-local override, invisible to
+    // other tests). The turn executes on this thread, so the override is
+    // visible to every goal store read it performs.
+    let _home = crate::history::redirect_test_deepanvil_home(
+        &crate::history::isolated_test_deepanvil_home_subdir("hosted-goal-private"),
+    );
+    let mut config = config(SubagentConfig::default());
+    config.history_mode = HistoryMode::Record;
+    config.output_format = OutputFormat::Jsonl;
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "invalid goal update").expect("thread");
+    let session_id = thread.session().session_id().unwrap().to_string();
+    let store = crate::goal_store::GoalStore::load_default().unwrap();
+    store
+        .create_goal(crate::goal_store::CreateGoalInput {
+            session_id: session_id.clone(),
+            objective: "keep correcting the goal update".to_string(),
+            token_budget: None,
+            now: 1,
+        })
+        .unwrap();
+    let request = ThreadTurnRequest::new("reject invalid goal update")
+        .with_tool_mode(ThreadTurnToolMode::Goal)
+        .with_continuation(tool_continuation(tool_types::ToolRequest {
+            id: "goal-update-invalid".to_string(),
+            name: tool_types::ToolName::UpdateGoal,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(r#"{"status":"paused"}"#.to_string()),
+        }));
+
+    let status = thread
+        .run_request(&config, &request, Vec::new())
+        .expect("run invalid goal update");
+    let messages = &thread.session().conversation().messages;
+    let result_index = messages
+        .iter()
+        .position(|message| {
+            matches!(
+                message,
+                Message::Tool {
+                    tool_call_id,
+                    terminal: Some(terminal),
+                    ..
+                } if tool_call_id == "goal-update-invalid"
+                    && terminal.status == tool_types::ToolStatus::Failed
+            )
+        })
+        .expect("failed goal tool result");
+
+    assert_eq!(status, RunStatus::Success);
+    assert_eq!(
+        store
+            .project_thread_goal(&session_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        deepanvil_core::goal_types::ThreadGoalStatus::Active
+    );
+    assert!(
+        messages[result_index + 1..]
+            .iter()
+            .any(|message| matches!(message, Message::Assistant { .. })),
+        "invalid goal arguments must allow another model sample: {messages:#?}"
+    );
+}
+
+#[test]
+fn hosted_goal_tool_store_failure_stops_failed_turn() {
+    // The broken legacy goal fixture must be visible to the goal store
+    // through `DEEPANVIL_HOME` itself, so this test redirects the variable
+    // under the exclusive env lock. The turn executes on this thread, so
+    // the exclusive lock cannot deadlock any background host.
+    crate::history::with_redirected_deepanvil_home("broken-goal-store", |home| {
+        let mut config = config(SubagentConfig::default());
+        config.history_mode = HistoryMode::Record;
+        config.output_format = OutputFormat::Jsonl;
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut thread = RuntimeThread::start(&config, "broken goal store").expect("thread");
+        std::fs::write(home.join("goals_1.json"), "{not valid JSON")
+            .expect("break goal store fixture");
+        let request = ThreadTurnRequest::new("read unavailable goal store")
+            .with_tool_mode(ThreadTurnToolMode::Goal)
+            .with_continuation(tool_continuation(tool_types::ToolRequest {
+                id: "goal-get-store-failure".to_string(),
+                name: tool_types::ToolName::GetGoal,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            }));
+
+        let status = thread
+            .run_request(&config, &request, Vec::new())
+            .expect("goal store failure completes turn");
+        let messages = &thread.session().conversation().messages;
+        let matching_results = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                matches!(
+                    message,
+                    Message::Tool {
+                        tool_call_id,
+                        terminal: Some(terminal),
+                        ..
+                    } if tool_call_id == "goal-get-store-failure"
+                        && terminal.status == tool_types::ToolStatus::Failed
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(matching_results.len(), 1);
+        assert!(
+            messages[matching_results[0].0 + 1..]
+                .iter()
+                .all(|message| !matches!(message, Message::Assistant { .. })),
+            "goal store failure must not resume model sampling: {messages:#?}"
+        );
+    });
+}
+
+#[test]
+fn thread_turn_request_routes_user_input_handler_through_agent_loop() {
+    struct AnswerHandler;
+
+    impl RuntimeUserInputHandler for AnswerHandler {
+        fn request_user_input(
+            &self,
+            request: &RuntimeUserInputRequest,
+        ) -> io::Result<Option<crate::lifecycle::RuntimeUserInputResponse>> {
+            assert_eq!(request.questions[0].header, "Confirm");
+            assert_eq!(request.questions[0].question, "Continue?");
+            assert_eq!(request.questions[0].options[0].label, "yes");
+            Ok(Some(
+                crate::lifecycle::RuntimeUserInputResponse::Submitted {
+                    answers: vec![crate::lifecycle::RuntimeUserInputAnswer {
+                        question_id: request.questions[0].id.clone(),
+                        answers: vec!["yes".to_string()],
+                    }],
+                },
+            ))
+        }
+    }
+
+    let mut config = config(SubagentConfig::default());
+    config.output_format = OutputFormat::Jsonl;
+    config.approval_mode = ApprovalMode::FullAuto;
+    let mut thread = RuntimeThread::start(&config, "user input turn").expect("thread");
+    let request = ThreadTurnRequest::new("ask Continue?")
+        .with_user_input_handler(Arc::new(AnswerHandler));
+
+    let status = thread
+        .run_request(&config, &request, Vec::new())
+        .expect("run request");
+
+    assert_eq!(status, RunStatus::Success);
+    assert!(
+        thread
+            .session()
+            .conversation()
+            .messages
+            .iter()
+            .any(|message| {
+                matches!(
+                    message,
+                    Message::Tool { content, .. }
+                        if content == r#"{"answers":{"Continue?":"yes"}}"#
+                )
+            })
+    );
+}
+
+#[test]
+fn thread_turn_request_continuation_does_not_append_user_prompt() {
+    let mut config = config(SubagentConfig::default());
+    config.output_format = OutputFormat::Jsonl;
+    let mut thread = RuntimeThread::start(&config, "continuation turn").expect("thread");
+    let response = deepanvil_core::provider_types::ProviderResponse {
+        steps: vec![deepanvil_core::provider_types::ProviderStep::MessageDelta(
+            "continued".to_string(),
+        )],
+        assistant_content: Some("continued".to_string()),
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
+    };
+    let request = ThreadTurnRequest::new("resume marker").with_continuation(
+        crate::background_turn::RuntimeTurnContinuation::from_response(
+            response,
+            deepanvil_core::thread_identity::TurnId::new(),
+        ),
+    );
+
+    let status = thread
+        .run_request(&config, &request, Vec::new())
+        .expect("run continuation request");
+
+    assert_eq!(status, RunStatus::Success);
+    assert!(
+        thread
+            .session()
+            .conversation()
+            .messages
+            .iter()
+            .all(|message| {
+                !matches!(message, Message::User { content, .. } if content == "resume marker")
+            }),
+        "continuation requests must not append a fresh user prompt"
+    );
+    assert!(
+        thread.session().conversation().messages.iter().any(|message| {
+            matches!(message, Message::Assistant { content, .. } if content.as_deref() == Some("continued"))
+        })
+    );
+}
+
+#[test]
+fn existing_turn_request_does_not_append_user_prompt_again() {
+    let mut config = config(SubagentConfig::default());
+    config.output_format = OutputFormat::Jsonl;
+    let mut thread = RuntimeThread::start(&config, "existing turn").expect("thread");
+    let initial = ThreadTurnRequest::new("original prompt");
+    thread
+        .run_request(&config, &initial, Vec::new())
+        .expect("run initial generation");
+    let original_count = thread
+        .session()
+        .conversation()
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message, Message::User { content, .. } if content == "original prompt")
+        })
+        .count();
+
+    let resumed = ThreadTurnRequest::new("original prompt").with_existing_turn_prompt();
+    thread
+        .run_request(&config, &resumed, Vec::new())
+        .expect("run resumed generation");
+    let resumed_count = thread
+        .session()
+        .conversation()
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message, Message::User { content, .. } if content == "original prompt")
+        })
+        .count();
+
+    assert_eq!(original_count, 1);
+    assert_eq!(resumed_count, 1);
+}
+
+#[test]
+fn workflow_ipc_tool_requires_workflow_child_context() {
+    let mut context = RuntimeToolActorContext::new("test-run");
+    let request = tool_types::ToolRequest {
+        id: "mailbox".to_string(),
+        name: tool_types::ToolName::WorkflowReadMessages,
+        action: ActionKind::Agent,
+        target: Some("findings".to_string()),
+        raw_arguments: Some(serde_json::json!({ "channel": "findings" }).to_string()),
+    };
+
+    let result = context.execute_workflow_ipc_tool(&request, None);
+
+    assert_eq!(result.status, tool_types::ToolStatus::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("only available inside workflow child agents")
+    );
+}
+
+#[test]
+fn subagent_batch_respects_parallel_limit() {
+    let config = config(SubagentConfig::default());
+    let requests = vec![
+        subagent_request("a"),
+        subagent_request("b"),
+        subagent_request("c"),
+        subagent_request("d"),
+        subagent_request("e"),
+        subagent_request("f"),
+        subagent_request("g"),
+    ];
+
+    assert!(should_run_subagent_batch(&config, &requests[0], 0));
+    assert_eq!(collect_subagent_batch(&config, &requests, 0), 7);
+}
+
+#[test]
+fn async_subagent_skips_sync_batch_path() {
+    let config = config(SubagentConfig::default());
+    let request = tool_types::ToolRequest {
+        id: "async".to_string(),
+        name: tool_types::ToolName::Subagent,
+        action: ActionKind::Agent,
+        target: Some("async task".to_string()),
+        raw_arguments: Some(
+            serde_json::json!({
+                "description": "async task",
+                "prompt": "inspect later",
+                "mode": "async"
+            })
+            .to_string(),
+        ),
+    };
+
+    assert!(!should_run_subagent_batch(&config, &request, 0));
+}
+
+#[test]
+fn max_parallel_one_uses_sequential_subagent_path() {
+    let config = config(
+        SubagentConfig {
+            max_depth: 2,
+            limits: deepanvil_core::subagent_config::SubagentLimits {
+                max_running: 1,
+                ..Default::default()
+            },
+            ..SubagentConfig::default()
+        }
+        .normalized(),
+    );
+    let request = subagent_request("a");
