@@ -14592,3 +14592,813 @@ fn start_keeping_parent_turn(
         .start_thread(config, "a keeping parent")
         .expect("start parent thread");
     let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+            )
+            .expect("reserve the parent's turn"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit the parent's turn"),
+    );
+    assert!(
+        matches!(admitted, surface::AdmissionOutput::Admitted { .. }),
+        "the parent's turn was queued"
+    );
+    (
+        thread,
+        attachment,
+        reserved.operation_id,
+        StopsKeptAgents(host.handle()),
+    )
+}
+
+/// How the parent's surface shows the agent whose task is `task_id`, once
+/// its record and its row there have both ended.
+fn kept_agent_end(
+    registry: &crate::tasks::TaskRegistry,
+    read_snapshot: impl Fn() -> Arc<surface::SurfaceSnapshot>,
+    task_id: &surface::SurfaceTaskId,
+    within: Duration,
+) -> (
+    crate::tasks::TaskRecord,
+    surface::SurfaceTask,
+    surface::SurfaceSubagent,
+) {
+    let deadline = Instant::now() + within;
+    loop {
+        let record = registry.get(task_id.as_str()).expect("the agent's record");
+        let snapshot = read_snapshot();
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == *task_id)
+            .cloned()
+            .expect("the agent's task on the parent's surface");
+        let subagent = snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.task_id == *task_id)
+            .cloned()
+            .expect("the agent on the parent's surface");
+        if !record.status.is_active() && task.completed_at.is_some() {
+            return (record, task, subagent);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent did not end: record {:?} {:?}, parent's surface {:?} {:?}",
+            record.status,
+            record.error,
+            task.status,
+            subagent.status
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A person's stop of a sync agent the TUI keeps on a thread of its
+/// process: the turn waiting on it is told it was stopped and goes on,
+/// and so does the agent that turn started before it.
+#[test]
+fn stopping_a_kept_sync_subagent_leaves_its_parent_turn_running() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start kept sync subagent stop host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent async_then_sync mock_stream_delay_ms 30000",
+    );
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agents = kept_agents_under_way(read_snapshot, &["async child", "sync child"]);
+    let (sibling, sync_agent) = (&agents[0], &agents[1]);
+
+    let (reply, _) = stop_agent_as_a_person(&attachment, read_snapshot, &sync_agent.task_id);
+    match &reply {
+        surface::MutationReply::Committed { value, .. } => {
+            assert_eq!(value.task.status, surface::SurfaceTaskStatus::Running);
+        }
+        surface::MutationReply::Uncommitted { mutation } => {
+            panic!("the stop was refused: {mutation:?}")
+        }
+        surface::MutationReply::Deferred { .. } => panic!("the stop was deferred"),
+    }
+    let (record, task, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &sync_agent.task_id,
+        Duration::from_secs(5),
+    );
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Stopped);
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+
+    // The turn is told its agent was stopped and goes on to its next
+    // model call; a turn that ended with it would not have made one.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let snapshot = loop {
+        let snapshot = read_snapshot();
+        let went_on = snapshot.items.iter().any(|item| {
+            matches!(
+                item,
+                surface::SurfaceItem::AssistantMessage { text, .. }
+                    if text.as_str() == "Mock completed after tool execution."
+            )
+        });
+        let ended = snapshot
+            .foreground_operation
+            .as_ref()
+            .is_none_or(|operation| operation.terminal.is_some());
+        if went_on || ended {
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the parent's turn neither went on nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        snapshot
+            .foreground_operation
+            .as_ref()
+            .is_some_and(|operation| operation.operation_id == operation_id
+                && operation.terminal.is_none()),
+        "the parent's turn has ended: {:?}",
+        snapshot
+            .foreground_operation
+            .as_ref()
+            .map(|operation| &operation.terminal)
+    );
+    assert_eq!(
+        registry
+            .get(sibling.task_id.as_str())
+            .expect("the async agent's record")
+            .status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == sibling.subagent_id)
+            .map(|subagent| subagent.status),
+        Some(surface::SurfaceSubagentStatus::Running)
+    );
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    // What the turn read of the call.
+    let told: Vec<_> = thread
+        .read_surface_history()
+        .expect("the parent's conversation")
+        .into_iter()
+        .filter_map(|message| match message {
+            surface::SurfaceHistoryMessage::Tool { content, .. } => {
+                Some(content.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.iter().any(|content| content.contains(
+            "the person using DeepAnvil stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
+        )),
+        "{told:?}"
+    );
+    host.shutdown()
+        .expect("shutdown kept sync subagent stop host");
+}
+
+/// The `task_stop` tool's stop of a sync agent the TUI keeps is not a
+/// person's: the agent reads cancelled, and the turn waiting on it ends
+/// cancelled with it, as before a person could stop one agent.
+#[test]
+fn a_tools_stop_of_a_kept_sync_subagent_ends_the_turn_waiting_on_it() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start kept sync subagent tool stop host");
+    let (thread, _attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent sync mock_stream_delay_ms 30000",
+    );
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agent = kept_agents_under_way(read_snapshot, &["mock_stream_delay_ms 30000"]).remove(0);
+
+    // What the `task_stop` tool asks of the registry.
+    registry
+        .request_stop(agent.task_id.as_str())
+        .expect("the tool's stop");
+
+    let (record, _, _) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(5),
+    );
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(
+        record.result.as_deref(),
+        Some(crate::agent_controller::AGENT_CANCELLED)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (snapshot, terminal) = loop {
+        let snapshot = read_snapshot();
+        let terminal = snapshot
+            .foreground_operation
+            .iter()
+            .chain(&snapshot.operation_history)
+            .find(|operation| operation.operation_id == operation_id)
+            .and_then(|operation| operation.terminal.clone());
+        if let Some(terminal) = terminal {
+            break (snapshot, terminal);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the parent's turn did not end with its agent"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        matches!(
+            terminal.terminal,
+            surface::OperationTerminal::Cancelled { .. }
+        ),
+        "the parent's turn ended cancelled: {:?}",
+        terminal.terminal
+    );
+    assert!(
+        !snapshot.items.iter().any(|item| matches!(
+            item,
+            surface::SurfaceItem::AssistantMessage { text, .. }
+                if text.as_str() == "Mock completed after tool execution."
+        )),
+        "the turn made no model call after its agent was stopped"
+    );
+    let told: Vec<_> = thread
+        .read_surface_history()
+        .expect("the parent's conversation")
+        .into_iter()
+        .filter_map(|message| match message {
+            surface::SurfaceHistoryMessage::Tool { content, .. } => {
+                Some(content.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !told
+            .iter()
+            .any(|content| content.contains("stopped this subagent from the Agents panel")),
+        "{told:?}"
+    );
+    host.shutdown()
+        .expect("shutdown kept sync subagent tool stop host");
+}
+
+/// A kept agent that is already being stopped, by the `task_stop` tool or
+/// by its parent's interrupt, is not a person's stop: a person's `s` in
+/// that window is answered, and the agent still ends cancelled.
+#[test]
+fn a_kept_subagent_already_stopping_is_not_relabelled_by_a_persons_stop() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start already stopping subagent host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent async mock_stream_slow_cancel_ms 3000",
+    );
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agent =
+        kept_agents_under_way(read_snapshot, &["mock_stream_slow_cancel_ms 3000"]).remove(0);
+
+    // What the `task_stop` tool asks of the registry.
+    registry
+        .request_stop(agent.task_id.as_str())
+        .expect("the tool's stop");
+    let record = registry.get(agent.task_id.as_str()).expect("the record");
+    assert!(record.stop_requested && record.status.is_active());
+
+    let (reply, _) = stop_agent_as_a_person(&attachment, read_snapshot, &agent.task_id);
+    match &reply {
+        surface::MutationReply::Committed { value, .. } => {
+            assert_eq!(value.task.status, surface::SurfaceTaskStatus::Running);
+        }
+        surface::MutationReply::Uncommitted { mutation } => {
+            panic!("the stop was refused: {mutation:?}")
+        }
+        surface::MutationReply::Deferred { .. } => panic!("the stop was deferred"),
+    }
+    let (record, task, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(10),
+    );
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(
+        record.result.as_deref(),
+        Some(crate::agent_controller::AGENT_CANCELLED)
+    );
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+    assert_ne!(
+        shown
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("stopped by user")
+    );
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    host.shutdown()
+        .expect("shutdown already stopping subagent host");
+}
+
+/// A kept agent whose record has ended while its row still runs (its end
+/// is on its way to the parent) is answered as already ended, and is not
+/// remembered as a person's stop: its row ends as the agent did. Its
+/// sibling keeps the parent's turn waiting, so the turn is still running.
+#[test]
+fn a_kept_subagent_whose_record_has_ended_is_answered_already_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start ended record subagent host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent batch async mock_stream_slow_cancel_ms 3000",
+    );
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agent =
+        kept_agents_under_way(read_snapshot, &["mock_stream_slow_cancel_ms 3000"]).remove(0);
+
+    registry
+        .stop(agent.task_id.as_str(), "Task stopped".to_string())
+        .expect("end the agent's record");
+    // The agent reports its stream's start and then waits; its task's
+    // revision holds still from then on. That report is its fourth,
+    // after its start, its thread and its turn, and changes nothing but
+    // the revisions, so it is waited for by the agent's revision: a quiet
+    // spell is no sign of it, as a loaded machine can send it later.
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let before = loop {
+        let snapshot = read_snapshot();
+        let streaming = snapshot
+            .subagents
+            .iter()
+            .any(|subagent| subagent.task_id == agent.task_id && subagent.revision.get() >= 4);
+        if streaming {
+            break snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == agent.task_id)
+                .map(|task| (task.revision, task.status))
+                .expect("the agent's task");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never reported its stream's start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(before.1, surface::SurfaceTaskStatus::Running);
+
+    let (reply, _) = stop_agent_as_a_person(&attachment, read_snapshot, &agent.task_id);
+    let surface::MutationReply::Uncommitted {
+        mutation: surface::UncommittedMutation::Invalid { error, .. },
+    } = reply
+    else {
+        panic!("the stop was not refused");
+    };
+    assert_eq!(
+        error.error().message.as_str(),
+        "subagent task is already terminal"
+    );
+    assert_eq!(
+        read_snapshot()
+            .tasks
+            .iter()
+            .find(|task| task.task_id == agent.task_id)
+            .map(|task| (task.revision, task.status)),
+        Some(before),
+        "the answer wrote nothing"
+    );
+    // Its end, once its turn is cancelled, is its own.
+    registry
+        .get(agent.task_id.as_str())
+        .expect("the agent's record")
+        .control
+        .cancel
+        .cancel();
+    let (_, task, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(10),
+    );
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+    assert_ne!(
+        shown
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("stopped by user")
+    );
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    host.shutdown()
+        .expect("shutdown ended record subagent host");
+}
+
+/// Makes `cwd` a repository with one commit, which a worktree needs.
+fn a_repository_with_a_commit(cwd: &std::path::Path) {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "deepanvil@example.test"]);
+    git(&["config", "user.name", "DeepAnvil Test"]);
+    std::fs::write(cwd.join("file.txt"), "placeholder").unwrap();
+    git(&["add", "file.txt"]);
+    git(&["commit", "-q", "-m", "seed"]);
+}
+
+/// A sync agent that runs in the parent's process without a thread of
+/// its own (here, one isolated in a worktree) is shown running as the
+/// turn's, but only its parent's cancel reaches it: a person's stop of
+/// it is refused, as before the TUI kept its agents, and leaves its
+/// record running, not stopping.
+#[test]
+fn a_persons_stop_of_an_agent_without_a_thread_of_its_own_is_refused() {
+    let cwd = tempfile::tempdir().unwrap();
+    a_repository_with_a_commit(cwd.path());
+    let host = RuntimeHost::start().expect("start threadless subagent stop host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent worktree sync mock_stream_delay_ms 30000",
+    );
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let agent = loop {
+        let found = read_snapshot()
+            .subagents
+            .iter()
+            .find(|subagent| {
+                subagent.description.as_str() == "mock_stream_delay_ms 30000"
+                    && subagent.status == surface::SurfaceSubagentStatus::Running
+            })
+            .cloned();
+        if let Some(agent) = found {
+            break agent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never showed running: {:?}",
+            read_snapshot().subagents
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        matches!(
+            agent.owner,
+            surface::SurfaceSubagentOwner::Generation { .. }
+        ),
+        "{:?}",
+        agent.owner
+    );
+    let record = registry
+        .get(agent.task_id.as_str())
+        .expect("the agent's record");
+    assert_eq!(record.task_type, deepanvil_core::task_types::TaskType::Subagent);
+    assert_eq!(record.worker_pid, None);
+    assert!(!record.control.runs_on_its_own_thread());
+
+    let (reply, _) = stop_agent_as_a_person(&attachment, read_snapshot, &agent.task_id);
+    let error = match reply {
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid { error, .. },
+        } => error,
+        surface::MutationReply::Uncommitted { mutation } => {
+            panic!("the stop was not refused as invalid: {mutation:?}")
+        }
+        surface::MutationReply::Committed { .. } => panic!("the stop was taken"),
+        surface::MutationReply::Deferred { .. } => panic!("the stop was deferred"),
+    };
+    assert_eq!(
+        error.error().message.as_str(),
+        "this subagent cannot be stopped independently"
+    );
+    let record = registry
+        .get(agent.task_id.as_str())
+        .expect("the agent's record");
+    assert_eq!(record.status, TaskStatus::Running);
+    assert!(!record.stop_requested);
+    assert!(!record.control.cancel.is_cancelled());
+    assert_eq!(record.control.stopped_by_person(), None);
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    host.shutdown()
+        .expect("shutdown threadless subagent stop host");
+}
+
+/// An agent the TUI keeps that waits for capacity has not started: no
+/// thread, and no row on its parent's surface, so a person has nothing
+/// to press `s` on; a stop by its id finds no task there.
+#[test]
+fn a_queued_kept_subagent_has_no_row_to_stop() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start queued kept subagent host");
+    host.handle().keep_subagents_in_process();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.subagents.limits.max_running = 1;
+    let thread = host
+        .start_thread(config, "a queued kept subagent")
+        .expect("start parent thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "subagent batch async mock_stream_delay_ms 30000",
+                ),
+            )
+            .expect("reserve the parent's turn"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit the parent's turn"),
+    );
+    assert!(
+        matches!(admitted, surface::AdmissionOutput::Admitted { .. }),
+        "the parent's turn was queued"
+    );
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+
+    // One agent runs; the other waits for its place.
+    let running = kept_agents_under_way(read_snapshot, &["mock_stream_delay_ms 30000"]);
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let queued = loop {
+        let records = registry.records_snapshot().expect("the records");
+        if let Some(queued) = records.into_iter().find(|record| {
+            record.task_type == deepanvil_core::task_types::TaskType::Subagent
+                && record.status == TaskStatus::Queued
+        }) {
+            break queued;
+        }
+        assert!(Instant::now() < deadline, "no agent waited for its place");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_ne!(queued.id, running[0].task_id.as_str());
+    // Its record says it gets a thread of its own before it has one.
+    assert!(queued.control.gets_a_thread_of_its_own());
+    assert!(!queued.control.runs_on_its_own_thread());
+    let snapshot = read_snapshot();
+    assert!(
+        snapshot
+            .tasks
+            .iter()
+            .all(|task| task.task_id.as_str() != queued.id),
+        "a waiting agent has a task row"
+    );
+    assert!(
+        snapshot
+            .subagents
+            .iter()
+            .all(|subagent| subagent.task_id.as_str() != queued.id),
+        "a waiting agent has an agent row"
+    );
+    assert_eq!(snapshot.subagents.len(), 1, "{:?}", snapshot.subagents);
+
+    let reply = attachment
+        .client
+        .task_control(
+            surface_request_id(),
+            surface::TaskControlAction::Stop {
+                fence: surface::SurfaceTaskFence {
+                    task_id: surface::SurfaceTaskId::try_new(queued.id.clone())
+                        .expect("the waiting agent's id"),
+                    task_revision: surface::TaskRevision::try_new(1).expect("a revision"),
+                    background_owner: None,
+                },
+            },
+        )
+        .expect("ask to stop the waiting agent");
+    let surface::MutationReply::Uncommitted {
+        mutation: surface::UncommittedMutation::Invalid { error, .. },
+    } = reply
+    else {
+        panic!("the stop was not refused");
+    };
+    assert_eq!(error.error().message.as_str(), "task does not exist");
+    assert_eq!(
+        registry.get(&queued.id).expect("the waiting agent").status,
+        TaskStatus::Queued
+    );
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), reserved.operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id);
+    host.shutdown().expect("shutdown queued kept subagent host");
+}
+
+#[test]
+fn a_running_kept_subagents_record_names_its_thread() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start host");
+    let release = ReleaseMarker(cwd.path().join("release"));
+    let child_prompt = format!("mock_stream_release_marker {}", release.0.display());
+    let (thread, attachment, operation_id, _stops_agents) =
+        start_keeping_parent_turn(&host, cwd.path(), &format!("subagent async {child_prompt}"));
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let agent = kept_agents_under_way(read_snapshot, &[&child_prompt]).remove(0);
+    let thread_id = agent.child_thread_id.expect("running agent's thread");
+    let thread_id = uuid::Uuid::from_bytes(*thread_id.as_bytes()).to_string();
+    let registry = thread.task_registry();
+    let running = registry
+        .get(agent.task_id.as_str())
+        .expect("running record");
+
+    release.release();
+    attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait for parent turn");
+    let ended = registry.get(agent.task_id.as_str()).expect("ended record");
+    host.shutdown().expect("shutdown host");
+
+    assert_eq!(running.status, TaskStatus::Running);
+    assert_eq!(
+        running.subagent_child_thread_id.as_deref(),
+        Some(thread_id.as_str())
+    );
+    assert_eq!(ended.status, TaskStatus::Completed);
+    assert_eq!(
+        ended.subagent_child_thread_id.as_deref(),
+        Some(thread_id.as_str())
+    );
+}
+
+fn interrupted_agent_with_held_end(lose_end: bool, terminal_record: bool) {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let marker_path = cwd.path().join("release");
+    let prompt = format!(
+        "mock_stream_usage_after_cancel_marker {}",
+        marker_path.display()
+    );
+    let (thread, attachment, operation, _stops) =
+        start_keeping_parent_turn(&host, cwd.path(), &format!("subagent async {prompt}"));
+    let marker = ReleaseMarker(marker_path);
+    let surface = thread.surface();
+    let read = || fresh_surface_attachment(&surface).baseline.snapshot;
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let agent = kept_agents_under_way(read, &[&prompt]).remove(0);
+    interrupt_parent_turn(&attachment, &operation);
+    let registry = thread.task_registry();
+    let snapshot = read();
+    assert!(snapshot.foreground_operation.is_none());
+    let running = &snapshot.subagents[0];
+    assert_eq!(running.status, surface::SurfaceSubagentStatus::Running);
+    assert!(
+        registry
+            .get(agent.task_id.as_str())
+            .unwrap()
+            .status
+            .is_active()
+    );
+    if lose_end {
+        let control = registry.get(agent.task_id.as_str()).unwrap().control;
+        control.mark_end_reported();
+        registry
+            .fail(agent.task_id.as_str(), "lost terminal receipt".into())
+            .unwrap();
+        let (record, task, shown) =
+            kept_agent_end(&registry, read, &agent.task_id, Duration::from_secs(5));
+        assert_eq!(record.status, TaskStatus::Failed);
