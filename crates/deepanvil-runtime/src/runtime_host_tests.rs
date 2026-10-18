@@ -15402,3 +15402,813 @@ fn interrupted_agent_with_held_end(lose_end: bool, terminal_record: bool) {
         let (record, task, shown) =
             kept_agent_end(&registry, read, &agent.task_id, Duration::from_secs(5));
         assert_eq!(record.status, TaskStatus::Failed);
+        assert_eq!(task.status, surface::SurfaceTaskStatus::Failed);
+        assert_eq!(shown.status, surface::SurfaceSubagentStatus::Failed);
+        assert_eq!(
+            shown.error.as_ref().unwrap().as_str(),
+            "lost terminal receipt"
+        );
+        let settled = read();
+        assert!(
+            settled
+                .subagents
+                .iter()
+                .all(|row| row.status != surface::SurfaceSubagentStatus::Running)
+        );
+        std::thread::sleep(SUBAGENT_RELAY_POLL_INTERVAL * 4);
+        assert_eq!(read().cursor, settled.cursor);
+        let mut seen = (0, 0);
+        subagent_terminals_seen(
+            &mut subscription,
+            &agent.task_id,
+            &agent.subagent_id,
+            task.status,
+            &mut seen,
+        );
+        assert_eq!(seen, (1, 1));
+        control.reset_simulated_end_report();
+        marker.release();
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        while !control.end_reported() {
+            assert!(
+                Instant::now() < deadline,
+                "child never finished reporting its own end"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(read().cursor, settled.cursor);
+        subagent_terminals_seen(
+            &mut subscription,
+            &agent.task_id,
+            &agent.subagent_id,
+            task.status,
+            &mut seen,
+        );
+        assert_eq!(seen, (1, 1));
+        host.shutdown().unwrap();
+    } else {
+        if terminal_record {
+            registry
+                .stop(agent.task_id.as_str(), "parent interrupted".into())
+                .unwrap();
+            let ended = registry.get(agent.task_id.as_str()).unwrap();
+            assert!(ended.control.runs_on_its_own_thread() && !ended.control.end_reported());
+        }
+        std::thread::sleep(SUBAGENT_SETTLE_GRACE + SUBAGENT_RELAY_POLL_INTERVAL * 4);
+        let before_release = read().subagents[0].clone();
+        marker.release();
+        let (_, task, shown) =
+            kept_agent_end(&registry, read, &agent.task_id, Duration::from_secs(5));
+        assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+        assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+        assert!(shown.source.source_sequence > running.source.source_sequence);
+        let mut seen = (0, 0);
+        subagent_terminals_seen(
+            &mut subscription,
+            &agent.task_id,
+            &agent.subagent_id,
+            task.status,
+            &mut seen,
+        );
+        host.shutdown().unwrap();
+        assert_eq!(before_release, *running);
+        assert_eq!(seen, (1, 1));
+    }
+}
+
+#[test]
+fn an_agent_whose_end_was_lost_is_settled_from_its_record_when_idle() {
+    interrupted_agent_with_held_end(true, true);
+}
+
+#[test]
+fn a_live_kept_agent_of_an_ended_generation_is_left_alone() {
+    interrupted_agent_with_held_end(false, false);
+}
+
+#[test]
+fn fix4_quitting_waits_for_the_stopped_agents_commit_before_sealing_main() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let marker = ReleaseMarker(cwd.path().join("finish-cancelled-agent"));
+    let prompt = format!(
+        "mock_stream_usage_after_cancel_marker {}",
+        marker.0.display()
+    );
+    let (thread, attachment, parent, _cleanup) =
+        start_keeping_parent_turn(&host, cwd.path(), &format!("subagent async {prompt}"));
+    let surface = thread.surface();
+    let read = || fresh_surface_attachment(&surface).baseline.snapshot;
+    let agent = kept_agents_under_way(read, &[&prompt]).remove(0);
+    let path = crate::history::SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap()
+        .path;
+    let baseline = attachment.baseline.cursor.clone();
+    let (reached, held) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::channel();
+    held_agent_ends_before_ingress()
+        .lock()
+        .unwrap()
+        .insert(agent.task_id.as_str().to_owned(), (reached, gate));
+    interrupt_parent_turn(&attachment, &parent);
+    marker.release();
+    held.recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("end held before ledger ingress");
+    assert!(
+        !thread
+            .task_registry()
+            .get(agent.task_id.as_str())
+            .unwrap()
+            .status
+            .is_active()
+    );
+    assert_eq!(
+        read().subagents[0].status,
+        surface::SurfaceSubagentStatus::Running
+    );
+    let handle = host.handle();
+    let outstanding = handle.stop_kept_subagents(Duration::from_millis(250));
+    if outstanding == 0 {
+        thread.shutdown().unwrap();
+    }
+    release.send(()).unwrap();
+    if outstanding != 0 {
+        assert_eq!(handle.stop_kept_subagents(Duration::from_secs(5)), 0);
+        thread.shutdown().unwrap();
+    }
+    host.shutdown().unwrap();
+    let ledger = surface::JsonlSurfaceCommitLedger::new(path, baseline);
+    assert!(ledger.recover_batches().unwrap().committed.iter().any(|batch| batch.events.as_slice().iter().any(|envelope| matches!(&envelope.event, surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {task_id,status: surface::SurfaceTaskStatus::Cancelled,..}) if task_id == &agent.task_id))), "saved conversation still shows Running");
+    assert_eq!(outstanding, 1);
+}
+
+#[test]
+fn a_kept_subagent_with_an_ended_record_publishes_its_own_delayed_end() {
+    interrupted_agent_with_held_end(false, true);
+}
+
+#[test]
+fn a_resumed_thread_settles_the_agents_it_lost() {
+    const PHASE: &str = "DEEPANVIL_TEST_CRASHED_KEPT_AGENT_PHASE";
+    if let Ok(phase) = std::env::var(PHASE) {
+        let home = PathBuf::from(std::env::var_os("DEEPANVIL_HOME").unwrap());
+        let fixture = home.join("kept-agent.json");
+        let host = RuntimeHost::start().unwrap();
+        if phase == "crash" {
+            let prompt = format!(
+                "mock_stream_release_marker {}",
+                home.join("unreleased").display()
+            );
+            let (thread, _, _, _stops) =
+                start_keeping_parent_turn(&host, &home, &format!("subagent async {prompt}"));
+            let agent = kept_agents_under_way(
+                || {
+                    fresh_surface_attachment(&thread.surface())
+                        .baseline
+                        .snapshot
+                },
+                &[&prompt],
+            )
+            .remove(0);
+            std::fs::write(
+                fixture,
+                serde_json::to_vec(&(thread.thread_id(), agent.task_id.as_str())).unwrap(),
+            )
+            .unwrap();
+            // Crash with a saved running agent between task-record writes.
+            // A Windows replacement can briefly leave tasks.json unavailable.
+            let task_session = home.join("task-sessions").join(thread.thread_id());
+            let _record_lock =
+                deepanvil_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+                    .expect("wait for the saved task records before crashing");
+            std::process::exit(0);
+        }
+        let (parent, task_id): (String, String) =
+            serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+        let records: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join("task-sessions").join(&parent).join("tasks.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let raw = &records[&task_id];
+        if phase != "second" {
+            assert_eq!(raw["status"], "running");
+            assert!(raw["error"].is_null());
+        }
+        assert_eq!(raw["registry_owner"]["session"], parent);
+        assert!(raw["registry_owner"]["id"].is_string());
+        assert_eq!(raw["subagent_execution_started"], true);
+        if phase != "nonkeeping" {
+            host.handle().keep_subagents_in_process();
+        }
+        let thread = host
+            .start_thread(
+                surface_test_config(home.clone(), HistoryMode::Resume(parent)),
+                "resume after crash",
+            )
+            .unwrap();
+        let record = thread.task_registry().get(&task_id).unwrap();
+        assert_eq!(record.status, TaskStatus::Failed);
+        let error = record.error.unwrap();
+        assert!(error.contains("execution remains indeterminate"));
+        let snapshot = fresh_surface_attachment(&thread.surface())
+            .baseline
+            .snapshot;
+        let row = snapshot
+            .subagents
+            .iter()
+            .find(|row| row.task_id.as_str() == task_id)
+            .unwrap();
+        if phase == "nonkeeping" {
+            std::thread::sleep(SUBAGENT_RELAY_POLL_INTERVAL * 4);
+            let fresh = fresh_surface_attachment(&thread.surface())
+                .baseline
+                .snapshot;
+            assert_eq!(row.status, surface::SurfaceSubagentStatus::Running);
+            assert_eq!(fresh.subagents, snapshot.subagents);
+            host.shutdown().unwrap();
+            return;
+        }
+        assert_eq!(row.status, surface::SurfaceSubagentStatus::Failed);
+        assert_eq!(row.error.as_ref().unwrap().as_str(), error);
+        assert!(
+            snapshot
+                .subagents
+                .iter()
+                .all(|row| row.status != surface::SurfaceSubagentStatus::Running)
+        );
+        let queue = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .unwrap();
+        assert!(!queue.paused && queue.items.is_empty());
+        let (events, observed) = mpsc::channel();
+        thread.set_prompt_queue_event_observer(Arc::new(
+            move |event: &deepanvil_core::event_schema::EventEnvelope| {
+                let _ = events.send(event.event_type);
+                Ok(())
+            },
+        ));
+        assert!(
+            matches!(
+                observed.recv_timeout(SUBAGENT_RELAY_POLL_INTERVAL * 8),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "resume started a turn"
+        );
+        let fresh = fresh_surface_attachment(&thread.surface())
+            .baseline
+            .snapshot;
+        assert!(fresh.foreground_operation.is_none());
+        assert_eq!(fresh.operation_history, snapshot.operation_history);
+        assert_eq!(
+            thread
+                .task_registry()
+                .get(&task_id)
+                .unwrap()
+                .result_delivery,
+            crate::tasks::ResultDelivery::Pending
+        );
+        if phase == "second" {
+            let path = home.join("person-turn.jsonl");
+            let result = thread
+                .start_turn(
+                    HostedTurnRequest::new("mock_echo_task_notifications"),
+                    std::fs::File::create(&path).unwrap(),
+                )
+                .unwrap()
+                .wait();
+            assert_eq!(
+                result.outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            let response = std::fs::read_to_string(path).unwrap();
+            let reply: String = response
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<deepanvil_core::event_schema::EventEnvelope>(line)
+                        .unwrap()
+                })
+                .filter(|event| {
+                    event.event_type
+                        == deepanvil_core::event_schema::EventType::AssistantMessageDelta
+                })
+                .map(|event| event.payload["text"].as_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                reply.starts_with("<task-notification>")
+                    && reply.contains(&task_id)
+                    && reply.contains(&error),
+                "first model call did not receive the failure: {reply:?}"
+            );
+            assert_eq!(
+                thread
+                    .task_registry()
+                    .get(&task_id)
+                    .unwrap()
+                    .result_delivery,
+                crate::tasks::ResultDelivery::Delivered
+            );
+        }
+        host.shutdown().unwrap();
+        return;
+    }
+    for phases in [&["crash", "resume", "second"][..], &["crash", "nonkeeping"]] {
+        let home = tempfile::tempdir().unwrap();
+        for phase in phases {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime_host::tests::a_resumed_thread_settles_the_agents_it_lost",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(PHASE, phase)
+                .env("DEEPANVIL_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("DEEPANVIL_HOME")
+                .env_remove("DEEPANVIL_INVOKED_AS")
+                .env_remove("DEEPANVIL_NPM_BRIDGE")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{phase} child: {status}");
+        }
+    }
+}
+
+/// A person's stop of one agent the TUI keeps on a thread of its process
+/// (its `s` key ends in this command) while the turn that started it runs.
+/// The answer comes at once; the agent ends stopped on its record, in its
+/// own conversation and, once, on the parent's surface; the other agent
+/// and the parent's turn go on.
+#[test]
+fn a_person_can_stop_one_kept_subagent() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start kept subagent stop host");
+    let host_handle = host.handle();
+    host_handle.keep_subagents_in_process();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let thread = host
+        .start_thread(config, "stop one kept subagent")
+        .expect("start parent thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim the parent's subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "subagent batch async mock_stream_delay_ms 30000",
+                ),
+            )
+            .expect("reserve the parent's turn"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit the parent's turn"),
+    );
+    assert!(
+        matches!(admitted, surface::AdmissionOutput::Admitted { .. }),
+        "the parent's turn was queued"
+    );
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+
+    // Both agents are under way: each runs on its own thread and has
+    // reported past its start, so the stop ends a turn that ran.
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let (first, second) = loop {
+        let snapshot = read_snapshot();
+        let mut running: Vec<_> = snapshot
+            .subagents
+            .iter()
+            .filter(|subagent| {
+                subagent.status == surface::SurfaceSubagentStatus::Running
+                    && subagent.child_thread_id.is_some()
+                    && subagent.revision.get() >= 3
+            })
+            .cloned()
+            .collect();
+        if running.len() == 2 {
+            running.sort_by(|left, right| left.task_id.as_str().cmp(right.task_id.as_str()));
+            let second = running.pop().expect("two agents");
+            break (running.pop().expect("two agents"), second);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "two kept agents never got under way: {:?}",
+            snapshot.subagents
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(matches!(
+        first.owner,
+        surface::SurfaceSubagentOwner::Generation { .. }
+    ));
+    let mut seen = (0, 0);
+    subagent_terminals_seen(
+        &mut subscription,
+        &first.task_id,
+        &first.subagent_id,
+        surface::SurfaceTaskStatus::Stopped,
+        &mut seen,
+    );
+
+    let (reply, answered_in) =
+        stop_agent_as_a_person(&attachment, read_snapshot, &first.task_id);
+    match &reply {
+        // While the turn runs, the answer writes no stop: one task
+        // refresh, the task still running. The agent's own end does.
+        surface::MutationReply::Committed { mutation, value } => {
+            assert_eq!(value.task.status, surface::SurfaceTaskStatus::Running);
+            assert!(
+                matches!(
+                    mutation.acknowledgements.as_slice(),
+                    [surface::MutationCommitAck::ThreadLocalCursor {
+                        family: surface::SurfaceFactFamily::Task,
+                        ..
+                    }]
+                ),
+                "{:?}",
+                mutation.acknowledgements
+            );
+        }
+        surface::MutationReply::Uncommitted { mutation } => {
+            panic!("the stop was refused: {mutation:?}")
+        }
+        surface::MutationReply::Deferred { .. } => panic!("the stop was deferred"),
+    }
+    assert!(
+        answered_in < Duration::from_millis(500),
+        "the stop was answered after {answered_in:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (record, snapshot) = loop {
+        let record = registry
+            .get(first.task_id.as_str())
+            .expect("the first agent's record");
+        let snapshot = read_snapshot();
+        let shown = snapshot
+            .tasks
+            .iter()
+            .find(|candidate| candidate.task_id == first.task_id)
+            .map(|candidate| candidate.status);
+        if !record.status.is_active() && shown == Some(surface::SurfaceTaskStatus::Stopped) {
+            break (record, snapshot);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first agent did not end stopped: record {:?} {:?}, parent's surface {shown:?}",
+            record.status,
+            record.error
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(record.error, None);
+    assert!(record.usage.is_some(), "the agent's usage is kept");
+    // What `task_wait`, `task_read_output` and the completion notice
+    // give the parent for it.
+    assert_eq!(
+        record.result.as_deref(),
+        Some(
+            "the person using DeepAnvil stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
+        )
+    );
+
+    // Its own conversation records its turn as cancelled.
+    let first_thread = first
+        .child_thread_id
+        .as_ref()
+        .map(|id| uuid::Uuid::from_bytes(*id.as_bytes()).to_string())
+        .expect("the first agent's thread");
+    let child = host_handle
+        .resolve_live_thread(&first_thread)
+        .expect("the first agent's thread is live");
+    let child_snapshot = fresh_surface_attachment_with_capabilities(
+        &child.surface(),
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let child_operations: Vec<_> = child_snapshot
+        .foreground_operation
+        .iter()
+        .chain(&child_snapshot.queued_operations)
+        .chain(&child_snapshot.operation_history)
+        .collect();
+    assert_eq!(child_operations.len(), 1, "{child_operations:?}");
+    assert!(
+        matches!(
+            child_operations[0]
+                .terminal
+                .as_ref()
+                .map(|record| &record.terminal),
+            Some(surface::OperationTerminal::Cancelled { .. })
+        ),
+        "the agent's turn ended cancelled: {:?}",
+        child_operations[0].terminal
+    );
+
+    // The parent's surface shows it stopped, from one patch of each.
+    let shown_task = snapshot
+        .tasks
+        .iter()
+        .find(|candidate| candidate.task_id == first.task_id)
+        .expect("the first agent's task on the parent's surface");
+    assert_eq!(shown_task.error, None, "a stop is not an error");
+    assert_eq!(shown_task.result, None);
+    assert!(shown_task.completed_at.is_some());
+    let shown = snapshot
+        .subagents
+        .iter()
+        .find(|subagent| subagent.subagent_id == first.subagent_id)
+        .expect("the first agent on the parent's surface");
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+    assert_eq!(shown.error, None, "a stop is not an error");
+    assert_eq!(shown.output, None);
+    assert_eq!(
+        shown
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("stopped by user")
+    );
+    subagent_terminals_seen(
+        &mut subscription,
+        &first.task_id,
+        &first.subagent_id,
+        surface::SurfaceTaskStatus::Stopped,
+        &mut seen,
+    );
+    assert_eq!(
+        seen,
+        (1, 1),
+        "(task Stopped patches, subagent terminal patches)"
+    );
+
+    // The other agent and the parent's turn go on.
+    assert_eq!(
+        registry
+            .get(second.task_id.as_str())
+            .expect("the second agent's record")
+            .status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == second.subagent_id)
+            .map(|subagent| subagent.status),
+        Some(surface::SurfaceSubagentStatus::Running)
+    );
+    assert_eq!(
+        snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == second.task_id)
+            .map(|task| task.status),
+        Some(surface::SurfaceTaskStatus::Running)
+    );
+    assert!(
+        snapshot
+            .foreground_operation
+            .as_ref()
+            .is_some_and(|operation| operation.operation_id == reserved.operation_id
+                && operation.terminal.is_none()),
+        "the parent's turn has not ended"
+    );
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), reserved.operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id);
+    host.shutdown().expect("shutdown kept subagent stop host");
+}
+
+fn wait_for_kept_surface_effect<T>(
+    thread: &RuntimeThreadHandle,
+    mut check: impl FnMut(&surface::SurfaceSnapshot) -> Option<T>,
+) -> T {
+    let read = || {
+        fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+    };
+    let mut events = thread
+        .surface()
+        .claim_subscription(&read().subscription)
+        .unwrap();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        if let Some(value) = check(&read().baseline.snapshot) {
+            return value;
+        }
+        assert!(
+            events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_some(),
+            "missing committed surface effect on {}",
+            thread.thread_id()
+        );
+    }
+}
+
+fn wait_for_kept_queue(
+    watch: &mut tokio::sync::watch::Receiver<crate::prompt_queue::PromptQueueSnapshot>,
+    predicate: impl Fn(&crate::prompt_queue::PromptQueueSnapshot) -> bool,
+) -> crate::prompt_queue::PromptQueueSnapshot {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(SURFACE_TEST_TIMEOUT, watch.wait_for(predicate))
+                .await
+                .expect("missing queue revision")
+                .expect("queue watch disconnected")
+                .clone()
+        })
+}
+
+struct KeptQueueTest {
+    first: ReleaseMarker,
+    _stop: StopsKeptAgents,
+    host: RuntimeHost,
+    home: tempfile::TempDir,
+    main: RuntimeThreadHandle,
+    child: RuntimeThreadHandle,
+    agent: surface::SurfaceSubagent,
+    attachment: surface::FreshSurfaceAttachment,
+    events: Mutex<surface::SurfaceSubscriptionReceiver>,
+    parent: surface::SurfaceOperationId,
+}
+
+impl KeptQueueTest {
+    fn start(mode: &str, case: &str) -> Self {
+        Self::start_with_parent(&format!("subagent {mode}"), case)
+    }
+
+    fn after_parent_failure() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let release = ReleaseMarker(dir.path().join("parent"));
+        let test = Self::start_with_parent(
+            &format!("mock_stage3_textless_parent {}", release.0.display()),
+            "hold",
+        );
+        release.release();
+        let terminal = test
+            .attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), test.parent.clone())
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(&value.terminal, surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::RuntimeInvariant, message,
+                } if message.as_str() == "assistant response did not contain content or tool calls")
+        ));
+        assert!(matches!(
+            test.main.state().unwrap(),
+            RuntimeThreadState::Idle
+        ));
+        test.assert_not_reported();
+        test
+    }
+
+    fn start_with_parent(parent_prompt: &str, case: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let first = ReleaseMarker(home.path().join("first"));
+        let (main, attachment, parent, stop) = start_keeping_parent_turn(
+            &host,
+            home.path(),
+            &format!("{parent_prompt} mock_stage3 {case} {}", first.0.display()),
+        );
+        let events = main
+            .surface()
+            .claim_subscription(&attachment.subscription)
+            .unwrap();
+        let agent = wait_for_kept_surface_effect(&main, |snapshot| {
+            snapshot
+                .subagents
+                .iter()
+                .find(|agent| {
+                    agent.child_thread_id.is_some() && (case != "raw" || agent.turn.is_some())
+                })
+                .cloned()
+        });
+        let record = main.task_registry().get(agent.task_id.as_str()).unwrap();
+        let child = host
+            .handle()
+            .resolve_live_thread(record.subagent_child_thread_id.as_deref().unwrap())
+            .unwrap();
+        let test = Self {
+            home,
+            host,
+            main,
+            child,
+            agent,
+            attachment,
+            events: Mutex::new(events),
+            parent,
+            first,
+            _stop: stop,
+        };
+        // The raw path has no typed stream. Its held provider call is fenced
+        // by the active raw operation, and cannot complete until release.
+        if case == "raw" {
+            assert!(matches!(
+                test.child.state().unwrap(),
+                RuntimeThreadState::Running { .. }
+            ));
+        } else {
+            test.wait_stream(case);
+        }
+        test.assert_not_reported();
+        test
+    }
+
+    fn wait_stream(&self, case: &str) {
+        let expected = format!("stage3 started {case}");
+        wait_for_kept_surface_effect(&self.child, |snapshot| {
+            snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains(&expected))
+                .then_some(())
+        });
+    }
+
+    fn record(&self) -> crate::tasks::TaskRecord {
+        let registry = self.main.task_registry();
+        let bound = registry
+            .list()
+            .into_iter()
+            .filter_map(|task| registry.get(&task.id))
+            .filter(|record| {
+                record.subagent_child_thread_id.as_deref() == Some(self.child.thread_id())
+            });
+        let records: Vec<_> = bound.collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "multiple records bound to the child: {:?}",
+            records.iter().map(|record| &record.id).collect::<Vec<_>>()
+        );
+        let record = records.into_iter().next().unwrap();
+        assert_eq!(record.id, self.agent.task_id.as_str());
+        record
+    }
+
+    fn reports(&self, messages: &[Message]) -> (Vec<String>, Vec<String>) {
+        let mut results = Vec::new();
+        let mut notifications = Vec::new();
+        for message in messages {
+            match message {
+                Message::Tool {
+                    tool_call_id,
+                    content,
+                    terminal: Some(terminal),
+                    ..
+                } if tool_call_id == "mock-tool-1"
+                    && terminal.status != deepanvil_core::tool_types::ToolStatus::Running =>
+                {
+                    results.push(content.clone())
+                }
+                Message::System { content, .. }
+                    if content.starts_with("<task-notification>")
+                        && content.contains(self.agent.task_id.as_str()) =>
