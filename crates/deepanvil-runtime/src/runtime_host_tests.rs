@@ -16212,3 +16212,813 @@ impl KeptQueueTest {
                 Message::System { content, .. }
                     if content.starts_with("<task-notification>")
                         && content.contains(self.agent.task_id.as_str()) =>
+                {
+                    notifications.push(content.clone())
+                }
+                _ => {}
+            }
+        }
+        (results, notifications)
+    }
+
+    fn saved_main(&self) -> crate::thread_store::SessionTranscript {
+        crate::thread_store::load_session(self.main.session_id().unwrap()).unwrap()
+    }
+
+    fn assert_not_reported(&self) {
+        let record = self.record();
+        assert!(
+            record.status.is_active(),
+            "task settled during the drain: {:?} {:?} {:?}",
+            record.status,
+            record.result,
+            record.error
+        );
+        assert_eq!(record.result_revision, 0);
+        assert_eq!(self.reports(&self.saved_main().messages), (vec![], vec![]));
+    }
+
+    fn assert_reported(
+        &self,
+        mode: &str,
+        status: TaskStatus,
+        output: &str,
+        tokens: (u64, u64, u64),
+    ) {
+        let terminal = self
+            .attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), self.parent.clone())
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { .. }
+        ));
+        assert!(
+            self.child
+                .subscribe_prompt_queue()
+                .borrow()
+                .closed
+                .is_some()
+        );
+        let record = self.record();
+        assert_eq!(record.status, status);
+        assert_eq!(record.result_revision, 1);
+        let usage = record.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.cache_tokens),
+            tokens
+        );
+        if status == TaskStatus::Failed {
+            assert_eq!(record.error.as_deref(), Some(output));
+            assert_eq!(record.result, None);
+        } else {
+            assert_eq!(record.result.as_deref(), Some(output));
+        }
+        let shown = fresh_surface_attachment(&self.main.surface())
+            .baseline
+            .snapshot;
+        let task = shown
+            .tasks
+            .iter()
+            .find(|task| task.task_id == self.agent.task_id)
+            .unwrap();
+        let mut seen = (0, 0);
+        subagent_terminals_seen(
+            &mut self.events.lock().unwrap(),
+            &self.agent.task_id,
+            &self.agent.subagent_id,
+            task.status,
+            &mut seen,
+        );
+        assert_eq!(seen, (1, 1));
+        assert_eq!(
+            task.result.as_ref().map(|text| text.as_str()),
+            record.result.as_deref()
+        );
+        assert_eq!(
+            task.error.as_ref().map(|text| text.as_str()),
+            record.error.as_deref()
+        );
+        let agent = shown
+            .subagents
+            .iter()
+            .find(|agent| agent.task_id == self.agent.task_id)
+            .unwrap();
+        assert_eq!(agent.usage, Some(surface_usage_totals(usage)));
+        assert_eq!(
+            agent.output.as_ref().map(|text| text.as_str()),
+            record.result.as_deref()
+        );
+        assert_eq!(
+            agent.error.as_ref().map(|text| text.as_str()),
+            record.error.as_deref()
+        );
+        let live = self.main.snapshot().unwrap();
+        let (results, notifications) = self.reports(live.messages());
+        if mode == "sync" {
+            assert_eq!(results.len(), 1, "{results:?}");
+            assert!(results[0].contains(output), "{results:?}");
+            assert!(notifications.is_empty(), "{notifications:?}");
+        } else {
+            assert!(results.is_empty(), "{results:?}");
+            assert_eq!(notifications.len(), 1, "{notifications:?}");
+            assert!(notifications[0].contains(output), "{notifications:?}");
+        }
+        assert_eq!(
+            self.reports(&self.saved_main().messages),
+            (results, notifications)
+        );
+    }
+
+    fn add(&self, text: impl Into<crate::prompt_queue::PromptQueueInput>) {
+        self.child
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::Add { input: text.into() })
+            .unwrap();
+    }
+
+    fn assert_child_inputs(&self, cases: &[&str]) {
+        let saved =
+            crate::thread_store::load_session(self.child.session_id().unwrap()).unwrap();
+        let actual: Vec<_> = saved
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let Message::User { content, .. } = message else {
+                    return None;
+                };
+                content
+                    .strip_prefix("mock_stage3 ")?
+                    .split_whitespace()
+                    .next()
+            })
+            .collect();
+        assert_eq!(actual, cases);
+    }
+
+    fn assert_child_succeeded(&self, operations: usize) {
+        let mut watch = self.child.subscribe_prompt_queue();
+        let closed = wait_for_kept_queue(&mut watch, |queue| queue.closed.is_some());
+        let snapshot = fresh_surface_attachment(&self.child.surface())
+            .baseline
+            .snapshot;
+        let terminals: Vec<_> = snapshot
+            .operation_history
+            .iter()
+            .map(|operation| operation.terminal.as_ref().map(|record| &record.terminal))
+            .collect();
+        assert_eq!(terminals.len(), operations, "{terminals:?}");
+        for terminal in terminals {
+            assert!(
+                matches!(terminal, Some(surface::OperationTerminal::Succeeded { .. })),
+                "{terminal:?}"
+            );
+        }
+        assert_closed_queue(
+            &closed,
+            crate::prompt_queue::QueueCloseReason::Finished,
+            &[],
+        );
+    }
+
+    fn assert_late_end(&self, output: &str, tokens: (u64, u64, u64)) {
+        let (record, task, agent) = kept_agent_end(
+            &self.main.task_registry(),
+            || {
+                fresh_surface_attachment(&self.main.surface())
+                    .baseline
+                    .snapshot
+            },
+            &self.agent.task_id,
+            SURFACE_TEST_TIMEOUT,
+        );
+        assert_eq!(self.record().id, record.id);
+        assert_eq!(record.status, TaskStatus::Completed);
+        assert_eq!(record.result_revision, 1);
+        assert_eq!(record.result.as_deref(), Some(output));
+        let usage = record.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.cache_tokens),
+            tokens
+        );
+        assert_eq!(task.status, surface::SurfaceTaskStatus::Completed);
+        assert_eq!(agent.status, surface::SurfaceSubagentStatus::Completed);
+        assert_eq!(
+            agent.output.as_ref().map(|text| text.as_str()),
+            Some(output)
+        );
+        assert_eq!(agent.usage, Some(surface_usage_totals(usage)));
+    }
+
+    fn assert_parent_model_received_once(&self, output: &str) {
+        let client = &self.attachment.client;
+        let before = |snapshot: &surface::SurfaceSnapshot| {
+            surface_user_turn_intent(snapshot, "mock_echo_task_notifications")
+        };
+        for _ in 0..2 {
+            let snapshot = fresh_surface_attachment(&self.main.surface())
+                .baseline
+                .snapshot;
+            let reserved = committed_surface_value(
+                client
+                    .reserve_operation(surface_request_id(), before(&snapshot))
+                    .unwrap(),
+            );
+            committed_surface_value(
+                client
+                    .admit_reserved(
+                        surface_request_id(),
+                        reserved.operation_id.clone(),
+                        reserved.lease.lease_id,
+                    )
+                    .unwrap(),
+            );
+            let terminal = client
+                .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+                .unwrap();
+            assert!(
+                matches!(terminal, surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }))
+            );
+        }
+        let saved = self.saved_main();
+        let (results, notifications) = self.reports(&saved.messages);
+        assert!(results.is_empty(), "{results:?}");
+        assert_eq!(notifications.len(), 1, "{notifications:?}");
+        assert!(notifications[0].contains(output), "{notifications:?}");
+        // The mock echoes each notification it receives. Compare each
+        // request independently since the next turn sees saved history too.
+        let echoes: Vec<_> = saved
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant {
+                    content: Some(content),
+                    ..
+                } if content.starts_with("<task-notification>") => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoes, vec![notifications[0].as_str(); 2]);
+        assert_eq!(
+            self.record().result_delivery,
+            crate::tasks::ResultDelivery::Delivered
+        );
+        let mut seen = (0, 0);
+        subagent_terminals_seen(
+            &mut self.events.lock().unwrap(),
+            &self.agent.task_id,
+            &self.agent.subagent_id,
+            surface::SurfaceTaskStatus::Completed,
+            &mut seen,
+        );
+        assert_eq!(seen, (1, 1));
+    }
+}
+
+fn assert_closed_queue(
+    queue: &crate::prompt_queue::PromptQueueSnapshot,
+    reason: crate::prompt_queue::QueueCloseReason,
+    texts: &[&str],
+) {
+    assert_eq!(
+        queue.closed.as_ref().map(|closed| closed.reason),
+        Some(reason)
+    );
+    assert!(queue.dispatch.is_none());
+    assert!(!queue.paused);
+    assert_eq!(
+        queue
+            .items
+            .iter()
+            .map(|item| item.input.text.as_str())
+            .collect::<Vec<_>>(),
+        texts
+    );
+}
+
+#[test]
+fn kept_agent_shutdown_persists_its_queued_prompt_before_releasing_the_lease() {
+    use crate::prompt_queue::{PromptQueueAction, QueueCloseReason};
+
+    crate::history::with_redirected_deepanvil_home("close-kept-agent", |home| {
+        let host = RuntimeHost::start().unwrap();
+        host.handle().keep_subagents_in_process();
+        let config = surface_test_config(home.to_path_buf(), HistoryMode::Record);
+        let parent = host.start_thread(config.clone(), "parent").unwrap();
+        let child = host
+            .handle()
+            .start_agent_thread(
+                parent.thread_id(),
+                parent.thread_id(),
+                1,
+                deepanvil_core::subagent_types::SubagentType::General,
+                "kept-agent".into(),
+                parent.task_registry(),
+                config,
+                "kept agent with a queued prompt",
+                None,
+            )
+            .unwrap();
+        let (close, receipt) = mpsc::sync_channel(1);
+        // The launcher registers the gate before admitting the first turn.
+        child
+            .register_task_prompt_queue(
+                close,
+                CancelToken::new(),
+                DelegatedTurnStart {
+                    prompt: String::new(),
+                    typed: None,
+                    headless_root: false,
+                    observer: Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+                    approval: None,
+                    permission: None,
+                },
+            )
+            .unwrap();
+        let prompt = "queued at shutdown";
+        let queued = child
+            .prompt_queue(PromptQueueAction::Add {
+                input: prompt.into(),
+            })
+            .unwrap();
+        assert!(queued.closed.is_none());
+        assert_eq!(queued.items[0].input.text, prompt);
+        let path = crate::thread_store::find_session_path(child.session_id().unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let release_shutdown = hold_after_shutdown_reply_for_test(&child);
+        child.shutdown_with_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+
+        let saved = crate::thread_store::read_prompt_queue_snapshot(&path).unwrap();
+        assert_closed_queue(&saved, QueueCloseReason::Stopped, &[prompt]);
+        assert_eq!(saved.items[0].id, queued.items[0].id);
+        let _owner = deepanvil_platform::fs::ExclusiveFileLock::try_acquire(
+            &path.with_extension("surface-owner.lock"),
+        )
+        .expect("shutdown released the recorded agent's lease");
+        assert_eq!(
+            receipt.try_recv().unwrap().reason,
+            QueueCloseReason::Stopped
+        );
+        drop(release_shutdown);
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_kept_agent_outlives_its_parents_failed_turn() {
+    let test = KeptQueueTest::after_parent_failure();
+    test.first.release();
+    test.assert_child_succeeded(1);
+    test.assert_late_end("stage3 reply hold", (11, 12, 1));
+    test.assert_parent_model_received_once("stage3 reply hold");
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn a_childs_prompt_the_model_wrote_counts_nothing_as_typed() {
+    // The model writes a subagent's prompt: a `$skill:arg` in it must not
+    // be invoked in the child.
+    let test = KeptQueueTest::after_parent_failure();
+    test.first.release();
+    test.assert_child_succeeded(1);
+    let saved = crate::thread_store::load_session(test.child.session_id().unwrap()).unwrap();
+    // The child's thread opens with its role's instructions; the prompt
+    // follows.
+    let records: Vec<_> = saved
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, typed, .. } if content.starts_with("mock_stage3 ") => {
+                Some((content.clone(), typed.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].1,
+        Some(deepanvil_core::conversation::TypedParts::none()),
+        "the child's first prompt records that nothing of it was typed"
+    );
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn a_kept_agent_takes_a_queued_message_while_main_is_idle() {
+    let test = KeptQueueTest::after_parent_failure();
+    let before = fresh_surface_attachment(&test.main.surface())
+        .baseline
+        .snapshot;
+    test.add("mock_stage3 last while-main-idle");
+    let after = fresh_surface_attachment(&test.main.surface())
+        .baseline
+        .snapshot;
+    assert_eq!(after.operation_history, before.operation_history);
+    assert!(after.foreground_operation.is_none());
+    test.assert_not_reported();
+    test.first.release();
+    test.assert_child_succeeded(2);
+    test.assert_child_inputs(&["hold", "last"]);
+    test.assert_late_end("stage3 reply last", (66, 68, 2));
+    test.assert_parent_model_received_once("stage3 reply last");
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn a_kept_agents_late_progress_is_dropped_during_the_parents_next_turn() {
+    let test = KeptQueueTest::after_parent_failure();
+    let parent = ReleaseMarker(test.home.path().join("later-parent"));
+    let second = ReleaseMarker(test.home.path().join("second"));
+    test.add(format!("mock_stage3 second {}", second.0.display()));
+    let client = &test.attachment.client;
+    let snapshot = fresh_surface_attachment(&test.main.surface())
+        .baseline
+        .snapshot;
+    let reserved = committed_surface_value(
+        client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &snapshot,
+                    &format!("mock_stage3 hold {}", parent.0.display()),
+                ),
+            )
+            .unwrap(),
+    );
+    let admitted = committed_surface_value(
+        client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        admitted,
+        surface::AdmissionOutput::Admitted { .. }
+    ));
+    let before = wait_for_kept_surface_effect(&test.main, |snapshot| {
+        snapshot
+            .assistant_streams
+            .iter()
+            .any(|stream| stream.text.as_str().contains("stage3 started hold"))
+            .then(|| snapshot.subagents[0].clone())
+    });
+    test.first.release();
+    test.wait_stream("second");
+    let after = fresh_surface_attachment(&test.main.surface())
+        .baseline
+        .snapshot;
+    assert_eq!(after.subagents, vec![before]);
+    second.release();
+    test.assert_child_succeeded(2);
+    test.assert_late_end("stage3 reply second", (33, 35, 2));
+    assert!(matches!(
+        test.main.state().unwrap(),
+        RuntimeThreadState::Running { .. }
+    ));
+    parent.release();
+    client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+        .unwrap();
+    test.assert_parent_model_received_once("stage3 reply second");
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn stopping_a_kept_agent_keeps_its_unsent_messages_listed() {
+    use crate::prompt_queue::{PromptQueueAction, PromptQueueMutationError, QueueCloseReason};
+
+    let test = KeptQueueTest::start("sync", "hold");
+    let second = ReleaseMarker(test.home.path().join("second"));
+    test.add(format!("mock_stage3 second {}", second.0.display()));
+    test.add("mock_stage3 last first-unsent");
+    test.add("mock_stage3 last second-unsent");
+    test.first.release();
+    test.wait_stream("second");
+    let RuntimeThreadState::Running { generation, .. } = test.child.state().unwrap() else {
+        panic!("the second operation must be running");
+    };
+    for text in ["first steer", "second steer"] {
+        assert!(matches!(
+            test.child
+                .steer_operation(generation.operation_id(), text)
+                .unwrap(),
+            SteerOperationResult::Accepted { .. }
+        ));
+    }
+    let read = || {
+        fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot
+    };
+    committed_surface_value(
+        stop_agent_as_a_person(&test.attachment, read, &test.agent.task_id).0,
+    );
+    let (record, task, shown) = kept_agent_end(
+        &test.main.task_registry(),
+        read,
+        &test.agent.task_id,
+        SURFACE_TEST_TIMEOUT,
+    );
+    assert_eq!(record.status, TaskStatus::Stopped);
+    assert_eq!(
+        record.result.as_deref(),
+        Some(crate::tasks::SUBAGENT_STOPPED_BY_PERSON)
+    );
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Stopped);
+    assert_eq!(
+        shown
+            .subagent_activity_history
+            .last()
+            .unwrap()
+            .activity
+            .as_str(),
+        "stopped by user"
+    );
+    test.assert_child_inputs(&["hold", "second"]);
+    let closed = test.child.prompt_queue(PromptQueueAction::List).unwrap();
+    assert_closed_queue(
+        &closed,
+        QueueCloseReason::Stopped,
+        &[
+            "first steer",
+            "second steer",
+            "mock_stage3 last first-unsent",
+            "mock_stage3 last second-unsent",
+        ],
+    );
+    assert_eq!(
+        test.child.prompt_queue(PromptQueueAction::Add {
+            input: "late".into()
+        }),
+        Err(PromptQueueMutationError::AgentFinished {
+            current: closed.clone()
+        })
+    );
+    assert!(matches!(
+        test.attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), test.parent.clone())
+            .unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+    let reports = test.reports(&test.saved_main().messages);
+    assert_eq!(
+        reports,
+        test.reports(test.main.snapshot().unwrap().messages())
+    );
+    assert_eq!(reports.0.len(), 1);
+    assert!(reports.0[0].contains(crate::tasks::SUBAGENT_STOPPED_BY_PERSON));
+
+    let child_id = test.child.thread_id().to_owned();
+    let main_id = test.main.thread_id().to_owned();
+    test.host.shutdown().unwrap();
+    let resumed_host = RuntimeHost::start().unwrap();
+    resumed_host.handle().keep_subagents_in_process();
+    let resumed_child = resumed_host
+        .start_thread(
+            surface_test_config(
+                test.home.path().to_path_buf(),
+                HistoryMode::Resume(child_id),
+            ),
+            "resume kept child",
+        )
+        .unwrap();
+    let opened = resumed_child.prompt_queue(PromptQueueAction::List).unwrap();
+    assert!(opened.closed.is_none(), "resumed queue: {opened:?}");
+    assert!(opened.items.is_empty());
+    assert!(!opened.paused);
+    assert!(opened.dispatch.is_none());
+    assert!(opened.revision > closed.revision);
+    let session_id = resumed_child.session_id().unwrap();
+    let saved = crate::thread_store::load_session(session_id).unwrap();
+    assert_eq!(
+        crate::thread_store::read_prompt_queue_snapshot(&saved.path).unwrap(),
+        opened
+    );
+    let user_inputs = |messages: &[Message]| {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected_inputs = user_inputs(&saved.messages);
+    for item in &closed.items {
+        assert!(!expected_inputs.contains(&item.input.text));
+    }
+    assert!(matches!(
+        resumed_child.state().unwrap(),
+        RuntimeThreadState::Idle
+    ));
+
+    let fresh = ReleaseMarker(test.home.path().join("after-resume"));
+    let fresh_prompt = format!("mock_stage3 second {}", fresh.0.display());
+    let added = resumed_child
+        .prompt_queue(PromptQueueAction::Add {
+            input: fresh_prompt.clone().into(),
+        })
+        .expect("add a new message to the resumed session");
+    assert_eq!(added.items.len(), 1);
+    assert_eq!(added.items[0].input.text, fresh_prompt);
+    let turn_id = added.items[0].client_user_message_id.turn_id();
+    wait_for_kept_surface_effect(&resumed_child, |snapshot| {
+        snapshot
+            .assistant_streams
+            .iter()
+            .any(|stream| stream.text.as_str().contains("stage3 started second"))
+            .then_some(())
+    });
+    fresh.release();
+    let terminal = wait_for_kept_surface_effect(&resumed_child, |snapshot| {
+        snapshot
+            .operation_history
+            .iter()
+            .find(|op| op.initial_logical_turn_id.as_ref() == Some(&turn_id))?
+            .terminal
+            .clone()
+    });
+    assert!(matches!(
+        terminal.terminal,
+        surface::OperationTerminal::Succeeded { .. }
+    ));
+    let saved = crate::thread_store::load_session(session_id).unwrap();
+    expected_inputs.push(fresh_prompt);
+    assert_eq!(user_inputs(&saved.messages), expected_inputs);
+    let resumed_main = resumed_host
+        .start_thread(
+            surface_test_config(test.home.path().to_path_buf(), HistoryMode::Resume(main_id)),
+            "resume keeping parent",
+        )
+        .unwrap();
+    let rebuilt = fresh_surface_attachment(&resumed_main.surface())
+        .baseline
+        .snapshot;
+    assert!(
+        rebuilt
+            .tasks
+            .iter()
+            .any(|task| task.task_id == test.agent.task_id
+                && task.status == surface::SurfaceTaskStatus::Stopped)
+    );
+    assert!(rebuilt.subagents.iter().any(|agent| {
+        agent.task_id == test.agent.task_id
+            && agent
+                .subagent_activity_history
+                .last()
+                .is_some_and(|entry| entry.activity.as_str() == "stopped by user")
+    }));
+    resumed_host.shutdown().unwrap();
+}
+
+#[test]
+fn a_kept_agent_stops_while_main_is_idle() {
+    use crate::prompt_queue::{PromptQueueAction, QueueCloseReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent_release = ReleaseMarker(dir.path().join("parent"));
+    let test = KeptQueueTest::start_with_parent(
+        &format!("mock_stage3_textless_parent {}", parent_release.0.display()),
+        "hold",
+    );
+    parent_release.release();
+    let terminal = test
+        .attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), test.parent.clone())
+        .unwrap();
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(&value.terminal, surface::OperationTerminal::Failed {
+                class: surface::FailureClass::RuntimeInvariant, message,
+            } if message.as_str() == "assistant response did not contain content or tool calls")
+    ));
+    assert!(matches!(
+        test.main.state().unwrap(),
+        RuntimeThreadState::Idle
+    ));
+    assert_eq!(test.record().status, TaskStatus::Running);
+    assert!(!test.record().stop_requested);
+    // Keep the pending result for the resumed parent instead of letting
+    // the idle parent start a result-delivery turn on its own.
+    let queue = test.main.prompt_queue(PromptQueueAction::List).unwrap();
+    assert!(
+        test.main
+            .prompt_queue(PromptQueueAction::Pause {
+                expected_revision: queue.revision,
+            })
+            .unwrap()
+            .paused
+    );
+    test.add("mock_stage3 last idle-unsent");
+    let read = || {
+        fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot
+    };
+    let (reply, _) = stop_agent_as_a_person(&test.attachment, read, &test.agent.task_id);
+    match reply {
+        surface::MutationReply::Committed { .. } => {}
+        surface::MutationReply::Uncommitted { mutation } => {
+            panic!("idle stop refused: {mutation:?}")
+        }
+        surface::MutationReply::Deferred { .. } => panic!("idle stop deferred"),
+    }
+    let (record, task, shown) = kept_agent_end(
+        &test.main.task_registry(),
+        read,
+        &test.agent.task_id,
+        SURFACE_TEST_TIMEOUT,
+    );
+    assert_eq!(record.status, TaskStatus::Stopped);
+    assert_eq!(
+        record.result.as_deref(),
+        Some(crate::tasks::SUBAGENT_STOPPED_BY_PERSON)
+    );
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Stopped);
+    assert_eq!(
+        shown
+            .subagent_activity_history
+            .last()
+            .unwrap()
+            .activity
+            .as_str(),
+        "stopped by user"
+    );
+    assert_closed_queue(
+        &test.child.prompt_queue(PromptQueueAction::List).unwrap(),
+        QueueCloseReason::Stopped,
+        &["mock_stage3 last idle-unsent"],
+    );
+    test.assert_child_inputs(&["hold"]);
+
+    let session_id = test.main.session_id().unwrap().to_owned();
+    let task_session = deepanvil_core::home::deepanvil_home()
+        .unwrap()
+        .join("task-sessions")
+        .join(&session_id);
+    let saved: serde_json::Value = {
+        let _records =
+            deepanvil_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+                .expect("wait for the saved task records");
+        serde_json::from_slice(&fs::read(task_session.join("tasks.json")).unwrap()).unwrap()
+    };
+    let saved_child = &saved[test.agent.task_id.as_str()];
+    assert_eq!(saved_child["status"], "stopped");
+    assert_eq!(
+        saved_child["result"],
+        crate::tasks::SUBAGENT_STOPPED_BY_PERSON
+    );
+    assert_eq!(saved_child["result_delivery"], "pending");
+    test.host.shutdown().unwrap();
+
+    let resumed_host = RuntimeHost::start().unwrap();
+    resumed_host.handle().keep_subagents_in_process();
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                test.home.path().to_path_buf(),
+                HistoryMode::Resume(session_id),
+            ),
+            "resume parent with a pending stop",
+        )
+        .unwrap();
+    let rebuilt = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+    assert!(rebuilt.tasks.iter().any(|task| {
+        task.task_id == test.agent.task_id && task.status == surface::SurfaceTaskStatus::Stopped
+    }));
+    let rebuilt_agent = rebuilt
+        .subagents
+        .iter()
+        .find(|agent| agent.task_id == test.agent.task_id)
+        .unwrap();
+    assert_eq!(
+        rebuilt_agent
+            .subagent_activity_history
+            .last()
+            .unwrap()
+            .activity
+            .as_str(),
+        "stopped by user"
+    );
+    let result = resumed
+        .start_turn(
+            HostedTurnRequest::new("mock_echo_task_notifications"),
+            io::sink(),
+        )
+        .unwrap()
+        .wait();
+    assert_eq!(
+        result.outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    let saved_parent =
