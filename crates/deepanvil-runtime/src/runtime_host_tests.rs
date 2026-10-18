@@ -1620,3 +1620,814 @@ fn settle_cut_approval(thread: &RuntimeThreadHandle) -> Result<(), String> {
             surface::SurfaceClientInteractionAnswer::ToolApproval { decision: surface::SurfaceAllowDeny::Deny },
         ).map_err(|error| format!("resolve recovered tool approval: {error:?}"))?;
         if !matches!(reply, surface::MutationReply::Committed { .. }) {
+            return Err("recovered approval remained pending".into());
+        }
+    }
+    Ok(())
+}
+
+fn crash_history_facts(messages: &[Message]) -> HashMap<(&str, &str), usize> {
+    let mut facts = HashMap::new();
+    for message in messages {
+        match message {
+            Message::User { content, .. } => *facts.entry(("user", content.as_str())).or_default() += 1,
+            Message::Assistant { content, tool_calls, .. } => {
+                if let Some(content) = content {
+                    *facts.entry(("assistant", content.as_str())).or_default() += 1;
+                }
+                for call in tool_calls {
+                    *facts.entry(("call", call.id.as_str())).or_default() += 1;
+                }
+            }
+            Message::Tool { tool_call_id, .. } => *facts.entry(("result", tool_call_id.as_str())).or_default() += 1,
+            Message::System { .. } => {}
+        }
+    }
+    facts
+}
+
+fn check_cut_history(
+    thread: &RuntimeThreadHandle,
+    path: &Path,
+    model: &RuntimeThreadSnapshot,
+    retained: &[Message],
+) -> Result<(), String> {
+    let actual = crash_history_facts(model.messages());
+    let saved = crash_history_facts(retained);
+    // A surface response can already be durable when its conversation record
+    // has yet to be written. Compare the rebuilt model history against that
+    // journal too, so identical replies in different turns still count once each.
+    let restored = crate::thread_store::read_transcript(path).map_err(|error| error.to_string())?;
+    let restored = crate::history::resume_conversation(&restored, String::new());
+    let expected = crash_history_facts(&restored.messages);
+    for (fact, count) in saved {
+        if expected.get(&fact).copied().unwrap_or(0) < count {
+            return Err(format!("a saved {} fact disappeared from the journal", fact.0));
+        }
+    }
+    for (fact, count) in expected {
+        let actual_count = actual.get(&fact).copied().unwrap_or(0);
+        if actual_count != count {
+            return Err(format!("saved {} fact appeared {actual_count} times, expected {count}", fact.0));
+        }
+    }
+    for (&(kind, id), count) in &actual {
+        if kind == "call" && (actual.get(&("result", id)) != Some(count) || *count != 1) {
+            return Err(format!("tool call {id} lacks exactly one call and result"));
+        }
+    }
+
+    let view = fresh_surface_attachment(&thread.surface()).baseline.snapshot;
+    let rewound = crate::thread_store::read_rewound_turns(path).map_err(|error| error.to_string())?;
+    if !crate::rewind_view::items_cut_by_rewinds(&view, &rewound).is_empty() {
+        return Err("rewound items returned to the view".into());
+    }
+    let mut visible_items = HashSet::new();
+    for item in view.items.iter() {
+        let id = match item {
+            surface::SurfaceItem::UserMessage { id, .. }
+            | surface::SurfaceItem::AssistantMessage { id, .. }
+            | surface::SurfaceItem::AssistantReasoning { id, .. }
+            | surface::SurfaceItem::AssistantPlan { id, .. }
+            | surface::SurfaceItem::ToolResultMessage { id, .. }
+            | surface::SurfaceItem::SystemMessage { id, .. } => id,
+        };
+        if !visible_items.insert(id) {
+            return Err("a saved item appeared twice in the view".into());
+        }
+    }
+    let visible_calls = view.tools.iter().map(|tool| (&tool.request.tool_call_id, &tool.result))
+        .collect::<HashMap<_, _>>();
+    if visible_calls.len() != view.tools.len() {
+        return Err("a tool call appeared twice in the view".into());
+    }
+    check_cut_surface(path, &visible_items, &visible_calls)?;
+    let mut journaled_items = HashSet::new();
+    for record in model.conversation_records().into_iter().flatten() {
+        if let Some(id) = &record.item_id
+            && !journaled_items.insert(id)
+        {
+            return Err("a conversation item was journaled twice".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_cut_surface(
+    path: &Path,
+    items: &HashSet<&surface::SurfaceItemId>,
+    calls: &HashMap<&surface::SurfaceToolCallId, &Option<surface::SurfaceToolResult>>,
+) -> Result<(), String> {
+    let mut expected = HashSet::new();
+    for (committed, batch) in SessionStore::new().load_surface_commit_batches(path)
+        .map_err(|error| error.to_string())?
+    {
+        if !committed {
+            continue;
+        }
+        let batch = batch.into_live().map_err(|error| format!("{error:?}"))?;
+        for event in batch.events.as_slice() {
+            match &event.event {
+                surface::SurfaceEvent::Item(surface::ItemPatch::Added { item }) => {
+                    let id = match item {
+                        surface::SurfaceItem::UserMessage { id, .. }
+                        | surface::SurfaceItem::AssistantMessage { id, .. }
+                        | surface::SurfaceItem::AssistantReasoning { id, .. }
+                        | surface::SurfaceItem::AssistantPlan { id, .. }
+                        | surface::SurfaceItem::ToolResultMessage { id, .. }
+                        | surface::SurfaceItem::SystemMessage { id, .. } => id,
+                    };
+                    expected.insert(id.clone());
+                }
+                surface::SurfaceEvent::Item(surface::ItemPatch::Removed { item_id, .. }) => {
+                    expected.remove(item_id);
+                }
+                surface::SurfaceEvent::Assistant(
+                    surface::AssistantPatch::ResponseCompleted { response }
+                    | surface::AssistantPatch::ResponseKept { response, .. },
+                ) => {
+                    expected.extend(response.message_item.iter().map(|item| item.id.clone()));
+                    expected.extend(response.reasoning_item.iter().map(|item| item.id.clone()));
+                    expected.extend(response.plan_item.iter().map(|item| item.id.clone()));
+                }
+                surface::SurfaceEvent::Tool(surface::ToolPatch::Requested { request }) => {
+                    if !calls.contains_key(&request.tool_call_id) {
+                        return Err(format!("tool call {:?} is missing from the view", request.tool_call_id));
+                    }
+                }
+                surface::SurfaceEvent::Tool(surface::ToolPatch::Completed { result })
+                    if calls.get(&result.tool_call_id).and_then(|result| result.as_ref()) != Some(result) =>
+                {
+                    return Err(format!("tool result {:?} changed in the view", result.tool_call_id));
+                }
+                _ => {}
+            }
+        }
+    }
+    if expected.iter().any(|id| !items.contains(id)) {
+        return Err("a committed item is missing from the view".into());
+    }
+    Ok(())
+}
+
+fn recorded_turn_and_idle_esc() -> (tempfile::TempDir, PathBuf, String) {
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    fs::write(cwd.path().join("café.txt"), "saved tool output").unwrap();
+    cut_transcript_turn(&thread, "read café.txt").unwrap();
+    assert_eq!(thread.backtrack_last_user().unwrap().unwrap().text, "read café.txt");
+    host.shutdown().unwrap();
+    (cwd, path, thread_id)
+}
+
+#[test]
+fn recorded_tool_turn_opens_after_odd_prepared_lines() {
+    cut_tool_turn_or_idle_esc(Some(1));
+}
+
+#[test]
+fn recorded_tool_turn_opens_after_even_prepared_lines() {
+    cut_tool_turn_or_idle_esc(Some(0));
+}
+
+#[test]
+fn recorded_idle_esc_opens_after_every_prepared_line() {
+    cut_tool_turn_or_idle_esc(None);
+}
+
+fn cut_tool_turn_or_idle_esc(parity: Option<u64>) {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
+
+    let whole = fs::read(&path).unwrap();
+    let (_, _, terminal) = crash_record_lines(&whole).find(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.prepared"
+            && prepared_event_kinds(record) == "Operation.Terminal"
+    }).unwrap();
+    let terminal_revision = terminal["durable_revision"].as_u64().unwrap();
+    cut_prepared_transcript(cwd.path(), &path, &thread_id, false, |record| {
+        let revision = record["durable_revision"].as_u64().unwrap();
+        match parity {
+            Some(parity) => revision <= terminal_revision && revision % 2 == parity,
+            None => revision > terminal_revision,
+        }
+    }, |_| {});
+}
+
+fn sample_crash_kinds(record: &serde_json::Value, kinds: &[&str]) -> bool {
+    prepared_event_kinds(record).split(", ").any(|kind| kinds.contains(&kind))
+}
+
+fn cut_prepared_transcript(
+    cwd: &Path,
+    path: &Path,
+    thread_id: &str,
+    sample: bool,
+    select: impl Fn(&serde_json::Value) -> bool,
+    restore_sidecars: impl Fn(&serde_json::Value),
+) {
+    let whole = fs::read(path).unwrap();
+    let mut kinds = HashSet::new();
+    let mut cuts = 0;
+    let mut failures = Vec::new();
+    for (index, (offset, line, record)) in crash_record_lines(&whole).enumerate() {
+        if record["type"] != "runtime.surface_commit.prepared" || !select(&record) {
+            continue;
+        }
+        let kind = prepared_event_kinds(&record);
+        if sample && !kinds.insert(kind.clone()) {
+            continue;
+        }
+        restore_sidecars(&record);
+        cuts += 1;
+        if let Err(error) = assert_cut_transcript_gets_two_turns(
+            cwd, path, thread_id, &whole[..offset + line.len()],
+        ) {
+            failures.push(format!("prepared line {} ({kind}): {error}", index + 1));
+        }
+    }
+    assert!(cuts > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn prepared_event_kinds(record: &serde_json::Value) -> String {
+    record["batch"]["events"].as_array().unwrap().iter().map(|event| {
+        let (family, patch) = event["event"].as_object().unwrap().iter().next().unwrap();
+        patch.as_object().filter(|fields| fields.len() == 1)
+            .and_then(|patch| patch.keys().next())
+            .map_or_else(|| family.clone(), |patch| format!("{family}.{patch}"))
+    }).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn a_prepared_stop_with_an_invented_settlement_is_dropped_on_open() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
+    let whole = fs::read(&path).unwrap();
+    let (offset, _, record) = crash_record_lines(&whole).find(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.prepared"
+            && record["batch"]["events"].as_array().unwrap().iter().any(|event| {
+                !event["event"]["Operation"]["GenerationStopped"].is_null()
+            })
+    }).expect("runtime left a stop batch");
+    let stored: surface::StoredSurfaceCommitBatchV1 = serde_json::from_value(record["batch"].clone()).unwrap();
+    let mut batch = stored.into_live().unwrap();
+    let mut events = batch.events.as_slice().to_vec();
+    let surface::SurfaceEvent::Operation(surface::OperationPatch::FinalizationStarted {
+        expected_settlements, ..
+    }) = &mut events.last_mut().unwrap().event else {
+        panic!("expected stop and finalization in the same batch");
+    };
+    expected_settlements.push(surface::SurfaceSettlementId::try_from_bytes(
+        *uuid::Uuid::now_v7().as_bytes(),
+    ).unwrap());
+    batch.events = surface::NonEmptyVec::try_new(events).unwrap();
+    batch.batch_digest = surface::canonical_batch_digest(&batch);
+    let mut edited = record;
+    edited["batch_digest"] = serde_json::json!(batch.batch_digest.as_bytes());
+    edited["batch"] = serde_json::to_value(surface::StoredSurfaceCommitBatchV1::from_live(&batch).unwrap()).unwrap();
+    let prepared_id = &edited["commit_id"];
+    let future_epoch = surface::ThreadOwnerEpoch::new(u64::MAX);
+    if let surface::CommitClass::Recorded { thread_owner_epoch, .. } = &mut batch.commit_class {
+        *thread_owner_epoch = future_epoch;
+    }
+    let mut events = batch.events.as_slice().to_vec();
+    for event in &mut events {
+        event.commit_class = batch.commit_class.clone();
+    }
+    batch.events = surface::NonEmptyVec::try_new(events).unwrap();
+    batch.batch_digest = surface::canonical_batch_digest(&batch);
+    let mut invalid_epoch = edited.clone();
+    invalid_epoch["batch_digest"] = serde_json::json!(batch.batch_digest.as_bytes());
+    invalid_epoch["batch"] = serde_json::to_value(surface::StoredSurfaceCommitBatchV1::from_live(&batch).unwrap()).unwrap();
+    let mut invalid_digest = edited.clone();
+    invalid_digest["batch_digest"] = serde_json::json!([0]);
+    let mut invalid_payload = edited.clone();
+    invalid_payload["batch"] = serde_json::json!({"version": 1});
+    let ordinary_record = b" {\"type\":\"event.sequence.reserved\", \"next_seq\": 17}\r\n";
+    let edited_line = serde_json::to_vec(&edited).unwrap();
+    let mut repeated_key = br#"{"event_count":1,"#.to_vec();
+    repeated_key.extend_from_slice(&edited_line[1..]);
+    for (prepared, suffix) in [
+        (edited_line.clone(), b"".as_slice()),
+        (edited_line, ordinary_record.as_slice()),
+        (serde_json::to_vec(&invalid_digest).unwrap(), b"".as_slice()),
+        (serde_json::to_vec(&invalid_payload).unwrap(), ordinary_record.as_slice()),
+        (serde_json::to_vec(&invalid_epoch).unwrap(), b"".as_slice()),
+        (repeated_key, ordinary_record.as_slice()),
+    ] {
+        let mut cut = whole[..offset].to_vec();
+        cut.extend_from_slice(&prepared);
+        cut.push(b'\n');
+        cut.extend_from_slice(suffix);
+        assert_cut_transcript_gets_two_turns(cwd.path(), &path, &thread_id, &cut).unwrap();
+        let repaired = fs::read(&path).unwrap();
+        assert_eq!(&repaired[..offset], &whole[..offset]);
+        assert_eq!(&repaired[offset..offset + suffix.len()], suffix);
+        assert!(crash_record_lines(&repaired).all(|(_, _, record)| &record["commit_id"] != prepared_id));
+    }
+
+    let mut committed = whole[..offset].to_vec();
+    serde_json::to_writer(&mut committed, &invalid_payload).unwrap();
+    committed.push(b'\n');
+    let (_, receipt, _) = crash_record_lines(&whole).find(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.committed" && &record["commit_id"] == prepared_id
+    }).unwrap();
+    committed.extend_from_slice(receipt);
+    fs::write(&path, &committed).unwrap();
+    assert!(matches!(open_cut_transcript(cwd.path(), HistoryMode::Resume(thread_id)),
+        Err(error) if error.to_string().contains("CommitIdentityConflict")));
+    assert!(fs::read(&path).unwrap().starts_with(&committed));
+}
+
+#[test]
+#[ignore = "full crash matrix, run by hand"]
+fn reasoning_plan_tools_and_settings_open_after_every_prepared_line() {
+    cut_reasoning_plan_and_settings(false);
+}
+
+#[test]
+fn recorded_reasoning_plan_and_settings_open_after_sampled_prepares() {
+    cut_reasoning_plan_and_settings(true);
+}
+
+fn cut_reasoning_plan_and_settings(sample: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    for prompt in ["mock_usage", "mock_proposed_plan", "read fixture.txt"] {
+        cut_transcript_turn(&thread, prompt).unwrap();
+    }
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let snapshot = &attachment.baseline.snapshot;
+    assert!(snapshot.items.iter().any(|item| matches!(item, surface::SurfaceItem::AssistantPlan { .. })));
+    assert!(snapshot.items.iter().any(|item| matches!(item, surface::SurfaceItem::AssistantReasoning { .. })));
+    assert!(snapshot.tools.iter().any(|tool| tool.result.is_some()));
+    committed_surface_value(attachment.client.update_settings(
+        surface_request_id(),
+        snapshot.settings.thread_revision,
+        surface::NonEmptyVec::try_new(vec![
+            surface::RuntimeSettingsPatch::SetModel {
+                model: surface::NonEmptyText::try_new(deepanvil_core::model::FLASH_MODEL).unwrap(),
+            },
+            surface::RuntimeSettingsPatch::SetApprovalMode { mode: surface::SurfaceApprovalMode::AutoEdit },
+        ]).unwrap(),
+    ).unwrap());
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    cut_prepared_transcript(cwd.path(), &path, &thread_id, sample, |record| {
+        !sample || sample_crash_kinds(record, &["Settings.Committed", "Plan"])
+    }, |_| {});
+}
+
+#[test]
+fn a_cut_between_surface_and_history_keeps_the_foreground_response_and_result() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    crate::thread_store::SessionWriter::append_to_existing(path.clone()).unwrap()
+        .append_usage(UsageTotals { input_tokens: 100, ..UsageTotals::default() }).unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    cut_transcript_turn(&thread, "read fixture.txt").unwrap();
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    let mut tested = 0;
+    let mut failures = Vec::new();
+    for (offset, line, record) in crash_record_lines(&whole) {
+        if record["type"] != "runtime.surface_commit.prepared" {
+            continue;
+        }
+        let events = record["batch"]["events"].as_array().unwrap();
+        let requested = events.iter().any(|event| !event["event"]["Tool"]["Requested"].is_null());
+        let completed = events.iter().any(|event| !event["event"]["Tool"]["Completed"].is_null());
+        let input_resolved = events.iter().any(|event| !event["event"]["Item"]["InputResolved"].is_null());
+        if !requested && !completed && !input_resolved {
+            continue;
+        }
+        tested += 1;
+        let cut = &whole[..offset + line.len()];
+        fs::write(&path, cut).unwrap();
+        let failed_checkpoint_id = if completed {
+            surface::JsonlSurfaceCommitLedger::inject_pending_terminal_checkpoint_failure_once(path.clone());
+            let host = RuntimeHost::start().unwrap();
+            let error = host.start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id.clone())),
+                "crash recovery",
+            ).expect_err("a failed recovery checkpoint must stop the open");
+            assert!(error.to_string().contains("injected checkpoint write failure"), "{error}");
+            assert!(fs::read(&path).unwrap() == cut, "failed recovery changed the cut transcript");
+            host.shutdown().unwrap();
+            surface::JsonlSurfaceCommitLedger::clear_terminal_checkpoint_failures(path.clone());
+            Some(record["commit_id"].clone())
+        } else {
+            None
+        };
+        for reopen in 1..=2 {
+            let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(thread_id.clone())).unwrap();
+            if let Some(id) = &failed_checkpoint_id {
+                assert!(crash_record_lines(&fs::read(&path).unwrap()).any(|(_, _, row)| {
+                    row["type"] == "runtime.surface_commit.committed" && &row["commit_id"] == id
+                }));
+            }
+            let view = fresh_surface_attachment(&thread.surface());
+            assert_eq!(view.baseline.snapshot.tools.len(), usize::from(!input_resolved));
+            let model = thread.snapshot().unwrap();
+            let prompts = model.messages().iter().filter(|message| {
+                matches!(message, Message::User { content, .. } if content == "read fixture.txt")
+            }).count();
+            let calls = model.messages().iter().filter_map(|message| match message {
+                Message::Assistant { tool_calls, .. } => Some(tool_calls.as_slice()),
+                _ => None,
+            }).flatten().count();
+            let results = model.messages().iter().filter_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let correct_output = results.first().is_some_and(|text| text.contains("saved tool output"));
+            if prompts != 1 || calls != usize::from(!input_resolved)
+                || results.len() != calls || correct_output != completed
+            {
+                failures.push(format!(
+                    "cut after {} on open {reopen}: {prompts} prompts, {calls} calls, {results:?}",
+                    if input_resolved { "input resolution" }
+                    else if completed { "tool completion" }
+                    else { "provider response" },
+                ));
+            }
+            host.shutdown().unwrap();
+        }
+    }
+    assert_eq!(tested, 3);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+type CrashSidecarContents = Vec<Option<Vec<u8>>>;
+
+fn foreground_history_fixture(cwd: &Path, prompt: &str) -> (String, PathBuf, Vec<u8>) {
+    let (host, thread) = open_cut_transcript(cwd, HistoryMode::Record).unwrap();
+    let id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    cut_transcript_turn(&thread, "keep this earlier turn").unwrap();
+    cut_transcript_turn(&thread, prompt).unwrap();
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    (id, path, whole)
+}
+
+fn foreground_history_cut<'a>(whole: &'a [u8], family: &str, kind: &str) -> &'a [u8] {
+    let (start, line, _) = crash_record_lines(whole).filter(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.prepared"
+            && record["batch"]["events"].as_array().unwrap().iter()
+                .any(|event| !event["event"][family][kind].is_null())
+    }).last().unwrap();
+    &whole[..start + line.len()]
+}
+
+#[test]
+fn restored_history_precedes_changed_prompt_sections_on_every_open() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let instructions = home.path().join("AGENTS.md");
+    fs::write(&instructions, "Use the original runbook.").unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), "read fixture.txt");
+    fs::write(&instructions, "Use the replacement runbook.").unwrap();
+    for (family, kind) in [("Item", "InputResolved"), ("Assistant", "ResponseCompleted"), ("Tool", "Completed")] {
+        fs::write(&path, foreground_history_cut(&whole, family, kind)).unwrap();
+        let mut first_request = None;
+        for open in 1..=3 {
+            let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+            let recovered = fs::read(&path).unwrap();
+            let requests = crate::provider_turn::observe_provider_requests(&path);
+            cut_transcript_turn(&thread, "inspect the recovered history").unwrap();
+            let (_, sent) = requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+            host.shutdown().unwrap();
+            fs::write(&path, recovered).unwrap();
+            assert!(sent.iter().any(|m| m.is_system_prompt_update()
+                && m.content_str().unwrap_or_default().contains("replacement runbook")));
+            if family == "Tool" {
+                assert!(sent.iter().any(|m| matches!(m, Message::Tool { content, .. }
+                    if content.contains("saved tool output"))), "lost tool result on open {open}");
+            }
+            let sent = sent.iter().map(|message| format!("{message:?}")).collect::<Vec<_>>();
+            if let Some(first) = &first_request {
+                assert_eq!(&sent, first, "provider messages for {family}.{kind} on open {open}");
+            } else {
+                first_request = Some(sent);
+            }
+        }
+    }
+}
+
+#[test]
+fn resume_at_does_not_read_interrupted_history_after_the_boundary() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), "unfinished prompt after boundary");
+    let boundary = crash_record_lines(&whole).find_map(|(_, _, row)| {
+        (row["type"] == "conversation.message" && row["message"]["content"] == "keep this earlier turn")
+            .then(|| row["id"].as_str().unwrap().to_owned())
+    }).unwrap();
+    for cut in [
+        foreground_history_cut(&whole, "Item", "InputResolved"),
+        foreground_history_cut(&whole, "Assistant", "ResponseCompleted"),
+    ] {
+        fs::write(&path, cut).unwrap();
+        let mut first_request = None;
+        for _ in 0..2 {
+            let mode = HistoryMode::ResumeAt { selector: id.clone(), resume_at: boundary.clone() };
+            let (host, thread) = open_cut_transcript(cwd.path(), mode).unwrap();
+            let saved = fs::read(&path).unwrap();
+            let requests = crate::provider_turn::observe_provider_requests(&path);
+            cut_transcript_turn(&thread, "continue at boundary").unwrap();
+            let (_, sent) = requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+            assert!(!sent.iter().any(|message| {
+                message.content_str() == Some("unfinished prompt after boundary")
+                    || matches!(message, Message::Assistant { .. })
+            }), "resume-at exposed a reply or prompt after its boundary");
+            let sent = format!("{sent:?}");
+            if let Some(first) = &first_request { assert_eq!(&sent, first); }
+            else { first_request = Some(sent); }
+            host.shutdown().unwrap();
+            fs::write(&path, saved).unwrap();
+        }
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        let snapshot = thread.snapshot().unwrap();
+        assert_eq!(snapshot.messages().iter().filter(|message| {
+            message.content_str() == Some("unfinished prompt after boundary")
+        }).count(), 1, "plain resume should read the recovered prompt once");
+        let replies = snapshot.messages().iter().filter(|message| matches!(message, Message::Assistant { .. })).count();
+        assert_eq!(replies, if cut == foreground_history_cut(&whole, "Item", "InputResolved") { 1 } else { 2 });
+        host.shutdown().unwrap();
+    }
+
+    // An ordinary boundary can already follow a missing message's surface row.
+    fs::write(&path, foreground_history_cut(&whole, "Item", "InputResolved")).unwrap();
+    let before = surface::SurfaceItemId::new();
+    crate::thread_store::SessionWriter::open_for_runtime_resume(path.clone()).unwrap()
+        .append_identified_message(before.clone(), TurnId::new(), &Message::user("later boundary".into())).unwrap();
+    for _ in 0..2 {
+        let mode = HistoryMode::ResumeAt { selector: id.clone(), resume_at: before.as_str().into() };
+        let (host, thread) = open_cut_transcript(cwd.path(), mode).unwrap();
+        let snapshot = thread.snapshot().unwrap();
+        let prompts = snapshot.messages().iter().filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(prompts, ["keep this earlier turn", "unfinished prompt after boundary", "later boundary"]);
+        host.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn a_cut_at_owner_takeover_opens_with_no_epoch_sidecar() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (id, path, _) = foreground_history_fixture(cwd.path(), "before owner takeover");
+    for _ in 0..2 {
+        let (host, _) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        host.shutdown().unwrap();
+    }
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, foreground_history_cut(&whole, "Session", "OwnerEpochChanged")).unwrap();
+    fs::remove_file(path.with_extension("surface-owner.epoch")).unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+    cut_transcript_turn(&thread, "after owner takeover").unwrap();
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn recovered_foreground_history_restores_external_reads() {
+    use deepanvil_core::external_content::{ExternalSource, mark};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let resource = ExternalSource::new("read_mcp_resource", Some("memo://one from MCP server notes"));
+    let prompt = format!("Consider this resource.\n{}", mark(&resource, "remote context"));
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), &prompt);
+    fs::write(&path, foreground_history_cut(&whole, "Item", "InputResolved")).unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+    assert_eq!(thread.snapshot().unwrap().conversation().external_reads(), &[resource]);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn recovered_tool_completion_keeps_its_external_read() {
+    use deepanvil_core::external_content::{ExternalSource, marked_sources};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let (url, page) = serve_crash_responses("text/html", vec!["<p>saved external output</p>".into()]);
+    let tool = serde_json::json!({"index": 0, "id": "fetch-crash", "type": "function",
+        "function": {"name": "web_fetch", "arguments": serde_json::json!({"url": url}).to_string()}});
+    let (origin, provider) = serve_crash_responses("text/event-stream", [
+        serde_json::json!({"choices": [{"delta": {"tool_calls": [tool]}, "finish_reason": "tool_calls"}]}),
+        serde_json::json!({"choices": [{"delta": {"content": "finished the read"}, "finish_reason": "stop"}]}),
+    ].map(|reply| format!("data: {reply}\n\ndata: [DONE]\n\n")).into());
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(origin);
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config, "external tool cut").unwrap();
+    let id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    cut_transcript_turn(&thread, "read the page").unwrap();
+    provider.join().unwrap();
+    page.join().unwrap();
+    let source = ExternalSource::new("web_fetch", Some(&url));
+    assert_eq!(thread.snapshot().unwrap().conversation().external_reads(), std::slice::from_ref(&source));
+    let view = fresh_surface_attachment(&thread.surface());
+    assert!(view.baseline.snapshot.items.iter().any(|item| matches!(item,
+        surface::SurfaceItem::ToolResultMessage { content, .. }
+            if content.as_str().contains("saved external output") && marked_sources(content.as_str()).is_empty()
+    )));
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    let cut = foreground_history_cut(&whole, "Tool", "Completed");
+    let (_, _, prepare) = crash_record_lines(cut).last().unwrap();
+    let history = prepare["batch"]["events"].as_array().unwrap().iter()
+        .find_map(|event| event.get("external_tool_history")).unwrap();
+    assert_eq!(history, &serde_json::json!({"source": source.label()}),
+        "the prepare should save external provenance without a copy of the result");
+    fs::write(&path, cut).unwrap();
+    for _ in 0..2 {
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        let snapshot = thread.snapshot().unwrap();
+        assert_eq!(snapshot.conversation().external_reads(), std::slice::from_ref(&source));
+        assert!(snapshot.messages().iter().any(|message| matches!(message,
+            Message::Tool { content, .. } if marked_sources(content) == [source.clone()]
+        )));
+        host.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn recovery_does_not_duplicate_an_unscoped_prompt_or_tool_result() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    let prompt = "read fixture.txt";
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), prompt);
+    let mut cut = Vec::new();
+    let mut call_id = None;
+    for (_, line, mut row) in crash_record_lines(&whole) {
+        let message = &row["message"];
+        let is_prompt = message["role"] == "user" && message["content"] == prompt;
+        let is_result = message["role"] == "tool";
+        if row["type"] == "conversation.message" && (is_prompt || is_result) {
+            let record = row.as_object_mut().unwrap();
+            assert!(record.remove("id").is_some());
+            assert!(record.remove("turn_id").is_some());
+            serde_json::to_writer(&mut cut, &row).unwrap();
+            cut.push(b'\n');
+            if is_result {
+                call_id = Some(row["message"]["tool_call_id"].as_str().unwrap().to_owned());
+                break;
+            }
+        } else {
+            cut.extend_from_slice(line);
+        }
+    }
+    let call_id = call_id.expect("the cut includes the ordinary tool result");
+    fs::write(&path, cut).unwrap();
+    for _ in 0..2 {
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let count = |role: &str, key: &str, value: &str| crash_record_lines(&saved)
+            .filter(|(_, _, row)| row["type"] == "conversation.message"
+                && row["message"]["role"] == role && row["message"][key] == value)
+            .count();
+        assert_eq!(count("tool", "tool_call_id", &call_id), 1, "saved tool result rows");
+        assert_eq!(count("user", "content", prompt), 1, "saved prompt rows");
+        let snapshot = thread.snapshot().unwrap();
+        assert!(snapshot.messages().iter().any(|message| matches!(message,
+            Message::Tool { content, .. } if content.contains("saved tool output"))));
+        host.shutdown().unwrap();
+    }
+
+    // The same text in an older unscoped row must not cover the missing
+    // prompt of the new operation.
+    let mut cut = Vec::new();
+    let source = foreground_history_cut(&whole, "Item", "InputResolved");
+    for (_, line, mut row) in crash_record_lines(source) {
+        if row["type"] == "conversation.message" && row["message"]["content"] == "keep this earlier turn" {
+            row["message"]["content"] = prompt.into();
+            let record = row.as_object_mut().unwrap();
+            record.remove("id");
+            record.remove("turn_id");
+            serde_json::to_writer(&mut cut, &row).unwrap();
+            cut.push(b'\n');
+        } else {
+            cut.extend_from_slice(line);
+        }
+    }
+    fs::write(&path, cut).unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+    assert_eq!(thread.snapshot().unwrap().messages().iter().filter(|message| matches!(message,
+        Message::User { content, .. } if content == prompt
+    )).count(), 2, "an earlier identical prompt must not suppress the missing one");
+    host.shutdown().unwrap();
+}
+
+fn serve_crash_responses(content_type: &'static str, bodies: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for body in bodies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(SURFACE_TEST_TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    (url, worker)
+}
+
+#[test]
+fn accepted_jsonl_steers_survive_a_cut_before_the_loop_reads_them() {
+    check_jsonl_steer_recovery(false);
+}
+
+#[test]
+fn steers_requeued_by_an_interrupted_turn_stay_in_the_queue() {
+    check_jsonl_steer_recovery(true);
+}
+
+fn check_jsonl_steer_recovery(interrupt: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    let release = ReleaseMarker(cwd.path().join("release-tool"));
+    let connection = surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let jsonl = thread.jsonl_surface_for_connection(connection).unwrap();
+    let surface::AttachResult::FreshAttached { attachment } = jsonl.attach_fresh(surface::FreshAttachRequest {
+        request_id: surface_request_id(),
+        role: surface::SurfaceAttachmentRole::Jsonl,
+        requested_capabilities: BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) else { panic!("attach JSONL client") };
+    let legacy_turn_id = surface::LegacyTurnId(surface::DisplayText::new(TurnId::new().to_string()));
+    let mut intent = surface_user_turn_intent(&attachment.baseline.snapshot,
+        &format!("mock_stream_tool_release_marker {}", serde_json::json!({
+            "marker": release.0, "toolPrompt": "read fixture.txt",
+        })));
+    intent.correlation = surface::OperationIngressCorrelation::JsonlThreadTurn {
+        rpc_id_digest: surface_sha256(b"steer recovery"), legacy_turn_id: legacy_turn_id.clone(),
+    };
+    let requests = crate::provider_turn::observe_provider_requests(&path);
+    let reserved = committed_surface_value(attachment.client.reserve_operation(surface_request_id(), intent).unwrap());
+    committed_surface_value(attachment.client.admit_reserved(
+        surface_request_id(), reserved.operation_id.clone(), reserved.lease.lease_id,
+    ).unwrap());
+    requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let mut accepted_ids = Vec::new();
+    for _ in 0..2 {
+        let input = surface_user_turn_intent(&attachment.baseline.snapshot, "identical steer").input.unwrap();
+        let reply = host.handle().control_jsonl_turn(
+            attachment.client.clone(), surface_request_id(), Some(attachment.client.thread_id().clone()),
+            legacy_turn_id.clone(), surface::JsonlTurnControlAction::Steer { input },
+        ).unwrap();
+        assert!(matches!(reply, surface::JsonlTurnControlResult::Resolved {
+            mutation: surface::MutationReply::Committed { value, .. },
+        } if value.echo.status == surface::JsonlResolvedTurnControlStatus::Steered));
