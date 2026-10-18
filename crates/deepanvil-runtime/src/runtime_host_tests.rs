@@ -5675,3 +5675,814 @@ impl ThreadOperationExecutor for SurfaceGoalApprovalExecutor {
                 } => ThreadOperationOutcome::Completed {
                     status,
                     end_reason,
+                    background_workflows,
+                    terminal,
+                    verification,
+                    writes_applied,
+                },
+                crate::controller::ThreadTurnOutcome::ProviderSuspended {
+                    suspension,
+                    background_workflows,
+                } => ThreadOperationOutcome::ProviderSuspended {
+                    suspension,
+                    background_workflows,
+                },
+            })
+    }
+}
+
+impl ThreadOperationExecutor for SettingsConfigExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.observed_model
+            .send(generation.config().model.display_name().to_string())
+            .map_err(|_| io::Error::other("settings config observer closed"))?;
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for SettingsConfigSnapshotExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.observed
+            .send((
+                generation.config().model.display_name().to_string(),
+                generation.config().approval_mode,
+                generation.config().reasoning_effort,
+            ))
+            .map_err(|_| io::Error::other("settings config snapshot observer closed"))?;
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for DynamicExecutionPolicyExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let observe =
+            |snapshot: &crate::runtime_execution_policy::RuntimeExecutionPolicySnapshot| {
+                let sandbox = crate::server::bash_sandbox_for_cwd(
+                    snapshot.config(),
+                    generation
+                        .config()
+                        .cwd
+                        .as_deref()
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                )
+                .map_err(io::Error::other)?;
+                Ok::<_, io::Error>((
+                    snapshot.revision(),
+                    snapshot.config().approval_mode,
+                    snapshot.config().execution_profile,
+                    sandbox.mode,
+                ))
+            };
+        let admitted = generation.execution_policy().snapshot();
+        self.observed
+            .send(observe(&admitted)?)
+            .map_err(|_| io::Error::other("dynamic policy observer closed"))?;
+        self.release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv()
+            .map_err(|_| io::Error::other("dynamic policy release closed"))?;
+        assert_eq!(admitted.config().approval_mode, ApprovalMode::Suggest);
+        assert_eq!(
+            admitted.config().execution_profile,
+            deepanvil_core::capability::ExecutionProfile::Workspace
+        );
+        let next = generation.execution_policy().snapshot();
+        self.observed
+            .send(observe(&next)?)
+            .map_err(|_| io::Error::other("dynamic policy observer closed"))?;
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for GatedSuccessExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.entered.send(()).expect("report executor entry");
+        self.release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv()
+            .expect("release successful executor");
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for SuspendThenResumeExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.send(call).expect("report executor entry");
+        if call == 0 {
+            while !cancel.is_cancelled() {
+                std::thread::yield_now();
+            }
+            thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+            return Ok(RunStatus::Cancelled.into());
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+fn generation_offers_ask_user_question(generation: &GenerationContext) -> bool {
+    let config = generation.config();
+    crate::tool_invocation::provider_config_for_agent_loop(
+        config,
+        config.cwd.as_deref().expect("session cwd"),
+        0,
+        &deepanvil_core::subagent_types::SubagentType::General,
+        crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+        &deepanvil_mcp::McpRegistry::default(),
+        &crate::extension::ExtensionData::new("question-offer-test"),
+    )
+    .tools_override
+    .expect("tool list")
+    .iter()
+    .any(|tool| tool.name == "ask_user_question")
+}
+
+impl ThreadOperationExecutor for SuspendThenReportQuestionOfferExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.offered
+            .send((call, generation_offers_ask_user_question(generation)))
+            .expect("report question offer");
+        if call == 0 {
+            while !cancel.is_cancelled() {
+                std::thread::yield_now();
+            }
+            thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+            return Ok(RunStatus::Cancelled.into());
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for CancelAwareShutdownExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.entered.send(()).expect("report executor entry");
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.cancel_observed
+            .send(())
+            .expect("report observed cancellation");
+        thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+        self.completed.send(()).expect("report worker completion");
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+#[cfg(unix)]
+impl ThreadOperationExecutor for ForegroundTaskTreeCancelExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let registry = thread.session().task_registry().clone();
+        let root_id = request
+            .root_task_id
+            .clone()
+            .expect("hosted foreground turn carries a task-tree root");
+        let child = registry.create_subagent_with_parent(
+            "foreground async child".to_string(),
+            None,
+            Some(root_id.clone()),
+        );
+        let grandchild = registry.create_subagent_with_parent(
+            "foreground async grandchild".to_string(),
+            None,
+            Some(child.id.clone()),
+        );
+        let detached = registry.create_subagent("detached background child".to_string(), None);
+        let child_pid = spawn_owned_task_tree_worker(&registry, &child.id)?;
+        let grandchild_pid = spawn_owned_task_tree_worker(&registry, &grandchild.id)?;
+        let detached_pid = spawn_owned_task_tree_worker(&registry, &detached.id)?;
+        self.ready
+            .send(ForegroundTaskTreeFixture {
+                registry,
+                root_id,
+                child_id: child.id,
+                grandchild_id: grandchild.id,
+                detached_id: detached.id,
+                child_pid,
+                grandchild_pid,
+                detached_pid,
+            })
+            .map_err(|_| io::Error::other("foreground task-tree observer closed"))?;
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+#[cfg(unix)]
+fn spawn_owned_task_tree_worker(registry: &TaskRegistry, task_id: &str) -> io::Result<u32> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("while :; do sleep 1; done")
+        .arg0(crate::tasks::subagent_worker_process_name(task_id))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let child = command.spawn()?;
+    let pid = child.id();
+    registry
+        .adopt_subagent_worker(task_id, child)
+        .map_err(io::Error::other)?;
+    Ok(pid)
+}
+
+#[cfg(unix)]
+fn unix_process_exists(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_interrupt_stops_owned_subagent_process_tree_only() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ForegroundTaskTreeCancelExecutor {
+        ready: ready_tx,
+    }))
+    .expect("start foreground task-tree runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+            "foreground task-tree cancellation",
+        )
+        .expect("start foreground task-tree thread");
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("hold foreground task tree")
+                .with_task_description("hold foreground task tree"),
+            io::sink(),
+        )
+        .expect("start foreground task-tree turn");
+    let fixture = ready_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground task-tree workers did not start");
+
+    assert_eq!(
+        fixture
+            .registry
+            .get(&fixture.child_id)
+            .unwrap()
+            .parent_task_id,
+        Some(fixture.root_id.clone())
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .get(&fixture.grandchild_id)
+            .unwrap()
+            .parent_task_id,
+        Some(fixture.child_id.clone())
+    );
+    assert!(unix_process_exists(fixture.child_pid));
+    assert!(unix_process_exists(fixture.grandchild_pid));
+    assert!(unix_process_exists(fixture.detached_pid));
+
+    assert!(matches!(
+        operation
+            .interrupt()
+            .expect("interrupt foreground task tree"),
+        InterruptOperationResult::Requested { .. }
+    ));
+    let late_child = fixture.registry.create_subagent_with_parent(
+        "late foreground child".to_string(),
+        None,
+        Some(fixture.root_id.clone()),
+    );
+    assert_eq!(
+        fixture.registry.get(&late_child.id).unwrap().status,
+        TaskStatus::Stopping,
+        "a child created after cancellation must inherit the cancelled root"
+    );
+
+    let terminal = operation
+        .wait_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground operation did not settle after interruption");
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::Completed(RunStatus::Cancelled)
+    );
+    assert_eq!(operation.completion().try_terminal(), Some(terminal));
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while Instant::now() < deadline {
+        let child = fixture.registry.get(&fixture.child_id).unwrap();
+        let grandchild = fixture.registry.get(&fixture.grandchild_id).unwrap();
+        if child.status == TaskStatus::Stopped
+            && grandchild.status == TaskStatus::Stopped
+            && !unix_process_exists(fixture.child_pid)
+            && !unix_process_exists(fixture.grandchild_pid)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fixture.registry.get(&fixture.child_id).unwrap().status,
+        TaskStatus::Stopped
+    );
+    assert_eq!(
+        fixture.registry.get(&fixture.grandchild_id).unwrap().status,
+        TaskStatus::Stopped
+    );
+    assert!(!unix_process_exists(fixture.child_pid));
+    assert!(!unix_process_exists(fixture.grandchild_pid));
+    assert_eq!(
+        fixture.registry.get(&fixture.detached_id).unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(
+        unix_process_exists(fixture.detached_pid),
+        "detached background work must survive foreground interruption"
+    );
+
+    fixture
+        .registry
+        .request_stop(&fixture.detached_id)
+        .expect("clean up detached worker");
+    assert!(!unix_process_exists(fixture.detached_pid));
+    host.shutdown()
+        .expect("shutdown foreground task-tree runtime");
+}
+
+impl ThreadOperationExecutor for QueuedInteractionShutdownExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.entered.send(()).expect("report executor entry");
+        self.release_interaction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv()
+            .expect("release queued interaction");
+        let result = generation
+            .user_input_handler()
+            .expect("runtime installs typed user-input broker")
+            .request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "queued-during-host-shutdown",
+                "Reject interaction behind shutdown?",
+                Vec::new(),
+            ))
+            .map(user_input_text);
+        self.interaction_result
+            .send(result)
+            .expect("report rejected interaction");
+        thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+        self.completed.send(()).expect("report worker completion");
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+impl ThreadOperationExecutor for RoundRobinShutdownExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let label = request.prompt.clone();
+        self.entered
+            .send(label.clone())
+            .expect("report executor entry");
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+        self.completed
+            .send(label)
+            .expect("report worker completion");
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+impl ThreadOperationExecutor for DispatchFairShutdownExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let label = request.prompt.clone();
+        self.entered
+            .send(label.clone())
+            .expect("report executor entry");
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.shutdown_observed
+            .send(label.clone())
+            .expect("report shutdown cancellation");
+        if label == "blocked-actor" {
+            self.blocked_release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv()
+                .expect("release blocked shutdown actor");
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+        self.completed
+            .send(label)
+            .expect("report worker completion");
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+impl ThreadOperationExecutor for ExactSelectorUserInputExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let answer = generation
+            .user_input_handler()
+            .expect("runtime installs typed user-input broker")
+            .request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "exact-selector-input",
+                "Accept exact selector?",
+                Vec::new(),
+            ))?;
+        self.answer_tx
+            .send(user_input_text(answer))
+            .expect("report typed answer");
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for HeadlessMcpInteractionExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let response = generation
+            .mcp_elicitation_handler()
+            .expect("runtime installs typed MCP elicitation broker")
+            .handle_elicitation(deepanvil_mcp::McpElicitationRequest {
+                server_name: "docs".to_string(),
+                id: "headless-matrix-mcp".to_string(),
+                mode: deepanvil_mcp::McpElicitationMode::Url,
+                message: "Authorize Headless matrix?".to_string(),
+                url: Some("https://example.test/headless-matrix".to_string()),
+                requested_schema: None,
+            })
+            .map_err(io::Error::other)?;
+        self.response_tx
+            .send(response)
+            .expect("report typed Headless MCP response");
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for SequentialUserInputExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let handler = generation
+            .user_input_handler()
+            .expect("runtime installs typed user-input broker");
+        let first =
+            handler.request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "private-input-1",
+                "First private answer?",
+                Vec::new(),
+            ))?;
+        self.first_answer_tx
+            .send(user_input_text(first))
+            .expect("report first typed answer");
+        self.continue_second
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv()
+            .expect("release second typed interaction");
+        let second =
+            handler.request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "private-input-2",
+                "Second private answer?",
+                Vec::new(),
+            ))?;
+        self.second_answer_tx
+            .send(user_input_text(second))
+            .expect("report second typed answer");
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for ImmediateSecondUserInputExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let handler = generation
+            .user_input_handler()
+            .expect("runtime installs typed user-input broker");
+        let first =
+            handler.request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "cancel-private-input-1",
+                "First answer before cancellation?",
+                Vec::new(),
+            ))?;
+        self.first_answer_tx
+            .send(user_input_text(first))
+            .expect("report first typed answer");
+        let second = handler
+            .request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "cancel-private-input-2",
+                "Second answer after cancellation starts?",
+                Vec::new(),
+            ))
+            .map(user_input_text);
+        self.second_result_tx
+            .send(second)
+            .expect("report second typed interaction result");
+        thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+        Ok(RunStatus::Cancelled.into())
+    }
+}
+
+impl ThreadOperationExecutor for SlowSubscriberUserInputExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.entered.send(()).expect("report executor entry");
+        self.release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv()
+            .expect("release user-input request");
+        let answer = generation
+            .user_input_handler()
+            .expect("runtime installs typed user-input broker")
+            .request_user_input(&crate::lifecycle::RuntimeUserInputRequest::single(
+                "slow-subscriber-input",
+                "Reroute slow responder?",
+                Vec::new(),
+            ))?;
+        self.answer_tx
+            .send(user_input_text(answer))
+            .expect("report typed answer");
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+fn surface_test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
+    // Every recorded-surface test resolves DEEPANVIL_HOME to the process-wide
+    // isolated home so parallel tests never contend with live `deepanvil`
+    // processes or each other's deleted temp dirs; an explicitly provided
+    // home (recovery child fixture) is preserved.
+    let _ = crate::history::claim_isolated_test_deepanvil_home_if_unset();
+    RunConfig {
+        app_version: "test".to_string(),
+        prompt: String::new(),
+        cwd: Some(cwd),
+        output_format: OutputFormat::Jsonl,
+        approval_mode: ApprovalMode::Suggest,
+        startup_approval_mode: None,
+        execution_profile: deepanvil_core::capability::ExecutionProfile::Workspace,
+        provider: ProviderKind::Mock,
+        verifier: None,
+        model: ModelSelection::parse(None).unwrap(),
+        model_runtime: ModelRuntimeConfig::default(),
+        reasoning_effort: deepanvil_core::config::ReasoningEffort::Max,
+        api_key: None,
+        base_url: None,
+        mcp_servers: Vec::new(),
+        mcp_credentials_path: None,
+        hooks: Vec::new(),
+        external_tools: Vec::new(),
+        history_mode,
+        show_session_picker: false,
+        active_permission_profile: None,
+        permission_profiles: HashMap::new(),
+        runtime_workspace_roots: None,
+        permission_rules: Default::default(),
+        additional_working_directories: Vec::new(),
+        budget: Default::default(),
+        subagents: SubagentConfig::default(),
+        computer_use: deepanvil_core::config::ComputerUseConfig::default(),
+        alarms: Default::default(),
+        tools: ToolConfig {
+            shell_enforcement_decision: Some(
+                deepanvil_core::capability::SandboxEnforcementDecision::new(
+                    deepanvil_core::capability::EnforcementState::Enforced,
+                    "test-sandbox",
+                    Vec::new(),
+                ),
+            ),
+            ..ToolConfig::default()
+        },
+        workflows: WorkflowConfig::default(),
+        theme: ThemeName::default(),
+        vim_mode: false,
+        vim_insert_escape: None,
+        update_check: false,
+        pricing_refresh: false,
+        desktop_notifications: false,
+        terminal_notifications: false,
+        auto_memory: false,
+        agent_memory: false,
+    }
+}
+
+#[test]
+fn cold_start_restores_subagent_role_depth_and_parent_task_scope() {
+    let cwd = tempfile::tempdir().unwrap();
+    crate::history::with_redirected_deepanvil_home("cold-agent-scope", |_| {
+        let registry = TaskRegistry::new_for_cwd("parent-task-session".into(), cwd.path());
+        let task = registry.create_subagent("cold child".into(), Some("general".into()));
+        registry
+            .bind_subagent_thread(&task.id, "child-thread")
+            .unwrap();
+        let mut meta = crate::history::create_meta(cwd.path(), "mock", None, "cold child");
+        meta.session_id = "child-thread".into();
+        meta.parent_id = Some("parent-thread".into());
+        meta.agent_scope = Some(crate::thread_store::StoredAgentScope {
+            root_thread_id: "root-thread".into(),
+            depth: 2,
+            subagent_type: deepanvil_core::subagent_types::SubagentType::General,
+            task_id: task.id.clone(),
+            task_registry_session_id: registry.session_id().to_string(),
+        });
+
+        let mut request = RuntimeThreadStartRequest::new(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+            "restore child",
+        );
+        request.restore_agent_scope_from_meta(&meta).unwrap();
+
+        assert_eq!(request.agent_root_thread_id.as_deref(), Some("root-thread"));
+        assert_eq!(request.agent_depth, 2);
+        assert_eq!(
+            request.agent_type,
+            Some(deepanvil_core::subagent_types::SubagentType::General)
+        );
+        assert_eq!(request.agent_task_id.as_deref(), Some(task.id.as_str()));
+        assert_eq!(
+            request.agent_task_registry.as_ref().unwrap().session_id(),
+            registry.session_id()
+        );
+    });
+}
+
+#[test]
+fn headless_attachment_has_distinct_role_and_typed_interaction_grant() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).unwrap();
+    let thread = host
+        .start_thread_with_request(
+            RuntimeThreadStartRequest::new(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+                "headless attachment",
+            )
+            .with_ephemeral_non_catalogued_one_shot(
+                surface::FirstOperationCompletionPolicy::Terminal,
+            ),
+        )
+        .unwrap();
+
+    let interactive = thread.attach_headless_surface(true).unwrap();
+    assert_eq!(
+        interactive.client.grant().role,
+        surface::SurfaceAttachmentRole::Headless
+    );
+    assert!(
+        interactive
+            .client
+            .grant()
+            .capabilities
+            .as_set()
+            .contains(&surface::SurfaceCapability::RespondGrantedInteraction)
+    );
+
+    let non_interactive = thread.attach_headless_surface(false).unwrap();
+    assert_eq!(
+        non_interactive.client.grant().role,
+        surface::SurfaceAttachmentRole::Headless
+    );
+    assert!(
+        !non_interactive
+            .client
+            .grant()
