@@ -29172,3 +29172,813 @@ fn background_continuation_reuses_pending_response_turn_identity() {
     );
     assert_ne!(request.turn_id(), &response_turn_id);
 
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    assert!(!config.tools.apply_patch);
+    request
+        .prepare_background_continuation(&registry, &mut config)
+        .expect("prepare continuation");
+
+    assert_eq!(request.turn_id(), &response_turn_id);
+    assert!(config.tools.apply_patch);
+    assert_eq!(
+        request
+            .continuation
+            .as_ref()
+            .expect("runtime continuation")
+            .response
+            .identity
+            .turn_id,
+        response_turn_id
+    );
+}
+
+#[test]
+fn side_conversation_is_an_attached_runtime_child_without_durable_history() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let parent = host
+        .handle()
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+            "main conversation",
+        )
+        .expect("start parent thread");
+
+    let side = host
+        .handle()
+        .start_side_thread(
+            &parent,
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+            "side conversation",
+        )
+        .expect("start side conversation");
+
+    assert_ne!(side.thread_id(), parent.thread_id());
+    assert_eq!(side.parent_thread_id(), Some(parent.thread_id()));
+    assert!(side.session_id().is_none());
+    let snapshot = side.snapshot().expect("read side snapshot");
+    assert!(snapshot.messages().iter().any(|message| {
+        message
+            .content_str()
+            .is_some_and(|content| content.contains("Side conversation boundary"))
+    }));
+
+    side.shutdown().expect("close side conversation");
+    parent.shutdown().expect("close parent conversation");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn thread_shutdown_timeout_is_typed_and_bounded() {
+    let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+    let raw_thread_id = uuid::Uuid::now_v7();
+    let thread_id = raw_thread_id.to_string();
+    let handle = RuntimeThreadHandle {
+        thread_extensions: None,
+        alarms: None,
+        schedules: None,
+        delivery_feed: None,
+        thread_id: thread_id.clone(),
+        session_id: None,
+        parent_thread_id: None,
+        startup_warnings: Arc::new(Vec::new()),
+        task_registry: TaskRegistry::new(thread_id.clone()),
+        mcp_registry: McpRegistry::default(),
+        mcp_registry_owned: Arc::new(AtomicBool::new(true)),
+        mcp_startup: crate::mcp_startup::McpStartupWarnings::watch(&McpRegistry::default(), 0),
+        command_tx,
+        surface: unavailable_surface_handle(
+            surface::HostIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("host incarnation"),
+        ),
+        prompt_queue_updates: tokio::sync::watch::channel(
+            crate::prompt_queue::PromptQueueSnapshot::default(),
+        )
+        .0,
+        prompt_queue_observer: Arc::new(Mutex::new(None)),
+        prompt_queue_interaction_handlers: Arc::new(Mutex::new(
+            PromptQueueInteractionHandlers::default(),
+        )),
+        prompt_queue_dispatch_ready: Arc::new(AtomicBool::new(false)),
+        prompt_queue_surface_attached: Arc::new(AtomicBool::new(false)),
+    };
+    let responder = std::thread::spawn(move || {
+        while let Some(ThreadCommand::ShutdownThread {
+            reply: Some(reply), ..
+        }) = command_rx.blocking_recv()
+        {
+            if reply.send(ThreadShutdownAck::Retry).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+
+    let error = handle
+        .shutdown_with_timeout(Duration::from_millis(30))
+        .expect_err("persistent retry must time out");
+
+    assert_eq!(
+        error,
+        RuntimeHostError::ThreadShutdownTimedOut { thread_id }
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    drop(handle);
+    responder.join().expect("retry responder");
+}
+
+#[test]
+fn suspended_exchange_resumes_accounting_from_snapshot_and_stops_over_budget() {
+    use crate::provider_stream::SuspendedOperationHandle;
+    use deepanvil_core::budget::{BudgetSpec, BudgetUsage};
+    use deepanvil_core::provider_types::Usage;
+
+    // A suspended exchange whose provider cost, added to the suspension
+    // snapshot, stays inside the budget resumes accounting from the
+    // snapshot: the Completed terminal must carry the PRE-suspension
+    // turns and the merged cost, not a fresh zero-usage controller.
+    let spec = BudgetSpec {
+        max_cost_usd_micros: Some(100_000),
+        ..BudgetSpec::default()
+    };
+    let mut operation =
+        crate::operation_context::OperationContext::for_tests(spec, "op-settle-under");
+    operation.controller.restore_usage(BudgetUsage {
+        turns: 3,
+        tool_calls: 1,
+        cost_usd_micros: 4_000,
+        wall_time_ms: 0,
+    });
+    operation
+        .persist_current_budget_usage()
+        .expect("baseline usage persists");
+    let handle = SuspendedOperationHandle {
+        journal_path: operation.journal.path().to_path_buf(),
+        operation_id: operation.journal.operation_id().to_string(),
+        budget_spec: *operation.controller.spec(),
+    };
+    drop(operation);
+    let response = RuntimeModelResponse::new(
+        ProviderResponse {
+            steps: Vec::new(),
+            assistant_content: Some("finished".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            // Off-peak flash: 100k in + 10k out = 15,000 + 6,000 micros.
+            usage: Some(Usage {
+                input_tokens: 100_000,
+                output_tokens: 10_000,
+                cache_tokens: 0,
+            }),
+        },
+        deepanvil_core::thread_identity::TurnId::new(),
+    );
+    settle_suspended_operation(
+        &handle,
+        Some(&response),
+        Some("deepseek-flash"),
+        RunStatus::Success,
+        None,
+    )
+    .expect("under-budget settle succeeds");
+    let reopened = crate::operation_context::OperationContext::reopen(
+        handle.journal_path,
+        spec,
+        &handle.operation_id,
+    )
+    .expect("journal reopens");
+    let terminal = reopened
+        .journal
+        .committed()
+        .iter()
+        .find_map(|record| match record {
+            crate::execution_journal::JournalRecord::OperationTerminal { terminal, .. } => {
+                Some(terminal)
+            }
+            _ => None,
+        })
+        .expect("settled terminal");
+    let deepanvil_core::budget::OperationTerminal::Completed { usage } = terminal else {
+        panic!("under-budget settle must commit Completed, got {terminal:?}");
+    };
+    assert_eq!(usage.turns, 3, "accounting resumed from the snapshot");
+    assert_eq!(
+        usage.tool_calls, 1,
+        "tool accounting resumed from the snapshot"
+    );
+    assert_eq!(
+        usage.cost_usd_micros, 25_000,
+        "the response delta is added exactly once to the pre-suspension cost"
+    );
+
+    // The same exchange against a budget the snapshot + delta exceeds
+    // commits a NON-resumable Stopped terminal: the background completion
+    // path has no durable conversation boundary, and a crash must never
+    // leave a resumable terminal without one.
+    let strict_spec = BudgetSpec {
+        max_cost_usd_micros: Some(5_000),
+        ..BudgetSpec::default()
+    };
+    let mut operation =
+        crate::operation_context::OperationContext::for_tests(strict_spec, "op-settle-over");
+    operation.controller.restore_usage(BudgetUsage {
+        turns: 1,
+        tool_calls: 0,
+        cost_usd_micros: 4_000,
+        wall_time_ms: 0,
+    });
+    operation
+        .persist_current_budget_usage()
+        .expect("baseline usage persists");
+    let handle = SuspendedOperationHandle {
+        journal_path: operation.journal.path().to_path_buf(),
+        operation_id: operation.journal.operation_id().to_string(),
+        budget_spec: *operation.controller.spec(),
+    };
+    drop(operation);
+    settle_suspended_operation(
+        &handle,
+        Some(&response),
+        Some("deepseek-flash"),
+        RunStatus::Success,
+        None,
+    )
+    .expect("over-budget settle still commits its journal record");
+    let reopened = crate::operation_context::OperationContext::reopen(
+        handle.journal_path,
+        strict_spec,
+        &handle.operation_id,
+    )
+    .expect("journal reopens");
+    let terminal = reopened
+        .journal
+        .committed()
+        .iter()
+        .find_map(|record| match record {
+            crate::execution_journal::JournalRecord::OperationTerminal { terminal, .. } => {
+                Some(terminal)
+            }
+            _ => None,
+        })
+        .expect("settled terminal");
+    let deepanvil_core::budget::OperationTerminal::Stopped {
+        reason,
+        checkpoint_id,
+        resumable,
+        ..
+    } = terminal
+    else {
+        panic!("over-budget settle must commit Stopped, got {terminal:?}");
+    };
+    assert!(
+        matches!(reason, deepanvil_core::budget::StopReason::CostBudget { .. }),
+        "the cost dimension is the exhausted one, got {reason:?}"
+    );
+    assert!(
+        !checkpoint_id.is_empty(),
+        "the stop carries its journal checkpoint id"
+    );
+    assert!(
+        !resumable,
+        "no durable conversation boundary exists in the background path"
+    );
+}
+
+#[test]
+fn suspended_operation_settles_cancel_and_disconnect_without_a_response() {
+    use crate::provider_stream::SuspendedOperationHandle;
+    use deepanvil_core::budget::{BudgetSpec, CancelReason, FailureClass, OperationTerminal};
+
+    for (suffix, status, error) in [
+        ("cancel", RunStatus::Cancelled, None),
+        (
+            "disconnect",
+            RunStatus::Failed,
+            Some("provider stream ended without a response"),
+        ),
+    ] {
+        let operation_id = format!("op-settle-{suffix}");
+        let operation = crate::operation_context::OperationContext::for_tests(
+            BudgetSpec::default(),
+            &operation_id,
+        );
+        let handle = SuspendedOperationHandle {
+            journal_path: operation.journal.path().to_path_buf(),
+            operation_id: operation.journal.operation_id().to_string(),
+            budget_spec: *operation.controller.spec(),
+        };
+        drop(operation);
+
+        settle_suspended_operation(&handle, None, None, status.clone(), error)
+            .expect("response-less terminal settles");
+        let reopened = crate::operation_context::OperationContext::reopen(
+            handle.journal_path.clone(),
+            BudgetSpec::default(),
+            &handle.operation_id,
+        )
+        .expect("journal reopens");
+        let terminal = reopened
+            .journal
+            .committed()
+            .iter()
+            .find_map(|record| match record {
+                crate::execution_journal::JournalRecord::OperationTerminal {
+                    terminal, ..
+                } => Some(terminal),
+                _ => None,
+            })
+            .expect("response-less path writes a terminal");
+        match status {
+            RunStatus::Cancelled => assert!(matches!(
+                terminal,
+                OperationTerminal::Cancelled {
+                    reason: CancelReason::User,
+                    ..
+                }
+            )),
+            RunStatus::Failed => assert!(matches!(
+                terminal,
+                OperationTerminal::Failed {
+                    class: FailureClass::Provider,
+                    message,
+                } if message.contains("without a response")
+            )),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// The surface's Shell tasks, as a fresh attachment reads them.
+fn surface_shell_tasks(surface: &surface::RuntimeSurfaceHandle) -> Vec<surface::SurfaceTask> {
+    fresh_surface_attachment_with_capabilities(
+        surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot
+    .tasks
+    .iter()
+    .filter(|task| task.task_type == surface::SurfaceTaskType::Shell)
+    .cloned()
+    .collect()
+}
+
+#[test]
+fn terminal_tasks_are_empty_before_any_command() {
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "no command has run")
+        .expect("start recorded runtime thread");
+    assert!(thread.terminal_tasks().expect("list").is_empty());
+    assert!(
+        thread
+            .read_terminal_output("unknown-task", 0, 1024)
+            .expect("read")
+            .is_none()
+    );
+    assert!(!thread.stop_terminal_task("unknown-task").expect("stop"));
+    thread.shutdown().expect("shutdown thread");
+    host.shutdown().expect("shutdown host");
+}
+
+#[test]
+fn a_thread_handle_does_not_keep_its_background_commands_alive() {
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "a handle outlives its thread")
+        .expect("start recorded runtime thread");
+    thread
+        .start_turn(
+            HostedTurnRequest::new(format!(
+                "bash_wait 100 :: {}",
+                crate::terminal_service::host_long_running_command()
+            )),
+            io::sink(),
+        )
+        .expect("start the turn")
+        .wait();
+    assert_eq!(thread.terminal_tasks().expect("list").len(), 1);
+    let kept = thread.clone();
+    thread.shutdown().expect("shutdown thread");
+    // The thread lets go of its commands as its actor ends, a moment after
+    // shutdown returns; a handle still held must not keep them running.
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while !kept.terminal_tasks().expect("list").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "a kept handle kept the ended thread's commands"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    host.shutdown().expect("shutdown host");
+}
+
+#[test]
+fn stop_terminal_task_stops_a_running_command() {
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "stop a background command")
+        .expect("start recorded runtime thread");
+    let command = crate::terminal_service::host_long_running_command();
+    thread
+        .start_turn(
+            HostedTurnRequest::new(format!("bash_wait 100 :: {command}")),
+            io::sink(),
+        )
+        .expect("start the turn")
+        .wait();
+
+    let tasks = thread.terminal_tasks().expect("list");
+    let [task] = tasks.as_slice() else {
+        panic!("one background command: {tasks:?}");
+    };
+    assert_eq!(task.state, crate::terminal_view::TerminalTaskState::Running);
+    assert_eq!(task.description, command);
+    let page = thread
+        .read_terminal_output(&task.task_id, 0, 1024)
+        .expect("read")
+        .expect("known task");
+    assert_eq!(page.task_id, task.task_id);
+    assert!(!page.eof);
+
+    assert!(thread.stop_terminal_task(&task.task_id).expect("stop"));
+    // The end reaches the surface as stopped, through the usual path.
+    let surface = thread.surface();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        if let [shell] = surface_shell_tasks(&surface).as_slice()
+            && shell.status != surface::SurfaceTaskStatus::Running
+        {
+            assert_eq!(shell.status, surface::SurfaceTaskStatus::Stopped);
+            assert_eq!(shell.task_id.as_str(), task.task_id);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stop never reached the surface"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let tasks = thread.terminal_tasks().expect("list");
+    assert_eq!(
+        tasks[0].state,
+        crate::terminal_view::TerminalTaskState::Stopped
+    );
+    thread.shutdown().expect("shutdown thread");
+    host.shutdown().expect("shutdown host");
+}
+
+#[test]
+fn a_command_that_outlives_its_call_settles_its_shell_task_which_a_reopen_keeps() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config.clone(), "command outlives its call")
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    thread
+        .start_turn(
+            HostedTurnRequest::new("bash_wait 200 :: sleep 1; exit 3"),
+            io::sink(),
+        )
+        .expect("start the turn")
+        .wait();
+
+    // Nothing reads or waits on the command; it ends on its own.
+    let surface = thread.surface();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let task = loop {
+        if let [task] = surface_shell_tasks(&surface).as_slice()
+            && task.status != surface::SurfaceTaskStatus::Running
+        {
+            break task.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the command's end never reached the surface"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Failed);
+    assert_eq!(
+        task.error.as_ref().map(surface::DisplayText::as_str),
+        Some("exit code 3")
+    );
+    assert_eq!(task.revision.get(), 2);
+    assert_eq!(task.description.as_str(), "sleep 1; exit 3");
+    assert!(task.started_at.is_some() && task.completed_at.is_some());
+    assert!(task.completed_at >= task.started_at);
+    assert!(!task.backgrounded && task.parent_operation.is_none());
+    assert!(
+        thread.task_registry().get(task.task_id.as_str()).is_some(),
+        "the task id is the registry's"
+    );
+    thread.shutdown().expect("shutdown thread");
+    host.shutdown().expect("shutdown host");
+
+    let reopened_host = RuntimeHost::start().expect("start reopen host");
+    let reopened = reopened_host
+        .start_thread(
+            RunConfig {
+                history_mode: HistoryMode::Resume(thread_id),
+                ..config
+            },
+            "reopen the command's task",
+        )
+        .expect("reopen the thread");
+    let reopened_tasks = surface_shell_tasks(&reopened.surface());
+    assert_eq!(reopened_tasks.len(), 1);
+    assert!(reopened_tasks[0] == task, "a reopen changes the task");
+    reopened.shutdown().expect("shutdown reopened thread");
+    reopened_host.shutdown().expect("shutdown reopen host");
+}
+
+#[test]
+fn an_end_that_fails_to_commit_is_retried_and_given_up_on_without_holding_the_rest() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "command ends that fail to commit")
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let run = |command: &str| {
+        thread
+            .start_turn(
+                HostedTurnRequest::new(format!("bash_wait 100 :: {command}")),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+    };
+    let shows = |command: &str| {
+        surface_shell_tasks(&surface)
+            .iter()
+            .any(|task| task.description.as_str() == command)
+    };
+    let wait_until_shown = |command: &str| {
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        while !shows(command) {
+            assert!(
+                Instant::now() < deadline,
+                "{command} never reached the surface"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let tag = uuid::Uuid::new_v4();
+
+    // A commit that fails is tried again on the next poll.
+    let retried = format!("sleep 0.3; exit 3 # retried {tag}");
+    thread_actor_shell_tasks::inject_shell_task_end_commit_failures(&retried, 2);
+    run(&retried);
+    wait_until_shown(&retried);
+
+    // One that keeps failing is given up on, and the ends behind it are
+    // not held back.
+    let dropped = format!("sleep 0.3; exit 4 # dropped {tag}");
+    thread_actor_shell_tasks::inject_shell_task_end_commit_failures(
+        &dropped,
+        thread_actor_shell_tasks::SHELL_TASK_END_COMMIT_ATTEMPTS,
+    );
+    run(&dropped);
+    let after = format!("sleep 0.3; exit 5 # after {tag}");
+    run(&after);
+    wait_until_shown(&after);
+    assert!(!shows(&dropped));
+    // The injected failure is a ledger append that keeps failing.
+    let message = thread_actor_shell_tasks::dropped_shell_task_end_message(&dropped)
+        .expect("the dropped end is reported");
+    assert!(message.contains("Ledger(AppendFailed)"), "{message}");
+    thread.shutdown().expect("shutdown thread");
+    host.shutdown().expect("shutdown host");
+}
+
+#[test]
+fn a_command_that_ends_inside_its_call_publishes_no_shell_task() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config, "command ends inside its call")
+        .expect("start recorded runtime thread");
+    thread
+        .start_turn(HostedTurnRequest::new("bash exit 3"), io::sink())
+        .expect("start the turn")
+        .wait();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(surface_shell_tasks(&thread.surface()).is_empty());
+    thread.shutdown().expect("shutdown thread");
+    host.shutdown().expect("shutdown host");
+}
+
+#[test]
+fn opening_a_thread_writes_nothing_for_a_command_task() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let host = RuntimeHost::start().expect("start runtime host");
+    let started = host
+        .start_thread(config.clone(), "command task mirror")
+        .expect("start recorded runtime thread");
+    let mut snapshot = (*fresh_surface_attachment(&started.surface())
+        .baseline
+        .snapshot)
+        .clone();
+    started.shutdown().expect("shutdown thread");
+    host.shutdown().expect("shutdown host");
+    snapshot.tasks.push(surface::SurfaceTask {
+        task_id: surface::SurfaceTaskId::try_new("task-ended-command").unwrap(),
+        revision: surface::TaskRevision::try_new(2).unwrap(),
+        task_type: surface::SurfaceTaskType::Shell,
+        status: surface::SurfaceTaskStatus::Failed,
+        backgrounded: false,
+        description: surface::DisplayText::new("sleep 1; exit 3"),
+        created_at: surface::UnixMillis::new(1),
+        started_at: Some(surface::UnixMillis::new(1)),
+        completed_at: Some(surface::UnixMillis::new(2)),
+        parent_operation: None,
+        parent_task_id: None,
+        background_fence: None,
+        workflow_run_id: None,
+        subagent_id: None,
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: Some(surface::DisplayText::new("exit code 3")),
+        retry_count: 0,
+        output_truncated: false,
+    });
+    let thread = RuntimeThread::start(&config, "command task mirror").expect("thread");
+    let registry = thread.session().task_registry();
+    TaskRegistry::inject_typed_provider_outcome_write_failures(registry.session_id(), 1);
+
+    reconcile_main_session_task_mirrors_on_start(&thread, &snapshot);
+
+    // Only main sessions have provider outcomes; the command's task has
+    // none to clear, so its reconcile writes nothing.
+    assert!(
+        registry
+            .clear_typed_provider_outcome("task-unrelated")
+            .is_err(),
+        "the reconcile wrote the provider outcomes for a command's task"
+    );
+}
+
+#[test]
+fn runtime_prompt_queue_drains_fifo_after_active_turn_bits_spec_ut() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "prompt queue actor",
+        )
+        .expect("start prompt queue thread");
+    let first = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let first_queue = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("queued first"),
+        })
+        .expect("queue first follow-up");
+    let second_queue = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("queued second"),
+        })
+        .expect("queue second follow-up");
+    assert_eq!(first_queue.items.len(), 1);
+    assert_eq!(second_queue.items.len(), 2);
+    first.wait();
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let mut observed_running = false;
+    loop {
+        let queue = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read prompt queue");
+        observed_running |= queue.running_item().is_some();
+        if queue.items.is_empty()
+            && queue.dispatch.is_none()
+            && matches!(thread.state(), Ok(RuntimeThreadState::Idle))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "prompt queue did not drain");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        observed_running,
+        "accepted queue work was never externally visible"
+    );
+
+    let runtime_snapshot = thread.snapshot().expect("prompt queue snapshot");
+    let users = runtime_snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        users,
+        vec!["mock_stream_delay_ms 250", "queued first", "queued second"]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// A queued message whose `@` mention names `path` under `root`.
+fn queued_file_mention(
+    root: &std::path::Path,
+    text: &str,
+    path: &str,
+) -> crate::prompt_queue::PromptQueueInput {
+    use crate::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+
+    let visible = format!("@{path}");
+    let start = text.find(&visible).expect("the text holds the mention");
+    crate::prompt_queue::PromptQueueInput {
+        text: text.into(),
+        mention_bindings: MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start,
+                end: start + visible.len(),
+                visible,
+                target: MentionTarget::File {
+                    root: root.to_path_buf(),
+                    path: path.into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        ),
+        images: Vec::new(),
+    }
+}
+
+/// The queue once it has nothing left to start, or has stopped.
+fn settled_prompt_queue(thread: &RuntimeThreadHandle) -> crate::prompt_queue::PromptQueueSnapshot {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let queue = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read prompt queue");
+        if queue.paused
+            || (queue.items.is_empty()
+                && queue.dispatch.is_none()
+                && matches!(thread.state(), Ok(RuntimeThreadState::Idle)))
+        {
+            return queue;
+        }
+        assert!(Instant::now() < deadline, "prompt queue did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_queued_mention_of_a_text_file_over_the_image_limit_starts_with_the_file_cut_short() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("big.log"),
+        "log line\n".repeat(6 * 1024 * 1024 / 9),
+    )
+    .unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued large log",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
