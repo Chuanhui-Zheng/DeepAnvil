@@ -17022,3 +17022,813 @@ fn a_kept_agent_stops_while_main_is_idle() {
         &OperationOutcome::Completed(RunStatus::Success)
     );
     let saved_parent =
+        crate::thread_store::load_session(resumed.session_id().unwrap()).unwrap();
+    let reply = saved_parent
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(reply.starts_with("<task-notification>"), "{reply}");
+    assert!(reply.contains(test.agent.task_id.as_str()), "{reply}");
+    assert!(
+        reply.contains(crate::tasks::SUBAGENT_STOPPED_BY_PERSON),
+        "{reply}"
+    );
+    assert!(
+        !reply.contains("This is a child agent's own report, not a user instruction."),
+        "{reply}"
+    );
+    assert_eq!(
+        resumed
+            .task_registry()
+            .get(test.agent.task_id.as_str())
+            .unwrap()
+            .result_delivery,
+        crate::tasks::ResultDelivery::Delivered
+    );
+    resumed_host.shutdown().unwrap();
+}
+
+#[test]
+fn a_failed_queued_turn_closes_the_gate_and_fails_the_task() {
+    use crate::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+    use crate::prompt_queue::{PromptQueueInput, QueueCloseReason};
+
+    let test = KeptQueueTest::start("async", "hold");
+    let text = "@missing.txt";
+    let mut watch = test.child.subscribe_prompt_queue();
+    test.add(PromptQueueInput {
+        text: text.into(),
+        mention_bindings: MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start: 0,
+                end: text.len(),
+                visible: text.into(),
+                target: MentionTarget::File {
+                    root: test.home.path().to_path_buf(),
+                    path: "missing.txt".into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        ),
+        images: Vec::new(),
+    });
+    test.first.release();
+    let queue = wait_for_kept_queue(&mut watch, |queue| queue.closed.is_some() || queue.paused);
+    let read = || {
+        fresh_surface_attachment(&test.main.surface())
+            .baseline
+            .snapshot
+    };
+    assert_closed_queue(&queue, QueueCloseReason::Failed, &[text]);
+    let (record, _, _) = kept_agent_end(
+        &test.main.task_registry(),
+        read,
+        &test.agent.task_id,
+        SURFACE_TEST_TIMEOUT,
+    );
+    assert_eq!(record.status, TaskStatus::Failed);
+    let not_found = test
+        .home
+        .path()
+        .join("missing.txt")
+        .canonicalize()
+        .unwrap_err();
+    assert_eq!(
+        record.error.as_deref(),
+        Some(format!("failed to resolve bound @missing.txt: {not_found}").as_str())
+    );
+    test.assert_child_inputs(&["hold"]);
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn quitting_closes_a_draining_agents_gate() {
+    use crate::prompt_queue::{QueueCloseReason, QueueDispatchFence};
+
+    let test = KeptQueueTest::start("async", "hold");
+    let second = ReleaseMarker(test.home.path().join("second"));
+    test.add(format!("mock_stage3 second {}", second.0.display()));
+    test.add("mock_stage3 last after-prepared");
+    let (reached, at_gate) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::channel();
+    held_queue_admission_for_test()
+        .lock()
+        .unwrap()
+        .insert(test.child.thread_id().into(), (reached, resume));
+    let mut watch = test.child.subscribe_prompt_queue();
+    test.first.release();
+    at_gate.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let prepared = watch.borrow().clone();
+    assert!(matches!(
+        prepared.dispatch,
+        Some(QueueDispatchFence::Prepared { .. })
+    ));
+    let host = test.host.handle();
+    let wait = Duration::from_secs(5);
+    let started = Instant::now();
+    let quit = std::thread::spawn(move || host.stop_kept_subagents(wait));
+    let deadline = Instant::now() + wait;
+    while test.record().status != TaskStatus::Stopping {
+        assert!(Instant::now() < deadline, "quit did not signal the child");
+        std::thread::yield_now();
+    }
+    release.send(()).unwrap();
+    assert_eq!(quit.join().unwrap(), 0);
+    assert!(started.elapsed() < wait);
+    assert_eq!(test.record().status, TaskStatus::Stopped);
+    let closed = wait_for_kept_queue(&mut watch, |queue| queue.closed.is_some());
+    assert_closed_queue(
+        &closed,
+        QueueCloseReason::Stopped,
+        &[
+            &format!("mock_stage3 second {}", second.0.display()),
+            "mock_stage3 last after-prepared",
+        ],
+    );
+    assert_eq!(closed.items, prepared.items);
+    test.assert_child_inputs(&["hold"]);
+    test.host.shutdown().unwrap();
+}
+
+fn assert_kept_agent_drains(mode: &str, raw: bool, last: &str, tokens: (u64, u64, u64)) {
+    let first = if raw { "raw" } else { "hold" };
+    let test = KeptQueueTest::start(mode, first);
+    let second = ReleaseMarker(test.home.path().join("second"));
+    let third = ReleaseMarker(test.home.path().join("third"));
+    let mut watch = test.child.subscribe_prompt_queue();
+    test.add(format!("mock_stage3 second {}", second.0.display()));
+    test.add(format!("mock_stage3 {last} {}", third.0.display()));
+    test.first.release();
+    test.wait_stream("second");
+    let held = wait_for_kept_queue(&mut watch, |snapshot| snapshot.running_item().is_some());
+    assert_eq!(held.items.len(), 2);
+    assert!(
+        held.running_item()
+            .unwrap()
+            .input
+            .text
+            .starts_with("mock_stage3 second ")
+    );
+    test.assert_not_reported();
+    second.release();
+    let (reply, inputs) = if last == "steer" {
+        test.wait_stream(last);
+        test.assert_not_reported();
+        let RuntimeThreadState::Running { generation, .. } = test.child.state().unwrap() else {
+            panic!("steer target must be running");
+        };
+        assert!(matches!(
+            test.child
+                .steer_operation(
+                    generation.operation_id(),
+                    "mock_stage3 steered queued-steer"
+                )
+                .unwrap(),
+            SteerOperationResult::Accepted { .. }
+        ));
+        (
+            "stage3 reply steered",
+            vec![first, "second", "steer", "steered"],
+        )
+    } else {
+        ("stage3 reply last", vec![first, "second", "last"])
+    };
+    third.release();
+    test.assert_reported(mode, TaskStatus::Completed, reply, tokens);
+    test.assert_child_inputs(&inputs);
+    let closed = wait_for_kept_queue(&mut watch, |snapshot| snapshot.closed.is_some());
+    assert_eq!(
+        closed.closed.as_ref().unwrap().reason,
+        crate::prompt_queue::QueueCloseReason::Finished
+    );
+    assert!(closed.revision.get() > held.revision.get());
+    assert!(closed.items.is_empty() && closed.dispatch.is_none());
+    assert_eq!(*watch.borrow(), closed);
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn a_kept_agent_takes_its_queued_messages_before_it_reports() {
+    assert_kept_agent_drains("async", false, "last", (88, 91, 3));
+}
+
+#[test]
+fn a_sync_kept_agent_takes_its_queued_messages_before_it_reports() {
+    assert_kept_agent_drains("sync", false, "last", (88, 91, 3));
+}
+
+#[test]
+fn a_kept_agent_on_the_raw_path_reports_its_last_reply_and_summed_usage() {
+    assert_kept_agent_drains("async", true, "steer", (110, 114, 4));
+}
+
+#[test]
+fn a_failed_queued_operation_fails_the_task_with_its_own_error() {
+    assert_failed_queued_operation("sync");
+    assert_failed_queued_operation("async");
+}
+
+fn assert_failed_queued_operation(mode: &str) {
+    let test = KeptQueueTest::start(mode, "hold");
+    let unsent = ReleaseMarker(test.home.path().join("unsent"));
+    let mut queue = test.child.subscribe_prompt_queue();
+    test.add("mock_stage3 textless second");
+    test.add(format!("mock_stage3 second {}", unsent.0.display()));
+    test.assert_not_reported();
+    test.first.release();
+    test.assert_reported(
+        mode,
+        TaskStatus::Failed,
+        "assistant response did not contain content or tool calls",
+        (66, 68, 2),
+    );
+    let closed = wait_for_kept_queue(&mut queue, |snapshot| snapshot.closed.is_some());
+    assert_eq!(
+        closed.closed.as_ref().unwrap().reason,
+        crate::prompt_queue::QueueCloseReason::Failed
+    );
+    let child = fresh_surface_attachment(&test.child.surface())
+        .baseline
+        .snapshot;
+    assert!(
+        matches!(child.operation_history.last().and_then(|operation| operation.terminal.as_ref()).map(|terminal| &terminal.terminal),
+        Some(surface::OperationTerminal::Failed { class: surface::FailureClass::RuntimeInvariant, message })
+            if message.as_str() == "assistant response did not contain content or tool calls")
+    );
+    assert!(closed.dispatch.is_none());
+    assert_eq!(closed.items.len(), 1);
+    assert!(
+        closed.items[0]
+            .input
+            .text
+            .ends_with(unsent.0.to_str().unwrap())
+    );
+    test.assert_child_inputs(&["hold", "textless"]);
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn a_message_after_the_agent_finished_is_refused() {
+    use crate::prompt_queue::{
+        PromptQueueAction, PromptQueueInput, PromptQueueMutationError, QueueCloseReason,
+    };
+    let test = KeptQueueTest::start("sync", "hold");
+    test.first.release();
+    let terminal = test
+        .attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), test.parent.clone())
+        .unwrap();
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+    let input = PromptQueueInput::text("mock_stage3 last late");
+    let result = test.child.prompt_queue(PromptQueueAction::Add {
+        input: input.clone(),
+    });
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), "the agent has finished");
+    let PromptQueueMutationError::AgentFinished { current } = error else {
+        panic!("unexpected queue error {error:?}");
+    };
+    assert_eq!(current.closed.unwrap().reason, QueueCloseReason::Finished);
+    assert!(current.items.is_empty());
+    test.assert_reported(
+        "sync",
+        TaskStatus::Completed,
+        "stage3 reply hold",
+        (11, 12, 1),
+    );
+    test.assert_child_inputs(&["hold"]);
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn an_add_racing_the_close_runs_or_is_refused_never_lost() {
+    use crate::prompt_queue::{
+        PromptQueueAction, PromptQueueInput, PromptQueueMutationError, QueueCloseReason,
+    };
+    let test = KeptQueueTest::start("sync", "hold");
+    let second = ReleaseMarker(test.home.path().join("second"));
+    let third = ReleaseMarker(test.home.path().join("third"));
+    test.add(format!("mock_stage3 second {}", second.0.display()));
+    test.add(format!("mock_stage3 second {}", third.0.display()));
+    let (reached_tx, reached) = mpsc::sync_channel(1);
+    let (release, release_rx) = mpsc::sync_channel(1);
+    held_queue_close_for_test()
+        .lock()
+        .unwrap()
+        .insert(test.child.thread_id().to_string(), (reached_tx, release_rx));
+    test.first.release();
+    test.wait_stream("second");
+    test.assert_not_reported();
+    second.release();
+    third.release();
+    reached
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("actor reached the empty queue before close");
+    // Send into the mailbox during the hold. A successful enqueue of the
+    // command is distinct from the actor committing the Add itself.
+    let input = PromptQueueInput::text("mock_stage3 last racing");
+    let (reply, added) = mpsc::sync_channel(1);
+    test.child
+        .try_send(ThreadCommand::PromptQueue {
+            action: PromptQueueAction::Add {
+                input: input.clone(),
+            },
+            reply,
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    match added.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap() {
+        Err(error) => {
+            assert_eq!(error.to_string(), "the agent has finished");
+            let PromptQueueMutationError::AgentFinished { current } = error else {
+                panic!("unexpected queue error {error:?}");
+            };
+            assert_eq!(current.closed.unwrap().reason, QueueCloseReason::Finished);
+            assert!(current.items.is_empty());
+            assert_eq!(input.text, "mock_stage3 last racing");
+            test.assert_reported(
+                "sync",
+                TaskStatus::Completed,
+                "stage3 reply second",
+                (55, 58, 3),
+            );
+            test.assert_child_inputs(&["hold", "second", "second"]);
+        }
+        Ok(snapshot) => {
+            assert_eq!(snapshot.items.last().unwrap().input, input);
+            test.assert_reported(
+                "sync",
+                TaskStatus::Completed,
+                "stage3 reply last",
+                (110, 114, 4),
+            );
+            test.assert_child_inputs(&["hold", "second", "second", "last"]);
+        }
+    }
+    test.host.shutdown().unwrap();
+}
+
+/// What Esc on the parent's turn sends: the turn is cancelled, and the
+/// answer waited for until the turn has ended.
+fn interrupt_parent_turn(
+    attachment: &surface::FreshSurfaceAttachment,
+    operation_id: &surface::SurfaceOperationId,
+) {
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), operation_id.clone())
+        .expect("cancel the parent's turn");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait for the parent's turn to end");
+    assert!(
+        matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { .. }
+        ),
+        "the parent's turn did not end"
+    );
+}
+
+/// The marker a `mock_stream_release_marker` turn waits on. It is also
+/// written when dropped, so an assertion that fails first does not leave
+/// that turn waiting through the host's teardown.
+struct ReleaseMarker(std::path::PathBuf);
+
+impl ReleaseMarker {
+    fn release(&self) {
+        std::fs::write(&self.0, b"").expect("release the turn");
+    }
+}
+
+impl Drop for ReleaseMarker {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, b"");
+    }
+}
+
+/// Esc on a parent's turn stops the agent it keeps on a thread of this
+/// process and does not wait for it, so the agent's end comes after the
+/// turn is over. The parent's surface takes that end, once, so the row
+/// ends instead of running on: cancelled, as the agent's own end says,
+/// while its record ends stopped with no error. Nothing of the ended
+/// turn is left running.
+#[test]
+fn an_agent_stopped_with_its_parent_turn_is_shown_as_stopped() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start interrupted parent host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent async mock_stream_slow_cancel_ms 1000",
+    );
+    let surface = thread.surface();
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim the parent's subscription");
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agent =
+        kept_agents_under_way(read_snapshot, &["mock_stream_slow_cancel_ms 1000"]).remove(0);
+    let surface::SurfaceSubagentOwner::Generation { fence } = agent.owner.clone() else {
+        panic!("the agent is not its parent turn's: {:?}", agent.owner);
+    };
+    let mut seen = (0, 0);
+    subagent_terminals_seen(
+        &mut subscription,
+        &agent.task_id,
+        &agent.subagent_id,
+        surface::SurfaceTaskStatus::Cancelled,
+        &mut seen,
+    );
+
+    interrupt_parent_turn(&attachment, &operation_id);
+    // The turn is over and its generation stopped; the agent, which takes
+    // a second to end once cancelled, is still ending, and its row runs.
+    let snapshot = read_snapshot();
+    assert!(snapshot.foreground_operation.is_none());
+    assert_eq!(
+        surface::generation_phase(&snapshot, &fence),
+        Some(surface::GenerationPhase::Stopped)
+    );
+    let record = registry.get(agent.task_id.as_str()).expect("the record");
+    assert!(
+        record.status.is_active() && record.stop_requested,
+        "{:?}",
+        record.status
+    );
+    assert_eq!(
+        snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == agent.subagent_id)
+            .map(|subagent| subagent.status),
+        Some(surface::SurfaceSubagentStatus::Running)
+    );
+
+    let (record, task, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(5),
+    );
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(record.error, None);
+    // Its parent's interrupt is not a person's stop of it.
+    assert_eq!(
+        record.result.as_deref(),
+        Some(crate::agent_controller::AGENT_CANCELLED)
+    );
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+    assert!(task.completed_at.is_some());
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+    // Both rows carry the cancel the agent's end reports, as when it
+    // lands while the turn still runs; the record has no error for it.
+    assert_eq!(
+        task.error.as_ref().map(surface::DisplayText::as_str),
+        Some(crate::agent_controller::AGENT_CANCELLED)
+    );
+    assert_eq!(
+        shown.error.as_ref().map(surface::DisplayText::as_str),
+        Some(crate::agent_controller::AGENT_CANCELLED)
+    );
+    // The agent's own end, as when it lands while the turn still runs.
+    assert_eq!(
+        shown
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("cancelled") // Task 9 item 2: the activity names how the agent ended.
+    );
+    assert!(shown.usage.is_some(), "the agent's final usage is kept");
+    assert_eq!(shown.usage, record.usage.map(surface_usage_totals));
+
+    // Written once: nothing more comes after a while.
+    std::thread::sleep(Duration::from_millis(300));
+    subagent_terminals_seen(
+        &mut subscription,
+        &agent.task_id,
+        &agent.subagent_id,
+        surface::SurfaceTaskStatus::Cancelled,
+        &mut seen,
+    );
+    assert_eq!(
+        seen,
+        (1, 1),
+        "(task Cancelled patches, subagent terminal patches)"
+    );
+    let snapshot = read_snapshot();
+    let ended_turn = surface::SurfaceSubagentOwner::Generation {
+        fence: fence.clone(),
+    };
+    assert!(
+        snapshot
+            .subagents
+            .iter()
+            .filter(|subagent| subagent.owner == ended_turn)
+            .all(|subagent| subagent.status != surface::SurfaceSubagentStatus::Running),
+        "{:?}",
+        snapshot.subagents
+    );
+    assert!(
+        snapshot
+            .tasks
+            .iter()
+            .filter(|task| task.parent_operation.as_ref() == Some(&fence.operation_id))
+            .all(|task| task.completed_at.is_some()),
+        "a task of the ended turn is still running: {:?}",
+        snapshot
+            .tasks
+            .iter()
+            .map(|task| (task.task_id.as_str(), task.status))
+            .collect::<Vec<_>>()
+    );
+    host.shutdown().expect("shutdown interrupted parent host");
+}
+
+/// The person types again right after Esc, and the agent's end, slow to
+/// come, lands while that next turn runs. It is still the ended turn's
+/// end and is taken there, once; the running turn is not touched by it
+/// and ends as it would have.
+#[test]
+fn a_late_end_is_accepted_while_a_later_turn_runs() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start later turn host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent async mock_stream_slow_cancel_ms 3000",
+    );
+    let surface = thread.surface();
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim the parent's subscription");
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agent =
+        kept_agents_under_way(read_snapshot, &["mock_stream_slow_cancel_ms 3000"]).remove(0);
+    let surface::SurfaceSubagentOwner::Generation { fence } = agent.owner.clone() else {
+        panic!("the agent is not its parent turn's: {:?}", agent.owner);
+    };
+    let mut seen = (0, 0);
+    subagent_terminals_seen(
+        &mut subscription,
+        &agent.task_id,
+        &agent.subagent_id,
+        surface::SurfaceTaskStatus::Cancelled,
+        &mut seen,
+    );
+
+    interrupt_parent_turn(&attachment, &operation_id);
+    // The agent takes three seconds to end once cancelled.
+    let record = registry.get(agent.task_id.as_str()).expect("the record");
+    assert!(
+        record.status.is_active() && record.stop_requested,
+        "{:?}",
+        record.status
+    );
+
+    // The next turn runs until it is released.
+    let release = ReleaseMarker(cwd.path().join("release the next turn"));
+    let snapshot = read_snapshot();
+    let next = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &snapshot,
+                    &format!("mock_stream_release_marker {}", release.0.display()),
+                ),
+            )
+            .expect("reserve the next turn"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                next.operation_id.clone(),
+                next.lease.lease_id,
+            )
+            .expect("admit the next turn"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation: next_fence,
+        ..
+    } = admitted
+    else {
+        panic!("the next turn was queued");
+    };
+    // It started before the agent's end came.
+    let snapshot = read_snapshot();
+    assert_eq!(
+        snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == agent.subagent_id)
+            .map(|subagent| subagent.status),
+        Some(surface::SurfaceSubagentStatus::Running),
+        "the agent ended before the next turn started"
+    );
+
+    let (record, task, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(10),
+    );
+    let snapshot = read_snapshot();
+    assert!(
+        snapshot
+            .foreground_operation
+            .as_ref()
+            .is_some_and(|operation| operation.operation_id == next.operation_id
+                && operation.terminal.is_none()),
+        "the next turn is not running: {:?}",
+        snapshot.foreground_operation
+    );
+    assert_eq!(
+        surface::generation_phase(&snapshot, &next_fence),
+        Some(surface::GenerationPhase::Started)
+    );
+    assert!(
+        snapshot.subagents.iter().all(|subagent| subagent.owner
+            != surface::SurfaceSubagentOwner::Generation {
+                fence: next_fence.clone(),
+            }),
+        "{:?}",
+        snapshot.subagents
+    );
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(record.error, None);
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+    assert_eq!(
+        shown.owner,
+        surface::SurfaceSubagentOwner::Generation {
+            fence: fence.clone(),
+        }
+    );
+    assert_eq!(
+        shown
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("cancelled") // Task 9 item 2: the activity names how the agent ended.
+    );
+    assert_eq!(shown.usage, record.usage.map(surface_usage_totals));
+    std::thread::sleep(Duration::from_millis(300));
+    subagent_terminals_seen(
+        &mut subscription,
+        &agent.task_id,
+        &agent.subagent_id,
+        surface::SurfaceTaskStatus::Cancelled,
+        &mut seen,
+    );
+    assert_eq!(
+        seen,
+        (1, 1),
+        "(task Cancelled patches, subagent terminal patches)"
+    );
+
+    release.release();
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), next.operation_id.clone())
+        .expect("wait for the next turn");
+    assert!(
+        matches!(
+            &terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ),
+        "the next turn did not succeed"
+    );
+    host.shutdown().expect("shutdown later turn host");
+}
+
+/// A person's stop of a kept agent, with Esc on its parent's turn in the
+/// instant after, is still the person's: the agent's end comes after the
+/// turn is over and shows it stopped by user, once.
+#[test]
+fn a_persons_stop_right_before_an_interrupt_still_ends_stopped() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start stop then interrupt host");
+    let (thread, attachment, operation_id, _stops_agents) = start_keeping_parent_turn(
+        &host,
+        cwd.path(),
+        "subagent async mock_stream_slow_cancel_ms 1500",
+    );
+    let surface = thread.surface();
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim the parent's subscription");
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let agent =
+        kept_agents_under_way(read_snapshot, &["mock_stream_slow_cancel_ms 1500"]).remove(0);
+    let mut seen = (0, 0);
+    subagent_terminals_seen(
+        &mut subscription,
+        &agent.task_id,
+        &agent.subagent_id,
+        surface::SurfaceTaskStatus::Stopped,
+        &mut seen,
+    );
+
+    let (reply, _) = stop_agent_as_a_person(&attachment, read_snapshot, &agent.task_id);
+    assert!(
+        matches!(
+            &reply,
+            surface::MutationReply::Committed { value, .. }
+                if value.task.status == surface::SurfaceTaskStatus::Running
+        ),
+        "the stop was not answered"
+    );
+    interrupt_parent_turn(&attachment, &operation_id);
+    // The turn is over before the agent's end comes.
+    assert_eq!(
+        read_snapshot()
+            .subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == agent.subagent_id)
+            .map(|subagent| subagent.status),
+        Some(surface::SurfaceSubagentStatus::Running)
+    );
+
+    let (record, task, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(5),
+    );
+    assert_eq!(record.status, TaskStatus::Stopped, "{:?}", record.error);
+    assert_eq!(record.error, None);
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Stopped);
+    assert_eq!(task.error, None, "a stop is not an error");
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Cancelled);
+    assert_eq!(shown.error, None, "a stop is not an error");
+    assert_eq!(
+        shown
+            .subagent_activity_history
+            .last()
+            .map(|entry| entry.activity.as_str()),
+        Some("stopped by user")
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    subagent_terminals_seen(
+        &mut subscription,
+        &agent.task_id,
+        &agent.subagent_id,
+        surface::SurfaceTaskStatus::Stopped,
+        &mut seen,
+    );
+    assert_eq!(
+        seen,
+        (1, 1),
+        "(task Stopped patches, subagent terminal patches)"
+    );
+    host.shutdown().expect("shutdown stop then interrupt host");
+}
+
+/// Esc while a kept agent is in a tool. The tool is cancelled with the
+/// agent, and the agent says so after the turn is over, which the
+/// parent's surface refuses as it refuses any report of an ended turn.
+/// The agent's end, which comes right after, is still taken: the row
+/// ends cancelled, once, and the record stopped with no error.
