@@ -18642,3 +18642,813 @@ fn a_background_request_made_before_a_subagent_starts_does_not_move_the_turn() {
         Some(surface::GenerationPhase::Started)
     );
 
+    let (record, _, shown) = kept_agent_end(
+        &registry,
+        read_snapshot,
+        &agent.task_id,
+        Duration::from_secs(10),
+    );
+    assert_eq!(record.status, TaskStatus::Completed, "{:?}", record.error);
+    assert_eq!(shown.status, surface::SurfaceSubagentStatus::Completed);
+    turn_ended_in_the_foreground(&attachment, &operation_id, &registry, read_snapshot);
+    host.shutdown().expect("shutdown host");
+}
+
+/// The generation's own check, where it would suspend, decides whatever
+/// the turn's actor answered when it was asked: a hand-off that waits
+/// is refused there, and dropped, once a kept subagent of the turn
+/// runs, and is taken there when none does.
+#[test]
+fn the_generations_check_refuses_a_waiting_hand_off_while_a_kept_subagent_runs() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a client to answer",
+        )
+        .expect("start thread");
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    );
+    let fence = recovery_matrix_fence();
+    let ask = || {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let transfer = PendingSurfaceBackgroundTransfer {
+            request_id: surface_request_id(),
+            fence: fence.clone(),
+            client: attachment.client.clone(),
+            reply,
+        };
+        (transfer, answer)
+    };
+    let registry = crate::tasks::TaskRegistry::new("the generation's check".into());
+    let turn = registry.create_main_session("the turn".into());
+    let control = RuntimeSurfaceBackgroundControl::default()
+        .refused_while_kept_subagents_run(registry.clone(), turn.id.clone());
+
+    // Asked while none runs: the request waits for the generation.
+    let (transfer, answer) = ask();
+    control.request(transfer);
+    assert!(matches!(
+        *control.transfer(),
+        SurfaceBackgroundTransfer::Waiting(_)
+    ));
+    assert!(answer.try_recv().is_err());
+    // A kept subagent of the turn starts on a thread of its own before
+    // the generation reaches its check.
+    let kept = registry.create_subagent_with_parent("kept".into(), None, Some(turn.id.clone()));
+    registry.mark_running(&kept.id).expect("the agent runs");
+    let kept_control = registry.get(&kept.id).expect("the agent's record").control;
+    kept_control.mark_runs_on_its_own_thread();
+    assert!(!control.take_suspension_request());
+    assert!(matches!(
+        *control.transfer(),
+        SurfaceBackgroundTransfer::None
+    ));
+    let refused = answer
+        .try_recv()
+        .expect("the waiting hand-off was not answered");
+    assert!(
+        refused_while_its_subagents_run(&refused, &fence),
+        "{}",
+        background_answer_shown(&refused)
+    );
+
+    // Once that agent has ended and said so, the next request is taken.
+    registry
+        .complete(&kept.id, "done".into())
+        .expect("the agent ends");
+    kept_control.mark_end_reported();
+    let (transfer, answer) = ask();
+    control.request(transfer);
+    assert!(matches!(
+        *control.transfer(),
+        SurfaceBackgroundTransfer::Waiting(_)
+    ));
+    assert!(control.take_suspension_request());
+    assert!(matches!(
+        *control.transfer(),
+        SurfaceBackgroundTransfer::HandingOff(_)
+    ));
+    assert!(answer.try_recv().is_err());
+    drop(control);
+    host.shutdown().expect("shutdown host");
+}
+
+/// The background key while the turn waits on a sync agent that runs in
+/// this process without a thread of its own (here, one isolated in a
+/// worktree): the host does not keep such an agent, so the key is not
+/// refused. The request waits for the turn, as on a host that keeps
+/// none, and the turn is moved to the background once the agent ends.
+#[test]
+fn a_turn_waiting_on_a_sync_subagent_without_a_thread_of_its_own_is_moved_after_it() {
+    let cwd = tempfile::tempdir().unwrap();
+    a_repository_with_a_commit(cwd.path());
+    let markers = tempfile::tempdir().unwrap();
+    let release = ReleaseMarker(markers.path().join("release the agent"));
+    let host = RuntimeHost::start().expect("start host");
+    host.handle().keep_subagents_in_process();
+    let _stops_agents = StopsKeptAgents(host.handle());
+    let child_prompt = format!("mock_stream_release_marker {}", release.0.display());
+    let (thread, attachment, operation_id, fence) = start_parent_turn_to_move(
+        &host,
+        cwd.path(),
+        &format!("subagent worktree sync {child_prompt}"),
+        ApprovalMode::FullAuto,
+    );
+    let surface = thread.surface();
+    let read_snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let registry = thread.task_registry();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let agent = loop {
+        let found = read_snapshot()
+            .subagents
+            .iter()
+            .find(|subagent| {
+                subagent.description.as_str() == child_prompt
+                    && subagent.status == surface::SurfaceSubagentStatus::Running
+            })
+            .cloned();
+        if let Some(agent) = found {
+            break agent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never showed running: {:?}",
+            read_snapshot().subagents
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let record = registry
+        .get(agent.task_id.as_str())
+        .expect("the agent's record");
+    assert_eq!(record.worker_pid, None);
+    assert!(record.subagent_launch_intent.is_some());
+    assert!(!record.control.gets_a_thread_of_its_own());
+    assert!(!record.control.runs_on_its_own_thread());
+    assert!(agent.continuation.is_some());
+
+    let answer = ask_to_move_the_turn_to_the_background(&attachment, &fence);
+    if let Ok(answer) = answer.recv_timeout(Duration::from_millis(300)) {
+        panic!(
+            "the request was answered while the agent ran: {}",
+            background_answer_shown(&answer)
+        );
+    }
+    assert_eq!(
+        registry
+            .get(agent.task_id.as_str())
+            .expect("the agent's record")
+            .status,
+        TaskStatus::Running
+    );
+
+    release.release();
+    let answer = answer
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("the request was never answered");
+    assert!(
+        matches!(
+            answer,
+            Ok(surface::MutationReply::Committed {
+                value: surface::TransferBackgroundOutput::HandedOff { .. },
+                ..
+            })
+        ),
+        "{}",
+        background_answer_shown(&answer)
+    );
+    let record = registry
+        .get(agent.task_id.as_str())
+        .expect("the agent's record");
+    assert_eq!(record.status, TaskStatus::Completed, "{:?}", record.error);
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    host.shutdown().expect("shutdown host");
+}
+
+/// On a host that keeps its subagents, a turn whose only running child
+/// runs in a worker process is moved to the background as before: that
+/// child goes on in its own process whatever its parent's turn does.
+/// No worker is started here: the child's record is made by hand in the
+/// shape a launch in a worker process leaves, with no launch intent, not
+/// accepted for a thread of its own, and with a worker pid.
+#[test]
+fn a_turn_whose_running_child_is_in_a_worker_process_is_moved_to_the_background() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start host");
+    host.handle().keep_subagents_in_process();
+    let (thread, attachment, operation_id, fence) = start_parent_turn_to_move(
+        &host,
+        cwd.path(),
+        "mock_stream_delay_ms 3000",
+        ApprovalMode::FullAuto,
+    );
+    let registry = thread.task_registry();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let turn_task = loop {
+        if let Some(task) = registry.list().into_iter().find(|task| {
+            task.task_type == deepanvil_core::task_types::TaskType::MainSession
+                && task.status == TaskStatus::Running
+        }) {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "the turn's record never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let detached = registry.create_subagent_with_parent(
+        "a child in a worker process".into(),
+        None,
+        Some(turn_task.id.clone()),
+    );
+    registry
+        .mark_running(&detached.id)
+        .expect("the detached child runs");
+    registry
+        .mark_worker_spawned(&detached.id, 4242)
+        .expect("the detached child has a worker");
+    let record = registry.get(&detached.id).expect("the detached child");
+    assert!(record.subagent_launch_intent.is_none());
+    assert!(!record.control.gets_a_thread_of_its_own());
+
+    let answer = ask_to_move_the_turn_to_the_background(&attachment, &fence)
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("the request was never answered");
+    assert!(
+        matches!(
+            answer,
+            Ok(surface::MutationReply::Committed {
+                value: surface::TransferBackgroundOutput::HandedOff { .. },
+                ..
+            })
+        ),
+        "{}",
+        background_answer_shown(&answer)
+    );
+    assert!(
+        registry
+            .get(&turn_task.id)
+            .expect("the turn's record")
+            .is_backgrounded
+    );
+    registry
+        .stop(&detached.id, "the test is over".into())
+        .expect("stop the detached child");
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    host.shutdown().expect("shutdown host");
+}
+
+/// On a host that does not keep its subagents, nothing changes: a
+/// request made while the turn waits on a child it runs is not refused,
+/// and the turn is moved to the background once the child is done.
+#[test]
+fn a_host_that_does_not_keep_its_subagents_moves_the_turn_as_before() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start host");
+    let (thread, attachment, operation_id, fence) = start_parent_turn_to_move(
+        &host,
+        cwd.path(),
+        "subagent sync mock_stream_delay_ms 1500",
+        ApprovalMode::FullAuto,
+    );
+    let surface = thread.surface();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let agent = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        if let Some(agent) = snapshot
+            .subagents
+            .iter()
+            .find(|subagent| subagent.status == surface::SurfaceSubagentStatus::Running)
+            .cloned()
+        {
+            break agent;
+        }
+        assert!(Instant::now() < deadline, "the child never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let answer = ask_to_move_the_turn_to_the_background(&attachment, &fence)
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("the request was never answered");
+    assert!(
+        matches!(
+            answer,
+            Ok(surface::MutationReply::Committed {
+                value: surface::TransferBackgroundOutput::HandedOff { .. },
+                ..
+            })
+        ),
+        "{}",
+        background_answer_shown(&answer)
+    );
+    let record = thread
+        .task_registry()
+        .get(agent.task_id.as_str())
+        .expect("the child's record");
+    assert!(
+        !record.status.is_active(),
+        "the turn was moved while its child ran: {:?}",
+        record.status
+    );
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id);
+    host.shutdown().expect("shutdown host");
+}
+
+/// A host that does not keep its children in its process has no way to
+/// stop one that is part of a running turn on its own, as before: a
+/// person's stop of it is refused in the words a person now reads, and
+/// the child goes on.
+#[test]
+fn a_subagent_that_cannot_be_stopped_alone_is_refused_with_the_new_sentence() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start refused subagent stop host");
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let thread = host
+        .start_thread(config, "refuse a subagent stop")
+        .expect("start parent thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "subagent sync mock_stream_delay_ms 30000",
+                ),
+            )
+            .expect("reserve the parent's turn"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit the parent's turn"),
+    );
+    assert!(
+        matches!(admitted, surface::AdmissionOutput::Admitted { .. }),
+        "the parent's turn was queued"
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let task = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let running = snapshot.subagents.iter().find(|subagent| {
+            subagent.status == surface::SurfaceSubagentStatus::Running
+                && matches!(
+                    subagent.owner,
+                    surface::SurfaceSubagentOwner::Generation { .. }
+                )
+        });
+        if let Some(task) = running.and_then(|subagent| {
+            snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == subagent.task_id)
+                .cloned()
+        }) {
+            break task;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never got under way: {:?}",
+            snapshot.subagents
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let reply = attachment
+        .client
+        .task_control(
+            surface_request_id(),
+            surface::TaskControlAction::Stop {
+                fence: surface::SurfaceTaskFence {
+                    task_id: task.task_id.clone(),
+                    task_revision: task.revision,
+                    background_owner: task.background_fence.clone(),
+                },
+            },
+        )
+        .expect("ask to stop the agent");
+    let surface::MutationReply::Uncommitted {
+        mutation: surface::UncommittedMutation::Invalid { error, .. },
+    } = reply
+    else {
+        panic!("the stop was not refused");
+    };
+    assert_eq!(
+        error.error().message.as_str(),
+        "this subagent cannot be stopped independently"
+    );
+    assert_eq!(
+        error.error().code,
+        surface::SurfaceMutationErrorCode::IllegalState
+    );
+    let reply = attachment
+        .client
+        .task_control(
+            surface_request_id(),
+            surface::TaskControlAction::StopWithOrigin {
+                fence: surface::SurfaceTaskFence {
+                    task_id: task.task_id.clone(),
+                    task_revision: task.revision,
+                    background_owner: task.background_fence.clone(),
+                },
+                origin: surface::StopOrigin::AgentConversation,
+            },
+        )
+        .expect("ask to stop from the conversation");
+    let surface::MutationReply::Uncommitted {
+        mutation:
+            surface::UncommittedMutation::Invalid {
+                error: conversation_error,
+                ..
+            },
+    } = reply
+    else {
+        panic!("the conversation stop was not refused");
+    };
+    let record = thread
+        .task_registry()
+        .get(task.task_id.as_str())
+        .expect("the agent's record");
+    assert_eq!(record.status, TaskStatus::Running);
+    assert!(!record.stop_requested);
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), reserved.operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id);
+    host.shutdown()
+        .expect("shutdown refused subagent stop host");
+    assert_eq!(
+        conversation_error.error().code,
+        surface::SurfaceMutationErrorCode::UnsupportedOperation
+    );
+    assert_eq!(conversation_error.error().message, error.error().message);
+}
+
+#[test]
+fn checkpoint_failed_provider_cancel_rebuilds_a_ready_completion() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start provider cancel checkpoint race host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "cancel ready provider completion after checkpoint failure",
+        )
+        .expect("start provider cancel checkpoint race thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load provider cancel checkpoint transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 100 test_provider_completion_notify_delay_ms=500",
+                ),
+            )
+            .expect("reserve provider cancel checkpoint race operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit provider cancel checkpoint race operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("provider cancel checkpoint race operation was queued");
+    };
+    let transfer = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer provider cancel checkpoint race operation"),
+    );
+    let surface::TransferBackgroundOutput::HandedOff {
+        background_fence, ..
+    } = transfer
+    else {
+        panic!("provider cancel checkpoint transfer was queued");
+    };
+    let task_id = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot
+    .background_operations
+    .iter()
+    .find(|background| background.fence == background_fence)
+    .and_then(|background| background.task_id.clone())
+    .expect("provider cancel checkpoint race owns a task");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    // The provider records its outcome durably and then holds the
+    // completion notification for 500ms. Wait for the record itself: a
+    // fixed pause lost the race to a slow write on a loaded CI runner.
+    while thread
+        .task_registry()
+        .typed_provider_outcome(task_id.as_str())
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "provider completion must own a private durable recovery receipt before notification"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        thread
+            .task_registry()
+            .get(task_id.as_str())
+            .expect("provider task remains visible")
+            .status,
+        TaskStatus::Running,
+        "private durable outcome must not expose legacy terminal state before surface commit"
+    );
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failures(transcript_path, 10);
+    assert!(matches!(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), reserved.operation_id.clone()),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|operation| operation.operation_id == reserved.operation_id)
+            .expect("provider cancel checkpoint operation remains in history");
+        if let Some(terminal) = operation.terminal.as_ref() {
+            assert!(matches!(
+                terminal.terminal,
+                surface::OperationTerminal::Cancelled { .. }
+            ));
+            assert!(
+                operation.pending_control.is_none(),
+                "terminal provider cancel must consume its control intent"
+            );
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == task_id)
+                .expect("provider cancel checkpoint task remains projected");
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "checkpoint-failed provider cancel left completion permanently pending"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.shutdown()
+        .expect("shutdown provider cancel checkpoint race host");
+}
+
+#[test]
+fn provider_outcome_persistence_failure_remains_actor_owned_until_retry() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start provider outcome persistence retry host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry provider outcome persistence",
+        )
+        .expect("start provider outcome persistence retry thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 250",
+                ),
+            )
+            .expect("reserve provider outcome persistence retry operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit provider outcome persistence retry operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("provider outcome persistence retry operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer provider outcome persistence retry operation"),
+    );
+    TaskRegistry::inject_typed_provider_outcome_write_failures(
+        &thread
+            .session_id()
+            .expect("recorded thread has a session id"),
+        3,
+    );
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|operation| operation.operation_id == reserved.operation_id)
+            .expect("provider outcome persistence retry operation remains in history");
+        if operation.terminal.is_some() {
+            assert!(snapshot.items.iter().any(|item| {
+                matches!(
+                    item,
+                    surface::SurfaceItem::AssistantMessage { text, .. }
+                        if text.as_str().contains("Mock slow stream completed.")
+                )
+            }));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "provider outcome persistence failure lost its actor-owned retry"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.shutdown()
+        .expect("shutdown provider outcome persistence retry host");
+}
+
+#[derive(Clone, Copy)]
+enum ProviderAppendFailureStage {
+    Completion,
+    Terminal,
+}
+
+fn assert_provider_append_failure_rebases_after_foreign_commit(
+    failure_stage: ProviderAppendFailureStage,
+) {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start provider append retry host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "rebase provider completion after foreign commit",
+        )
+        .expect("start provider append retry thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load provider append retry transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 100",
+                ),
+            )
+            .expect("reserve provider append retry operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit provider append retry operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("provider append retry operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer provider append retry operation"),
+    );
+    match failure_stage {
+        ProviderAppendFailureStage::Completion => {
+            surface::JsonlSurfaceCommitLedger::inject_provider_completion_append_failures(
+                transcript_path,
+                10,
+            );
+        }
+        ProviderAppendFailureStage::Terminal => {
+            surface::JsonlSurfaceCommitLedger::inject_provider_terminal_append_failures(
+                transcript_path,
+                10,
+            );
+        }
+    }
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|operation| operation.operation_id == reserved.operation_id)
+            .expect("provider append retry operation remains in history");
+        let expected_stage = match failure_stage {
+            ProviderAppendFailureStage::Completion => operation.finalization.is_none(),
+            ProviderAppendFailureStage::Terminal => {
