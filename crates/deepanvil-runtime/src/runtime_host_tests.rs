@@ -20262,3 +20262,813 @@ fn typed_settings_update_canonicalizes_alias_and_survives_restart_before_next_tu
             .unwrap(),
         )
         .expect("stale settings response");
+    assert!(matches!(stale, surface::MutationReply::Uncommitted { .. }));
+    let current = fresh_surface_attachment(&surface);
+    assert_eq!(
+        current.baseline.snapshot.settings.effective.model.as_str(),
+        deepanvil_core::model::FLASH_MODEL
+    );
+    assert_eq!(
+        current.baseline.snapshot.settings.effective.approval_mode,
+        surface::SurfaceApprovalMode::Suggest
+    );
+    let reserved = committed_surface_value(
+        current
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&current.baseline.snapshot, "settings turn"),
+            )
+            .expect("reserve settings turn"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        current
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit settings turn"),
+    );
+    let terminal = current
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait settings turn");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    assert_eq!(
+        observed_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        deepanvil_core::model::FLASH_MODEL
+    );
+    let thread_id = thread.thread_id().to_string();
+    thread.shutdown().expect("shutdown settings thread");
+    host.shutdown().expect("shutdown settings host");
+
+    let mut resumed_config = config;
+    resumed_config.history_mode = HistoryMode::Resume(thread_id);
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start resumed settings host");
+    let resumed_thread = resumed_host
+        .start_thread(resumed_config, "resume typed runtime settings")
+        .expect("resume settings thread");
+    let resumed = fresh_surface_attachment(&resumed_thread.surface());
+    assert_eq!(
+        resumed.baseline.snapshot.settings.effective.model.as_str(),
+        deepanvil_core::model::FLASH_MODEL
+    );
+    resumed_thread
+        .shutdown()
+        .expect("shutdown resumed settings thread");
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed settings host");
+}
+
+#[test]
+fn confirmed_full_access_updates_the_active_operations_next_policy_snapshot() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (observed_tx, observed_rx) = mpsc::sync_channel(2);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(DynamicExecutionPolicyExecutor {
+        observed: observed_tx,
+        release: Mutex::new(release_rx),
+    }))
+    .expect("start dynamic policy runtime host");
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::Suggest;
+    config.execution_profile = deepanvil_core::capability::ExecutionProfile::Workspace;
+    let thread = host
+        .start_thread(config, "dynamic full access")
+        .expect("start dynamic policy thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "switch full access while running",
+                ),
+            )
+            .expect("reserve dynamic policy operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit dynamic policy operation"),
+    );
+
+    let (before_revision, before_mode, before_profile, before_sandbox) = observed_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("observe policy before widening");
+    assert_eq!(before_revision, 0);
+    assert_eq!(before_mode, ApprovalMode::Suggest);
+    assert_eq!(
+        before_profile,
+        deepanvil_core::capability::ExecutionProfile::Workspace
+    );
+    assert!(!matches!(
+        before_sandbox,
+        crate::shell_session::ShellSandboxMode::DangerFullAccess
+    ));
+
+    let current = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let preference_epoch = current.baseline.snapshot.settings.effective.policy_epoch;
+    let updated_preferences = committed_surface_value(
+        current
+            .client
+            .update_settings(
+                surface_request_id(),
+                current.baseline.snapshot.settings.thread_revision,
+                surface::NonEmptyVec::try_new(vec![
+                    surface::RuntimeSettingsPatch::SetModel {
+                        model: surface::NonEmptyText::try_new("deepseek-v4-pro").unwrap(),
+                    },
+                    surface::RuntimeSettingsPatch::SetReasoning {
+                        effort: surface::SurfaceReasoningEffort::Low,
+                    },
+                ])
+                .unwrap(),
+            )
+            .expect("update model preferences while operation is active"),
+    );
+    assert_eq!(
+        updated_preferences.settings.effective.model.as_str(),
+        "deepseek-v4-pro"
+    );
+    assert_eq!(
+        updated_preferences.settings.effective.reasoning_effort,
+        surface::SurfaceReasoningEffort::Low
+    );
+    assert_eq!(
+        updated_preferences.settings.effective.policy_epoch,
+        preference_epoch
+    );
+    let current = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let previous_epoch = current.baseline.snapshot.settings.effective.policy_epoch;
+    assert!(matches!(
+        current.client.update_settings(
+            surface_request_id(),
+            current.baseline.snapshot.settings.thread_revision,
+            surface::NonEmptyVec::try_new(vec![
+                surface::RuntimeSettingsPatch::EnableFullAccess,
+                surface::RuntimeSettingsPatch::SetCwd {
+                    cwd: surface::CanonicalPath::try_new(cwd.path().join("other")).unwrap(),
+                },
+            ])
+            .unwrap(),
+        ),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(matches!(
+        current.client.update_settings(
+            surface_request_id(),
+            current.baseline.snapshot.settings.thread_revision,
+            surface::NonEmptyVec::try_new(vec![
+                surface::RuntimeSettingsPatch::SetApprovalMode {
+                    mode: surface::SurfaceApprovalMode::FullAuto,
+                },
+            ])
+            .unwrap(),
+        ),
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    ));
+    let updated = committed_surface_value(
+        current
+            .client
+            .update_settings(
+                surface_request_id(),
+                current.baseline.snapshot.settings.thread_revision,
+                surface::NonEmptyVec::try_new(vec![
+                    surface::RuntimeSettingsPatch::EnableFullAccess,
+                ])
+                .unwrap(),
+            )
+            .expect("enable full access while operation is active"),
+    );
+    assert_eq!(
+        updated.settings.effective.approval_mode,
+        surface::SurfaceApprovalMode::FullAuto
+    );
+    assert!(
+        updated
+            .settings
+            .effective
+            .active_permission_profile
+            .is_none()
+    );
+    assert_eq!(
+        updated.settings.effective.policy_epoch.get(),
+        previous_epoch.get() + 1
+    );
+    let mut restored = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    restored.active_permission_profile = Some(deepanvil_core::config::ActivePermissionProfile::new(
+        "legacy-restrictive",
+        None::<String>,
+    ));
+    hydrate_run_config_from_surface_settings(&mut restored, &updated.settings.effective)
+        .expect("hydrate confirmed full access");
+    assert_eq!(restored.approval_mode, ApprovalMode::FullAuto);
+    assert_eq!(
+        restored.execution_profile,
+        deepanvil_core::capability::ExecutionProfile::TrustedHost
+    );
+    assert!(restored.active_permission_profile.is_none());
+
+    let mut legacy_settings = updated.settings.effective.clone();
+    legacy_settings.active_permission_profile = Some(surface::SurfaceActivePermissionProfile {
+        id: surface::NonEmptyText::try_new("legacy-restrictive").unwrap(),
+        extends: None,
+    });
+    hydrate_run_config_from_surface_settings(&mut restored, &legacy_settings)
+        .expect("hydrate legacy profiled full-auto");
+    assert_eq!(
+        restored.execution_profile,
+        deepanvil_core::capability::ExecutionProfile::Workspace
+    );
+    assert_eq!(
+        restored
+            .active_permission_profile
+            .as_ref()
+            .map(|profile| profile.id.as_str()),
+        Some("legacy-restrictive")
+    );
+
+    release_tx
+        .send(())
+        .expect("release dynamic policy executor");
+    let (after_revision, after_mode, after_profile, after_sandbox) = observed_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("observe policy after widening");
+    assert!(after_revision > before_revision);
+    assert_eq!(after_mode, ApprovalMode::FullAuto);
+    assert_eq!(
+        after_profile,
+        deepanvil_core::capability::ExecutionProfile::TrustedHost
+    );
+    assert!(matches!(
+        after_sandbox,
+        crate::shell_session::ShellSandboxMode::DangerFullAccess
+    ));
+
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait dynamic policy operation");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    let current = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let profiled = committed_surface_value(
+        current
+            .client
+            .update_settings(
+                surface_request_id(),
+                current.baseline.snapshot.settings.thread_revision,
+                surface::NonEmptyVec::try_new(vec![
+                    surface::RuntimeSettingsPatch::SetActivePermissionProfile {
+                        profile: Some(surface::SurfaceActivePermissionProfile {
+                            id: surface::NonEmptyText::try_new("legacy-restrictive").unwrap(),
+                            extends: None,
+                        }),
+                    },
+                ])
+                .unwrap(),
+            )
+            .expect("apply explicit profile"),
+    );
+    assert!(matches!(
+        current.client.update_settings(
+            surface_request_id(),
+            profiled.settings.thread_revision,
+            surface::NonEmptyVec::try_new(vec![
+                surface::RuntimeSettingsPatch::SetActivePermissionProfile { profile: None },
+            ])
+            .unwrap(),
+        ),
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    ));
+    let cleared = committed_surface_value(
+        current
+            .client
+            .update_settings(
+                surface_request_id(),
+                profiled.settings.thread_revision,
+                surface::NonEmptyVec::try_new(vec![
+                    surface::RuntimeSettingsPatch::EnableFullAccess,
+                ])
+                .unwrap(),
+            )
+            .expect("confirmed full access clears explicit profile"),
+    );
+    assert!(
+        cleared
+            .settings
+            .effective
+            .active_permission_profile
+            .is_none()
+    );
+    thread.shutdown().expect("shutdown dynamic policy thread");
+    host.shutdown().expect("shutdown dynamic policy host");
+}
+
+#[test]
+fn typed_settings_batch_is_atomic_retried_and_recovered_into_next_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(SettingsConfigSnapshotExecutor {
+        observed: observed_tx,
+    }))
+    .expect("start settings batch runtime host");
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let thread = host
+        .start_thread(config.clone(), "typed runtime settings batch")
+        .expect("start settings batch runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load settings batch transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let previous_revision = attachment.baseline.snapshot.settings.thread_revision;
+    surface::JsonlSurfaceCommitLedger::inject_settings_checkpoint_failures(transcript_path, 2);
+    let updated = committed_surface_value(
+        attachment
+            .client
+            .update_settings(
+                surface_request_id(),
+                previous_revision,
+                surface::NonEmptyVec::try_new(vec![
+                    surface::RuntimeSettingsPatch::SetModel {
+                        model: surface::NonEmptyText::try_new("deepseek-v4-pro").unwrap(),
+                    },
+                    surface::RuntimeSettingsPatch::SetReasoning {
+                        effort: surface::SurfaceReasoningEffort::Low,
+                    },
+                    surface::RuntimeSettingsPatch::SetApprovalMode {
+                        mode: surface::SurfaceApprovalMode::Plan,
+                    },
+                ])
+                .unwrap(),
+            )
+            .expect("settings batch commits after exact retries"),
+    );
+    assert_eq!(
+        updated.settings.thread_revision.get(),
+        previous_revision.get() + 1
+    );
+    assert_eq!(updated.settings.effective.model.as_str(), "deepseek-v4-pro");
+    assert_eq!(
+        updated.settings.effective.reasoning_effort,
+        surface::SurfaceReasoningEffort::Low
+    );
+    assert_eq!(
+        updated.settings.effective.approval_mode,
+        surface::SurfaceApprovalMode::Plan
+    );
+
+    let weak = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ControlBoundOperation,
+        ]),
+    );
+    assert!(matches!(
+        weak.client.update_settings(
+            surface_request_id(),
+            updated.settings.thread_revision,
+            surface::NonEmptyVec::try_new(vec![surface::RuntimeSettingsPatch::SetModel {
+                model: surface::NonEmptyText::try_new("unauthorized-model").unwrap(),
+            },])
+            .unwrap(),
+        ),
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    ));
+
+    let current = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        current
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&current.baseline.snapshot, "settings batch turn"),
+            )
+            .expect("reserve settings batch turn"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        current
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit settings batch turn"),
+    );
+    let terminal = current
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait settings batch turn");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    assert_eq!(
+        observed_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        (
+            "deepseek-v4-pro".to_string(),
+            ApprovalMode::Plan,
+            deepanvil_core::config::ReasoningEffort::Low,
+        )
+    );
+
+    let thread_id = thread.thread_id().to_string();
+    thread.shutdown().expect("shutdown settings batch thread");
+    host.shutdown().expect("shutdown settings batch host");
+    let mut resumed_config = config;
+    resumed_config.history_mode = HistoryMode::Resume(thread_id);
+    let (resumed_observed_tx, resumed_observed_rx) = mpsc::sync_channel(1);
+    let resumed_host =
+        RuntimeHost::start_with_executor(Arc::new(SettingsConfigSnapshotExecutor {
+            observed: resumed_observed_tx,
+        }))
+        .expect("start resumed settings batch host");
+    let resumed_thread = resumed_host
+        .start_thread(resumed_config, "resume typed runtime settings batch")
+        .expect("resume settings batch thread");
+    let resumed = fresh_surface_attachment_with_capabilities(
+        &resumed_thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+        ]),
+    );
+    assert_eq!(
+        resumed.baseline.snapshot.settings.effective.model.as_str(),
+        "deepseek-v4-pro"
+    );
+    assert_eq!(
+        resumed.baseline.snapshot.settings.effective.approval_mode,
+        surface::SurfaceApprovalMode::Plan
+    );
+    assert_eq!(
+        resumed
+            .baseline
+            .snapshot
+            .settings
+            .effective
+            .reasoning_effort,
+        surface::SurfaceReasoningEffort::Low
+    );
+    let resumed_reserved = committed_surface_value(
+        resumed
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &resumed.baseline.snapshot,
+                    "post-restart settings batch turn",
+                ),
+            )
+            .expect("reserve post-restart settings batch turn"),
+    );
+    let resumed_operation_id = resumed_reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        resumed
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                resumed_operation_id.clone(),
+                resumed_reserved.lease.lease_id,
+            )
+            .expect("admit post-restart settings batch turn"),
+    );
+    let resumed_terminal = resumed
+        .client
+        .wait_operation_terminal(surface_request_id(), resumed_operation_id)
+        .expect("wait post-restart settings batch turn");
+    assert!(matches!(
+        resumed_terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    assert_eq!(
+        resumed_observed_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .unwrap(),
+        (
+            "deepseek-v4-pro".to_string(),
+            ApprovalMode::Plan,
+            deepanvil_core::config::ReasoningEffort::Low,
+        )
+    );
+    resumed_thread
+        .shutdown()
+        .expect("shutdown resumed settings batch thread");
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed settings batch host");
+}
+
+#[test]
+fn live_terminal_append_failure_wakes_registered_waiter() {
+    if let Some(phase) = std::env::var_os(TERMINAL_FAILURE_CHILD_ENV) {
+        match phase.to_string_lossy().as_ref() {
+            "failure" => run_terminal_failure_child(),
+            "recovery" => run_terminal_failure_recovery_child(),
+            phase => panic!("unknown terminal failure child phase: {phase}"),
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for phase in ["failure", "recovery"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("runtime_host::tests::live_terminal_append_failure_wakes_registered_waiter")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(TERMINAL_FAILURE_CHILD_ENV, phase)
+            .env("DEEPANVIL_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start terminal append failure child");
+        assert!(
+            status.success(),
+            "terminal append failure child failed during {phase}"
+        );
+    }
+}
+
+#[test]
+fn prepared_terminal_recovery_advances_owner_before_next_reservation() {
+    if let Some(phase) = std::env::var_os(PREPARED_TERMINAL_CHILD_ENV) {
+        match phase.to_string_lossy().as_ref() {
+            "failure" => run_prepared_terminal_failure_child(),
+            "recovery" => run_prepared_terminal_recovery_child(),
+            phase => panic!("unknown prepared terminal child phase: {phase}"),
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for phase in ["failure", "recovery"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "runtime_host::tests::prepared_terminal_recovery_advances_owner_before_next_reservation",
+            )
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(PREPARED_TERMINAL_CHILD_ENV, phase)
+            .env("DEEPANVIL_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start prepared Terminal recovery child");
+        assert!(
+            status.success(),
+            "prepared Terminal recovery child failed during {phase}"
+        );
+    }
+}
+
+#[test]
+fn cold_resume_empty_thread_materializes_owner_before_first_reservation() {
+    if std::env::var_os(EMPTY_THREAD_OWNER_RECOVERY_CHILD_ENV).is_some() {
+        run_empty_thread_owner_recovery_child();
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(
+            "runtime_host::tests::cold_resume_empty_thread_materializes_owner_before_first_reservation",
+        )
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env(EMPTY_THREAD_OWNER_RECOVERY_CHILD_ENV, "1")
+        .env("DEEPANVIL_HOME", home.path())
+        .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+        .env_remove("DEEPANVIL_HOME")
+        .env_remove("DEEPANVIL_INVOKED_AS")
+        .env_remove("DEEPANVIL_NPM_BRIDGE")
+        .status()
+        .expect("start empty thread owner recovery child");
+    assert!(status.success(), "empty thread owner recovery child failed");
+}
+
+fn run_empty_thread_owner_recovery_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let first_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start first runtime host");
+    let first_thread = first_host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "empty thread owner recovery",
+        )
+        .expect("record empty runtime thread");
+    let thread_id = first_thread.thread_id().to_string();
+    let first_attachment = fresh_surface_attachment(&first_thread.surface());
+    assert!(
+        first_attachment
+            .baseline
+            .snapshot
+            .foreground_operation
+            .is_none()
+    );
+    assert!(
+        first_attachment
+            .baseline
+            .snapshot
+            .queued_operations
+            .is_empty()
+    );
+    assert!(
+        first_attachment
+            .baseline
+            .snapshot
+            .operation_history
+            .is_empty()
+    );
+    let previous_owner_epoch = first_attachment.baseline.snapshot.thread.owner_epoch;
+    first_host
+        .shutdown()
+        .expect("shutdown empty runtime thread");
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start resumed runtime host");
+    let resumed_thread = resumed_host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "resume empty runtime thread",
+        )
+        .expect("cold Resume empty runtime thread");
+    let attachment = fresh_surface_attachment(&resumed_thread.surface());
+    let reserved = match attachment.client.reserve_operation(
+        surface_request_id(),
+        surface_user_turn_intent(
+            &attachment.baseline.snapshot,
+            "first operation after Resume",
+        ),
+    ) {
+        Ok(reply) => committed_surface_value(reply),
+        Err(error) => {
+            eprintln!(
+                "first reservation under acquired owner epoch failed through stale materialization: {error:?}"
+            );
+            std::process::exit(101);
+        }
+    };
+    terminal_failure_child_check(
+        attachment.baseline.snapshot.thread.owner_epoch > previous_owner_epoch,
+        "cold Resume did not durably materialize the acquired owner epoch",
+    );
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), reserved.operation_id)
+        .expect("terminalize first recovered reservation");
+    resumed_host
+        .shutdown()
+        .expect("shutdown recovered empty thread");
+    std::process::exit(0)
+}
+
+#[test]
+fn pre_admission_terminal_failure_wakes_waiters_and_blocks_admission() {
+    if let Some(phase) = std::env::var_os(RESERVATION_TERMINAL_FAILURE_CHILD_ENV) {
+        match phase.to_string_lossy().as_ref() {
+            "failure" => run_reservation_terminal_failure_child(),
+            "recovery" => run_reservation_terminal_recovery_child(),
+            phase => panic!("unknown reservation terminal failure child phase: {phase}"),
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    for phase in ["failure", "recovery"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(
+                "runtime_host::tests::pre_admission_terminal_failure_wakes_waiters_and_blocks_admission",
+            )
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(RESERVATION_TERMINAL_FAILURE_CHILD_ENV, phase)
+            .env("DEEPANVIL_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .expect("start reservation terminal failure child");
+        assert!(
+            status.success(),
+            "reservation terminal failure child failed during {phase}"
+        );
+    }
+}
+
+type ReservationTerminalFailureFixture = (
+    String,
+    surface::SurfaceOperationId,
+    surface::SurfaceFinalizeIntentId,
+    surface::SurfaceCommitId,
+);
+
+fn reservation_terminal_failure_fixture_path() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("DEEPANVIL_HOME").expect("reservation terminal failure DEEPANVIL_HOME"),
+    )
+    .join("runtime-host-reservation-terminal-failure.json")
+}
+
+fn run_reservation_terminal_failure_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let host =
+        RuntimeHost::start_with_executor(Arc::new(PanicExecutor)).expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reservation terminal append failure",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "cancel before admit"),
+            )
+            .expect("reserve operation"),
+    );
+    let queued = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "remain queued"),
