@@ -24312,3 +24312,813 @@ fn host_shutdown_keeps_a_failure_met_after_the_generation_returned() {
             }) = &envelope.event
                 && record.operation_id == operation_id
             {
+                terminals.push(record.terminal.clone());
+            }
+        }
+    }
+    let [terminal] = terminals.as_slice() else {
+        panic!("expected one terminal for the turn, got {terminals:?}");
+    };
+    let surface::OperationTerminal::Failed { message, .. } = terminal else {
+        panic!("the writer's failure was reported as {terminal:?}");
+    };
+    assert!(
+        message
+            .as_str()
+            .contains("injected passthrough generation finish failure"),
+        "the failure lost its error: {message:?}"
+    );
+}
+
+#[test]
+fn shutdown_preserves_an_acknowledged_interrupted_reply_on_restart() {
+    use deepanvil_core::conversation::CutShort;
+
+    #[derive(Clone, Debug)]
+    struct InterruptedReplyExecutor {
+        published: SyncSender<()>,
+        finish_reply: Arc<Mutex<Receiver<()>>>,
+    }
+
+    #[derive(Debug)]
+    struct GatedReplyIngress {
+        ingress: Arc<dyn surface::RuntimeProviderResponseIngress>,
+        gate: InterruptedReplyExecutor,
+    }
+
+    impl surface::RuntimeProviderResponseIngress for GatedReplyIngress {
+        fn commit_response(&self, response: &mut RuntimeModelResponse) -> io::Result<()> {
+            self.ingress.commit_response(response)
+        }
+
+        fn commit_provider_step(
+            &self,
+            identity: &ModelResponseIdentity,
+            step: &ProviderStep,
+        ) -> io::Result<()> {
+            self.ingress.commit_provider_step(identity, step)
+        }
+
+        fn publish_provider_steps(
+            &self,
+            identity: &ModelResponseIdentity,
+            steps: &[ProviderStep],
+        ) -> io::Result<()> {
+            self.ingress.publish_provider_steps(identity, steps)?;
+            if steps
+                .iter()
+                .any(|step| matches!(step, ProviderStep::MessageDelta(_)))
+            {
+                self.gate.published.send(()).unwrap();
+                self.gate
+                    .finish_reply
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(SURFACE_TEST_TIMEOUT)
+                    .unwrap();
+            }
+            Ok(())
+        }
+
+        fn commit_tool_results(&self, results: &[ToolResult]) -> io::Result<()> {
+            self.ingress.commit_tool_results(results)
+        }
+    }
+
+    impl ThreadOperationExecutor for InterruptedReplyExecutor {
+        fn run_turn(
+            &self,
+            thread: &mut RuntimeThread,
+            request: &HostedTurnRequest,
+            generation: &GenerationContext,
+            events: &mut EventFactory,
+            writer: &mut (dyn io::Write + Send),
+            cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            let mut generation = generation.clone();
+            let ingress = generation
+                .handlers
+                .provider_response_ingress
+                .take()
+                .unwrap();
+            generation.handlers.provider_response_ingress = Some(Arc::new(GatedReplyIngress {
+                ingress,
+                gate: self.clone(),
+            }));
+            LegacyThreadOperationExecutor.run_turn(
+                thread,
+                request,
+                &generation,
+                events,
+                writer,
+                cancel,
+            )
+        }
+    }
+
+    for reason in [
+        surface::SurfaceShutdownReason::HostShutdown,
+        surface::SurfaceShutdownReason::ThreadClose,
+    ] {
+        let cwd = tempfile::tempdir().unwrap();
+        let (published_tx, published_rx) = mpsc::sync_channel(1);
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let host = RuntimeHost::start_with_executor(Arc::new(InterruptedReplyExecutor {
+            published: published_tx,
+            finish_reply: Arc::new(Mutex::new(finish_rx)),
+        }))
+        .unwrap();
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "interrupt and shut down",
+            )
+            .unwrap();
+        let connection =
+            surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap();
+        let jsonl = thread.jsonl_surface_for_connection(connection).unwrap();
+        let surface::AttachResult::FreshAttached { attachment } =
+            jsonl.attach_fresh(surface::FreshAttachRequest {
+                request_id: surface_request_id(),
+                role: surface::SurfaceAttachmentRole::Jsonl,
+                requested_capabilities: BTreeSet::from([
+                    surface::SurfaceCapability::ReadSnapshot,
+                    surface::SurfaceCapability::SubmitOperation,
+                    surface::SurfaceCapability::ControlBoundOperation,
+                ]),
+                interaction_capabilities: BTreeSet::new(),
+            })
+        else {
+            panic!("attach JSONL client");
+        };
+        let legacy_turn_id =
+            surface::LegacyTurnId(surface::DisplayText::new(TurnId::new().to_string()));
+        let mut intent = surface_user_turn_intent(
+            &attachment.baseline.snapshot,
+            "mock_stream_delay_ms 30000",
+        );
+        intent.correlation = surface::OperationIngressCorrelation::JsonlThreadTurn {
+            rpc_id_digest: surface_sha256(b"interrupt-then-shutdown"),
+            legacy_turn_id: legacy_turn_id.clone(),
+        };
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(surface_request_id(), intent)
+                .unwrap(),
+        );
+        let _admitted = committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    reserved.operation_id,
+                    reserved.lease.lease_id,
+                )
+                .unwrap(),
+        );
+        published_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        assert!(
+            fresh_surface_attachment(&thread.surface())
+                .baseline
+                .snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str() == "Mock slow stream started.")
+        );
+        let interrupted = host
+            .handle()
+            .control_jsonl_turn(
+                attachment.client.clone(),
+                surface_request_id(),
+                Some(attachment.client.thread_id().clone()),
+                legacy_turn_id,
+                surface::JsonlTurnControlAction::Interrupt,
+            )
+            .unwrap();
+        assert!(matches!(
+            interrupted,
+            surface::JsonlTurnControlResult::Resolved {
+                mutation: surface::MutationReply::Committed { value, .. },
+            } if value.echo.status == surface::JsonlResolvedTurnControlStatus::Interrupted
+        ));
+        let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+        thread
+            .command_tx
+            .blocking_send(ThreadCommand::ShutdownThread {
+                reply: Some(shutdown_tx),
+                reason,
+            })
+            .unwrap();
+        // Wait for shutdown to stop accepting ordinary work before the
+        // generation submits the final response.
+        let (probe_tx, probe_rx) = mpsc::sync_channel(1);
+        if thread
+            .command_tx
+            .blocking_send(ThreadCommand::ReadState { reply: probe_tx })
+            .is_ok()
+        {
+            assert!(matches!(
+                probe_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+                Err(RuntimeHostError::ThreadUnavailable)
+            ));
+        }
+        finish_tx.send(()).unwrap();
+        assert!(matches!(
+            shutdown_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+            ThreadShutdownAck::Complete
+        ));
+        host.shutdown().unwrap();
+
+        let transcript = SessionStore::new()
+            .load_session(thread.thread_id())
+            .unwrap();
+        let replies = transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant {
+                    content, cut_short, ..
+                } => Some((content.as_deref(), *cut_short)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replies,
+            [(
+                Some("Mock slow stream started."),
+                Some(CutShort::Interrupted)
+            )]
+        );
+
+        let resumed_host = RuntimeHost::start().unwrap();
+        let resumed = resumed_host
+            .start_thread(
+                surface_test_config(
+                    cwd.path().to_path_buf(),
+                    HistoryMode::Resume(thread.thread_id().to_string()),
+                ),
+                "restart after interrupt",
+            )
+            .unwrap();
+        let snapshot = fresh_surface_attachment(&resumed.surface())
+            .baseline
+            .snapshot;
+        let replies = snapshot
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                surface::SurfaceItem::AssistantMessage {
+                    text, cut_short, ..
+                } => Some((text.as_str(), *cut_short)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replies,
+            [("Mock slow stream started.", Some(CutShort::Interrupted))]
+        );
+        resumed_host.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn host_shutdown_dispatches_to_later_actor_before_blocked_actor_ack() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(2);
+    let (shutdown_observed_tx, shutdown_observed_rx) = mpsc::sync_channel(2);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(2);
+    let (blocked_release_tx, blocked_release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(DispatchFairShutdownExecutor {
+        entered: entered_tx,
+        shutdown_observed: shutdown_observed_tx,
+        completed: completed_tx,
+        blocked_release: Mutex::new(blocked_release_rx),
+    }))
+    .expect("start runtime host");
+    let mut threads = vec![
+        host.start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "first shutdown actor",
+        )
+        .expect("start first runtime thread"),
+        host.start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "second shutdown actor",
+        )
+        .expect("start second runtime thread"),
+    ];
+    threads.sort_by_key(|thread| thread.thread_id().to_string());
+    let blocked = threads.remove(0);
+    let later = threads.remove(0);
+
+    for (thread, prompt) in [(&blocked, "blocked-actor"), (&later, "later-actor")] {
+        let attachment = fresh_surface_attachment(&thread.surface());
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+                )
+                .expect("reserve typed operation"),
+        );
+        let _ = committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    reserved.operation_id,
+                    reserved.lease.lease_id,
+                )
+                .expect("admit typed operation"),
+        );
+    }
+    let entered = [
+        entered_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("first executor did not start"),
+        entered_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("second executor did not start"),
+    ];
+    assert!(entered.contains(&"blocked-actor".to_string()));
+    assert!(entered.contains(&"later-actor".to_string()));
+
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let first_shutdown_observed = shutdown_observed_rx.recv_timeout(SURFACE_TEST_TIMEOUT);
+    let second_shutdown_observed =
+        shutdown_observed_rx.recv_timeout(Duration::from_millis(500));
+    let later_completed = completed_rx.recv_timeout(Duration::from_millis(500));
+    let later_closed_deadline = Instant::now() + Duration::from_millis(500);
+    while !later.command_tx.is_closed() && Instant::now() < later_closed_deadline {
+        std::thread::yield_now();
+    }
+    let later_closed = later.command_tx.is_closed();
+    let host_waited_for_blocked_actor = shutdown_rx.try_recv().is_err();
+
+    blocked_release_tx
+        .send(())
+        .expect("release blocked shutdown actor");
+    let shutdown = shutdown_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("host shutdown did not finish after releasing blocked actor");
+
+    let shutdown_observed = [
+        first_shutdown_observed.expect("no actor received shutdown"),
+        second_shutdown_observed
+            .expect("later actor was starved before blocked actor acknowledged"),
+    ];
+    assert!(shutdown_observed.contains(&"blocked-actor".to_string()));
+    assert!(shutdown_observed.contains(&"later-actor".to_string()));
+    assert_eq!(
+        later_completed
+            .expect("later actor did not complete before blocked actor acknowledged"),
+        "later-actor"
+    );
+    assert!(
+        later_closed,
+        "later actor command receiver stayed open before blocked actor acknowledged"
+    );
+    assert!(
+        host_waited_for_blocked_actor,
+        "host shutdown returned before blocked actor acknowledged"
+    );
+    assert!(shutdown.is_ok(), "host shutdown returned {shutdown:?}");
+}
+
+#[test]
+fn host_shutdown_preprepare_failure_cancels_and_joins_generation_before_returning_error() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_observed_tx, cancel_observed_rx) = mpsc::sync_channel(1);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(CancelAwareShutdownExecutor {
+        entered: entered_tx,
+        cancel_observed: cancel_observed_tx,
+        completed: completed_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "fail host shutdown before prepare",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let backup_path = transcript_path.with_extension("jsonl.host-shutdown-backup");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim operation subscription");
+    let initial_cursor = attachment.baseline.cursor.clone();
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "cancel generation after failed host shutdown prepare",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not start");
+    let completion = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe active operation")
+        .legacy_completion
+        .expect("typed operation retains legacy completion");
+
+    std::fs::rename(&transcript_path, &backup_path).expect("hide surface ledger");
+    std::fs::create_dir(&transcript_path).expect("replace ledger with directory");
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let shutdown = shutdown_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("host shutdown hung after pre-prepare failure");
+    assert!(shutdown.is_err());
+    cancel_observed_rx
+        .try_recv()
+        .expect("shutdown returned before the generation observed cancellation");
+    completed_rx
+        .try_recv()
+        .expect("shutdown returned before the blocking generation completed");
+    assert!(completion.try_terminal().is_none());
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore surface ledger");
+
+    while let Some(item) = subscription.try_recv() {
+        let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+            continue;
+        };
+        assert!(!batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal { record })
+                    if record.operation_id == operation_id
+            )
+        }));
+    }
+    let recovered = surface::JsonlSurfaceCommitLedger::new(transcript_path, initial_cursor)
+        .recover_batches()
+        .expect("recover surface batches after failed shutdown");
+    assert!(!recovered
+        .committed
+        .iter()
+        .flat_map(|batch| batch.events.as_slice())
+        .any(|event| {
+            matches!(
+                &event.event,
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal { record })
+                    if record.operation_id == operation_id
+            )
+        }));
+}
+
+#[test]
+fn host_shutdown_preprepare_failure_rejects_buffered_interaction_before_join() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (interaction_result_tx, interaction_result_rx) = mpsc::sync_channel(1);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(QueuedInteractionShutdownExecutor {
+        entered: entered_tx,
+        release_interaction: Mutex::new(release_rx),
+        interaction_result: interaction_result_tx,
+        completed: completed_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reject buffered interaction during failed shutdown",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let backup_path = transcript_path.with_extension("jsonl.host-shutdown-buffer-backup");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "queue interaction behind host shutdown",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not start");
+
+    let (barrier_tx, barrier_rx) = mpsc::sync_channel(0);
+    thread
+        .command_tx
+        .try_send(ThreadCommand::SurfaceActorTestProbe {
+            operation_id,
+            reply: barrier_tx,
+        })
+        .expect("enqueue actor barrier");
+    let barrier_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread.command_tx.capacity() != THREAD_COMMAND_CAPACITY {
+        assert!(
+            Instant::now() < barrier_deadline,
+            "actor did not enter barrier"
+        );
+        std::thread::yield_now();
+    }
+
+    std::fs::rename(&transcript_path, &backup_path).expect("hide surface ledger");
+    std::fs::create_dir(&transcript_path).expect("replace ledger with directory");
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let shutdown_queued_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread.command_tx.capacity() != THREAD_COMMAND_CAPACITY - 1 {
+        assert!(
+            Instant::now() < shutdown_queued_deadline,
+            "host shutdown was not queued behind actor barrier"
+        );
+        std::thread::yield_now();
+    }
+    release_tx.send(()).expect("release second interaction");
+    let interaction_queued_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread.command_tx.capacity() != THREAD_COMMAND_CAPACITY - 2 {
+        assert!(
+            Instant::now() < interaction_queued_deadline,
+            "interaction was not queued behind host shutdown"
+        );
+        std::thread::yield_now();
+    }
+    let _ = barrier_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("release actor barrier");
+
+    let shutdown = shutdown_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("host shutdown hung on buffered interaction");
+    assert!(shutdown.is_err());
+    let interaction_error = interaction_result_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("buffered interaction did not receive rejection")
+        .expect_err("buffered interaction was accepted during shutdown");
+    assert_eq!(interaction_error.kind(), io::ErrorKind::NotConnected);
+    completed_rx
+        .try_recv()
+        .expect("shutdown returned before queued-interaction worker completed");
+    std::fs::remove_dir(&transcript_path).expect("remove blocking ledger directory");
+    std::fs::rename(&backup_path, &transcript_path).expect("restore surface ledger");
+}
+
+#[test]
+fn slow_exclusive_responder_rotates_route_before_fallback_can_wake_waiter() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor_and_surface_config(
+        Arc::new(SlowSubscriberUserInputExecutor {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            answer_tx,
+        }),
+        surface::SurfaceHubConfig {
+            subscriber_event_limit: 7,
+            ..surface::SurfaceHubConfig::default()
+        },
+    )
+    .expect("start runtime host with bounded subscriber lane");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reroute slow interaction responder",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let origin = fresh_surface_interaction_attachment(&surface);
+    let mut origin_subscription = surface
+        .claim_subscription(&origin.subscription)
+        .expect("claim origin subscription");
+    let reserved = committed_surface_value(
+        origin
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &origin.baseline.snapshot,
+                    "overflow origin interaction lane",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        origin
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not reach request gate");
+
+    let fallback = fresh_surface_interaction_attachment(&surface);
+    let mut fallback_subscription = surface
+        .claim_subscription(&fallback.subscription)
+        .expect("claim fallback subscription");
+    release_tx.send(()).expect("release user-input request");
+    let interaction = collect_requested_surface_interaction(&mut fallback_subscription);
+    assert!(
+        matches!(
+            interaction.route,
+            surface::SurfaceInteractionRoute::Exclusive {
+                ref attachment_id,
+                ..
+            } if attachment_id == &origin.attachment_id
+        ),
+        "origin retired before request: queued durable events={}, initial route={:?}",
+        fallback
+            .baseline
+            .cursor
+            .next_seq
+            .get()
+            .saturating_sub(origin.baseline.cursor.next_seq.get()),
+        interaction.route
+    );
+    let route = collect_surface_interaction_route(
+        &mut fallback_subscription,
+        &interaction.interaction_id,
+    );
+    assert!(matches!(
+        route,
+        surface::SurfaceInteractionRoute::Exclusive {
+            ref attachment_id,
+            epoch,
+        } if attachment_id == &fallback.attachment_id
+            && epoch == surface::ResponseRouteEpoch::try_new(2).unwrap()
+    ));
+    assert!(answer_rx.try_recv().is_err());
+    let _ = committed_surface_value(
+        fallback
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id.clone(),
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Answer(
+                        surface::DisplayText::new("fallback"),
+                    ),
+                },
+            )
+            .expect("fallback response after slow-lane reroute"),
+    );
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("fallback".to_string())
+    );
+    let saw_slow_gap = std::iter::from_fn(|| origin_subscription.try_recv()).any(|item| {
+        matches!(
+            item,
+            surface::SurfaceSubscriptionItem::Gap {
+                required: surface::SnapshotRequired {
+                    reason: surface::SnapshotRequiredReason::SlowSubscriber,
+                    ..
+                },
+            }
+        )
+    });
+    assert!(
+        saw_slow_gap,
+        "origin lane did not retire as a slow subscriber"
+    );
+    let _ = fallback
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait terminal operation");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn capability_loss_append_failure_retries_under_sustained_command_traffic() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry capability-loss route commit",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let origin = fresh_surface_interaction_attachment(&surface);
+    let fallback = fresh_surface_interaction_attachment(&surface);
+    let mut origin_subscription = surface
+        .claim_subscription(&origin.subscription)
+        .expect("claim origin subscription");
+    let mut fallback_subscription = surface
+        .claim_subscription(&fallback.subscription)
+        .expect("claim fallback subscription");
+    let reserved = committed_surface_value(
+        origin
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &origin.baseline.snapshot,
+                    "retry capability loss internally",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        origin
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut origin_subscription);
+    surface::JsonlSurfaceCommitLedger::inject_interaction_route_append_failure_once(
+        transcript_path,
+    );
+    drop(origin_subscription);
+
+    // The actor processes the detach and the injected commit failure on
+    // its own scheduling; under heavy test parallelism the first probe
+    // may race it, so poll briefly for the retained transition.
+    let pending_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let pending = loop {
+        match thread.surface_actor_probe_for_test(operation_id.clone()) {
+            Ok(probe) if probe.pending_capability_loss.is_some() => {
+                break probe.pending_capability_loss;
+            }
+            Ok(_) if Instant::now() < pending_deadline => {
+                std::thread::yield_now();
+            }
+            Ok(probe) => break probe.pending_capability_loss,
+            Err(error) => panic!("probe retained capability-loss transition failed: {error}"),
+        }
+    };
+    let traffic_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < traffic_deadline {
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+        match thread
+            .command_tx
