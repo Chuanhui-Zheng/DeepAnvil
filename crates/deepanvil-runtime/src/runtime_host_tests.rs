@@ -7297,3 +7297,814 @@ fn checkpoint_failed_workflow_cancel_with_active_foreground(
     let workflow_operation_id = workflow.operation_id.expect("workflow operation");
     let task_id = workflow.workflow.task_id;
     let workflow_run_id = workflow.workflow.workflow_run_id;
+    let foreground = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "keep active until host shutdown",
+                ),
+            )
+            .expect("reserve active foreground turn"),
+    );
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                foreground.operation_id,
+                foreground.lease.lease_id,
+            )
+            .expect("admit active foreground turn"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground turn did not enter executor");
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failures(
+        transcript_path.clone(),
+        checkpoint_failures,
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), workflow_operation_id.clone()),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    let prepared_control =
+        surface::JsonlSurfaceCommitLedger::new(&transcript_path, attachment.baseline.cursor)
+            .recover_batches()
+            .expect("read prepared workflow control")
+            .prepared
+            .expect("workflow cancellation checkpoint failure must retain its exact batch");
+    WorkflowCancelShutdownFixture {
+        host,
+        thread,
+        _home: home,
+        _home_guard: _home,
+        cwd,
+        transcript_path,
+        workflow_operation_id,
+        task_id,
+        workflow_run_id,
+        prepared_control,
+        foreground_cancel_observed: cancel_observed_rx,
+        foreground_completed: completed_rx,
+    }
+}
+
+fn collect_requested_surface_interaction(
+    receiver: &mut surface::SurfaceSubscriptionReceiver,
+) -> surface::SurfaceInteractionView {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        while let Some(item) = receiver.try_recv() {
+            if let surface::SurfaceSubscriptionItem::Batch { batch } = item {
+                for event in batch.events.as_slice() {
+                    if let surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Requested { interaction },
+                    ) = &event.event
+                    {
+                        return interaction.clone();
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "typed interaction request was not published"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn fresh_surface_goal_approval_attachment(
+    handle: &surface::RuntimeSurfaceHandle,
+) -> surface::FreshSurfaceAttachment {
+    match handle.attach_fresh(surface::FreshAttachRequest {
+        request_id: surface_request_id(),
+        role: surface::SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+            surface::SurfaceCapability::RespondGrantedInteraction,
+        ]),
+        interaction_capabilities: BTreeSet::from([
+            surface::SurfaceInteractionKind::ToolApproval,
+        ]),
+    }) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("attach Goal approval client"),
+    }
+}
+
+fn supplied_surface_goal_input(text: &str) -> surface::GoalRunInput {
+    surface::GoalRunInput::Supplied {
+        request: surface::SurfaceInputRequest {
+            blocks: surface::NonEmptyVec::try_new(vec![
+                surface::SurfaceInputRequestBlock::Text {
+                    text: surface::DisplayText::new(text),
+                },
+            ])
+            .unwrap(),
+            typed: None,
+        },
+    }
+}
+
+fn collect_surface_interaction_route(
+    receiver: &mut surface::SurfaceSubscriptionReceiver,
+    interaction_id: &surface::SurfaceInteractionId,
+) -> surface::SurfaceInteractionRoute {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        while let Some(item) = receiver.try_recv() {
+            if let surface::SurfaceSubscriptionItem::Batch { batch } = item {
+                for event in batch.events.as_slice() {
+                    if let surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::RouteChanged {
+                            interaction_id: candidate,
+                            route,
+                            ..
+                        },
+                    ) = &event.event
+                        && candidate == interaction_id
+                    {
+                        return route.clone();
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "typed interaction route change was not published"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn corrupt_exact_selector(
+    mut selector: surface::InteractionSelector,
+    corruption: ExactSelectorCorruption,
+) -> surface::InteractionSelector {
+    let surface::InteractionSelector::Exact {
+        expected_revision,
+        response_token,
+        response_route_epoch,
+        response_grant_token,
+        operation_fence,
+        ..
+    } = &mut selector
+    else {
+        panic!("actor probe returned an opaque selector")
+    };
+    match corruption {
+        ExactSelectorCorruption::Revision => {
+            *expected_revision =
+                surface::InteractionRevision::try_new(expected_revision.get() + 1)
+                    .expect("test interaction revision did not exhaust");
+        }
+        ExactSelectorCorruption::ResponseToken => {
+            let mut bytes = *response_token.key_bytes();
+            bytes[0] ^= 0xff;
+            *response_token = surface::SurfaceResponseToken::new(bytes);
+        }
+        ExactSelectorCorruption::RouteEpoch => {
+            *response_route_epoch =
+                surface::ResponseRouteEpoch::try_new(response_route_epoch.get() + 1)
+                    .expect("test route epoch did not exhaust");
+        }
+        ExactSelectorCorruption::OperationFence => {
+            operation_fence.generation_id =
+                surface::SurfaceGenerationId::new(operation_fence.generation_id.get() + 1);
+        }
+        ExactSelectorCorruption::GrantToken => {
+            let mut bytes = *response_grant_token.key_bytes();
+            bytes[0] ^= 0xff;
+            *response_grant_token = surface::SurfaceResponseGrantToken::new(bytes);
+        }
+    }
+    selector
+}
+
+fn assert_exact_selector_rejection_is_non_consuming(
+    corruption: ExactSelectorCorruption,
+    expected_stale: bool,
+    expected_code: surface::SurfaceMutationErrorCode,
+) {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "validate exact interaction selector",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_interaction_attachment(&surface);
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim interaction subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "request exact interaction",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let exact_selector = loop {
+        let probe = thread
+            .surface_actor_probe_for_test(operation_id.clone())
+            .expect("probe resident interaction");
+        if let Some(selector) = probe.exact_interaction_selector {
+            break selector;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "typed interaction did not become resident"
+        );
+        std::thread::yield_now();
+    };
+    let response = surface::BoundInteractionResponse::new(
+        surface::SurfaceResponseId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .expect("generated UUID is v7"),
+        surface::SurfaceClientInteractionAnswer::UserInput {
+            decision: surface::SurfaceUserInputDecision::Answer(surface::DisplayText::new(
+                "accepted",
+            )),
+        },
+        surface::BrokerInteractionAnswerPolicy::NativeStrict,
+        surface::ApplicableAuthorityFingerprint::not_applicable(),
+    );
+    let rejected = thread
+        .respond_surface_interaction_for_test(
+            attachment.client.clone(),
+            surface_request_id(),
+            corrupt_exact_selector(exact_selector.clone(), corruption),
+            response.clone(),
+        )
+        .expect("actor returns typed selector rejection");
+    let (actual_stale, actual_code) = match rejected {
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid { error, .. },
+        } => (false, error.error().code),
+        surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Stale { error, .. },
+        } => (true, error.error().code),
+        _ => panic!("invalid exact selector consumed or deferred the interaction"),
+    };
+    assert_eq!(actual_stale, expected_stale);
+    assert_eq!(actual_code, expected_code);
+    assert!(
+        answer_rx.try_recv().is_err(),
+        "invalid exact selector woke the native waiter"
+    );
+
+    let _ = committed_surface_value(
+        thread
+            .respond_surface_interaction_for_test(
+                attachment.client.clone(),
+                surface_request_id(),
+                exact_selector,
+                response,
+            )
+            .expect("valid exact selector remains usable"),
+    );
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("accepted".to_string())
+    );
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait exact-selector operation terminal");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn typed_workflow_launch_while_foreground_running_is_invalid() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(GatedSuccessExecutor {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "busy workflow launch",
+        )
+        .expect("start thread");
+    let handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ManageWorkflow,
+        ]),
+    );
+    let (operation_id, _) = admit_surface_turn(&handle, &attachment, "hold foreground turn");
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground entered");
+    let snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &handle,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let before = snapshot();
+    let reply = attachment.client.workflow_control(
+        surface_request_id(),
+        surface::WorkflowControlAction::Launch {
+            catalog_entry_id: surface::SurfaceCatalogEntryId::try_new("probe").unwrap(),
+            observed_catalog_revision: surface::WorkflowCatalogRevision::try_new(1).unwrap(),
+            args: Vec::new(),
+            parent: None,
+        },
+    );
+    let after = snapshot();
+    release_tx.send(()).expect("release foreground");
+    attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait foreground terminal");
+    host.shutdown().expect("shutdown runtime host");
+    let surface::MutationReply::Uncommitted {
+        mutation: surface::UncommittedMutation::Invalid { error, .. },
+    } = reply.expect("typed workflow refusal")
+    else {
+        panic!("expected invalid launch while foreground is running");
+    };
+    assert_eq!(
+        error.error().code,
+        surface::SurfaceMutationErrorCode::IllegalState
+    );
+    assert_eq!(
+        error.error().message.as_str(),
+        "another operation is running; run the workflow after it finishes"
+    );
+    assert!(before.foreground_operation.is_some());
+    assert!(after.tasks == before.tasks);
+    assert!(after.workflows == before.workflows);
+    assert!(after.queued_operations == before.queued_operations);
+    assert!(after.operation_history == before.operation_history);
+    assert!(after.foreground_operation == before.foreground_operation);
+}
+
+#[test]
+fn fix4_foreign_request_at_a_gapped_follow_does_not_cancel_the_active_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = ReleaseMarker(cwd.path().join("release-follow"));
+    let host = RuntimeHost::start().unwrap();
+    let config = surface_test_config(cwd.path().to_owned(), HistoryMode::Record);
+    let thread = host.start_thread(config, "foreign request").unwrap();
+    let (sender, follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        sender,
+    );
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text(format!(
+                "mock_stream_release_marker {}",
+                marker.0.display()
+            )),
+        })
+        .unwrap();
+    let mut follow = follows.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let fence = loop {
+        let Some(surface::SurfaceSubscriptionItem::Batch { batch }) =
+            follow.subscription.recv_timeout(SURFACE_TEST_TIMEOUT)
+        else {
+            panic!("no followed start")
+        };
+        if let Some(fence) = batch
+            .events
+            .as_slice()
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                surface::SurfaceEvent::Operation(
+                    surface::OperationPatch::AgentLoopTurnStarted { turn },
+                ) => Some(turn.fence.clone()),
+                _ => None,
+            })
+        {
+            break fence;
+        }
+    };
+    follow
+        .subscription
+        .gap_signal()
+        .store(true, std::sync::atomic::Ordering::Release);
+    let foreign = surface::SurfaceOperationFence {
+        operation_id: surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .unwrap(),
+        ..fence
+    };
+    let (reply, answer) = mpsc::sync_channel(1);
+    thread
+        .command_tx
+        .try_send(ThreadCommand::SurfaceRequestUserInput {
+            fence: foreign,
+            request: crate::lifecycle::RuntimeUserInputRequest::single(
+                "foreign",
+                "?",
+                Vec::new(),
+            ),
+            reply,
+        })
+        .unwrap();
+    assert!(answer.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap().is_err());
+    marker.release();
+    let receipt = follow
+        .client
+        .wait_operation_terminal(surface_request_id(), follow.operation.clone())
+        .unwrap();
+    host.shutdown().unwrap();
+    assert!(
+        matches!(receipt, surface::WaitOperationTerminalResult::Terminal { value } if matches!(value.terminal, surface::OperationTerminal::Succeeded {..})),
+        "foreign request cancelled main"
+    );
+}
+
+#[test]
+fn queued_surface_request_is_committed_and_granted_to_the_follower() {
+    followed_queued_approval(false);
+}
+
+#[test]
+fn host_interrupt_commits_followed_request_cancellation_before_terminal() {
+    followed_queued_approval(true);
+}
+
+fn followed_queued_approval(interrupt: bool) {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("witness.txt"), "before").unwrap();
+    let mut config = surface_test_config(cwd.path().to_owned(), HistoryMode::Record);
+    config.approval_mode = deepanvil_core::approval_types::ApprovalMode::Suggest;
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config, "queued approval").unwrap();
+    let (sender, follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        sender,
+    );
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text(
+                "edit witness.txt :: before => after",
+            ),
+        })
+        .unwrap();
+    let mut follow = follows.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let mut requested = None;
+    while let Some(surface::SurfaceSubscriptionItem::Batch { batch }) = follow
+        .subscription
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if let Some(interaction) =
+            batch
+                .events
+                .as_slice()
+                .iter()
+                .find_map(|envelope| match &envelope.event {
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Requested { interaction },
+                    ) if interaction.fence.operation_id == follow.operation => {
+                        Some(interaction.clone())
+                    }
+                    _ => None,
+                })
+        {
+            requested = Some(interaction);
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    let request = requested.expect("missing committed request for queued edit");
+    assert!(
+        matches!(&request.route, surface::SurfaceInteractionRoute::Exclusive { attachment_id, .. } if attachment_id == follow.client.attachment_id())
+    );
+    if interrupt {
+        assert!(thread.interrupt_active_with_completion().unwrap().is_some());
+        let mut cancelled_at = None;
+        'terminal: loop {
+            let Some(surface::SurfaceSubscriptionItem::Batch { batch }) =
+                follow.subscription.recv_timeout(SURFACE_TEST_TIMEOUT)
+            else {
+                panic!("missing committed terminal")
+            };
+            for envelope in batch.events.as_slice() {
+                match &envelope.event {
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Cancelled {
+                            interaction_id,
+                            reason:
+                                surface::InteractionCancelReason::OperationCancelled {
+                                    reason: surface::CancelReason::User,
+                                },
+                            ..
+                        },
+                    ) if interaction_id == &request.interaction_id => {
+                        cancelled_at = Some(batch.cursor_after.next_seq)
+                    }
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                        record,
+                    }) if record.operation_id == follow.operation => {
+                        assert!(matches!(
+                            record.terminal,
+                            surface::OperationTerminal::Cancelled {
+                                reason: surface::CancelReason::User
+                            }
+                        ));
+                        assert!(
+                            cancelled_at.is_some_and(|seq| seq < batch.cursor_after.next_seq),
+                            "request cancellation must be committed before the operation terminal"
+                        );
+                        break 'terminal;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        committed_surface_value(
+            follow
+                .client
+                .respond_interaction_by_id(
+                    surface_request_id(),
+                    request.interaction_id,
+                    surface::SurfaceClientInteractionAnswer::ToolApproval {
+                        decision: surface::SurfaceAllowDeny::Deny,
+                    },
+                )
+                .unwrap(),
+        );
+    }
+    assert!(matches!(
+        follow
+            .client
+            .wait_operation_terminal(surface_request_id(), follow.operation.clone())
+            .unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+    drop(follow);
+    host.shutdown().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("witness.txt")).unwrap(),
+        "before"
+    );
+}
+
+#[test]
+fn queued_surface_follower_receives_the_repaired_final_commit() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_owned(), HistoryMode::Record),
+            "queued repair",
+        )
+        .unwrap();
+    let path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap()
+        .path;
+    let (send, follows) = mpsc::channel();
+    let (raw, observed) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        Arc::new(move |_: &deepanvil_core::event_schema::EventEnvelope| {
+            let _ = raw.send(());
+            Ok(())
+        }),
+        send,
+    );
+    surface::JsonlSurfaceCommitLedger::inject_generation_append_failure_once(path.clone());
+    surface::JsonlSurfaceCommitLedger::inject_terminal_append_failure_once(path);
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("queued repair"),
+        })
+        .unwrap();
+    let mut follow = follows.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let mut cursor = follow.baseline.cursor;
+    loop {
+        let Some(surface::SurfaceSubscriptionItem::Batch { batch }) =
+            follow.subscription.recv_timeout(SURFACE_TEST_TIMEOUT)
+        else {
+            panic!("no repaired terminal on queue subscription")
+        };
+        assert_eq!(batch.cursor_before, cursor);
+        cursor = batch.cursor_after.clone();
+        if let Some(record) =
+            batch
+                .events
+                .as_slice()
+                .iter()
+                .find_map(|event| match &event.event {
+                    surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                        record,
+                    }) if record.operation_id == follow.operation => Some(record),
+                    _ => None,
+                })
+        {
+            assert!(matches!(
+                record.terminal,
+                surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::Persistence,
+                    ..
+                }
+            ));
+            break;
+        }
+    }
+    host.shutdown().unwrap();
+    assert!(
+        observed.try_iter().next().is_none(),
+        "the repaired typed operation must not also run through the legacy observer"
+    );
+}
+
+#[test]
+fn failed_typed_admission_is_terminal_and_allows_next_turn_without_restart() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(GatedSuccessExecutor {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "repair failed typed admission",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let first = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "first turn"),
+            )
+            .expect("reserve first typed operation"),
+    );
+    surface::JsonlSurfaceCommitLedger::inject_generation_append_failure_once(
+        transcript_path.clone(),
+    );
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failure_once(
+        transcript_path.clone(),
+    );
+    assert!(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                first.operation_id.clone(),
+                first.lease.lease_id,
+            )
+            .is_err(),
+        "admission should report the injected durable failure"
+    );
+    let failed = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), first.operation_id.clone())
+        .expect("wait repaired admission terminal");
+    assert!(matches!(
+        failed,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::Persistence,
+                    ..
+                }
+            )
+    ));
+
+    let second = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "second turn"),
+            )
+            .expect("reserve second typed operation after repair"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                second.operation_id.clone(),
+                second.lease.lease_id,
+            )
+            .expect("admit second typed operation after repair"),
+    );
+    assert!(matches!(
+        admitted,
+        surface::AdmissionOutput::Admitted { .. }
+    ));
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("second turn did not reach executor");
+    release_tx.send(()).expect("release second turn");
+    let second_terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), second.operation_id)
+        .expect("wait second turn terminal");
+    assert!(matches!(
+        second_terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    host.shutdown().expect("shutdown repaired runtime host");
+}
+
+#[test]
+fn typed_manual_compaction_cancel_settles_context_before_cancelled_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_observed_tx, cancel_observed_rx) = mpsc::sync_channel(1);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(CancelAwareShutdownExecutor {
+        entered: entered_tx,
+        cancel_observed: cancel_observed_tx,
+        completed: completed_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "cancel typed manual compaction",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let initial_window_id = attachment.baseline.snapshot.context.window_id.clone();
+    let output = committed_surface_value(
+        attachment
+            .client
+            .manual_compact(
+                surface_request_id(),
+                attachment.baseline.snapshot.context.revision,
+            )
+            .expect("start typed manual compaction"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("manual compaction entered executor");
+
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), output.operation_id.clone())
+            .expect("cancel typed manual compaction"),
+    );
+    cancel_observed_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor observed manual compaction cancel");
+    completed_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
