@@ -12972,3 +12972,813 @@ fn typed_task_foreground_commits_ownership_before_registry_visibility() {
         )
     }));
     host.shutdown()
+        .expect("shutdown typed task foreground host");
+}
+
+#[test]
+fn foreground_task_checkpoint_failure_remains_actor_owned_until_committed() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start foreground retry host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry foreground task ownership",
+        )
+        .expect("start foreground retry thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load foreground retry transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 30000",
+                ),
+            )
+            .expect("reserve foreground retry operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit foreground retry operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("foreground retry operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer foreground retry operation"),
+    );
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
+        .cloned()
+        .expect("foreground retry task");
+    surface::JsonlSurfaceCommitLedger::inject_task_ownership_checkpoint_failures(
+        transcript_path,
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS + 2,
+    );
+
+    assert!(matches!(
+        attachment.client.task_control(
+            surface_request_id(),
+            surface::TaskControlAction::Foreground {
+                fence: surface::SurfaceTaskFence {
+                    task_id: task.task_id.clone(),
+                    task_revision: task.revision,
+                    background_owner: task.background_fence.clone(),
+                },
+            },
+        ),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+
+    let retry_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let foregrounded = snapshot
+            .tasks
+            .iter()
+            .find(|candidate| candidate.task_id == task.task_id)
+            .is_some_and(|candidate| {
+                !candidate.backgrounded && candidate.background_fence.is_none()
+            });
+        let legacy_foregrounded = thread
+            .task_registry()
+            .get(task.task_id.as_str())
+            .is_some_and(|candidate| !candidate.is_backgrounded);
+        if foregrounded && legacy_foregrounded {
+            break;
+        }
+        assert!(
+            Instant::now() < retry_deadline,
+            "actor must retain and retry the exact foreground ownership batch"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), reserved.operation_id.clone());
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id);
+    host.shutdown().expect("shutdown foreground retry host");
+}
+
+#[test]
+fn prepared_foreground_ownership_recovers_before_provider_terminalization() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let host = RuntimeHost::start().expect("start foreground recovery host");
+    let thread = host
+        .start_thread(config.clone(), "recover foreground task ownership")
+        .expect("start foreground recovery thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load foreground recovery transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_delay_ms 30000",
+                ),
+            )
+            .expect("reserve foreground recovery operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit foreground recovery operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("foreground recovery operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer foreground recovery operation"),
+    );
+    let background_snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let task = background_snapshot
+        .tasks
+        .iter()
+        .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
+        .cloned()
+        .expect("foreground recovery task");
+    surface::JsonlSurfaceCommitLedger::inject_task_ownership_checkpoint_failures(
+        transcript_path.clone(),
+        128,
+    );
+
+    assert!(matches!(
+        attachment.client.task_control(
+            surface_request_id(),
+            surface::TaskControlAction::Foreground {
+                fence: surface::SurfaceTaskFence {
+                    task_id: task.task_id.clone(),
+                    task_revision: task.revision,
+                    background_owner: task.background_fence.clone(),
+                },
+            },
+        ),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+    assert!(
+        host.shutdown().is_err(),
+        "shutdown must retain the prepared ownership batch for cold recovery"
+    );
+    surface::JsonlSurfaceCommitLedger::clear_task_ownership_checkpoint_failures(
+        transcript_path,
+    );
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start resumed foreground recovery host");
+    let resumed_thread = resumed_host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "resume foreground task ownership",
+        )
+        .expect("resume foreground recovery thread");
+    let resumed_snapshot = fresh_surface_attachment_with_capabilities(
+        &resumed_thread.surface(),
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let recovered_task = resumed_snapshot
+        .tasks
+        .iter()
+        .find(|candidate| candidate.task_id == task.task_id)
+        .expect("recovered foreground task");
+    assert!(
+        !recovered_task.backgrounded && recovered_task.background_fence.is_none(),
+        "prepared foreground ownership must commit before recovery terminalizes the provider"
+    );
+    assert!(
+        matches!(
+            recovered_task.status,
+            surface::SurfaceTaskStatus::Completed
+                | surface::SurfaceTaskStatus::Failed
+                | surface::SurfaceTaskStatus::Stopped
+                | surface::SurfaceTaskStatus::Cancelled
+        ),
+        "interrupted provider recovery must terminalize the recovered task"
+    );
+    assert!(resumed_snapshot.operation_history.iter().any(|operation| {
+        operation.operation_id == reserved.operation_id && operation.terminal.is_some()
+    }));
+    let legacy = resumed_thread
+        .task_registry()
+        .get(task.task_id.as_str())
+        .expect("recovered legacy task mirror");
+    assert!(!legacy.is_backgrounded);
+    assert!(matches!(
+        legacy.status,
+        TaskStatus::Completed
+            | TaskStatus::Failed
+            | TaskStatus::Cancelled
+            | TaskStatus::Stopped
+    ));
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed foreground recovery host");
+}
+
+#[test]
+fn recorded_restart_reconciles_registry_only_terminal_main_session_task_once() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().expect("create isolated DEEPANVIL_HOME");
+    crate::history::with_test_deepanvil_home(home.path(), |home| {
+        let cwd = tempfile::tempdir().expect("create runtime cwd");
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start recorded runtime host");
+        let thread = host
+            .start_thread(config.clone(), "legacy terminal reconciliation")
+            .expect("start recorded runtime thread");
+        let session_id = thread.thread_id().to_string();
+        let initial_cursor = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+        .cursor
+        .clone();
+        let transcript_path = SessionStore::new()
+            .load_session(&session_id)
+            .expect("load recorded reconciliation transcript")
+            .path;
+        host.shutdown().expect("shutdown recorded runtime host");
+
+        let registry =
+            TaskRegistry::new_persistent(session_id.clone(), home.join("task-sessions"))
+                .expect("open recorded task registry");
+        let legacy = registry.create_main_session("completed before surface ownership".into());
+        registry
+            .complete(&legacy.id, "durable legacy result".into())
+            .expect("complete registry-only task");
+
+        let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start first recovery host");
+        let resumed = resumed_host
+            .start_thread(
+                RunConfig {
+                    history_mode: HistoryMode::Resume(session_id.clone()),
+                    ..config.clone()
+                },
+                "first legacy terminal reconciliation",
+            )
+            .expect("resume registry-only terminal task");
+        let first_snapshot = fresh_surface_attachment_with_capabilities(
+            &resumed.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let imported = first_snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id.as_str() == legacy.id)
+            .expect("registry-only terminal task must be projected");
+        assert_eq!(imported.revision.get(), 1);
+        assert_eq!(imported.task_type, surface::SurfaceTaskType::MainSession);
+        assert_eq!(imported.status, surface::SurfaceTaskStatus::Completed);
+        assert_eq!(
+            imported.description.as_str(),
+            "completed before surface ownership"
+        );
+        assert_eq!(
+            imported.result.as_ref().map(|result| result.as_str()),
+            Some("durable legacy result")
+        );
+        assert!(imported.completed_at.is_some());
+        assert!(!imported.backgrounded);
+        assert!(imported.parent_operation.is_none());
+        assert!(imported.background_fence.is_none());
+        resumed_host
+            .shutdown()
+            .expect("shutdown first recovery host");
+
+        let second_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start second recovery host");
+        let second = second_host
+            .start_thread(
+                RunConfig {
+                    history_mode: HistoryMode::Resume(session_id),
+                    ..config
+                },
+                "second legacy terminal reconciliation",
+            )
+            .expect("resume already reconciled terminal task");
+        let second_snapshot = fresh_surface_attachment_with_capabilities(
+            &second.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        assert_eq!(
+            second_snapshot
+                .tasks
+                .iter()
+                .filter(|task| task.task_id.as_str() == legacy.id)
+                .count(),
+            1,
+            "repeated restart must not duplicate an imported terminal task"
+        );
+        let recovered = surface::JsonlSurfaceCommitLedger::new(transcript_path, initial_cursor)
+            .recover_batches()
+            .expect("recover terminal reconciliation batches");
+        assert_eq!(
+            recovered
+                .committed
+                .iter()
+                .flat_map(|batch| batch.events.as_slice().iter())
+                .filter(|envelope| {
+                    matches!(
+                        envelope.event,
+                        surface::SurfaceEvent::Task(surface::TaskPatch::Reconciled { .. })
+                    )
+                })
+                .count(),
+            1,
+            "repeated restart must not commit another reconciliation batch"
+        );
+        second_host
+            .shutdown()
+            .expect("shutdown second recovery host");
+    });
+}
+
+fn remove_owner_stamp_for_legacy_fixture(home: &std::path::Path, session_id: &str, id: &str) {
+    let path = home
+        .join("task-sessions")
+        .join(session_id)
+        .join("tasks.json");
+    let mut records: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let stamp = records[id]
+        .as_object_mut()
+        .unwrap()
+        .remove("registry_owner")
+        .unwrap();
+    assert_eq!(stamp["session"], session_id);
+    std::fs::write(path, serde_json::to_vec(&records).unwrap()).unwrap();
+}
+
+#[test]
+fn recorded_restart_adopts_and_stops_registry_only_running_main_session_once() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().expect("create isolated DEEPANVIL_HOME");
+    crate::history::with_test_deepanvil_home(home.path(), |home| {
+        let cwd = tempfile::tempdir().expect("create runtime cwd");
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start recorded runtime host");
+        let thread = host
+            .start_thread(config.clone(), "legacy active adoption")
+            .expect("start recorded runtime thread");
+        let session_id = thread.thread_id().to_string();
+        let initial_cursor = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+        .cursor
+        .clone();
+        let transcript_path = SessionStore::new()
+            .load_session(&session_id)
+            .expect("load active-adoption transcript")
+            .path;
+        host.shutdown().expect("shutdown recorded runtime host");
+
+        let registry =
+            TaskRegistry::new_persistent(session_id.clone(), home.join("task-sessions"))
+                .expect("open recorded task registry");
+        let legacy = registry.create_main_session("running before surface ownership".into());
+        registry
+            .mark_running(&legacy.id)
+            .expect("mark registry-only task running");
+        registry
+            .mark_output_truncated(&legacy.id)
+            .expect("preserve registry-only truncation");
+        let before = registry
+            .get(&legacy.id)
+            .expect("active task before adoption");
+        let stamped = registry.create_main_session("crashed stamped main task".into());
+        registry.mark_running(&stamped.id).unwrap();
+        drop(registry);
+        remove_owner_stamp_for_legacy_fixture(home, &session_id, &legacy.id);
+
+        let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start first active-adoption host");
+        let resumed = resumed_host
+            .start_thread(
+                RunConfig {
+                    history_mode: HistoryMode::Resume(session_id.clone()),
+                    ..config.clone()
+                },
+                "first active adoption",
+            )
+            .expect("resume registry-only active task");
+        let ended = resumed.task_registry().get(&stamped.id).unwrap();
+        assert_eq!(ended.status, TaskStatus::Failed);
+        assert_eq!(
+            ended.error.as_deref(),
+            Some(
+                "main session interrupted before completion; async task execution is process-local"
+            )
+        );
+        let first_snapshot = fresh_surface_attachment_with_capabilities(
+            &resumed.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let adopted = first_snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id.as_str() == legacy.id)
+            .expect("registry-only active task must be adopted");
+        assert_eq!(adopted.revision.get(), 2);
+        assert_eq!(adopted.task_type, surface::SurfaceTaskType::MainSession);
+        assert_eq!(adopted.status, surface::SurfaceTaskStatus::Stopped);
+        assert_eq!(
+            adopted.description.as_str(),
+            "running before surface ownership"
+        );
+        assert_eq!(adopted.created_at.get(), before.created_at_ms);
+        assert_eq!(
+            adopted.started_at.map(|started| started.get()),
+            before.started_at_ms
+        );
+        assert_eq!(adopted.retry_count, before.retry_count);
+        assert!(adopted.output_truncated);
+        assert_eq!(
+            adopted.result.as_ref().map(|result| result.as_str()),
+            Some("Background turn stopped during runtime recovery")
+        );
+        let parent_operation = adopted
+            .parent_operation
+            .as_ref()
+            .expect("adopted task parent operation");
+        let historical_fence = adopted
+            .background_fence
+            .as_ref()
+            .expect("adopted task historical background fence");
+        assert_eq!(
+            &historical_fence.operation_fence.operation_id,
+            parent_operation
+        );
+        let operation = first_snapshot
+            .operation_history
+            .iter()
+            .find(|operation| &operation.operation_id == parent_operation)
+            .expect("adopted parent operation history");
+        assert_eq!(operation.generations.len(), 1);
+        assert_eq!(operation.generations[0].fence.generation_id.get(), 0);
+        assert_eq!(
+            operation.generations[0].phase,
+            surface::GenerationPhase::Stopped
+        );
+        assert!(matches!(
+            operation.terminal.as_ref().map(|terminal| &terminal.terminal),
+            Some(surface::OperationTerminal::AbortedByRuntimeRestart {
+                last_generation
+            }) if last_generation.get() == 0
+        ));
+        assert!(first_snapshot.background_operations.is_empty());
+        let mirrored =
+            TaskRegistry::new_persistent(session_id.clone(), home.join("task-sessions"))
+                .expect("reopen mirrored active task registry")
+                .get(&legacy.id)
+                .expect("mirrored active task");
+        assert_eq!(mirrored.status, TaskStatus::Stopped);
+        assert_eq!(
+            mirrored.result.as_deref(),
+            Some("Background turn stopped during runtime recovery")
+        );
+        resumed_host
+            .shutdown()
+            .expect("shutdown first active-adoption host");
+
+        let second_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start second active-adoption host");
+        let second = second_host
+            .start_thread(
+                RunConfig {
+                    history_mode: HistoryMode::Resume(session_id),
+                    ..config
+                },
+                "second active adoption",
+            )
+            .expect("resume already adopted task");
+        let second_snapshot = fresh_surface_attachment_with_capabilities(
+            &second.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        assert_eq!(
+            second_snapshot
+                .tasks
+                .iter()
+                .filter(|task| task.task_id.as_str() == legacy.id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            second_snapshot
+                .operation_history
+                .iter()
+                .filter(|operation| {
+                    adopted.parent_operation.as_ref() == Some(&operation.operation_id)
+                })
+                .count(),
+            1
+        );
+        let recovered = surface::JsonlSurfaceCommitLedger::new(transcript_path, initial_cursor)
+            .recover_batches()
+            .expect("recover active-adoption batches");
+        assert_eq!(
+            recovered
+                .committed
+                .iter()
+                .filter(|batch| {
+                    batch.events.as_slice().len() == 5
+                        && batch.events.as_slice().iter().any(|envelope| {
+                            matches!(
+                                &envelope.event,
+                                surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                                    task,
+                                    ..
+                                }) if task.task_id.as_str() == legacy.id
+                            )
+                        })
+                })
+                .count(),
+            1,
+            "repeated restart must retain exactly one adoption group"
+        );
+        second_host
+            .shutdown()
+            .expect("shutdown second active-adoption host");
+    });
+}
+
+#[test]
+fn a_recovered_outcome_leaves_a_task_that_already_ended_alone() {
+    let registry = TaskRegistry::new("recovered-outcome".to_string());
+    let outcome = |status| DurableTypedProviderOutcome {
+        status,
+        response: None,
+        error: None,
+        usage: None,
+        operation_terminal: None,
+        completed_at_ms: 1,
+    };
+    for (status, update) in [
+        (
+            TaskStatus::Completed,
+            MainSessionTerminalUpdate::Completed {
+                result: "success".into(),
+            },
+        ),
+        (
+            TaskStatus::Failed,
+            MainSessionTerminalUpdate::Failed {
+                error: "provider failed".into(),
+            },
+        ),
+    ] {
+        let task = registry.create_main_session("turn whose reply waited".into());
+        // The restart came before the outcome reached the task ...
+        refresh_recovered_task_mirror(&registry, &task.id, &outcome(status), false)
+            .expect("end the task");
+        assert_eq!(registry.get(&task.id).unwrap().status, status);
+
+        // ... or after it, while the reply still waited for the turn in front.
+        let task = registry.create_main_session("turn whose reply waited".into());
+        registry
+            .apply_main_session_terminal_update(&task.id, update, None)
+            .expect("end the task before the restart");
+        let ended = registry.get(&task.id).unwrap();
+        refresh_recovered_task_mirror(&registry, &task.id, &outcome(status), false)
+            .expect("a task that already ended needs no refresh");
+        let after = registry.get(&task.id).unwrap();
+        assert_eq!(
+            (after.status, after.result, after.error, after.completed_at_ms),
+            (ended.status, ended.result, ended.error, ended.completed_at_ms)
+        );
+    }
+}
+
+#[test]
+fn recorded_restart_does_not_reconcile_active_approval_failed_or_rich_tasks() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().expect("create isolated DEEPANVIL_HOME");
+    crate::history::with_test_deepanvil_home(home.path(), |home| {
+        let cwd = tempfile::tempdir().expect("create runtime cwd");
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start recorded runtime host");
+        let thread = host
+            .start_thread(config.clone(), "excluded legacy task reconciliation")
+            .expect("start recorded runtime thread");
+        let session_id = thread.thread_id().to_string();
+        host.shutdown().expect("shutdown recorded runtime host");
+
+        let registry =
+            TaskRegistry::new_persistent(session_id.clone(), home.join("task-sessions"))
+                .expect("open recorded task registry");
+        let queued = registry.create_main_session("queued legacy task".into());
+        let paused = registry.create_main_session("paused legacy task".into());
+        registry
+            .request_pause(&paused.id)
+            .expect("pause legacy task");
+        let stopping = registry.create_main_session("stopping legacy task".into());
+        registry
+            .request_stop(&stopping.id)
+            .expect("stop legacy task");
+        let approval = registry.create_main_session("approval legacy task".into());
+        registry
+            .apply_main_session_terminal_update(
+                &approval.id,
+                MainSessionTerminalUpdate::ApprovalRequired {
+                    summary: "approval required".into(),
+                    pending_tool_call: None,
+                    pending_provider_response: None,
+                },
+                None,
+            )
+            .expect("mark legacy task approval required");
+        let failed = registry.create_main_session("failed legacy task".into());
+        registry
+            .fail(&failed.id, "legacy failure".into())
+            .expect("fail legacy task");
+        let rich = registry.create_subagent("completed subagent".into(), Some("worker".into()));
+        registry
+            .complete(&rich.id, "subagent result".into())
+            .expect("complete legacy subagent");
+
+        let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start excluded-task recovery host");
+        let resumed = resumed_host
+            .start_thread(
+                RunConfig {
+                    history_mode: HistoryMode::Resume(session_id),
+                    ..config
+                },
+                "exclude unsafe legacy tasks",
+            )
+            .expect("resume excluded legacy tasks");
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &resumed.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        for excluded in [
+            &queued.id,
+            &paused.id,
+            &stopping.id,
+            &approval.id,
+            &failed.id,
+            &rich.id,
+        ] {
+            assert!(
+                snapshot
+                    .tasks
+                    .iter()
+                    .all(|task| task.task_id.as_str() != excluded),
+                "unsafe registry-only task {excluded} must not be projected"
+            );
+        }
+        resumed_host
+            .shutdown()
+            .expect("shutdown excluded-task recovery host");
+    });
+}
+
+#[test]
+fn recorded_restart_terminal_reconciliation_append_failure_is_bounded_and_non_mutating() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().expect("create isolated DEEPANVIL_HOME");
+    crate::history::with_test_deepanvil_home(home.path(), |home| {
+        let cwd = tempfile::tempdir().expect("create runtime cwd");
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start recorded runtime host");
+        let thread = host
+            .start_thread(config.clone(), "failed legacy reconciliation")
+            .expect("start recorded runtime thread");
+        let session_id = thread.thread_id().to_string();
+        let initial_cursor = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+        .cursor
+        .clone();
+        let transcript_path = SessionStore::new()
+            .load_session(&session_id)
+            .expect("load failed-reconciliation transcript")
+            .path;
+        host.shutdown().expect("shutdown recorded runtime host");
+
+        let registry =
+            TaskRegistry::new_persistent(session_id.clone(), home.join("task-sessions"))
+                .expect("open recorded task registry");
+        let legacy = registry.create_main_session("must survive failed import".into());
+        registry
+            .complete(&legacy.id, "unchanged durable result".into())
+            .expect("complete registry-only terminal task");
+        let before = registry
+            .get(&legacy.id)
+            .expect("terminal task before import");
+        surface::JsonlSurfaceCommitLedger::inject_terminal_task_reconciliation_append_failures(
+            transcript_path.clone(),
+            SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+        );
+
+        let failed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+            .expect("start failed-reconciliation host");
+        let error = match failed_host.start_thread(
