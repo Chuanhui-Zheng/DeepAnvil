@@ -29982,3 +29982,813 @@ fn a_queued_mention_of_a_text_file_over_the_image_limit_starts_with_the_file_cut
             HostedTurnRequest::new("mock_stream_delay_ms 250"),
             io::sink(),
         )
+        .expect("start active turn");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: queued_file_mention(&root, "look at @big.log", "big.log"),
+        })
+        .expect("queue the message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(
+        !queue.paused && queue.returned.is_empty(),
+        "the queued message did not start: {queue:?}"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let Some(Message::User {
+        content, images, ..
+    }) = snapshot
+        .messages()
+        .iter()
+        .rfind(|message| matches!(message, Message::User { .. }))
+    else {
+        panic!("no queued message ran");
+    };
+    assert!(images.is_empty());
+    assert!(
+        content.starts_with("look at @big.log <file path=\"big.log\"")
+            && content.ends_with("[... truncated ...]</file>"),
+        "{}",
+        &content[..content.len().min(200)]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels";
+
+#[test]
+fn a_queued_message_that_mentions_an_image_sends_the_image() {
+    use base64::Engine as _;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(root.join("shot.png"), PNG_BYTES).unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued image",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let mut pasted = queued_file_mention(&root, "look at @shot.png", "shot.png");
+    pasted.images.push(deepanvil_core::conversation::ImageInput {
+        source: deepanvil_core::conversation::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "cGFzdGVk".into(),
+        },
+        detail: deepanvil_core::conversation::ImageDetail::High,
+    });
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add { input: pasted })
+        .expect("queue the message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(
+        !queue.paused && queue.returned.is_empty(),
+        "the queued message did not start: {queue:?}"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let Some(Message::User {
+        content, images, ..
+    }) = snapshot
+        .messages()
+        .iter()
+        .rfind(|message| matches!(message, Message::User { .. }))
+    else {
+        panic!("no queued message ran");
+    };
+    // A test build reads a surface prompt with its whitespace collapsed (see
+    // the operation actor); the labels stand for the two images.
+    assert_eq!(
+        content,
+        "look at @shot.png [Attached image: @shot.png] [Image #1] [Image #2]"
+    );
+    // The mentioned image first, then the one pasted beside the text, as a
+    // typed turn sends them.
+    let sources = images
+        .iter()
+        .map(|image| match &image.source {
+            deepanvil_core::conversation::ImageSource::Base64 { media_type, data } => {
+                (media_type.as_str(), data.as_str())
+            }
+            other => panic!("unexpected image source {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let mentioned = base64::engine::general_purpose::STANDARD.encode(PNG_BYTES);
+    assert_eq!(
+        sources,
+        vec![("image/png", mentioned.as_str()), ("image/png", "cGFzdGVk")]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+#[test]
+fn a_queued_message_that_cannot_be_read_comes_back_and_the_queue_goes_on() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(root.join("gone.txt"), "soon deleted").unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued failure",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let failing = queued_file_mention(&root, "read @gone.txt", "gone.txt");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: failing.clone(),
+        })
+        .expect("queue the failing message");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: "queued after it".into(),
+        })
+        .expect("queue the next message");
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped at the message: {queue:?}");
+    let [returned] = queue.returned.as_slice() else {
+        panic!("the message did not come back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input, failing);
+    let not_found = root.join("gone.txt").canonicalize().unwrap_err();
+    assert_eq!(
+        returned.reason,
+        format!("failed to resolve bound @gone.txt: {not_found}")
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["mock_stream_delay_ms 250", "queued after it"]);
+    // What came back is not saved with the queue: a later run starts
+    // without it.
+    let path = crate::thread_store::find_session_path(thread.session_id().unwrap(), false)
+        .unwrap()
+        .expect("a recorded session");
+    let saved =
+        crate::thread_store::read_prompt_queue_snapshot(&path).expect("read the saved queue");
+    assert!(saved.returned.is_empty(), "{saved:?}");
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// A full queue whose every message comes back in one drain: each is given
+/// back in order and none is lost, and a message queued after them starts.
+/// Before, each one given back drained the queue again one call deeper, and
+/// the worker's stack overflowed in a debug build from 128 of them.
+#[test]
+fn a_full_queue_of_messages_that_cannot_be_read_comes_back_whole() {
+    use crate::prompt_queue::PromptQueueAction;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "a full queue comes back",
+        )
+        .expect("start prompt queue thread");
+    // Paused while it fills, so that one drain meets all of it.
+    let queue = thread
+        .prompt_queue(PromptQueueAction::List)
+        .expect("read prompt queue");
+    thread
+        .prompt_queue(PromptQueueAction::Pause {
+            expected_revision: queue.revision,
+        })
+        .expect("pause the queue");
+    // Each names a file that is not there, so none of them can be read.
+    let failing = (0..crate::prompt_queue::PROMPT_QUEUE_CAPACITY)
+        .map(|index| queued_file_mention(&root, &format!("read @gone.txt {index}"), "gone.txt"))
+        .collect::<Vec<_>>();
+    for input in &failing {
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: input.clone(),
+            })
+            .expect("queue a message");
+    }
+    let queue = thread
+        .prompt_queue(PromptQueueAction::List)
+        .expect("read prompt queue");
+    assert_eq!(queue.items.len(), failing.len());
+    thread
+        .prompt_queue(PromptQueueAction::Start {
+            expected_revision: queue.revision,
+        })
+        .expect("start the queue");
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped: {queue:?}");
+    let returned = queue
+        .returned
+        .iter()
+        .map(|entry| entry.submission.input.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(returned, failing, "not every message came back, in order");
+    thread
+        .prompt_queue(PromptQueueAction::Add {
+            input: "queued after them".into(),
+        })
+        .expect("queue a message that can start");
+    settled_prompt_queue(&thread);
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["queued after them"]);
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// A queued message the surface would refuse, its images each within the
+/// inline limit but over it together, comes back to the person with why,
+/// as one whose mentions cannot be read does, and the message queued behind
+/// it runs. Before, the queue paused with the reason only on stderr.
+#[test]
+fn a_queued_message_whose_images_are_over_the_limit_together_comes_back() {
+    use base64::Engine as _;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued images",
+        )
+        .expect("start prompt queue thread");
+    // Followed as the terminal UI follows the queue.
+    let (sender, _follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        sender,
+    );
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let image = deepanvil_core::conversation::ImageInput {
+        source: deepanvil_core::conversation::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(vec![7u8; 3 * 1024 * 1024]),
+        },
+        detail: deepanvil_core::conversation::ImageDetail::High,
+    };
+    let mut heavy = crate::prompt_queue::PromptQueueInput::text("look at these");
+    heavy.images = vec![image.clone(), image];
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: heavy.clone(),
+        })
+        .expect("queue the message with images");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: "queued after it".into(),
+        })
+        .expect("queue the next message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped at the message: {queue:?}");
+    let [returned] = queue.returned.as_slice() else {
+        panic!("the message did not come back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input, heavy);
+    assert_eq!(
+        returned.reason,
+        "attached images exceed DeepAnvil's 5 MiB inline limit"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["mock_stream_delay_ms 250", "queued after it"]);
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+#[test]
+fn a_queued_prompt_turn_announces_itself_by_its_queue_turn_id() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "queued turn identity",
+        )
+        .expect("start prompt queue thread");
+    let (events_tx, events_rx) = mpsc::channel();
+    thread.set_prompt_queue_event_observer(Arc::new(
+        move |event: &deepanvil_core::event_schema::EventEnvelope| {
+            let _ = events_tx.send(event.clone());
+            Ok(())
+        },
+    ));
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    // A queued message whose turn runs a tool round before it answers.
+    let queued = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("task_list"),
+        })
+        .expect("queue follow-up");
+    let turn_id = serde_json::json!(queued.items[0].client_user_message_id.turn_id());
+    running.wait();
+
+    // A client showing the queue can tell which of its items a turn the
+    // runtime started answers, and a tool round from a new turn: every
+    // round opens with the item's turn id.
+    let mut rounds = Vec::new();
+    loop {
+        let event = events_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("queued turn events");
+        match event.event_type {
+            deepanvil_core::event_schema::EventType::TurnStarted => {
+                rounds.push(event.payload["turn_id"].clone());
+            }
+            deepanvil_core::event_schema::EventType::SessionCompleted => break,
+            _ => {}
+        }
+    }
+    assert_eq!(rounds, [turn_id.clone(), turn_id]);
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// A turn the thread starts for a queued message is an operation of the
+/// surface like the turn before it, so a surface that reads the
+/// conversation back (after a switch to another view, after a resume)
+/// still holds it: the message, the tool it ran and the answer.
+#[test]
+fn a_queued_prompt_turn_is_recorded_on_the_surface() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "queued turn record",
+        )
+        .expect("start prompt queue thread");
+    let (events_tx, events_rx) = mpsc::channel();
+    thread.set_prompt_queue_event_observer(Arc::new(
+        move |event: &deepanvil_core::event_schema::EventEnvelope| {
+            let _ = events_tx.send(event.clone());
+            Ok(())
+        },
+    ));
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    // A queued message whose turn runs a tool round before it answers.
+    let queued = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("task_list"),
+        })
+        .expect("queue follow-up");
+    let turn_id = queued.items[0].client_user_message_id.turn_id();
+    running.wait();
+    loop {
+        let event = events_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("queued turn events");
+        if event.event_type == deepanvil_core::event_schema::EventType::SessionCompleted {
+            break;
+        }
+    }
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while !matches!(thread.state(), Ok(RuntimeThreadState::Idle)) {
+        assert!(Instant::now() < deadline, "queued turn did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let surface = thread.surface();
+    let snapshot = fresh_surface_attachment(&surface).baseline.snapshot;
+    // The operation ended, and nothing of it is left waiting.
+    assert!(snapshot.foreground_operation.is_none());
+    assert!(snapshot.queued_operations.is_empty());
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.initial_logical_turn_id.as_ref() == Some(&turn_id))
+        .expect("the queued turn is an operation of the surface");
+    assert!(
+        matches!(
+            operation.terminal.as_ref().map(|record| &record.terminal),
+            Some(surface::OperationTerminal::Succeeded { .. })
+        ),
+        "{:?}",
+        operation.terminal
+    );
+    // Its items carry the turn the queue named: the message as it was
+    // queued, the tool's result, and an answer.
+    let of_the_turn = |item: &&surface::SurfaceItem| match item {
+        surface::SurfaceItem::UserMessage { turn_id: id, .. }
+        | surface::SurfaceItem::ToolResultMessage { turn_id: id, .. }
+        | surface::SurfaceItem::AssistantMessage { turn_id: id, .. } => id == &turn_id,
+        _ => false,
+    };
+    let items = snapshot
+        .items
+        .iter()
+        .filter(of_the_turn)
+        .collect::<Vec<_>>();
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            surface::SurfaceItem::UserMessage {
+                input: surface::SurfaceUserInputState::Resolved {
+                    fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                },
+                // Kept as a turn the thread started always kept it.
+                pinned: true,
+                ..
+            } if input.canonical_text.as_str() == "task_list"
+        )),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, surface::SurfaceItem::ToolResultMessage { .. })),
+        "{items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, surface::SurfaceItem::AssistantMessage { .. })),
+        "{items:?}"
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// The turn the thread wakes for when a background agent finished is
+/// recorded the same way, under the prompt the thread gave it.
+#[test]
+fn a_turn_the_thread_wakes_for_is_recorded_on_the_surface() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start wake host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "wake turn record",
+        )
+        .expect("start wake thread");
+    let (events_tx, events_rx) = mpsc::channel();
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+        .expect("bind the prompt queue");
+    thread.set_prompt_queue_event_observer(Arc::new(
+        move |event: &deepanvil_core::event_schema::EventEnvelope| {
+            let _ = events_tx.send(event.clone());
+            Ok(())
+        },
+    ));
+
+    let registry = thread.task_registry();
+    let agent = registry.create_subagent("survey the crate".to_string(), None);
+    registry.mark_subagent_result_pending(&agent.id);
+    registry
+        .complete(&agent.id, "survey the crate: done".to_string())
+        .expect("finish the agent");
+
+    loop {
+        let event = events_rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("wake turn events");
+        if event.event_type == deepanvil_core::event_schema::EventType::SessionCompleted {
+            break;
+        }
+    }
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while !matches!(thread.state(), Ok(RuntimeThreadState::Idle)) {
+        assert!(Instant::now() < deadline, "wake turn did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let surface = thread.surface();
+    let snapshot = fresh_surface_attachment(&surface).baseline.snapshot;
+    assert!(snapshot.foreground_operation.is_none());
+    let woke_with = snapshot.items.iter().find_map(|item| match item {
+        surface::SurfaceItem::UserMessage {
+            turn_id,
+            input:
+                surface::SurfaceUserInputState::Resolved {
+                    fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                },
+            ..
+        } if input.canonical_text.as_str() == CHILD_RESULTS_WAKE_PROMPT => Some(turn_id),
+        _ => None,
+    });
+    let turn_id = woke_with.expect("the wake turn's prompt is an item of the surface");
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.initial_logical_turn_id.as_ref() == Some(turn_id))
+        .expect("the wake turn is an operation of the surface");
+    assert!(
+        matches!(
+            operation.terminal.as_ref().map(|record| &record.terminal),
+            Some(surface::OperationTerminal::Succeeded { .. })
+        ),
+        "{:?}",
+        operation.terminal
+    );
+    assert!(
+        snapshot.items.iter().any(|item| matches!(
+            item,
+            surface::SurfaceItem::AssistantMessage { turn_id: id, .. } if id == turn_id
+        )),
+        "the wake turn's answer is an item of the surface"
+    );
+    host.shutdown().expect("shutdown wake host");
+}
+
+#[test]
+fn recorded_prompt_queue_recovers_stable_ids_after_cold_restart_bits_spec_ut() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let host = RuntimeHost::start().expect("start queue persistence host");
+    let thread = host
+        .start_thread(config.clone(), "persistent prompt queue")
+        .expect("start persistent queue thread");
+    let paused = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Pause {
+            expected_revision: crate::prompt_queue::QueueRevision::ZERO,
+        })
+        .expect("pause persistent queue");
+    let queued = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("survive restart"),
+        })
+        .expect("persist queue item");
+    assert!(queued.paused);
+    assert_eq!(queued.revision.get(), paused.revision.get() + 1);
+    let expected_id = queued.items[0].id.clone();
+    let expected_message_id = queued.items[0].client_user_message_id.clone();
+    let session_id = thread.session_id().expect("recorded session").to_string();
+    thread.shutdown().expect("shutdown first queue thread");
+    host.shutdown().expect("shutdown first queue host");
+
+    let resumed_host = RuntimeHost::start().expect("start resumed queue host");
+    let mut resumed_config = config;
+    resumed_config.history_mode = HistoryMode::Resume(session_id);
+    let resumed = resumed_host
+        .start_thread(resumed_config, "persistent prompt queue")
+        .expect("resume persistent queue thread");
+    let recovered = resumed
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+        .expect("read recovered queue");
+    assert!(recovered.paused);
+    assert_eq!(recovered.items.len(), 1);
+    assert_eq!(recovered.items[0].id, expected_id);
+    assert_eq!(
+        recovered.items[0].client_user_message_id,
+        expected_message_id
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed queue host");
+}
+
+#[test]
+fn interrupt_pauses_queue_and_ordinary_submit_never_consumes_it_bits_spec_ut() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start queue pause host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "paused prompt queue",
+        )
+        .expect("start queue pause thread");
+    let active = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 30000"),
+            io::sink(),
+        )
+        .expect("start interruptible turn");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("queued after interrupt"),
+        })
+        .expect("queue interrupted follow-up");
+    active.interrupt().expect("interrupt active turn");
+    active.wait();
+
+    let paused = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+        .expect("read interrupted queue");
+    assert!(paused.paused);
+    assert_eq!(paused.items.len(), 1);
+
+    let ordinary = thread
+        .start_turn(HostedTurnRequest::new("ordinary submit"), io::sink())
+        .expect("ordinary submit while queue paused");
+    ordinary.wait();
+    let unchanged = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+        .expect("read queue after ordinary submit");
+    assert_eq!(unchanged.items.len(), 1);
+    assert_eq!(unchanged.items[0].id, paused.items[0].id);
+    host.shutdown().expect("shutdown queue pause host");
+}
+
+#[test]
+fn a_queue_start_sent_before_an_interrupt_leaves_the_queue_paused() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start stale queue start host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "stale queue start",
+        )
+        .expect("start stale queue start thread");
+    // An earlier interrupt left the queue paused.
+    let paused = thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Pause {
+            expected_revision: crate::prompt_queue::QueueRevision::ZERO,
+        })
+        .expect("pause the queue");
+    // The TUI restarts the queue with the user's next message, but the
+    // restart lands once that message's turn has ended: here, after the
+    // user interrupted that turn as well.
+    let active = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 30000"),
+            io::sink(),
+        )
+        .expect("start interruptible turn");
+    active.interrupt().expect("interrupt active turn");
+    active.wait();
+
+    let late_start = thread.prompt_queue(crate::prompt_queue::PromptQueueAction::Start {
+        expected_revision: paused.revision,
+    });
+
+    assert!(
+        matches!(
+            &late_start,
+            Err(crate::prompt_queue::PromptQueueMutationError::RevisionConflict { current })
+                if current.paused
+        ),
+        "{late_start:?}"
+    );
+    assert!(
+        thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read queue after the late start")
+            .paused
+    );
+    host.shutdown().expect("shutdown stale queue start host");
+}
+
+#[test]
+fn interrupt_active_pauses_a_running_prompt_queue_dispatch_bits_spec_ut() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start queue interrupt host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "interrupt active queue",
+        )
+        .expect("start queue interrupt thread");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("mock_stream_delay_ms 30000"),
+        })
+        .expect("queue interruptible prompt");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("queued after interrupt"),
+        })
+        .expect("queue prompt after interruptible prompt");
+    let surface = thread.surface();
+    let snapshot = || fresh_surface_attachment(&surface).baseline.snapshot;
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read running queue");
+        if snapshot.running_item().is_some()
+            && fresh_surface_attachment(&surface)
+                .baseline
+                .snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| {
+                    stream.channel == surface::AssistantChannel::Message
+                        && !stream.text.as_str().is_empty()
+                })
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "queue dispatch did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread
+        .interrupt_active()
+        .expect("interrupt current queue dispatch");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read paused queue");
+        if snapshot.paused && snapshot.running_item().is_none() {
+            assert_eq!(snapshot.items.len(), 1);
+            assert_eq!(snapshot.items[0].input.text, "queued after interrupt");
+            break;
+        }
+        assert!(Instant::now() < deadline, "queue dispatch did not pause");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(snapshot().items.iter().any(|item| matches!(item,
+        surface::SurfaceItem::AssistantMessage { text, cut_short: Some(deepanvil_core::conversation::CutShort::Interrupted), .. }
+        if text.as_str() == "Mock slow stream started."
+    )));
+    host.shutdown().expect("shutdown queue interrupt host");
+}
+
+/// Rejects a provider response the way the actor does once it has begun
+/// terminalizing the generation: the generation is cancelled and the
+/// commit is refused as interrupted.
+#[derive(Debug)]
+struct TerminalizingProviderResponseIngress {
+    cancel: CancelToken,
+}
+
+impl surface::RuntimeProviderResponseIngress for TerminalizingProviderResponseIngress {
+    fn commit_response(&self, response: &mut RuntimeModelResponse) -> io::Result<()> {
+        if response.cut_short.is_some() {
+            return Ok(());
+        }
+        response
+            .response
+            .assistant_content
+            .as_mut()
+            .unwrap()
+            .push_str(" unpublished suffix");
+        self.cancel.cancel();
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "runtime generation is terminalizing",
+        ))
+    }
+
+    fn commit_provider_step(
+        &self,
+        _identity: &ModelResponseIdentity,
+        _step: &ProviderStep,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn commit_tool_results(&self, _results: &[ToolResult]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_provider_response_that_loses_the_race_with_a_cancel_ends_the_turn_cancelled() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
