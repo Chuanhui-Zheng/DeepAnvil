@@ -6486,3 +6486,814 @@ fn headless_attachment_has_distinct_role_and_typed_interaction_grant() {
         !non_interactive
             .client
             .grant()
+            .capabilities
+            .as_set()
+            .contains(&surface::SurfaceCapability::RespondGrantedInteraction)
+    );
+
+    host.shutdown().unwrap();
+}
+
+fn wait_headless_checkpoint(
+    session: &mut HeadlessSurfaceSession,
+) -> HeadlessInteractionCheckpoint {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        if let Some(checkpoint) = session.try_next_interaction().unwrap() {
+            return checkpoint;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Headless interaction checkpoint was not projected"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn wait_headless_terminal(
+    operation: &HeadlessOperationHandle,
+) -> surface::OperationTerminalAtCursor {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        if let Some(terminal) = operation.try_terminal().unwrap() {
+            return terminal;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Headless operation terminal was not projected"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn headless_capabilities_cover_four_checkpoint_kinds_without_background_approval() {
+    assert_eq!(
+        headless_interaction_capabilities(),
+        BTreeSet::from([
+            surface::SurfaceInteractionKind::ToolApproval,
+            surface::SurfaceInteractionKind::PermissionRequest,
+            surface::SurfaceInteractionKind::UserInput,
+            surface::SurfaceInteractionKind::McpElicitation,
+        ])
+    );
+    assert!(
+        !headless_interaction_capabilities()
+            .contains(&surface::SurfaceInteractionKind::BackgroundApproval)
+    );
+}
+
+#[test]
+fn headless_four_checkpoint_matrix_projects_exact_selectors_and_routes_typed_answers() {
+    for kind in [
+        surface::SurfaceInteractionKind::ToolApproval,
+        surface::SurfaceInteractionKind::PermissionRequest,
+        surface::SurfaceInteractionKind::UserInput,
+        surface::SurfaceInteractionKind::McpElicitation,
+    ] {
+        let cwd = tempfile::tempdir().unwrap();
+        let (host, mcp_response_rx) = if kind == surface::SurfaceInteractionKind::McpElicitation
+        {
+            let (response_tx, response_rx) = mpsc::sync_channel(1);
+            (
+                RuntimeHost::start_with_executor(Arc::new(HeadlessMcpInteractionExecutor {
+                    response_tx,
+                }))
+                .unwrap(),
+                Some(response_rx),
+            )
+        } else {
+            (RuntimeHost::start().unwrap(), None)
+        };
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                &format!("Headless interaction matrix {kind:?}"),
+            )
+            .unwrap();
+        let mut session = thread.attach_headless_surface(true).unwrap();
+        let prompt = match kind {
+            surface::SurfaceInteractionKind::ToolApproval => {
+                "bash printf headless-matrix-approval"
+            }
+            surface::SurfaceInteractionKind::PermissionRequest => {
+                "request_network_permissions_then_done example.com"
+            }
+            surface::SurfaceInteractionKind::UserInput => "ask continue?",
+            surface::SurfaceInteractionKind::McpElicitation => "headless MCP matrix",
+            surface::SurfaceInteractionKind::BackgroundApproval => unreachable!(),
+        };
+        let operation = session.start_turn(prompt, io::sink()).unwrap();
+        let checkpoint = wait_headless_checkpoint(&mut session);
+        assert_eq!(checkpoint.interaction.kind, kind);
+        let surface::InteractionSelector::Exact {
+            interaction_id,
+            expected_revision,
+            kind: selector_kind,
+            operation_fence,
+            ..
+        } = &checkpoint.selector
+        else {
+            panic!("Headless matrix requires an exact selector for {kind:?}")
+        };
+        assert_eq!(interaction_id, &checkpoint.interaction.interaction_id);
+        assert_eq!(expected_revision, &checkpoint.interaction.revision);
+        assert_eq!(*selector_kind, kind);
+        assert_eq!(operation_fence, &checkpoint.interaction.fence);
+
+        let answer = match &checkpoint.interaction.request {
+            surface::SurfaceInteractionRequest::ToolApproval { .. } => {
+                surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                }
+            }
+            surface::SurfaceInteractionRequest::PermissionRequest { permissions, .. } => {
+                surface::SurfaceClientInteractionAnswer::PermissionRequest {
+                    decision: surface::SurfacePermissionClientDecision::Allow {
+                        scope: surface::PermissionGrantScope::Turn,
+                        permissions: permissions.clone(),
+                        strict_auto_review: false,
+                    },
+                }
+            }
+            surface::SurfaceInteractionRequest::UserInput { .. } => {
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Answer(
+                        surface::DisplayText::new("yes"),
+                    ),
+                }
+            }
+            surface::SurfaceInteractionRequest::UserQuestionnaire { questionnaire } => {
+                let question = &questionnaire.questions.as_slice()[0];
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Submitted(
+                        surface::SurfaceUserInputResponse {
+                            answers: vec![surface::SurfaceUserInputQuestionAnswer {
+                                question_id: question.id.clone(),
+                                answers: vec![surface::DisplayText::new("yes")],
+                            }],
+                        },
+                    ),
+                }
+            }
+            surface::SurfaceInteractionRequest::McpElicitation { .. } => {
+                surface::SurfaceClientInteractionAnswer::McpElicitation {
+                    decision: surface::SurfaceMcpElicitationDecision::Decline,
+                }
+            }
+            surface::SurfaceInteractionRequest::BackgroundApproval { .. } => unreachable!(),
+        };
+        session.respond_interaction(&checkpoint, answer).unwrap();
+        if let Some(response_rx) = mcp_response_rx {
+            assert_eq!(
+                response_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+                deepanvil_mcp::McpElicitationResponse::Decline
+            );
+        }
+        let snapshot = fresh_surface_attachment(&thread.surface())
+            .baseline
+            .snapshot;
+        assert!(matches!(
+            snapshot
+                .interactions
+                .iter()
+                .find(|interaction| {
+                    interaction.interaction_id == checkpoint.interaction.interaction_id
+                })
+                .map(|interaction| &interaction.lifecycle),
+            Some(surface::SurfaceInteractionLifecycle::Resolved { .. })
+        ));
+        let _ = operation.try_terminal();
+        match host.shutdown() {
+            Ok(()) | Err(RuntimeHostError::ThreadUnavailable) => {}
+            Err(error) => panic!("Headless matrix shutdown failed for {kind:?}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn headless_exact_selector_response_and_no_handler_fail_closed() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "Headless exact selector",
+        )
+        .unwrap();
+    let mut session = thread.attach_headless_surface(true).unwrap();
+    let operation = session
+        .start_turn("Headless exact selector", io::sink())
+        .unwrap();
+    let checkpoint = wait_headless_checkpoint(&mut session);
+    assert!(matches!(
+        (&checkpoint.interaction.request, &checkpoint.selector),
+        (
+            surface::SurfaceInteractionRequest::UserInput { .. }
+                | surface::SurfaceInteractionRequest::UserQuestionnaire { .. },
+            surface::InteractionSelector::Exact {
+                interaction_id,
+                expected_revision,
+                kind: surface::SurfaceInteractionKind::UserInput,
+                operation_fence,
+                ..
+            }
+        ) if interaction_id == &checkpoint.interaction.interaction_id
+            && expected_revision == &checkpoint.interaction.revision
+            && operation_fence == &checkpoint.interaction.fence
+    ));
+    session
+        .respond_interaction(
+            &checkpoint,
+            surface::SurfaceClientInteractionAnswer::UserInput {
+                decision: surface::SurfaceUserInputDecision::Answer(surface::DisplayText::new(
+                    "typed Headless answer",
+                )),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("typed Headless answer".to_string())
+    );
+    assert!(matches!(
+        wait_headless_terminal(&operation).terminal,
+        surface::OperationTerminal::Succeeded { .. }
+    ));
+    host.shutdown().unwrap();
+
+    // A question nobody can answer fails only the tool call (see
+    // `a_question_nobody_can_answer_fails_the_tool_and_the_turn_goes_on`);
+    // other interactions still fail the turn closed.
+    let cwd = tempfile::tempdir().unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host =
+        RuntimeHost::start_with_executor(Arc::new(HeadlessMcpInteractionExecutor { response_tx }))
+            .unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "Headless fail closed",
+        )
+        .unwrap();
+    let session = thread.attach_headless_surface(false).unwrap();
+    let operation = session
+        .start_turn("Headless fail closed", io::sink())
+        .unwrap();
+    assert_eq!(
+        response_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        deepanvil_mcp::McpElicitationResponse::Decline
+    );
+    assert!(matches!(
+        wait_headless_terminal(&operation).terminal,
+        surface::OperationTerminal::Failed {
+            class: surface::FailureClass::ClientCapabilityUnavailable,
+            ..
+        }
+    ));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_question_nobody_can_answer_fails_the_tool_and_the_turn_goes_on() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "question nobody can answer",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    // The only attachment cannot answer user input.
+    let attachment = fresh_surface_attachment(&surface);
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim observer subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "ask Continue?"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    let surface::WaitOperationTerminalResult::Terminal { value } = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .unwrap()
+    else {
+        panic!("the question turn has no terminal");
+    };
+    assert!(
+        matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }),
+        "the turn should go on after the failed question: {:?}",
+        value.terminal
+    );
+    let snapshot = fresh_surface_attachment(&surface).baseline.snapshot;
+    assert!(
+        snapshot.interactions.is_empty(),
+        "a question nobody can answer is not recorded as an interaction"
+    );
+    let result = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.name.as_str() == "ask_user_question")
+        .and_then(|tool| tool.result.as_ref())
+        .expect("finished question tool call");
+    assert_eq!(result.terminal.kind, surface::SurfaceToolResultKind::Failed);
+    assert_eq!(
+        result.error.as_ref().map(surface::DisplayText::as_str),
+        Some(deepanvil_tools::registry::ASK_USER_QUESTION_UNANSWERED)
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn headless_baseline_requested_checkpoint_is_projected_after_route_recovery() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "Headless recovered baseline",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    let tui = fresh_surface_interaction_attachment(&surface);
+    let mut tui_subscription = surface
+        .claim_subscription(&tui.subscription)
+        .expect("claim TUI interaction subscription");
+    let reserved = committed_surface_value(
+        tui.client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&tui.baseline.snapshot, "Headless recovered baseline"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        tui.client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    let requested = collect_requested_surface_interaction(&mut tui_subscription);
+    let mut headless = thread.attach_headless_surface(true).unwrap();
+    assert!(
+        headless
+            .pending_interactions
+            .iter()
+            .any(|interaction_id| interaction_id == &requested.interaction_id),
+        "Requested checkpoint from the attachment baseline must be retained"
+    );
+    detach_surface_attachment(&surface, &tui);
+    let checkpoint = wait_headless_checkpoint(&mut headless);
+    assert_eq!(
+        checkpoint.interaction.interaction_id,
+        requested.interaction_id
+    );
+    headless
+        .respond_interaction(
+            &checkpoint,
+            surface::SurfaceClientInteractionAnswer::UserInput {
+                decision: surface::SurfaceUserInputDecision::Cancel,
+            },
+        )
+        .unwrap();
+    assert_eq!(answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), None);
+    let _ = headless
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .unwrap();
+    host.shutdown().unwrap();
+}
+
+fn surface_request_id() -> surface::SurfaceRequestId {
+    surface::SurfaceRequestId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+        .expect("generated UUID is v7")
+}
+
+fn test_goal_finish_input() -> FinishGoalOuterTurnForSurfaceInput {
+    let goal_id = deepanvil_core::goal_runtime::GoalId::new();
+    let goal_run_id = deepanvil_core::goal_runtime::GoalRunId::new();
+    let operation_fence = surface::SurfaceOperationFence {
+        thread_id: surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes())
+            .unwrap(),
+        thread_owner_epoch: surface::ThreadOwnerEpoch::new(1),
+        operation_id: surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .unwrap(),
+        generation_id: surface::SurfaceGenerationId::new(0),
+    };
+    FinishGoalOuterTurnForSurfaceInput {
+        session_id: "goal-finish-digest".to_string(),
+        expected_goal_id: goal_id.clone(),
+        expected_goal_revision: 7,
+        identity: Box::new(surface::SurfaceGoalGenerationIdentity {
+            goal_id: surface::SurfaceGoalId::try_new(goal_id.to_string()).unwrap(),
+            goal_run_id: surface::SurfaceGoalRunId::try_new(goal_run_id.to_string()).unwrap(),
+            operation_fence,
+            goal_outer_turn_id: surface::SurfaceGoalOuterTurnId::try_new(
+                deepanvil_core::goal_runtime::GoalOuterTurnId::new().to_string(),
+            )
+            .unwrap(),
+            logical_turn_id: TurnId::new(),
+            canonical_input_item_id: surface::SurfaceItemId::new(),
+            outer_turn_origin: surface::GoalOuterTurnOrigin::User,
+            attempt: surface::GenerationAttempt::Initial,
+            predecessor_fence: None,
+            objective_revision: surface::GoalObjectiveRevision::new(3),
+            outer_turn_count: 1,
+        }),
+        status: surface::GoalOuterTurnStatus::Success,
+        usage: surface::GoalUsage {
+            charged_input_tokens: 11,
+            output_tokens: 2,
+            cache_tokens: 3,
+            verifier_tokens: 0,
+            cost_micros: 5,
+            elapsed_seconds: 1,
+        },
+        progress: GoalSurfaceTurnProgress {
+            tool_count: 1,
+            model_response_count: 1,
+            gap_fingerprint: None,
+        },
+        next_action: surface::GoalOuterTurnNextAction::Pause,
+        verification: None,
+        continuation: None,
+        stop_reason: surface::GoalContinuationStopReason::GoalInactive {
+            state: surface::SurfaceGoalState::Paused {
+                reason: surface::SurfaceGoalPauseReason::NoProgress,
+                message: surface::DisplayText::new("pause after finish"),
+            },
+        },
+        terminal: surface::OperationTerminal::Succeeded {
+            usage: surface::UsageTotals {
+                input_tokens: 11,
+                output_tokens: 2,
+                cache_tokens: 3,
+                estimated_cost_usd_micros: 5,
+                service: Default::default(),
+            },
+        },
+        pause_message: "pause after finish".to_string(),
+        finished_at: 99,
+    }
+}
+
+fn surface_user_turn_intent(
+    snapshot: &surface::SurfaceSnapshot,
+    text: &str,
+) -> surface::OperationRequestIntent {
+    surface::OperationRequestIntent {
+        correlation: surface::OperationIngressCorrelation::TuiUser,
+        kind: surface::OperationKind::UserTurn,
+        input: Some(surface::SurfaceInputRequest {
+            blocks: surface::NonEmptyVec::try_new(vec![
+                surface::SurfaceInputRequestBlock::Text {
+                    text: surface::DisplayText::new(text),
+                },
+            ])
+            .unwrap(),
+            typed: None,
+        }),
+        replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
+        settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
+            expected_settings_revision: snapshot.settings.thread_revision,
+            expected_policy_epoch: snapshot.settings.effective.policy_epoch,
+        },
+    }
+}
+
+fn surface_acp_turn_intent(
+    snapshot: &surface::SurfaceSnapshot,
+    session_id: &str,
+    text: &str,
+) -> surface::OperationRequestIntent {
+    surface_acp_turn_intent_with_seq(snapshot, session_id, 1, text)
+}
+
+fn surface_acp_turn_intent_with_seq(
+    snapshot: &surface::SurfaceSnapshot,
+    session_id: &str,
+    inbound_seq: u64,
+    text: &str,
+) -> surface::OperationRequestIntent {
+    let mut intent = surface_user_turn_intent(snapshot, text);
+    intent.correlation = surface::OperationIngressCorrelation::AcpPrompt {
+        session_id: surface::NonEmptyText::try_new(session_id).unwrap(),
+        inbound_seq: surface::SequenceNumber::new(inbound_seq),
+        rpc_request_id: surface::AcpRequestId::Integer(1),
+    };
+    intent
+}
+
+fn committed_surface_value<T>(reply: surface::MutationReply<T>) -> T {
+    match reply {
+        surface::MutationReply::Committed { value, .. } => value,
+        surface::MutationReply::Deferred { .. } => panic!("surface mutation was deferred"),
+        surface::MutationReply::Uncommitted { .. } => {
+            panic!("surface mutation was not committed")
+        }
+    }
+}
+
+fn terminal_failure_child_check(condition: bool, message: &str) {
+    if !condition {
+        eprintln!("{message}");
+        std::process::exit(101);
+    }
+}
+
+fn fresh_surface_attachment(
+    handle: &surface::RuntimeSurfaceHandle,
+) -> surface::FreshSurfaceAttachment {
+    fresh_surface_attachment_with_capabilities(
+        handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    )
+}
+
+fn fresh_surface_attachment_with_capabilities(
+    handle: &surface::RuntimeSurfaceHandle,
+    requested_capabilities: BTreeSet<surface::SurfaceCapability>,
+) -> surface::FreshSurfaceAttachment {
+    match handle.attach_fresh(surface::FreshAttachRequest {
+        request_id: surface_request_id(),
+        role: surface::SurfaceAttachmentRole::Tui,
+        requested_capabilities,
+        interaction_capabilities: BTreeSet::new(),
+    }) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("fresh TUI attachment failed"),
+    }
+}
+
+fn fresh_surface_interaction_attachment(
+    handle: &surface::RuntimeSurfaceHandle,
+) -> surface::FreshSurfaceAttachment {
+    match handle.attach_fresh(surface::FreshAttachRequest {
+        request_id: surface_request_id(),
+        role: surface::SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::RespondGrantedInteraction,
+        ]),
+        interaction_capabilities: BTreeSet::from([surface::SurfaceInteractionKind::UserInput]),
+    }) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("fresh interaction attachment failed"),
+    }
+}
+
+fn fresh_background_approval_attachment(
+    handle: &surface::RuntimeSurfaceHandle,
+) -> surface::FreshSurfaceAttachment {
+    match handle.attach_fresh(surface::FreshAttachRequest {
+        request_id: surface_request_id(),
+        role: surface::SurfaceAttachmentRole::Tui,
+        requested_capabilities: BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageTask,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::RespondGrantedInteraction,
+        ]),
+        interaction_capabilities: BTreeSet::from([
+            surface::SurfaceInteractionKind::BackgroundApproval,
+        ]),
+    }) {
+        surface::AttachResult::FreshAttached { attachment } => attachment,
+        _ => panic!("fresh background approval attachment failed"),
+    }
+}
+
+fn foreground_background_approval_task(
+    attachment: &surface::FreshSurfaceAttachment,
+    interaction_id: &surface::SurfaceInteractionId,
+) {
+    let interaction = attachment
+        .baseline
+        .snapshot
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)
+        .expect("background approval interaction is visible");
+    let surface::SurfaceInteractionRequest::BackgroundApproval { task, .. } =
+        &interaction.request
+    else {
+        panic!("background approval interaction has the expected request kind");
+    };
+    let projected = attachment
+        .baseline
+        .snapshot
+        .tasks
+        .iter()
+        .find(|candidate| candidate.task_id == task.task_id)
+        .expect("background approval task is visible");
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .task_control(
+                surface_request_id(),
+                surface::TaskControlAction::Foreground {
+                    fence: surface::SurfaceTaskFence {
+                        task_id: projected.task_id.clone(),
+                        task_revision: projected.revision,
+                        background_owner: projected.background_fence.clone(),
+                    },
+                },
+            )
+            .expect("explicitly foreground background approval task"),
+    );
+}
+
+/// Reserves and admits a user turn from the current snapshot: its operation
+/// and first generation.
+fn admit_surface_turn(
+    handle: &surface::RuntimeSurfaceHandle,
+    attachment: &surface::FreshSurfaceAttachment,
+    prompt: &str,
+) -> (surface::SurfaceOperationId, surface::SurfaceOperationFence) {
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        handle,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&snapshot, prompt),
+            )
+            .expect("reserve surface turn"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit surface turn"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("surface turn was queued");
+    };
+    (reserved.operation_id, first_generation)
+}
+
+/// Runs a user turn in the foreground until it succeeds.
+fn run_surface_turn_to_success(
+    handle: &surface::RuntimeSurfaceHandle,
+    attachment: &surface::FreshSurfaceAttachment,
+    prompt: &str,
+) {
+    let (operation_id, _) = admit_surface_turn(handle, attachment, prompt);
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .expect("wait surface turn"),
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+}
+
+fn detach_surface_attachment(
+    handle: &surface::RuntimeSurfaceHandle,
+    attachment: &surface::FreshSurfaceAttachment,
+) {
+    assert!(matches!(
+        handle.detach(
+            &attachment.client,
+            surface::DetachRequest {
+                request_id: surface_request_id(),
+            },
+        ),
+        surface::DetachResult::Detached { .. } | surface::DetachResult::AlreadyDetached { .. }
+    ));
+}
+
+struct WorkflowCancelShutdownFixture {
+    host: RuntimeHost,
+    thread: RuntimeThreadHandle,
+    _home: tempfile::TempDir,
+    _home_guard: crate::history::TestDeepAnvilHomeGuard,
+    cwd: tempfile::TempDir,
+    transcript_path: PathBuf,
+    workflow_operation_id: surface::SurfaceOperationId,
+    task_id: surface::SurfaceTaskId,
+    workflow_run_id: surface::SurfaceWorkflowRunId,
+    prepared_control: surface::SurfaceCommitBatch,
+    foreground_cancel_observed: Receiver<()>,
+    foreground_completed: Receiver<()>,
+}
+
+fn checkpoint_failed_workflow_cancel_with_active_foreground(
+    checkpoint_failures: usize,
+) -> WorkflowCancelShutdownFixture {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(
+        workflow_dir.join("shutdown-cancel.js"),
+        "export const meta = { name: 'shutdown-cancel', description: 'shutdown cancel', phases: ['main'] };\nexport default await phase('main', async () => agent('mock_stream_delay_ms 30000'));",
+    )
+    .unwrap();
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_observed_tx, cancel_observed_rx) = mpsc::sync_channel(1);
+    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(CancelAwareShutdownExecutor {
+        entered: entered_tx,
+        cancel_observed: cancel_observed_tx,
+        completed: completed_tx,
+    }))
+    .expect("start workflow shutdown runtime");
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let thread = host
+        .start_thread(config, "workflow cancel during shutdown")
+        .expect("start recorded workflow shutdown thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load workflow shutdown transcript")
+        .path;
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageWorkflow,
+        ]),
+    );
+    let workflow = committed_surface_value(
+        attachment
+            .client
+            .workflow_control(
+                surface_request_id(),
+                surface::WorkflowControlAction::Launch {
+                    catalog_entry_id: surface::SurfaceCatalogEntryId::try_new(
+                        "shutdown-cancel",
+                    )
+                    .unwrap(),
+                    observed_catalog_revision: surface::WorkflowCatalogRevision::try_new(1)
+                        .unwrap(),
+                    args: Vec::new(),
+                    parent: None,
+                },
+            )
+            .expect("launch workflow for shutdown cancellation"),
+    );
+    let workflow_operation_id = workflow.operation_id.expect("workflow operation");
+    let task_id = workflow.workflow.task_id;
+    let workflow_run_id = workflow.workflow.workflow_run_id;
