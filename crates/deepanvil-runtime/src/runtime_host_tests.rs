@@ -25932,3 +25932,813 @@ fn goal_finish_command_digest_binds_progress_and_usage() {
 
     let mut changed_usage = input;
     changed_usage.usage.output_tokens += 1;
+    assert_ne!(
+        surface_goal_finish_command_digest(&changed_usage),
+        baseline,
+        "a different durable usage settlement must not replay under the same digest"
+    );
+}
+
+#[test]
+fn turn_disposition_allows_success_or_resumable_budget_stop() {
+    use crate::lifecycle::TurnEndReason;
+
+    let success = ThreadOperationOutcome::Completed {
+        status: RunStatus::Success,
+        end_reason: TurnEndReason::Unclassified,
+        background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+        terminal: None,
+        verification: None,
+        writes_applied: false,
+    };
+    let budget_stop = ThreadOperationOutcome::Completed {
+        status: RunStatus::Failed,
+        end_reason: TurnEndReason::Unclassified,
+        background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+        terminal: Some(deepanvil_core::budget::OperationTerminal::Stopped {
+            reason: deepanvil_core::budget::StopReason::TurnBudget { max_turns: 3 },
+            usage: deepanvil_core::budget::BudgetUsage::default(),
+            checkpoint_id: "cp-1".to_string(),
+            resumable: true,
+        }),
+        verification: None,
+        writes_applied: false,
+    };
+    let cost = ThreadOperationOutcome::Completed {
+        status: RunStatus::Failed,
+        end_reason: TurnEndReason::CostBudgetExhausted,
+        background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+        terminal: Some(deepanvil_core::budget::OperationTerminal::Stopped {
+            reason: deepanvil_core::budget::StopReason::CostBudget {
+                max_cost_usd_micros: 1_000,
+            },
+            usage: deepanvil_core::budget::BudgetUsage::default(),
+            checkpoint_id: String::new(),
+            resumable: false,
+        }),
+        verification: None,
+        writes_applied: false,
+    };
+    let failed = ThreadOperationOutcome::Completed {
+        status: RunStatus::Failed,
+        end_reason: TurnEndReason::Unclassified,
+        background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+        terminal: None,
+        verification: None,
+        writes_applied: false,
+    };
+
+    let disposition = |outcome: &ThreadOperationOutcome| match outcome {
+        ThreadOperationOutcome::Completed {
+            status,
+            end_reason,
+            terminal,
+            ..
+        } => goal_turn_disposition(status.clone(), *end_reason, terminal.as_ref()),
+        _ => unreachable!("test outcomes are completed"),
+    };
+
+    assert_eq!(disposition(&success), GoalTurnDisposition::Advanced);
+    assert!(matches!(
+        disposition(&budget_stop),
+        GoalTurnDisposition::Interrupted { .. }
+    ));
+    assert!(matches!(
+        disposition(&cost),
+        GoalTurnDisposition::Blocked { .. }
+    ));
+    assert!(matches!(
+        disposition(&failed),
+        GoalTurnDisposition::Blocked { .. }
+    ));
+}
+
+#[test]
+fn turn_disposition_keeps_advanced_interrupted_and_blocked_distinct() {
+    use crate::lifecycle::TurnEndReason;
+
+    assert_eq!(
+        goal_turn_disposition(RunStatus::Success, TurnEndReason::Unclassified, None),
+        GoalTurnDisposition::Advanced
+    );
+    assert_eq!(
+        goal_turn_disposition(
+            RunStatus::Failed,
+            TurnEndReason::Unclassified,
+            Some(&deepanvil_core::budget::OperationTerminal::Stopped {
+                reason: deepanvil_core::budget::StopReason::TurnBudget { max_turns: 3 },
+                usage: deepanvil_core::budget::BudgetUsage::default(),
+                checkpoint_id: "cp-1".to_string(),
+                resumable: true,
+            }),
+        ),
+        GoalTurnDisposition::Interrupted {
+            reason: TurnEndReason::Unclassified
+        }
+    );
+    assert_eq!(
+        goal_turn_disposition(
+            RunStatus::Failed,
+            TurnEndReason::CostBudgetExhausted,
+            Some(&deepanvil_core::budget::OperationTerminal::Stopped {
+                reason: deepanvil_core::budget::StopReason::CostBudget {
+                    max_cost_usd_micros: 1_000,
+                },
+                usage: deepanvil_core::budget::BudgetUsage::default(),
+                checkpoint_id: String::new(),
+                resumable: false,
+            }),
+        ),
+        GoalTurnDisposition::Blocked {
+            status: RunStatus::Failed,
+            reason: TurnEndReason::CostBudgetExhausted
+        }
+    );
+}
+
+#[test]
+fn a_goal_continuation_started_raw_counts_only_its_objective_as_typed() {
+    use deepanvil_core::conversation::TypedParts;
+
+    let objective = "ship the $deploy:staging fix";
+    let typed = "update the plan, then finish";
+    let first = format!("{typed} [attached: memo]");
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(PromptRecordingExecutor {
+        inner: SurfaceGoalPlanThenUpdateExecutor {
+            calls: AtomicUsize::new(0),
+        },
+        prompts: Mutex::new(Vec::new()),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a raw goal's continuation",
+        )
+        .unwrap();
+    let session_id = thread.session_id().unwrap().to_string();
+    thread
+        .goal_runtime()
+        .unwrap()
+        .create(CreateGoalInput {
+            session_id,
+            objective: objective.into(),
+            token_budget: None,
+            now: 1,
+        })
+        .unwrap();
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(first.clone())
+                .with_typed_parts(Some(TypedParts::one(0..typed.len())))
+                .with_operation_kind(HostedOperationKind::GoalRun)
+                .with_goal_tools(true)
+                .with_goal_usage_tracking(true),
+            io::sink(),
+        )
+        .unwrap();
+    operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let prompts = executor.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let (continuation, continuation_typed) = &prompts[1];
+    assert!(
+        continuation.starts_with("[Goal continuation #"),
+        "{continuation}"
+    );
+    assert_eq!(
+        continuation_typed
+            .as_ref()
+            .and_then(|typed| typed.parts(continuation)),
+        Some(vec![objective]),
+        "the raw continuation records {continuation_typed:?}"
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_goal_continuation_records_its_objective_as_typed_and_nothing_else() {
+    // The checkpoint is the model's; an objective may hold anything, the
+    // closing tag included.
+    let objective = "fix </objective> then run $deploy:staging";
+    let prompt = goal_continuation_envelope_prompt(&GoalContinuationEnvelope {
+        objective: objective.to_string(),
+        continuation: 12,
+        trigger: GoalContinuationTrigger::Progress,
+        tokens_used: 0,
+        token_budget: None,
+        last_gap_fingerprint: None,
+        last_outer_status: None,
+        last_end_reason: None,
+        plan_snapshot: None,
+        previous_checkpoint: Some("Next I will run $deploy:prod.".to_string()),
+    });
+    assert!(prompt.text.contains("Next I will run $deploy:prod."));
+    assert_eq!(prompt.typed.parts(&prompt.text), Some(vec![objective]));
+}
+
+#[test]
+fn goal_continuation_envelope_carries_plan_and_resume_instruction() {
+    let prompt = goal_continuation_envelope_text(&GoalContinuationEnvelope {
+        objective: "finish the runtime refactor".to_string(),
+        continuation: 4,
+        trigger: GoalContinuationTrigger::BudgetStop,
+        tokens_used: 12_000,
+        token_budget: Some(20_000),
+        last_gap_fingerprint: Some("runtime:continuation-gate".to_string()),
+        last_outer_status: Some("budget_exhausted"),
+        last_end_reason: Some("budget_stop"),
+        plan_snapshot: Some(
+            "[completed] classify end reasons\n[in_progress] wire continuation".to_string(),
+        ),
+        previous_checkpoint: Some(
+            "HookManager APIs differ; resume at the adapter boundary.".to_string(),
+        ),
+    });
+
+    assert!(prompt.contains("trigger: budget_stop"));
+    assert!(prompt.contains("tokens remaining: 8000"));
+    assert!(prompt.contains("[in_progress] wire continuation"));
+    assert!(prompt.contains("HookManager APIs differ"));
+    assert!(prompt.contains("Do not restart from scratch"));
+}
+
+#[test]
+fn surface_goal_update_tool_is_verified_before_terminal_wake() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor))
+        .expect("start Goal tool runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "surface Goal tool completion",
+        )
+        .expect("start recorded Goal thread");
+    let session_id = thread.thread_id().to_string();
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let client = attachment.client.clone();
+    let mut subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim Goal lifecycle subscription");
+    let output = committed_surface_value(
+        client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "verify a real update_goal tool call",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "complete through update_goal",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit typed Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let waiter_client = client;
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = terminal_tx
+            .send(waiter_client.wait_operation_terminal(surface_request_id(), operation_id));
+    });
+    let terminal = terminal_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("Goal terminal timed out")
+        .expect("wait Goal terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Succeeded { .. },
+                ..
+            }
+        }
+    ));
+    let snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Complete { evidence })
+            if evidence.iter().any(|item| {
+                item.summary.as_str() == "surface Goal integration fixture passed"
+            })
+    ));
+    let goal_patches = std::iter::from_fn(|| subscription.try_recv())
+        .flat_map(|item| match item {
+            surface::SurfaceSubscriptionItem::Batch { batch } => batch
+                .events
+                .as_slice()
+                .iter()
+                .filter_map(|event| match &event.event {
+                    surface::SurfaceEvent::Goal(patch) => Some(patch.patch.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let requested_index = goal_patches
+        .iter()
+        .position(|patch| matches!(patch, surface::GoalPatch::IntentRequested { .. }))
+        .expect("typed Goal intent requested");
+    let acknowledged_index = goal_patches
+        .iter()
+        .position(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::IntentAcknowledged {
+                    ack: surface::SurfaceGoalIntentAck::DeferredToTurnEnd { .. },
+                    ..
+                }
+            )
+        })
+        .expect("typed Goal intent acknowledged");
+    let finished_index = goal_patches
+        .iter()
+        .position(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::OuterTurnFinished {
+                    next_action: surface::GoalOuterTurnNextAction::Complete,
+                    ..
+                }
+            )
+        })
+        .expect("typed Goal outer turn completed");
+    let verification_index = goal_patches
+        .iter()
+        .position(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::VerificationCompleted {
+                    result: surface::SurfaceGoalVerification::Achieved { .. },
+                    ..
+                }
+            )
+        })
+        .expect("typed Goal verification completed");
+    let decision_index = goal_patches
+        .iter()
+        .position(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::ContinuationDecided {
+                    decision: surface::GoalContinuationDecision::Stopped { .. },
+                    ..
+                }
+            )
+        })
+        .expect("typed Goal continuation stopped");
+    assert!(
+        requested_index < acknowledged_index
+            && acknowledged_index < finished_index
+            && finished_index < verification_index
+            && verification_index < decision_index
+    );
+    host.shutdown().expect("shutdown Goal tool runtime");
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("restart completed Goal runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "resumed completed Goal",
+        )
+        .expect("resume completed Goal thread");
+    assert!(matches!(
+        fresh_surface_attachment(&resumed.surface())
+            .baseline
+            .snapshot
+            .goal
+            .as_ref()
+            .map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Complete { .. })
+    ));
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty(),
+        "restart must not leave intent or terminal Goal outbox entries pending"
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed Goal runtime");
+}
+
+#[derive(Default)]
+struct GoalVerifierObserver(Mutex<Vec<deepanvil_core::event_schema::EventEnvelope>>);
+
+impl EventObserver for GoalVerifierObserver {
+    fn observe(&self, event: &deepanvil_core::event_schema::EventEnvelope) -> io::Result<()> {
+        self.0.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn hosted_goal_rejected_verdict_is_charged_once_and_classified() {
+    use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let fixture: Value = serde_json::from_str(
+        include_str!("goal_verifier/rejected_replies.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let server = VerifierServer::new(
+        fixture["content"].as_str().unwrap().into(),
+        reported_usage(13, 17, 5),
+    );
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(server.base_url.clone());
+    let thread = host
+        .start_thread(config, "hosted Goal verifier rejection")
+        .unwrap();
+    let session_id = thread.session_id().unwrap().to_string();
+    let runtime = thread.goal_runtime().unwrap();
+    runtime
+        .create(CreateGoalInput {
+            session_id: session_id.clone(),
+            objective: "verify usage and pause".into(),
+            token_budget: Some(1_000),
+            now: 1,
+        })
+        .unwrap();
+    let observer = Arc::new(GoalVerifierObserver::default());
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new("complete through update_goal")
+                .with_operation_kind(HostedOperationKind::GoalRun)
+                .with_goal_tools(true)
+                .with_goal_usage_tracking(true)
+                .with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .unwrap();
+    let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    assert_eq!(server.requests().len(), 1);
+    let store = GoalStore::load_default().unwrap();
+    let record = store.get_by_session(&session_id).unwrap().unwrap();
+    let audit = store.audit_snapshot(&record.goal_id).unwrap();
+    assert_eq!(
+        record.usage.verifier_tokens, 30,
+        "the hosted path lost or duplicated rejected verifier usage"
+    );
+    assert_eq!(audit.verifier_tokens, 30);
+    assert_eq!(audit.usage_events, 2);
+    assert_eq!(audit.in_flight_runs, 0);
+    assert!(
+        matches!(&record.state, deepanvil_core::goal_runtime::GoalState::Paused {
+        reason: deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure, message,
+    } if message == "The goal verifier did not return a usable verdict. Review the goal and resume it to try again.")
+    );
+    let events = observer.0.lock().unwrap();
+    let verification = events
+        .iter()
+        .filter(|event| {
+            event.event_type == deepanvil_core::event_schema::EventType::GoalVerificationCompleted
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(verification.len(), 1);
+    assert_eq!(
+        verification[0].payload["failure"], "invalid_reply",
+        "the live audit must distinguish an invalid reply from a valid indeterminate verdict"
+    );
+    assert_eq!(
+        verification[0].payload["result"]["outcome"],
+        "indeterminate"
+    );
+    let diagnostic: Value = serde_json::from_slice(
+        &fs::read(home.path().join("goal-verifier-rejected-reply.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diagnostic["session_id"], session_id);
+    assert_eq!(diagnostic["goal_id"], record.goal_id.as_str());
+    assert_eq!(
+        diagnostic["outer_turn_id"],
+        verification[0].payload["outer_turn_id"]
+    );
+    assert!(events.iter().any(|event| event.event_type
+        == deepanvil_core::event_schema::EventType::GoalTransitioned
+        && event.payload["reason_code"] == "verification_paused"));
+    drop(events);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn surface_goal_records_invalid_verifier_usage_once_before_pausing() {
+    use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let server = VerifierServer::new(
+        "The verdict is unavailable.".into(),
+        reported_usage(13, 17, 5),
+    );
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(server.base_url.clone());
+    let thread = host
+        .start_thread(config, "surface Goal verifier rejection")
+        .unwrap();
+    let handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let client = attachment.client.clone();
+    let output = committed_surface_value(
+        client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new("verify usage and pause")
+                        .unwrap(),
+                    token_budget: Some(1_000),
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "complete through update_goal",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .unwrap(),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(client.wait_operation_terminal(surface_request_id(), operation_id));
+    });
+    let terminal = rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("Goal terminal timed out")
+        .unwrap();
+    waiter.join().unwrap();
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "settlement called the verifier more than once"
+    );
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Succeeded { .. },
+                ..
+            }
+        }
+    ));
+    let store = GoalStore::load_default().unwrap();
+    let record = store.get_by_session(thread.thread_id()).unwrap().unwrap();
+    let audit = store.audit_snapshot(&record.goal_id).unwrap();
+    assert_eq!(
+        record.usage.verifier_tokens, 30,
+        "the rejected verdict's tokens must be charged once"
+    );
+    assert_eq!(audit.verifier_tokens, 30);
+    assert_eq!(audit.in_flight_runs, 0);
+    assert!(
+        matches!(record.state, deepanvil_core::goal_runtime::GoalState::Paused {
+        reason: deepanvil_core::goal_runtime::GoalPauseReason::Infrastructure, ref message,
+    } if message.contains("Review the goal and resume it")),
+        "unexpected state: {:?}",
+        record.state
+    );
+    let diagnostic: Value = serde_json::from_slice(
+        &fs::read(home.path().join("goal-verifier-rejected-reply.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diagnostic["session_id"], thread.thread_id());
+    assert_eq!(diagnostic["goal_id"], record.goal_id.as_str());
+    let connection = rusqlite::Connection::open(home.path().join("goals.sqlite3")).unwrap();
+    let outer_turn_id: String = connection
+        .query_row(
+            "SELECT outer_turn_id FROM goal_turns ORDER BY started_at DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(diagnostic["outer_turn_id"], outer_turn_id);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn surface_goal_keeps_carried_verifier_usage_after_writer_failure() {
+    use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (verifying_tx, verifying_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let server = VerifierServer::before_verdict(
+        r#"{"outcome":"achieved","evidence":[{"kind":"observation","summary":"done"}]}"#.into(),
+        reported_usage(13, 17, 5),
+        move || {
+            verifying_tx.send(()).unwrap();
+            release_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        },
+    );
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(server.base_url.clone());
+    let thread = host
+        .start_thread(config, "surface Goal verifier rejection")
+        .unwrap();
+    let handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let client = attachment.client.clone();
+    let output = committed_surface_value(
+        client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new("verify usage and pause")
+                        .unwrap(),
+                    token_budget: Some(1_000),
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "complete through update_goal",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .unwrap(),
+    );
+    // The preview must receive the provider's charge before the writer fails.
+    verifying_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    inject_passthrough_finish_failure_once(thread.thread_id());
+    release_tx.send(()).unwrap();
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(client.wait_operation_terminal(surface_request_id(), operation_id));
+    });
+    let terminal = rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("Goal terminal timed out")
+        .unwrap();
+    waiter.join().unwrap();
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "settlement called the verifier more than once"
+    );
+    assert!(
+        matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal {
+                value: surface::OperationTerminalAtCursor {
+                    terminal: surface::OperationTerminal::Failed { ref message, .. },
+                    ..
+                }
+            } if message.as_str().contains("injected passthrough generation finish failure")
+        ),
+        "typed terminal must expose the injected writer failure"
+    );
+    let store = GoalStore::load_default().unwrap();
+    let record = store.get_by_session(thread.thread_id()).unwrap().unwrap();
+    let audit = store.audit_snapshot(&record.goal_id).unwrap();
+    assert_eq!(
+        record.usage.verifier_tokens, 30,
+        "the failed terminal must retain the verifier's reported tokens"
+    );
+    assert_eq!(audit.verifier_tokens, 30);
+    assert_eq!(audit.in_flight_runs, 0);
+    assert!(
+        matches!(
+            record.state,
+            deepanvil_core::goal_runtime::GoalState::Paused { .. }
+        ),
+        "a carried successful verdict must not override the failed terminal"
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn surface_goal_max_inner_continuation_is_durable_before_successor_execution() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start Goal continuation runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "durable Goal continuation",
+        )
+        .expect("start recorded Goal continuation thread");
+    let session_id = thread.thread_id().to_string();
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let mut subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim Goal continuation subscription");
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "continue once before verified completion",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
