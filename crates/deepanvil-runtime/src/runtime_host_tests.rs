@@ -28362,3 +28362,813 @@ fn surface_goal_store_finish_failure_terminalizes_live_and_restarts_exactly() {
     );
     crate::goal_actor::inject_surface_outer_turn_finish_failure_once(&session_id);
     let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "recover a durable Goal store finish failure",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "finish must fail before continuation admission",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit Goal before store failure"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait Goal store-failure terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Failed { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    let live_snapshot = fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot;
+    assert!(matches!(
+        live_snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::Recovery,
+            ..
+        })
+    ));
+    assert!(live_snapshot.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(operation.phase, surface::OperationPhase::Terminal)
+    }));
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    host.shutdown()
+        .expect("shutdown Goal store-failure runtime");
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("restart Goal store-failure runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "restart Goal store-failure recovery",
+        )
+        .expect("resume Goal store-failure thread");
+    let snapshot = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+    assert!(snapshot.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(operation.phase, surface::OperationPhase::Terminal)
+    }));
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::Recovery,
+            ..
+        })
+    ));
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown restarted Goal store-failure runtime");
+}
+
+#[test]
+fn surface_goal_recovery_admission_repair_failure_shutdown_is_bounded_and_restart_exact() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start bounded Goal recovery runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "bound Goal recovery admission repair",
+        )
+        .expect("start bounded Goal recovery thread");
+    let session_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load bounded Goal recovery thread")
+        .path;
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    crate::goal_actor::inject_surface_outer_turn_finish_failure_once(&session_id);
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        10_000,
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "retain Goal recovery ownership through admission repair",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "fail recovery repair past shutdown budget",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit Goal before persistent recovery failure"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let waiter_client = attachment.client.clone();
+    let waiter_operation_id = operation_id.clone();
+    let (waiter_tx, waiter_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result =
+            waiter_client.wait_operation_terminal(surface_request_id(), waiter_operation_id);
+        let _ = waiter_tx.send(result);
+    });
+    let pending_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let probe = thread
+            .surface_actor_probe_for_test(operation_id.clone())
+            .expect("probe Goal recovery admission repair");
+        if probe.pending_admission_repair && probe.waiter_count == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < pending_deadline,
+            "Goal recovery did not retain the failed admission repair"
+        );
+        std::thread::yield_now();
+    }
+
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    assert!(
+        matches!(shutdown_rx.recv_timeout(Duration::from_secs(2)), Ok(Err(_))),
+        "Goal recovery shutdown did not fail within the semantic retry budget"
+    );
+    assert!(matches!(
+        waiter_rx.recv_timeout(SURFACE_TEST_TIMEOUT),
+        Ok(Err(surface::SurfaceClientCommandError::RuntimeUnavailable))
+    ));
+
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("restart bounded Goal recovery runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "restart bounded Goal recovery",
+        )
+        .expect("resume bounded Goal recovery thread");
+    let snapshot = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+    assert!(snapshot.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(operation.phase, surface::OperationPhase::Terminal)
+    }));
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::Recovery,
+            ..
+        })
+    ));
+    resumed_host
+        .shutdown()
+        .expect("shutdown restarted bounded Goal recovery runtime");
+}
+
+#[test]
+fn surface_goal_writer_finish_failure_after_admission_terminalizes_live() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start Goal writer-failure runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "recover Goal writer finish failure",
+        )
+        .expect("start Goal writer-failure thread");
+    let session_id = thread.thread_id().to_string();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    inject_passthrough_finish_failure_once(&session_id);
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "recover a writer failure after Goal continuation admission",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "admit the successor before writer failure",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit Goal before writer failure"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait Goal writer-failure terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Failed { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    let snapshot = fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot;
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("writer-failed Goal operation reaches history");
+    assert_eq!(operation.generations.len(), 2);
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::Recovery,
+            ..
+        })
+    ));
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    host.shutdown()
+        .expect("shutdown Goal writer-failure runtime");
+}
+
+#[test]
+fn surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor))
+        .expect("start Goal checkpoint runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "recover verified Goal checkpoint",
+        )
+        .expect("start recorded Goal checkpoint thread");
+    let session_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded Goal checkpoint thread")
+        .path;
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let initial_snapshot = (*attachment.baseline.snapshot).clone();
+    let initial_cursor = attachment.baseline.cursor.clone();
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failure_once(
+        transcript_path.clone(),
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "recover the verified Goal batch exactly",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "complete before checkpoint failure",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit Goal before checkpoint failure"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    // This test runs in the full workspace gate alongside thousands of
+    // tests. Keep the recovery assertion bounded, but allow the durable
+    // writer to make progress under shared CI contention.
+    let prepared_deadline = Instant::now() + Duration::from_secs(120);
+    let recovered_before_restart = loop {
+        let recovered =
+            surface::JsonlSurfaceCommitLedger::new(&transcript_path, initial_cursor.clone())
+                .recover_batches()
+                .expect("read prepared Goal terminal batch");
+        if recovered.prepared.as_ref().is_some_and(|batch| {
+            batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Goal(surface::GoalPatchEnvelope {
+                        patch: surface::GoalPatch::OuterTurnFinished { .. },
+                        ..
+                    })
+                )
+            })
+        }) {
+            break recovered;
+        }
+        assert!(
+            Instant::now() < prepared_deadline,
+            "Goal terminal batch did not reach durable prepared state"
+        );
+        std::thread::yield_now();
+    };
+    let prepared = recovered_before_restart
+        .prepared
+        .as_ref()
+        .expect("Goal terminal batch must remain prepared");
+    let prepared_patches = prepared
+        .events
+        .as_slice()
+        .iter()
+        .filter_map(|event| match &event.event {
+            surface::SurfaceEvent::Goal(envelope) => Some(&envelope.patch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            prepared_patches.as_slice(),
+            [
+                surface::GoalPatch::OuterTurnFinished { .. },
+                surface::GoalPatch::VerificationCompleted {
+                    result: surface::SurfaceGoalVerification::Achieved { .. },
+                    ..
+                },
+                surface::GoalPatch::ContinuationDecided {
+                    decision: surface::GoalContinuationDecision::Stopped { .. },
+                    ..
+                }
+            ]
+        ),
+        "unexpected prepared Goal patches: {prepared_patches:?}"
+    );
+    let prepared_commit = prepared.commit_class.clone();
+    let prepared_digest = prepared.batch_digest.clone();
+
+    let replay_dir = tempfile::tempdir().unwrap();
+    let replay_path = replay_dir.path().join("prepared-goal-replay.jsonl");
+    let mut replay_ledger =
+        surface::JsonlSurfaceCommitLedger::new(&replay_path, initial_cursor.clone());
+    for batch in recovered_before_restart
+        .committed
+        .iter()
+        .filter(|batch| batch.cursor_before.next_seq.get() >= initial_cursor.next_seq.get())
+    {
+        let receipt = replay_ledger
+            .append_complete_batch(batch)
+            .expect("copy committed Goal prefix");
+        replay_ledger
+            .checkpoint(&receipt)
+            .expect("checkpoint copied Goal prefix");
+    }
+    replay_ledger
+        .append_complete_batch(prepared)
+        .expect("copy prepared Goal terminal batch");
+    drop(replay_ledger);
+    let replay_owner = surface::ExclusiveOwnerLease::acquire_thread(
+        replay_path.with_extension("surface-owner.lock"),
+        replay_path.with_extension("surface-owner.epoch"),
+        initial_snapshot.thread.thread_id.clone(),
+        &HostSurfaceClock::now(),
+    )
+    .expect("acquire replay owner");
+    let mut replayed = surface::RuntimeCommitCoordinator::recover(
+        surface::JsonlSurfaceCommitLedger::new(&replay_path, initial_cursor.clone()),
+        surface::SurfaceReducerState::new(initial_snapshot),
+        &replay_owner,
+    )
+    .expect("recover exact prepared verified Goal batch");
+    assert!(matches!(
+        replayed
+            .state()
+            .snapshot()
+            .goal
+            .as_ref()
+            .map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Complete { .. })
+    ));
+    assert!(matches!(
+        replayed
+            .state()
+            .snapshot()
+            .foreground_operation
+            .as_ref()
+            .map(|operation| &operation.phase),
+        Some(surface::OperationPhase::Finalizing { .. })
+    ));
+    assert!(matches!(
+        replayed.ledger().probe_commit(
+            match &prepared_commit {
+                surface::CommitClass::Recorded { commit_id, .. } => commit_id,
+                surface::CommitClass::Ephemeral { .. } => {
+                    unreachable!("Goal terminal commit is recorded")
+                }
+            },
+            &prepared_digest,
+        ),
+        surface::CommitProbe::Present(_)
+    ));
+    assert!(matches!(
+        replayed
+            .recover_operation(
+                &operation_id,
+                &surface::MaterializationCause::SameProcessProjectionReset {
+                    retained_incarnation: initial_cursor.incarnation.clone(),
+                },
+            )
+            .expect("finish replayed Goal operation"),
+        surface::RecoveryAction::ReconcileOriginalFinalizer
+    ));
+    assert!(
+        replayed
+            .state()
+            .snapshot()
+            .operation_history
+            .iter()
+            .any(|operation| {
+                operation.operation_id == operation_id
+                    && matches!(operation.phase, surface::OperationPhase::Terminal)
+            })
+    );
+    drop(replayed);
+    drop(replay_owner);
+
+    assert!(
+        host.shutdown().is_err(),
+        "checkpoint failure must remain visible to the original host"
+    );
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("restart prepared Goal runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "resumed verified Goal checkpoint",
+        )
+        .expect("resume prepared Goal thread");
+    let resumed_snapshot = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+    assert!(matches!(
+        resumed_snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Complete { .. })
+    ));
+    let recovered_operation = resumed_snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("recovered Goal operation");
+    assert!(matches!(
+        recovered_operation.phase,
+        surface::OperationPhase::Terminal
+    ));
+    let recovered_after_restart =
+        surface::JsonlSurfaceCommitLedger::new(transcript_path, initial_cursor)
+            .recover_batches()
+            .expect("read committed Goal terminal batch after restart");
+    assert!(recovered_after_restart.prepared.is_none());
+    let exact_batch = recovered_after_restart
+        .committed
+        .iter()
+        .find(|batch| batch.commit_class == prepared_commit)
+        .expect("original prepared Goal commit was recovered");
+    assert_eq!(exact_batch.batch_digest, prepared_digest);
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty(),
+        "recovered Goal terminal batch must settle its durable outbox"
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown recovered Goal checkpoint runtime");
+}
+
+#[test]
+fn resumed_legacy_usage_restores_latest_provider_context() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start legacy context fixture host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "legacy context fixture",
+        )
+        .expect("start legacy context fixture thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(&thread_id)
+        .expect("load legacy context fixture")
+        .path;
+    thread
+        .shutdown()
+        .expect("shutdown legacy context fixture thread");
+    host.shutdown()
+        .expect("shutdown legacy context fixture host");
+
+    let mut writer = crate::thread_store::SessionWriter::append_to_existing(transcript_path)
+        .expect("open legacy context fixture transcript");
+    writer
+        .append_usage(UsageTotals {
+            input_tokens: 929_128,
+            output_tokens: 10_260,
+            cache_tokens: 893_696,
+            estimated_cost_usd: 0.063661744,
+            service: Default::default(),
+        })
+        .expect("append penultimate usage snapshot");
+    writer
+        .append_usage(UsageTotals {
+            input_tokens: 970_611,
+            output_tokens: 10_627,
+            cache_tokens: 935_040,
+            estimated_cost_usd: 0.065860634,
+            service: Default::default(),
+        })
+        .expect("append latest usage snapshot");
+    drop(writer);
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start resumed legacy context host");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "resume legacy context fixture",
+        )
+        .expect("resume legacy context fixture");
+    let snapshot = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+
+    assert_eq!(snapshot.context.used_tokens, 41_483);
+    // The compaction line at the default Max effort.
+    assert_eq!(snapshot.context.limit_tokens, 768_928);
+
+    resumed
+        .shutdown()
+        .expect("shutdown resumed legacy context thread");
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed legacy context host");
+}
+
+#[test]
+fn legacy_resume_past_the_compaction_line_starts_within_the_ceiling() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start legacy context fixture host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "legacy context past the line",
+        )
+        .expect("start legacy context fixture thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(&thread_id)
+        .expect("load legacy context fixture")
+        .path;
+    thread
+        .shutdown()
+        .expect("shutdown legacy context fixture thread");
+    host.shutdown()
+        .expect("shutdown legacy context fixture host");
+
+    // The last legacy request sent 800,000 prompt tokens, past the
+    // 768,928 compaction line, and no Context event recorded a ceiling.
+    let mut writer = crate::thread_store::SessionWriter::append_to_existing(transcript_path)
+        .expect("open legacy context fixture transcript");
+    writer
+        .append_usage(UsageTotals {
+            input_tokens: 800_000,
+            output_tokens: 10_000,
+            cache_tokens: 790_000,
+            estimated_cost_usd: 0.05,
+            service: Default::default(),
+        })
+        .expect("append legacy usage snapshot");
+    drop(writer);
+
+    let resumed_host = RuntimeHost::start().expect("start resumed legacy context host");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "resume legacy context past the line",
+        )
+        .expect("resume legacy context fixture");
+    let surface = resumed.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    assert_eq!(attachment.baseline.snapshot.context.limit_tokens, 768_928);
+    assert_eq!(attachment.baseline.snapshot.context.used_tokens, 768_928);
+
+    // Manual compaction copies the context into its running state, which
+    // the reducer rejects when usage is above the ceiling.
+    let output = committed_surface_value(
+        attachment
+            .client
+            .manual_compact(
+                surface_request_id(),
+                attachment.baseline.snapshot.context.revision,
+            )
+            .expect("start manual compaction"),
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), output.operation_id)
+        .expect("wait manual compaction terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+
+    resumed
+        .shutdown()
+        .expect("shutdown resumed legacy context thread");
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed legacy context host");
+}
+
+#[test]
+fn background_continuation_reuses_pending_response_turn_identity() {
+    let registry = TaskRegistry::new("background-continuation-identity".to_string());
+    let task = registry.create_main_session("continue after approval".to_string());
+    registry.mark_running(&task.id).expect("mark task running");
+    registry
+        .mark_backgrounded(&task.id)
+        .expect("mark task backgrounded");
+
+    let response_turn_id = TurnId::new();
+    let mut response = RuntimeModelResponse::new(
+        ProviderResponse {
+            steps: vec![ProviderStep::ToolCall(ToolRequest {
+                id: "tool-1".to_string(),
+                name: ToolName::TaskList,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            })],
+            assistant_content: Some("I need approval.".to_string()),
+            assistant_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        },
+        response_turn_id.clone(),
+    );
+    response.background_patch = Some(crate::model_response::BackgroundPatchContext {
+        enabled: true,
+        fingerprint: Some([17; 32]),
+    });
+    registry
+        .approval_required_for_pending_provider_response(
+            &task.id,
+            "approval_required".to_string(),
+            response,
+        )
+        .expect("persist pending response");
+    registry
+        .submit_pending_tool_approval_response(&task.id, true)
+        .expect("approve pending tool");
+
+    let mut request = HostedTurnRequest::new("").with_operation_kind(
+        HostedOperationKind::BackgroundContinuation {
+            task_id: task.id.clone(),
+        },
+    );
+    assert_ne!(request.turn_id(), &response_turn_id);
+
