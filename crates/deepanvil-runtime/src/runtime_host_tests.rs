@@ -26742,3 +26742,813 @@ fn surface_goal_max_inner_continuation_is_durable_before_successor_execution() {
                     token_budget: None,
                     input: surface::GoalRunInput::Supplied {
                         request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "make progress, then complete",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit continuing Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let waiter_client = attachment.client;
+    let waiter_operation_id = operation_id.clone();
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = terminal_tx.send(
+            waiter_client.wait_operation_terminal(surface_request_id(), waiter_operation_id),
+        );
+    });
+    let terminal = terminal_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .unwrap_or_else(|_| {
+            panic!(
+                "continued Goal terminal timed out after {} executor calls",
+                executor.calls.load(Ordering::SeqCst)
+            )
+        })
+        .expect("wait continued Goal terminal");
+    let surface::WaitOperationTerminalResult::Terminal { value } = terminal else {
+        panic!("budget-stop continuation did not publish a terminal result");
+    };
+    assert!(
+        matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }),
+        "unexpected terminal after budget-stop continuation: {:?}",
+        value.terminal
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    let snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("continued Goal operation");
+    assert_eq!(operation.generations.len(), 2);
+    assert!(matches!(
+        operation.generations[0].phase,
+        surface::GenerationPhase::Stopped
+    ));
+    assert!(matches!(
+        operation.generations[1].phase,
+        surface::GenerationPhase::Stopped
+    ));
+    let predecessor = &operation.generations[0];
+    let successor = &operation.generations[1];
+    let predecessor_goal = predecessor
+        .goal_identity
+        .as_ref()
+        .expect("predecessor Goal identity");
+    let successor_goal = successor
+        .goal_identity
+        .as_ref()
+        .expect("successor Goal identity");
+    assert_ne!(
+        predecessor_goal.canonical_input_item_id, successor_goal.canonical_input_item_id,
+        "each Goal continuation must own a distinct durable input item"
+    );
+    assert!(
+        snapshot.items.iter().any(|item| {
+            matches!(
+                item,
+                surface::SurfaceItem::UserMessage {
+                    id,
+                    turn_id,
+                    input: surface::SurfaceUserInputState::Resolved { .. },
+                    origin: surface::SurfaceItemOrigin::GoalContinuation,
+                    ..
+                } if id == &successor_goal.canonical_input_item_id
+                    && turn_id == &successor.logical_turn_id
+            )
+        }),
+        "Goal continuation must materialize one resolved GoalContinuation item"
+    );
+    let continuation_request = match &successor.replayability {
+        surface::Replayability::Replayable {
+            request: Some(request),
+            ..
+        } => request,
+        other => panic!("unexpected continuation replayability: {other:?}"),
+    };
+    let continuation_input =
+        resolve_surface_input(continuation_request).expect("resolve continuation capsule");
+    let continuation_number =
+        usize::try_from(successor_goal.outer_turn_count).expect("continuation number");
+    let continuation_prompt = continuation_input.canonical_text.as_str();
+    assert!(
+        continuation_prompt.contains(&format!("[Goal continuation #{continuation_number}]"))
+    );
+    assert!(
+        continuation_prompt
+            .contains("<objective>\ncontinue once before verified completion\n</objective>")
+    );
+    assert!(continuation_prompt.contains("- trigger: budget_stop"));
+    assert!(continuation_prompt.contains("- previous outer-turn status: budget_exhausted"));
+    assert!(continuation_prompt.contains("- previous end reason: budget_stop"));
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Complete { .. })
+    ));
+    let patches = std::iter::from_fn(|| subscription.try_recv())
+        .flat_map(|item| match item {
+            surface::SurfaceSubscriptionItem::Batch { batch } => batch
+                .events
+                .as_slice()
+                .iter()
+                .filter_map(|event| match &event.event {
+                    surface::SurfaceEvent::Goal(envelope) => Some(envelope.patch.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let admitted = patches
+        .iter()
+        .position(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::ContinuationDecided {
+                    decision: surface::GoalContinuationDecision::Admitted { successor, .. },
+                    ..
+                } if successor.operation_fence.generation_id
+                    == surface::SurfaceGenerationId::new(1)
+            )
+        })
+        .expect("typed Goal continuation admitted");
+    let successor_finished = patches
+        .iter()
+        .position(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::OuterTurnFinished {
+                    identity,
+                    next_action: surface::GoalOuterTurnNextAction::Complete,
+                    ..
+                } if identity.operation_fence.generation_id
+                    == surface::SurfaceGenerationId::new(1)
+            )
+        })
+        .expect("Goal successor completed");
+    assert!(admitted < successor_finished);
+    host.shutdown().expect("shutdown continued Goal runtime");
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("restart continued Goal runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "resumed continued Goal",
+        )
+        .expect("resume continued Goal thread");
+    let resumed_snapshot = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+    assert!(matches!(
+        resumed_snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Complete { .. })
+    ));
+    assert_eq!(
+        resumed_snapshot
+            .operation_history
+            .iter()
+            .find(|operation| operation.operation_id == operation_id)
+            .expect("resumed continued Goal operation")
+            .generations
+            .len(),
+        2
+    );
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown resumed continued Goal runtime");
+}
+
+#[test]
+fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalPlanThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start plan-progress Goal runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "plan-only Goal progress",
+        )
+        .expect("start recorded plan-progress Goal thread");
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new("preserve plan-only progress")
+                        .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "update the plan, then finish",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit plan-progress Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait plan-progress Goal terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Succeeded { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    let snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("plan-progress Goal operation");
+    let continuation = operation.generations.get(1).expect("Goal continuation");
+    let request = match &continuation.replayability {
+        surface::Replayability::Replayable {
+            request: Some(request),
+            ..
+        } => request,
+        other => panic!("unexpected continuation replayability: {other:?}"),
+    };
+    let prompt = resolve_surface_input(request)
+        .expect("resolve plan-progress continuation")
+        .canonical_text;
+    assert!(prompt.as_str().contains("- trigger: progress"));
+    assert!(
+        prompt
+            .as_str()
+            .contains("[in_progress] finish typed Goal projection")
+    );
+    assert!(!prompt.as_str().contains("- trigger: gap_feedback"));
+    let goal_id = deepanvil_core::goal_runtime::GoalId::parse(
+        snapshot
+            .goal
+            .as_ref()
+            .expect("plan-progress Goal snapshot")
+            .goal_id
+            .as_str()
+            .to_string(),
+    )
+    .unwrap();
+    let progress_history = GoalStore::load_default()
+        .unwrap()
+        .recent_gap_fingerprints(&goal_id, 3)
+        .unwrap();
+    assert_eq!(progress_history.len(), 2);
+    assert!(
+        progress_history.iter().all(Option::is_none),
+        "typed plan/tool progress must persist NULL barriers, got {progress_history:?}"
+    );
+    host.shutdown()
+        .expect("shutdown plan-progress Goal runtime");
+}
+
+/// Records each turn's prompt and its record of what was typed, then runs
+/// `inner`.
+struct PromptRecordingExecutor<E> {
+    inner: E,
+    prompts: Mutex<Vec<(String, Option<deepanvil_core::conversation::TypedParts>)>>,
+}
+
+impl<E: ThreadOperationExecutor> ThreadOperationExecutor for PromptRecordingExecutor<E> {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((request.prompt().to_string(), request.typed_parts().cloned()));
+        self.inner
+            .run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+#[test]
+fn a_goal_continuation_counts_only_its_objective_as_typed() {
+    use deepanvil_core::conversation::TypedParts;
+
+    let objective = "ship the $deploy:staging fix";
+    let typed = "update the plan, then finish";
+    // The first prompt has text the person did not type after theirs; the
+    // second has no record, as a prompt without an attachment.
+    let first = format!("{typed} [attached: memo]");
+    for record in [Some(TypedParts::one(0..typed.len())), None] {
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_deepanvil_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = Arc::new(PromptRecordingExecutor {
+            inner: SurfaceGoalPlanThenUpdateExecutor {
+                calls: AtomicUsize::new(0),
+            },
+            prompts: Mutex::new(Vec::new()),
+        });
+        let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "a goal's continuation",
+            )
+            .unwrap();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let output = committed_surface_value(
+            attachment
+                .client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new(objective).unwrap(),
+                        token_budget: None,
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest::prompt(
+                                &first,
+                                record.as_ref(),
+                                [],
+                            ),
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), output.operation_id.unwrap())
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { .. }
+        ));
+        let prompts = executor.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert_eq!(prompts[0], (first.clone(), record.clone()));
+        let (continuation, continuation_typed) = &prompts[1];
+        assert!(
+            continuation.starts_with("[Goal continuation #"),
+            "{continuation}"
+        );
+        assert_eq!(
+            continuation_typed
+                .as_ref()
+                .and_then(|typed| typed.parts(continuation)),
+            Some(vec![objective]),
+            "a continuation of a first prompt recorded as {record:?} records {continuation_typed:?}"
+        );
+        host.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn a_goals_later_turns_keep_the_question_offer_of_its_first_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(QuestionOfferRecordingExecutor {
+        inner: SurfaceGoalPlanThenUpdateExecutor {
+            calls: AtomicUsize::new(0),
+        },
+        offers: Mutex::new(Vec::new()),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start Goal runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "Goal question offer",
+        )
+        .expect("start recorded Goal thread");
+    let surface_handle = thread.surface();
+    // This client cannot answer a question, so the first turn does not
+    // offer `ask_user_question`, although the thread config would.
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let _subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription");
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new("keep the question offer").unwrap(),
+                    token_budget: None,
+                    input: supplied_surface_goal_input("update the plan, then finish"),
+                },
+            )
+            .expect("submit Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait Goal terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Succeeded { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(*executor.offers.lock().unwrap(), vec![false, false]);
+    host.shutdown().expect("shutdown Goal runtime");
+}
+
+#[test]
+fn surface_goal_cost_budget_exhaustion_is_usage_limited_not_failed() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalCostBudgetExecutor))
+        .expect("start cost-budget Goal runtime");
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    // Any provider spend crosses a 1-micro cost ceiling.
+    config.budget.max_cost_usd_micros = Some(1);
+    let thread = host
+        .start_thread(config, "cost-budget Goal")
+        .expect("start recorded cost-budget Goal thread");
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "stop exactly at the cost budget",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "respect the configured cost ceiling",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit cost-budget Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait cost-budget Goal terminal");
+    let surface::WaitOperationTerminalResult::Terminal { value } = terminal else {
+        panic!("cost-budget Goal did not publish a terminal result");
+    };
+    assert!(
+        matches!(
+            value.terminal,
+            surface::OperationTerminal::BudgetExhausted {
+                budget: surface::OperationBudget::MonetaryBudgetUsdMicros { .. },
+            }
+        ),
+        "unexpected cost-budget terminal: {:?}",
+        value.terminal
+    );
+    let snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::UsageLimit,
+            ..
+        })
+    ));
+    host.shutdown().expect("shutdown cost-budget Goal runtime");
+}
+
+#[test]
+fn recovered_tool_approval_releases_owner_when_its_surface_detaches() {
+    const SEED: &str = "DEEPANVIL_TEST_RECOVERED_APPROVAL_DETACH_SEED";
+    if let Some(cwd) = std::env::var_os(SEED) {
+        let cwd = PathBuf::from(cwd);
+        let executor = test_support::FakeComputerExecutor::new(
+            deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(executor)).unwrap();
+        let mut config = surface_test_config(cwd.clone(), HistoryMode::Record);
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.computer_use.interactive = true;
+        let thread = host
+            .start_thread(config, "seed recovered approval")
+            .unwrap();
+        let handle = thread.surface();
+        let attachment = fresh_surface_goal_approval_attachment(&handle);
+        let mut subscription = handle.claim_subscription(&attachment.subscription).unwrap();
+        admit_surface_turn(
+            &handle,
+            &attachment,
+            r#"computer {"action":"observe","app":"TextEdit"}"#,
+        );
+        let interaction = collect_requested_surface_interaction(&mut subscription);
+        assert!(
+            interaction
+                .recovery_disposition
+                .restartable_tool_approval_capsule()
+                .unwrap()
+                .is_some()
+        );
+        std::fs::write(cwd.join("session-id"), thread.thread_id()).unwrap();
+        std::process::exit(0);
+    }
+
+    crate::history::with_redirected_deepanvil_home("recovered-approval-detach", |home| {
+        let cwd = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("runtime_host::tests::recovered_tool_approval_releases_owner_when_its_surface_detaches")
+            .arg("--test-threads=2")
+            .env(SEED, cwd.path())
+            .env("DEEPANVIL_HOME", home)
+            .env(crate::test_home_guard::FIXTURE_HOME, home)
+            .env_remove("DEEPANVIL_HOME")
+            .env_remove("DEEPANVIL_INVOKED_AS")
+            .env_remove("DEEPANVIL_NPM_BRIDGE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "seed pending tool approval");
+        let session_id = std::fs::read_to_string(cwd.path().join("session-id")).unwrap();
+        let mut config =
+            surface_test_config(cwd.path().to_owned(), HistoryMode::Resume(session_id));
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.computer_use.interactive = true;
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(config, "recover pending tool approval")
+            .unwrap();
+        let handle = thread.surface();
+        let responder = fresh_surface_goal_approval_attachment(&handle);
+        let interaction = responder
+            .baseline
+            .snapshot
+            .interactions
+            .iter()
+            .find(|view| {
+                view.kind == surface::SurfaceInteractionKind::ToolApproval
+                    && matches!(
+                        view.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+            })
+            .expect("pending recovered tool approval");
+        let operation_id = interaction.fence.operation_id.clone();
+        assert!(
+            thread
+                .surface_actor_probe_for_test(operation_id.clone())
+                .unwrap()
+                .cold_recovery_tool_approval_owner
+        );
+        // A by-ID answer assigns the recovered route before validating the answer kind.
+        let route_only = responder
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id.clone(),
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Cancel,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            route_only,
+            surface::MutationReply::Uncommitted { .. }
+        ));
+        detach_surface_attachment(&handle, &responder);
+
+        let observer = fresh_surface_attachment(&handle);
+        let snapshot = &observer.baseline.snapshot;
+        assert!(
+            snapshot.interactions.iter().any(|view| {
+                view.interaction_id == interaction.interaction_id
+                    && matches!(
+                        view.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Cancelled {
+                            reason: surface::InteractionCancelReason::CapabilityUnavailable,
+                        }
+                    )
+            }),
+            "detach must cancel the recovered interaction"
+        );
+        let owner_remains = thread
+            .surface_actor_probe_for_test(operation_id.clone())
+            .unwrap()
+            .cold_recovery_tool_approval_owner;
+        let terminal = snapshot.operation_history.iter().any(|operation| {
+            operation.operation_id == operation_id && operation.terminal.is_some()
+        });
+        let compact = observer
+            .client
+            .manual_compact(surface_request_id(), snapshot.context.revision);
+        let compact_error = compact.as_ref().err();
+        assert!(
+            !owner_remains
+                && terminal
+                && matches!(compact, Ok(surface::MutationReply::Committed { .. })),
+            "after detach: owner remains={owner_remains}, operation terminal={terminal}, compact error={compact_error:?}"
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn computer_surface_approval_projects_resolved_bundle_without_mutating_provider_identity() {
+    crate::history::with_redirected_deepanvil_home("computer-surface-approval", |_| {
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = test_support::FakeComputerExecutor::new(
+            deepanvil_computer_use::fake::FakeDesktop::with_textedit(),
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(executor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.computer_use.interactive = true;
+        let thread = host
+            .start_thread(config, "computer surface approval")
+            .unwrap();
+        let handle = thread.surface();
+        let attachment = fresh_surface_goal_approval_attachment(&handle);
+        let mut subscription = handle.claim_subscription(&attachment.subscription).unwrap();
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(
+                        &attachment.baseline.snapshot,
+                        r#"computer {"action":"observe","app":"TextEdit"}"#,
+                    ),
+                )
+                .unwrap(),
+        );
+        let operation_id = reserved.operation_id.clone();
+        committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    operation_id.clone(),
+                    reserved.lease.lease_id,
+                )
+                .unwrap(),
+        );
+        let interaction = collect_requested_surface_interaction(&mut subscription);
+        let surface::SurfaceInteractionRequest::ToolApproval { tool, .. } =
+            &interaction.request
+        else {
+            panic!("expected computer tool approval");
+        };
+        assert_eq!(
+            tool.target.as_ref().map(surface::DisplayText::as_str),
+            Some("com.apple.TextEdit")
+        );
+        assert_eq!(serde_json::to_value(tool.action).unwrap(), "Computer");
+        let snapshot = fresh_surface_attachment(&handle).baseline.snapshot;
+        let committed = snapshot
+            .tools
+            .iter()
+            .find(|entry| entry.request.tool_call_id == tool.tool_call_id)
+            .unwrap();
+        assert_eq!(committed.request.target, None);
+        assert_eq!(committed.request.raw_arguments, tool.raw_arguments);
+        let mut replay_snapshot = (*snapshot).clone();
+        replay_snapshot.interactions.clear();
+        let reduce = |view: surface::SurfaceInteractionView| {
+            let batch = runtime_surface_event_batch(
+                &replay_snapshot,
+                vec![(
+                    surface::SurfaceScope::Generation {
+                        fence: view.fence.clone(),
+                    },
+                    surface::SurfaceEvent::Interaction(surface::InteractionPatch::Requested {
+                        interaction: view,
+                    }),
+                )],
+                None,
+            );
+            surface::reduce_batch(
+                surface::SurfaceReduceMode::Rematerialization,
+                &surface::SurfaceReducerState::new(replay_snapshot.clone()),
+                &batch,
+            )
+        };
+        assert!(matches!(
+            reduce(interaction.clone()),
+            surface::SurfaceReduceResult::Applied { .. }
+        ));
+        for change in [
+            "app",
+            "secure",
+            "arguments",
+            "id",
+            "turn",
+            "response",
+            "action",
+            "capsule",
+        ] {
+            let mut tampered = interaction.clone();
+            let surface::SurfaceInteractionRequest::ToolApproval { tool, .. } =
+                &mut tampered.request
+            else {
+                unreachable!()
+            };
+            match change {
+                "app" => tool.target = Some(surface::DisplayText::new("com.apple.calculator")),
+                "secure" => {
+                    tool.target = Some(surface::DisplayText::new("com.apple.TextEdit#secure"))
+                }
+                "arguments" => tool.raw_arguments = surface::DisplayText::new("{}"),
+                "id" => {
