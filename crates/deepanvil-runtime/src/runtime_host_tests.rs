@@ -27552,3 +27552,813 @@ fn computer_surface_approval_projects_resolved_bundle_without_mutating_provider_
                 }
                 "arguments" => tool.raw_arguments = surface::DisplayText::new("{}"),
                 "id" => {
+                    tool.tool_call_id =
+                        surface::SurfaceToolCallId::try_new("different-call").unwrap()
+                }
+                "turn" => tool.turn_id = surface::SurfaceTurnId::new(),
+                "response" => tool.source_response_id = None,
+                "action" => tool.action = surface::SurfaceToolAction::Shell,
+                "capsule" => {
+                    tampered.recovery_disposition =
+                        surface::InteractionUnavailableDisposition::FailOperation
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(
+                    reduce(tampered),
+                    surface::SurfaceReduceResult::Rejected { .. }
+                ),
+                "{change}"
+            );
+        }
+        // Replay a serialized prechange checkpoint: both the provider
+        // identity and approval presentation recorded Shell/None.
+        let capsule = interaction
+            .recovery_disposition
+            .restartable_tool_approval_capsule()
+            .unwrap()
+            .unwrap();
+        let surface::DurableInteractionContinuationIntent::ToolInvocation(current_intent) =
+            capsule.intent().unwrap()
+        else {
+            unreachable!()
+        };
+        let mut legacy_snapshot = replay_snapshot.clone();
+        let legacy_tool = &mut legacy_snapshot
+            .tools
+            .iter_mut()
+            .find(|entry| entry.request.tool_call_id == tool.tool_call_id)
+            .unwrap()
+            .request;
+        legacy_tool.action = surface::SurfaceToolAction::Shell;
+        let legacy_tool = legacy_tool.clone();
+        let legacy_authority = ThreadActor::surface_authority_for_tool(
+            &legacy_snapshot,
+            &interaction.fence,
+            &legacy_tool,
+        )
+        .unwrap();
+        let mut legacy = interaction.clone();
+        let surface::SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = &mut legacy.request
+        else {
+            unreachable!()
+        };
+        *tool = legacy_tool.clone();
+        *authority = legacy_authority.clone();
+        let legacy_intent =
+            surface::ToolInvocationIntent::before_invocation(legacy_tool, legacy_authority)
+                .with_computer_approval(current_intent.computer_approval().unwrap().clone());
+        let legacy_capsule =
+            surface::DurableInteractionContinuationCapsule::try_new_restartable(
+                legacy.interaction_id.clone(),
+                legacy.fence.clone(),
+                legacy.request.clone(),
+                surface::Sha256Digest::new([1; 32]),
+                surface::DurableInteractionContinuationIntent::ToolInvocation(legacy_intent),
+            )
+            .unwrap();
+        let legacy_capsule = surface::DurableInteractionContinuationCapsule::decode(
+            &legacy_capsule.encode().unwrap(),
+        )
+        .unwrap();
+        legacy_capsule.validate().unwrap();
+        legacy.request = legacy_capsule.request().to_surface_request();
+        legacy.recovery_disposition =
+            surface::InteractionUnavailableDisposition::restartable_tool_approval(
+                &legacy_capsule,
+            )
+            .unwrap();
+        let legacy_batch = runtime_surface_event_batch(
+            &legacy_snapshot,
+            vec![(
+                surface::SurfaceScope::Generation {
+                    fence: legacy.fence.clone(),
+                },
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::Requested {
+                    interaction: legacy,
+                }),
+            )],
+            None,
+        );
+        assert!(matches!(
+            surface::reduce_batch(
+                surface::SurfaceReduceMode::Rematerialization,
+                &surface::SurfaceReducerState::new(legacy_snapshot),
+                &legacy_batch
+            ),
+            surface::SurfaceReduceResult::Applied { .. }
+        ));
+        committed_surface_value(
+            attachment
+                .client
+                .respond_interaction_by_id(
+                    surface_request_id(),
+                    interaction.interaction_id,
+                    surface::SurfaceClientInteractionAnswer::ToolApproval {
+                        decision: surface::SurfaceAllowDeny::Allow,
+                    },
+                )
+                .unwrap(),
+        );
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .unwrap();
+        assert!(
+            matches!(terminal, surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }))
+        );
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn surface_goal_tool_approval_settles_allow_once() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let marker_path = std::fs::canonicalize(cwd.path())
+        .unwrap()
+        .join("goal-approval-allowed");
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalApprovalExecutor {
+        marker_path: marker_path.clone(),
+    }))
+    .expect("start Goal approval runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "typed Goal approval allow",
+        )
+        .expect("start recorded Goal approval thread");
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_goal_approval_attachment(&surface_handle);
+    let mut subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim Goal approval subscription");
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "complete after one allowed Goal tool",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: supplied_surface_goal_input(
+                        "request one approval and complete when allowed",
+                    ),
+                },
+            )
+            .expect("submit allowed Goal approval operation"),
+    );
+    let operation_id = output.operation_id.expect("Goal approval operation id");
+    let goal_id = output
+        .goal
+        .as_ref()
+        .expect("Goal mutation returns Goal projection")
+        .goal_id
+        .clone();
+    let interaction = collect_requested_surface_interaction(&mut subscription);
+    assert!(matches!(
+        interaction.request,
+        surface::SurfaceInteractionRequest::ToolApproval { .. }
+    ));
+    committed_surface_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id,
+                surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                },
+            )
+            .expect("allow Goal tool approval"),
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait allowed Goal terminal");
+    let surface::WaitOperationTerminalResult::Terminal { value } = terminal else {
+        panic!("allowed Goal terminal wait timed out");
+    };
+    assert!(
+        matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }),
+        "unexpected allowed Goal terminal: {:?}",
+        value.terminal
+    );
+    let snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    let goal = snapshot
+        .goal
+        .as_ref()
+        .expect("settled Goal remains visible");
+    assert!(matches!(
+        goal.state,
+        surface::SurfaceGoalState::Complete { .. }
+    ));
+    assert!(
+        goal.current_run.is_none(),
+        "settled Goal run must be terminal"
+    );
+    assert!(marker_path.exists(), "allowed Goal tool must execute once");
+    assert_eq!(goal.usage.charged_input_tokens, 7);
+    assert_eq!(goal.usage.output_tokens, 3);
+    let goal_id = deepanvil_core::goal_runtime::GoalId::parse(goal_id.as_str()).unwrap();
+    let audit = GoalStore::load_default()
+        .unwrap()
+        .audit_snapshot(&goal_id)
+        .unwrap();
+    assert_eq!(audit.outer_turns, 1);
+    assert_eq!(audit.usage_events, 1);
+    assert_eq!(audit.in_flight_runs, 0);
+    host.shutdown().expect("shutdown allowed Goal runtime");
+}
+
+#[test]
+fn surface_goal_approval_denial_pauses_and_resumes_fresh() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let marker_path = std::fs::canonicalize(cwd.path())
+        .unwrap()
+        .join("goal-approval-denied");
+    let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalApprovalExecutor {
+        marker_path: marker_path.clone(),
+    }))
+    .expect("start Goal approval runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "typed Goal approval denial",
+        )
+        .expect("start recorded Goal approval thread");
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_goal_approval_attachment(&surface_handle);
+    let mut subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim Goal approval subscription");
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "settle approval denial as a typed Goal stop",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: supplied_surface_goal_input(
+                        "request one approval and stop when denied",
+                    ),
+                },
+            )
+            .expect("submit Goal approval operation"),
+    );
+    let initial_run = output
+        .goal
+        .as_ref()
+        .and_then(|goal| goal.current_run.as_ref())
+        .expect("Goal mutation starts a live run")
+        .clone();
+    let operation_id = output.operation_id.expect("Goal approval operation id");
+    let goal_id = output
+        .goal
+        .as_ref()
+        .expect("Goal mutation returns Goal projection")
+        .goal_id
+        .clone();
+    let interaction = collect_requested_surface_interaction(&mut subscription);
+    assert!(matches!(
+        interaction.request,
+        surface::SurfaceInteractionRequest::ToolApproval { .. }
+    ));
+    let denied_operation_fence = interaction.fence.clone();
+    committed_surface_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id,
+                surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: surface::SurfaceAllowDeny::Deny,
+                },
+            )
+            .expect("deny Goal tool approval"),
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait denied Goal terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                surface::OperationTerminal::Failed {
+                    class: surface::FailureClass::LegacyApprovalRequired,
+                    ..
+                }
+            )
+    ));
+    let snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    let goal = snapshot
+        .goal
+        .as_ref()
+        .expect("settled Goal remains visible");
+    assert!(matches!(
+        goal.state,
+        surface::SurfaceGoalState::Paused { .. }
+    ));
+    assert!(
+        goal.current_run.is_none(),
+        "settled Goal run must be terminal"
+    );
+    assert!(!marker_path.exists(), "denied Goal tool must not execute");
+    let goal_finished = std::iter::from_fn(|| subscription.try_recv())
+        .flat_map(|item| match item {
+            surface::SurfaceSubscriptionItem::Batch { batch } => batch
+                .events
+                .as_slice()
+                .iter()
+                .filter_map(|event| match &event.event {
+                    surface::SurfaceEvent::Goal(patch) => Some(patch.patch.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .any(|patch| {
+            matches!(
+                patch,
+                surface::GoalPatch::OuterTurnFinished {
+                    status: surface::GoalOuterTurnStatus::ApprovalRequired,
+                    ..
+                }
+            )
+        });
+    assert!(
+        goal_finished,
+        "approval denial must remain typed at the Goal outer-turn boundary"
+    );
+    assert_eq!(goal.usage.charged_input_tokens, 7);
+    assert_eq!(goal.usage.output_tokens, 3);
+    let goal_id = deepanvil_core::goal_runtime::GoalId::parse(goal_id.as_str()).unwrap();
+    let audit = GoalStore::load_default()
+        .unwrap()
+        .audit_snapshot(&goal_id)
+        .unwrap();
+    assert_eq!(audit.outer_turns, 1);
+    assert_eq!(audit.usage_events, 1);
+    assert_eq!(audit.in_flight_runs, 0);
+
+    let resume_fence = surface::SurfaceGoalFence {
+        goal_id: goal.goal_id.clone(),
+        goal_revision: goal.goal_revision,
+        goal_owner_epoch: goal.goal_owner_epoch,
+    };
+    let resumed = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::ResumeAndRun {
+                    fence: resume_fence,
+                    input: supplied_surface_goal_input(
+                        "resume explicitly and allow the fresh operation",
+                    ),
+                },
+            )
+            .expect("resume denied Goal explicitly"),
+    );
+    let resumed_operation_id = resumed
+        .operation_id
+        .expect("resumed Goal approval operation id");
+    let resumed_run = resumed
+        .goal
+        .as_ref()
+        .and_then(|goal| goal.current_run.as_ref())
+        .expect("resumed Goal starts a live run");
+    assert_ne!(resumed_run.goal_run_id, initial_run.goal_run_id);
+    assert_ne!(resumed_operation_id, operation_id);
+
+    let resumed_interaction = collect_requested_surface_interaction(&mut subscription);
+    assert_eq!(resumed_interaction.fence.operation_id, resumed_operation_id);
+    assert_ne!(resumed_interaction.fence, denied_operation_fence);
+    committed_surface_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                resumed_interaction.interaction_id,
+                surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                },
+            )
+            .expect("allow resumed Goal tool approval"),
+    );
+    let resumed_terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), resumed_operation_id)
+        .expect("wait resumed Goal terminal");
+    let surface::WaitOperationTerminalResult::Terminal { value } = resumed_terminal else {
+        panic!("resumed Goal terminal wait timed out");
+    };
+    let surface::OperationTerminal::Succeeded { usage } = value.terminal else {
+        panic!("resumed Goal did not succeed");
+    };
+    assert_eq!(usage.input_tokens, 7);
+    assert_eq!(usage.output_tokens, 3);
+    let resumed_snapshot = fresh_surface_attachment(&surface_handle).baseline.snapshot;
+    let resumed_goal = resumed_snapshot
+        .goal
+        .as_ref()
+        .expect("resumed Goal remains visible");
+    assert!(matches!(
+        resumed_goal.state,
+        surface::SurfaceGoalState::Complete { .. }
+    ));
+    assert!(resumed_goal.current_run.is_none());
+    assert!(
+        marker_path.exists(),
+        "denied tool may execute only after an explicit fresh resume and Allow"
+    );
+    let final_audit = GoalStore::load_default()
+        .unwrap()
+        .audit_snapshot(&goal_id)
+        .unwrap();
+    let stored_goal = GoalStore::load_default()
+        .unwrap()
+        .get_by_session(thread.thread_id())
+        .unwrap()
+        .expect("resumed Goal remains stored");
+    assert_eq!(resumed_goal.usage.charged_input_tokens, 14);
+    assert_eq!(resumed_goal.usage.output_tokens, 6);
+    assert_eq!(stored_goal.usage.charged_input_tokens, 14);
+    assert_eq!(stored_goal.usage.output_tokens, 6);
+    assert_eq!(final_audit.outer_turns, 2);
+    assert_eq!(final_audit.usage_events, 2);
+    assert_eq!(final_audit.in_flight_runs, 0);
+    host.shutdown().expect("shutdown Goal approval runtime");
+}
+
+#[test]
+fn prepared_surface_goal_continuation_recovers_without_reexecuting_successor() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start prepared Goal continuation runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "recover prepared Goal continuation",
+        )
+        .expect("start prepared Goal continuation thread");
+    let session_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load prepared Goal continuation thread")
+        .path;
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let initial_cursor = attachment.baseline.cursor.clone();
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failure_once(
+        transcript_path.clone(),
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "recover an admitted continuation conservatively",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "admit one continuation before restart",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit prepared Goal continuation"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let checkpoint_observed =
+        surface::JsonlSurfaceCommitLedger::wait_for_terminal_checkpoint_failure(
+            transcript_path.clone(),
+            Duration::from_secs(15),
+        );
+    assert!(
+        checkpoint_observed,
+        "Goal continuation did not reach the injected checkpoint failure"
+    );
+    let recovered =
+        surface::JsonlSurfaceCommitLedger::new(&transcript_path, initial_cursor.clone())
+            .recover_batches()
+            .expect("read prepared Goal continuation");
+    let prepared = recovered
+        .prepared
+        .filter(|batch| {
+            batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Goal(surface::GoalPatchEnvelope {
+                        patch: surface::GoalPatch::ContinuationDecided {
+                            decision: surface::GoalContinuationDecision::Admitted { .. },
+                            ..
+                        },
+                        ..
+                    })
+                )
+            })
+        })
+        .expect("injected checkpoint failure must retain the prepared Goal continuation");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    let prepared_commit = prepared.commit_class.clone();
+    let prepared_digest = prepared.batch_digest.clone();
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait reconciled Goal continuation terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Failed { .. },
+                ..
+            }
+        }
+    ));
+    host.shutdown()
+        .expect("shutdown live-reconciled Goal continuation runtime");
+
+    let resumed_executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(1),
+    });
+    let resumed_host = RuntimeHost::start_with_executor(resumed_executor.clone())
+        .expect("restart prepared Goal continuation runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "resumed prepared Goal continuation",
+        )
+        .expect("resume prepared Goal continuation");
+    let resumed_attachment = fresh_surface_attachment_with_capabilities(
+        &resumed.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let snapshot = resumed_attachment.baseline.snapshot.clone();
+    assert_eq!(
+        resumed_executor.calls.load(Ordering::SeqCst),
+        1,
+        "restart must not execute a reserved Goal successor"
+    );
+    assert!(
+        matches!(
+            snapshot.goal.as_ref().map(|goal| &goal.state),
+            Some(surface::SurfaceGoalState::Paused {
+                reason: surface::SurfaceGoalPauseReason::Recovery,
+                ..
+            })
+        ),
+        "unexpected recovered Goal state: {:?}",
+        snapshot.goal.as_ref().map(|goal| &goal.state)
+    );
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("terminal continued Goal operation");
+    assert_eq!(operation.generations.len(), 2);
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    let recovered = surface::JsonlSurfaceCommitLedger::new(transcript_path, initial_cursor)
+        .recover_batches()
+        .expect("read recovered Goal continuation ledger");
+    assert!(recovered.prepared.is_none());
+    let exact = recovered
+        .committed
+        .iter()
+        .find(|batch| batch.commit_class == prepared_commit)
+        .expect("prepared Goal continuation commit recovered exactly");
+    assert_eq!(exact.batch_digest, prepared_digest);
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown restarted Goal continuation runtime");
+}
+
+#[test]
+fn unappended_surface_goal_continuation_terminalizes_live_and_restarts_exactly() {
+    let _env = crate::history::lock_test_env();
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start unappended Goal continuation runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "recover unappended Goal continuation",
+        )
+        .expect("start unappended Goal continuation thread");
+    let session_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load unappended Goal continuation thread")
+        .path;
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    surface::JsonlSurfaceCommitLedger::inject_goal_continuation_append_failure_once(
+        transcript_path.clone(),
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new(
+                        "recover an unappended continuation conservatively",
+                    )
+                    .unwrap(),
+                    token_budget: None,
+                    input: surface::GoalRunInput::Supplied {
+                        request: surface::SurfaceInputRequest {
+                            blocks: surface::NonEmptyVec::try_new(vec![
+                                surface::SurfaceInputRequestBlock::Text {
+                                    text: surface::DisplayText::new(
+                                        "persist continuation before surface append",
+                                    ),
+                                },
+                            ])
+                            .unwrap(),
+                            typed: None,
+                        },
+                    },
+                },
+            )
+            .expect("submit unappended Goal continuation"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait live Goal recovery terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Failed { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    let live_snapshot = fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot;
+    assert!(matches!(
+        live_snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::Recovery,
+            ..
+        })
+    ));
+    assert!(live_snapshot.operation_history.iter().any(|operation| {
+        operation.operation_id == operation_id
+            && matches!(operation.phase, surface::OperationPhase::Terminal)
+    }));
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    host.shutdown()
+        .expect("shutdown live-recovered Goal continuation runtime");
+
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("restart live-recovered Goal continuation runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.clone()),
+            ),
+            "restart live-recovered Goal continuation",
+        )
+        .expect("resume live-recovered Goal continuation");
+    let snapshot = fresh_surface_attachment(&resumed.surface())
+        .baseline
+        .snapshot;
+    assert!(matches!(
+        snapshot.goal.as_ref().map(|goal| &goal.state),
+        Some(surface::SurfaceGoalState::Paused {
+            reason: surface::SurfaceGoalPauseReason::Recovery,
+            ..
+        })
+    ));
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("restarted live-recovered Goal operation");
+    assert_eq!(operation.generations.len(), 1);
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    assert!(
+        GoalStore::load_default()
+            .unwrap()
+            .pending_surface_mutations(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+    resumed_host
+        .shutdown()
+        .expect("shutdown restarted Goal recovery runtime");
+}
+
+#[test]
+fn surface_goal_store_finish_failure_terminalizes_live_and_restarts_exactly() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(SurfaceGoalContinueThenUpdateExecutor {
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone())
+        .expect("start Goal store-failure runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "recover Goal store finish failure",
+        )
+        .expect("start Goal store-failure thread");
+    let session_id = thread.thread_id().to_string();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    crate::goal_actor::inject_surface_outer_turn_finish_failure_once(&session_id);
+    let output = committed_surface_value(
