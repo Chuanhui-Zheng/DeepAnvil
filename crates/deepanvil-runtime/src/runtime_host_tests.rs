@@ -4864,3 +4864,814 @@ fn surface_stream_redaction_is_chunk_boundary_safe() {
 
 struct GatedSuccessExecutor {
     entered: SyncSender<()>,
+    release: Mutex<Receiver<()>>,
+}
+
+struct SuspendThenResumeExecutor {
+    calls: AtomicUsize,
+    entered: SyncSender<usize>,
+}
+
+/// Like `SuspendThenResumeExecutor`, but each run also reports whether its
+/// turn offers `ask_user_question`.
+struct SuspendThenReportQuestionOfferExecutor {
+    calls: AtomicUsize,
+    offered: SyncSender<(usize, bool)>,
+}
+
+struct CancelAwareShutdownExecutor {
+    entered: SyncSender<()>,
+    cancel_observed: SyncSender<()>,
+    completed: SyncSender<()>,
+}
+
+#[cfg(unix)]
+struct ForegroundTaskTreeCancelExecutor {
+    ready: SyncSender<ForegroundTaskTreeFixture>,
+}
+
+#[cfg(unix)]
+struct ForegroundTaskTreeFixture {
+    registry: TaskRegistry,
+    root_id: String,
+    child_id: String,
+    grandchild_id: String,
+    detached_id: String,
+    child_pid: u32,
+    grandchild_pid: u32,
+    detached_pid: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ForegroundTaskTreeFixture {
+    fn drop(&mut self) {
+        let _ = self.registry.request_stop_tree(&self.root_id);
+        let _ = self.registry.request_stop(&self.detached_id);
+    }
+}
+
+struct QueuedInteractionShutdownExecutor {
+    entered: SyncSender<()>,
+    release_interaction: Mutex<Receiver<()>>,
+    interaction_result: SyncSender<io::Result<Option<String>>>,
+    completed: SyncSender<()>,
+}
+
+struct RoundRobinShutdownExecutor {
+    entered: SyncSender<String>,
+    completed: SyncSender<String>,
+}
+
+struct DispatchFairShutdownExecutor {
+    entered: SyncSender<String>,
+    shutdown_observed: SyncSender<String>,
+    completed: SyncSender<String>,
+    blocked_release: Mutex<Receiver<()>>,
+}
+
+struct ExactSelectorUserInputExecutor {
+    answer_tx: SyncSender<Option<String>>,
+}
+
+struct HeadlessMcpInteractionExecutor {
+    response_tx: SyncSender<deepanvil_mcp::McpElicitationResponse>,
+}
+
+struct SequentialUserInputExecutor {
+    first_answer_tx: SyncSender<Option<String>>,
+    second_answer_tx: SyncSender<Option<String>>,
+    continue_second: Mutex<Receiver<()>>,
+}
+
+struct ImmediateSecondUserInputExecutor {
+    first_answer_tx: SyncSender<Option<String>>,
+    second_result_tx: SyncSender<io::Result<Option<String>>>,
+}
+
+struct SlowSubscriberUserInputExecutor {
+    entered: SyncSender<()>,
+    release: Mutex<Receiver<()>>,
+    answer_tx: SyncSender<Option<String>>,
+}
+
+fn user_input_text(
+    response: Option<crate::lifecycle::RuntimeUserInputResponse>,
+) -> Option<String> {
+    match response {
+        Some(crate::lifecycle::RuntimeUserInputResponse::Chat { message }) => Some(message),
+        Some(crate::lifecycle::RuntimeUserInputResponse::Submitted { answers }) => {
+            answers.into_iter().flat_map(|answer| answer.answers).next()
+        }
+        None => None,
+    }
+}
+
+struct ProviderResponseCheckpointRetryExecutor;
+
+struct RetainedCapabilityShutdownExecutor {
+    result: SyncSender<(bool, io::ErrorKind)>,
+}
+
+struct WrongKindCapabilityExecutor {
+    result: SyncSender<io::ErrorKind>,
+}
+
+struct OutputWriterExecutor;
+
+struct SurfaceGoalUpdateExecutor;
+
+struct SurfaceGoalContinueThenUpdateExecutor {
+    calls: AtomicUsize,
+}
+
+struct SurfaceGoalPlanThenUpdateExecutor {
+    calls: AtomicUsize,
+}
+
+/// Records whether each turn offers `ask_user_question`, then runs `inner`.
+struct QuestionOfferRecordingExecutor<E> {
+    inner: E,
+    offers: Mutex<Vec<bool>>,
+}
+
+struct SurfaceGoalCostBudgetExecutor;
+
+struct SurfaceGoalApprovalExecutor {
+    marker_path: PathBuf,
+}
+
+struct SharedOutputWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for SharedOutputWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SettingsConfigExecutor {
+    observed_model: SyncSender<String>,
+}
+
+struct SettingsConfigSnapshotExecutor {
+    observed: SyncSender<(String, ApprovalMode, deepanvil_core::config::ReasoningEffort)>,
+}
+
+struct DynamicExecutionPolicyExecutor {
+    observed: SyncSender<(
+        u64,
+        ApprovalMode,
+        deepanvil_core::capability::ExecutionProfile,
+        crate::shell_session::ShellSandboxMode,
+    )>,
+    release: Mutex<Receiver<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum ExactSelectorCorruption {
+    Revision,
+    ResponseToken,
+    RouteEpoch,
+    OperationFence,
+    GrantToken,
+}
+
+struct HeldToolImageExecutor {
+    recorded: SyncSender<()>,
+    release: Mutex<Receiver<()>>,
+}
+
+impl ThreadOperationExecutor for HeldToolImageExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let image = deepanvil_core::tool_images::tool_image(
+            "image/png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+        ).unwrap();
+        let request = deepanvil_core::tool_types::ToolRequest {
+            id: "running-call".to_string(),
+            name: deepanvil_core::tool_types::ToolName::ReadFile,
+            action: deepanvil_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let result = deepanvil_core::tool_types::ToolResult::completed(
+            &request,
+            "[1 image attached]".to_string(),
+            false,
+        )
+        .with_images(vec![image]);
+        assert!(thread.session().surface_commit_path().is_none());
+        crate::session::record_tool_result_for_agent(
+            thread.session_mut().conversation_mut(),
+            None,
+            &result,
+            false,
+        )?;
+        self.recorded.send(()).unwrap();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .unwrap();
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+#[test]
+fn tool_result_images_are_live_during_an_active_turn_without_history() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (recorded_tx, recorded_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(HeldToolImageExecutor {
+        recorded: recorded_tx,
+        release: Mutex::new(release_rx),
+    }))
+    .unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+            "running screenshot without history",
+        )
+        .unwrap();
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("capture and hold"), io::sink())
+        .unwrap();
+    recorded_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    assert!(matches!(
+        thread.state().unwrap(),
+        RuntimeThreadState::Running { .. }
+    ));
+    let images = thread.tool_result_images("running-call").unwrap();
+    assert!(matches!(
+        thread.state().unwrap(),
+        RuntimeThreadState::Running { .. }
+    ));
+    release_tx.send(()).unwrap();
+    assert!(operation.wait_timeout(SURFACE_TEST_TIMEOUT).is_some());
+    let expected = deepanvil_core::tool_images::tool_image(
+        "image/png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+    ).unwrap();
+    assert_eq!(images, vec![expected]);
+    host.shutdown().unwrap();
+}
+
+struct ToolImageExecutor;
+
+impl ThreadOperationExecutor for ToolImageExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        thread
+            .session_mut()
+            .writer_mut()
+            .unwrap()
+            .enter_turn(request.turn_id().clone());
+        use base64::Engine as _;
+        for index in 1..=4 {
+            let message = Message::Tool {
+                tool_call_id: format!("call-{index}"),
+                content: "[1 image attached]".to_string(),
+                images: vec![ImageInput {
+                    source: ImageSource::Base64 {
+                        media_type: "image/png".to_string(),
+                        data: base64::engine::general_purpose::STANDARD.encode([index; 32]),
+                    },
+                    detail: ImageDetail::High,
+                }],
+                terminal: None,
+                pinned: false,
+            };
+            thread
+                .session_mut()
+                .writer_mut()
+                .unwrap()
+                .append_message(&message)?;
+            thread
+                .session_mut()
+                .conversation_mut()
+                .messages
+                .push(message);
+            deepanvil_core::tool_images::keep_newest_tool_images(
+                &mut thread.session_mut().conversation_mut().messages,
+                deepanvil_core::tool_images::MAX_REQUEST_TOOL_IMAGES,
+            );
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+#[test]
+fn tool_result_images_come_from_the_live_conversation_then_from_history() {
+    use base64::Engine as _;
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(ToolImageExecutor)).unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "tool image preview",
+        )
+        .unwrap();
+    thread
+        .start_turn(
+            HostedTurnRequest::new("capture four screenshots"),
+            io::sink(),
+        )
+        .unwrap()
+        .wait();
+    let snapshot = thread.snapshot().unwrap();
+    let first = snapshot.conversation().messages.iter().find(|message| {
+        matches!(message, Message::Tool { tool_call_id, .. } if tool_call_id == "call-1")
+    }).unwrap();
+    assert!(matches!(first, Message::Tool { images, .. } if images.is_empty()));
+    for (call_id, byte) in [("call-4", 4), ("call-1", 1)] {
+        let images = thread.tool_result_images(call_id).unwrap();
+        assert_eq!(images.len(), 1);
+        let ImageSource::Base64 { data, .. } = &images[0].source else {
+            panic!("preview must return the image bytes");
+        };
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+            vec![byte; 32]
+        );
+    }
+    assert!(
+        thread
+            .tool_result_images("missing-call")
+            .unwrap()
+            .is_empty()
+    );
+    let path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap()
+        .path;
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"invalid record\n").unwrap();
+    // Recent images must still preview when the history cannot be read.
+    assert_eq!(thread.tool_result_images("call-4").unwrap().len(), 1);
+    assert!(thread.tool_result_images("call-1").is_err());
+    std::fs::write(&path, saved).unwrap();
+    host.shutdown().unwrap();
+}
+
+struct PanicExecutor;
+
+impl ThreadOperationExecutor for PanicExecutor {
+    fn run_turn(
+        &self,
+        _thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        panic!("recovered terminal operation must not execute")
+    }
+}
+
+impl ThreadOperationExecutor for ProviderResponseCheckpointRetryExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let turn_request = request.thread_turn_request(generation);
+        let ingress = turn_request
+            .provider_response_ingress()
+            .expect("typed generation installs provider response ingress");
+        ingress.commit_response(&mut RuntimeModelResponse::new(
+            ProviderResponse {
+                steps: Vec::new(),
+                assistant_content: Some("checkpoint retry succeeded".to_string()),
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: Some(deepanvil_core::provider_types::Usage {
+                    input_tokens: 151_063,
+                    output_tokens: 12_345,
+                    cache_tokens: 140_000,
+                }),
+            },
+            request.turn_id().clone(),
+        ))?;
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for RetainedCapabilityShutdownExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let path = test_absolute_path("deepanvil-runtime-host-notes.txt");
+        let tool = ToolRequest {
+            id: "retained-capability-shutdown".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: Some(path.display().to_string()),
+            raw_arguments: Some(serde_json::json!({ "path": path }).to_string()),
+        };
+        let turn_request = request.thread_turn_request(generation);
+        let ingress = turn_request
+            .provider_response_ingress()
+            .expect("typed ACP operation provides response ingress");
+        ingress.commit_response(&mut RuntimeModelResponse::new(
+            ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool.clone())],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+                    id: tool.id.clone(),
+                    function_name: tool.name.as_str().to_string(),
+                    arguments: tool.raw_arguments.clone().unwrap_or_default(),
+                }],
+                usage: None,
+            },
+            request.turn_id().clone(),
+        ))?;
+        match generation.read_text_file_from_acp_client(&tool, path, None, None) {
+            Ok(content) => {
+                ingress.commit_tool_result(&ToolResult::completed(&tool, content, false))?;
+                thread.lifecycle_mut().finish_task(RunStatus::Success);
+                Ok(RunStatus::Success.into())
+            }
+            Err(error) => {
+                let _ = self.result.send((cancel.is_cancelled(), error.kind()));
+                if cancel.is_cancelled() {
+                    Ok(RunStatus::Cancelled.into())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+impl ThreadOperationExecutor for WrongKindCapabilityExecutor {
+    fn run_turn(
+        &self,
+        _thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let tool = ToolRequest {
+            id: "wrong-kind-capability".to_string(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some("printf".to_string()),
+            raw_arguments: Some(r#"{"command":"printf","args":["hello"]}"#.to_string()),
+        };
+        let turn_request = request.thread_turn_request(generation);
+        let ingress = turn_request
+            .provider_response_ingress()
+            .expect("typed ACP operation provides response ingress");
+        ingress.commit_response(&mut RuntimeModelResponse::new(
+            ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool.clone())],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+                    id: tool.id.clone(),
+                    function_name: tool.name.as_str().to_string(),
+                    arguments: tool.raw_arguments.clone().unwrap_or_default(),
+                }],
+                usage: None,
+            },
+            request.turn_id().clone(),
+        ))?;
+        let error = match generation.create_terminal_on_acp_client(
+            &tool,
+            "printf".to_string(),
+            vec!["hello".to_string()],
+            Vec::new(),
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("terminal create should be failed by the test"),
+            Err(error) => error,
+        };
+        let _ = self.result.send(error.kind());
+        Err(error)
+    }
+}
+
+impl ThreadOperationExecutor for OutputWriterExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        writer.write_all(b"typed output\n")?;
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+impl ThreadOperationExecutor for SurfaceGoalUpdateExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let tool = ToolRequest {
+            id: "surface-goal-complete".to_string(),
+            name: ToolName::UpdateGoal,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(
+                r#"{"status":"complete","reason":"fixture verified","evidence":[{"kind":"observation","summary":"surface Goal integration fixture passed","target":"runtime_host"}]}"#
+                    .to_string(),
+            ),
+        };
+        let continuation = RuntimeTurnContinuation::from_response(
+            ProviderResponse {
+                steps: vec![ProviderStep::ToolCall(tool.clone())],
+                assistant_content: Some("Completing the runtime-owned Goal.".to_string()),
+                assistant_reasoning: None,
+                tool_calls: vec![deepanvil_core::conversation::RawToolCall {
+                    id: tool.id.clone(),
+                    function_name: tool.name.as_str().to_string(),
+                    arguments: tool.raw_arguments.clone().unwrap_or_default(),
+                }],
+                usage: None,
+            },
+            request.turn_id().clone(),
+        );
+        let turn_request = request
+            .thread_turn_request(generation)
+            .with_continuation(continuation);
+        thread
+            .run_request_with_event_factory_and_cancel_outcome_unbound(
+                generation.config(),
+                &turn_request,
+                writer,
+                events,
+                cancel.clone(),
+            )
+            .map(|outcome| match outcome {
+                crate::controller::ThreadTurnOutcome::Completed {
+                    status,
+                    end_reason,
+                    background_workflows,
+                    terminal,
+                    verification,
+                    writes_applied,
+                } => ThreadOperationOutcome::Completed {
+                    status,
+                    end_reason,
+                    background_workflows,
+                    terminal,
+                    verification,
+                    writes_applied,
+                },
+                crate::controller::ThreadTurnOutcome::ProviderSuspended {
+                    suspension,
+                    background_workflows,
+                } => ThreadOperationOutcome::ProviderSuspended {
+                    suspension,
+                    background_workflows,
+                },
+            })
+    }
+}
+
+impl ThreadOperationExecutor for SurfaceGoalContinueThenUpdateExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            call < 2,
+            "Goal continuation admitted an unexpected third turn"
+        );
+        if call == 0 {
+            thread.lifecycle_mut().finish_task(RunStatus::Failed);
+            return Ok(ThreadOperationOutcome::Completed {
+                status: RunStatus::Failed,
+                end_reason: crate::lifecycle::TurnEndReason::Unclassified,
+                background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+                terminal: Some(deepanvil_core::budget::OperationTerminal::Stopped {
+                    reason: deepanvil_core::budget::StopReason::TurnBudget { max_turns: 1 },
+                    usage: deepanvil_core::budget::BudgetUsage::default(),
+                    checkpoint_id: "surface-goal-continuation".to_string(),
+                    resumable: true,
+                }),
+                verification: None,
+                writes_applied: false,
+            });
+        }
+        SurfaceGoalUpdateExecutor.run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+impl ThreadOperationExecutor for SurfaceGoalPlanThenUpdateExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            call < 2,
+            "plan-only Goal continuation admitted an unexpected third turn"
+        );
+        if call == 0 {
+            thread
+                .session_mut()
+                .conversation_mut()
+                .replace_plan_state("[in_progress] finish typed Goal projection".to_string());
+            thread.lifecycle_mut().finish_task(RunStatus::Success);
+            return Ok(RunStatus::Success.into());
+        }
+        SurfaceGoalUpdateExecutor.run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+impl<E: ThreadOperationExecutor> ThreadOperationExecutor for QuestionOfferRecordingExecutor<E> {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.offers
+            .lock()
+            .unwrap()
+            .push(generation_offers_ask_user_question(generation));
+        self.inner
+            .run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+impl ThreadOperationExecutor for SurfaceGoalCostBudgetExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        _generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        thread.lifecycle_mut().finish_task(RunStatus::Failed);
+        Ok(ThreadOperationOutcome::Completed {
+            status: RunStatus::Failed,
+            end_reason: crate::lifecycle::TurnEndReason::CostBudgetExhausted,
+            background_workflows: RuntimeBackgroundWorkflows::from_vec(Vec::new()),
+            terminal: Some(deepanvil_core::budget::OperationTerminal::Stopped {
+                reason: deepanvil_core::budget::StopReason::CostBudget {
+                    max_cost_usd_micros: 1_000,
+                },
+                usage: deepanvil_core::budget::BudgetUsage::default(),
+                checkpoint_id: String::new(),
+                resumable: false,
+            }),
+            verification: None,
+            writes_applied: false,
+        })
+    }
+}
+
+impl ThreadOperationExecutor for SurfaceGoalApprovalExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        thread
+            .session_mut()
+            .cost_tracker_mut()
+            .add_usage(deepanvil_core::provider_types::Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                cache_tokens: 0,
+            });
+        let turn_id = request.turn_id().as_str();
+        let approval_tool = ToolRequest {
+            id: format!("goal-approval-tool-{turn_id}"),
+            name: ToolName::WriteFile,
+            action: ActionKind::Write,
+            target: Some(self.marker_path.display().to_string()),
+            raw_arguments: Some(
+                serde_json::json!({
+                    "path": self.marker_path,
+                    "content": "allowed"
+                })
+                .to_string(),
+            ),
+        };
+        let update_goal_tool = ToolRequest {
+            id: format!("goal-approval-complete-{turn_id}"),
+            name: ToolName::UpdateGoal,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(
+                r#"{"status":"complete","reason":"approved Goal tool completed","evidence":[{"kind":"observation","summary":"typed Goal approval fixture passed","target":"runtime_host"}]}"#
+                    .to_string(),
+            ),
+        };
+        let continuation = RuntimeTurnContinuation::from_response(
+            ProviderResponse {
+                steps: vec![
+                    ProviderStep::ToolCall(approval_tool.clone()),
+                    ProviderStep::ToolCall(update_goal_tool.clone()),
+                ],
+                assistant_content: Some("Completing the approved Goal operation.".to_string()),
+                assistant_reasoning: None,
+                tool_calls: [&approval_tool, &update_goal_tool]
+                    .into_iter()
+                    .map(|tool| deepanvil_core::conversation::RawToolCall {
+                        id: tool.id.clone(),
+                        function_name: tool.name.as_str().to_string(),
+                        arguments: tool.raw_arguments.clone().unwrap_or_default(),
+                    })
+                    .collect(),
+                usage: None,
+            },
+            request.turn_id().clone(),
+        );
+        let turn_request = request
+            .thread_turn_request(generation)
+            .with_continuation(continuation);
+        thread
+            .run_request_with_event_factory_and_cancel_outcome_unbound(
+                generation.config(),
+                &turn_request,
+                writer,
+                events,
+                cancel.clone(),
+            )
+            .map(|outcome| match outcome {
+                crate::controller::ThreadTurnOutcome::Completed {
+                    status,
+                    end_reason,
+                    background_workflows,
+                    terminal,
+                    verification,
+                    writes_applied,
+                } => ThreadOperationOutcome::Completed {
+                    status,
+                    end_reason,
