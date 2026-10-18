@@ -3242,3 +3242,814 @@ fn cut_recovery_records(sample: bool, parity: usize) {
             if sample {
                 break;
             }
+        }
+    }
+    if sample {
+        assert_eq!(recovery_cuts, 3);
+    } else {
+        assert!(recovery_cuts > 0);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Runs one turn on the surface as soon as it takes one, and tells whether
+/// it succeeded; an error when it takes none within five seconds.
+fn next_surface_turn(thread: &RuntimeThreadHandle, prompt: &str) -> Result<bool, String> {
+    let started = Instant::now();
+    loop {
+        let attachment = fresh_surface_attachment(&thread.surface());
+        let reserved = attachment.client.reserve_operation(
+            surface_request_id(),
+            surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+        );
+        let admitted = reserved
+            .map_err(|error| format!("reserve: {error:?}"))
+            .and_then(|reserved| {
+                let reserved = committed_surface_value(reserved);
+                let operation_id = reserved.operation_id.clone();
+                attachment
+                    .client
+                    .admit_reserved(
+                        surface_request_id(),
+                        operation_id.clone(),
+                        reserved.lease.lease_id,
+                    )
+                    .map(|_| operation_id)
+                    .map_err(|error| format!("admit: {error:?}"))
+            });
+        match admitted {
+            Ok(operation_id) => {
+                return match attachment
+                    .client
+                    .wait_operation_terminal(surface_request_id(), operation_id)
+                    .expect("wait turn terminal")
+                {
+                    surface::WaitOperationTerminalResult::Terminal { value } => Ok(matches!(
+                        value.terminal,
+                        surface::OperationTerminal::Succeeded { .. }
+                    )),
+                    _ => Ok(false),
+                };
+            }
+            Err(error) if started.elapsed() > Duration::from_secs(5) => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// No try of the end of Esc's Backtrack operation commits, and another
+/// commit, a change of the settings, comes before the actor tries again: the
+/// end is built again on the surface as it is then, and the next turn runs.
+#[test]
+fn a_backtracks_end_follows_a_commit_that_came_before_its_retry() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a commit before the end",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    assert_eq!(next_surface_turn(&thread, "first"), Ok(true));
+    assert_eq!(next_surface_turn(&thread, "second"), Ok(true));
+    let settings = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let revision = settings.baseline.snapshot.settings.thread_revision;
+
+    surface::JsonlSurfaceCommitLedger::inject_terminal_append_failures(
+        transcript_path,
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    let taken_back = thread.backtrack_last_user().expect("Esc");
+    assert_eq!(
+        taken_back.map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+    settings
+        .client
+        .update_settings(
+            surface_request_id(),
+            revision,
+            surface::NonEmptyVec::try_new(vec![surface::RuntimeSettingsPatch::SetReasoning {
+                effort: surface::SurfaceReasoningEffort::Low,
+            }])
+            .unwrap(),
+        )
+        .expect("change the settings");
+
+    assert_eq!(next_surface_turn(&thread, "third"), Ok(true));
+    assert_eq!(
+        surface_user_items(&thread),
+        2,
+        "the first and third turns stay"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A second Esc while the first one's Backtrack operation is still half
+/// written: it finds the ledger held by that batch and starts no operation
+/// of its own, so there is none to end once the ledger recovers, and the
+/// next turn runs.
+#[test]
+fn a_second_esc_behind_a_half_written_backtrack_holds_no_later_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "two backtracks",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    for prompt in ["first", "second", "third"] {
+        assert_eq!(next_surface_turn(&thread, prompt), Ok(true));
+    }
+
+    // Longer than both Escs try; then the ledger recovers by itself.
+    surface::JsonlSurfaceCommitLedger::inject_admission_checkpoint_failures(transcript_path, 14);
+    for expected in ["third", "second"] {
+        assert_eq!(
+            thread
+                .backtrack_last_user()
+                .expect("Esc")
+                .map(|prompt| prompt.text),
+            Some(expected.to_string())
+        );
+    }
+
+    assert_eq!(next_surface_turn(&thread, "fourth"), Ok(true));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// The person's messages on the thread's surface.
+fn surface_user_items(thread: &RuntimeThreadHandle) -> usize {
+    fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot
+        .items
+        .iter()
+        .filter(|item| matches!(item, surface::SurfaceItem::UserMessage { .. }))
+        .count()
+}
+
+/// How the last Backtrack operation on the surface ended, once it did.
+fn ended_backtrack(snapshot: &surface::SurfaceSnapshot) -> Option<surface::OperationTerminal> {
+    snapshot
+        .operation_history
+        .iter()
+        .rev()
+        .find(|operation| {
+            matches!(
+                operation.intent.kind,
+                surface::OperationKind::Backtrack { .. }
+            )
+        })
+        .and_then(|operation| operation.terminal.as_ref())
+        .map(|record| record.terminal.clone())
+}
+
+#[test]
+fn quitting_while_a_backtrack_cannot_end_returns_promptly() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a backtrack that cannot end",
+        )
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "first"));
+    assert!(surface_turn_succeeds(&attachment, "second"));
+
+    // Every try of the end of Esc's Backtrack operation fails, for as long
+    // as the test runs.
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        usize::MAX,
+    );
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("Esc")
+            .map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+
+    let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+    let quitting = std::thread::spawn(move || {
+        let started = Instant::now();
+        let quit = host.shutdown();
+        let _ = quit_tx.send(started.elapsed());
+        quit
+    });
+    let waited = quit_rx.recv_timeout(Duration::from_secs(10));
+    // Let a quit that hangs end, so the test does not.
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+    let quit = quitting.join().expect("quit");
+    let waited = waited.expect("quitting returns while the end keeps failing");
+    assert!(waited < Duration::from_secs(5), "quitting took {waited:?}");
+    // The end stays for the next open, as other recoveries that keep
+    // failing do, and quitting says so.
+    assert!(
+        matches!(
+            &quit,
+            Err(RuntimeHostError::ThreadStartFailed { message })
+                if message == "typed admission repair was retained for cold restart"
+        ),
+        "{quit:?}"
+    );
+
+    // The next open ends the operation, and the next turn runs.
+    let host = RuntimeHost::start().expect("start runtime host again");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "a backtrack that cannot end",
+        )
+        .expect("open the conversation again");
+    let snapshot = fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot;
+    assert!(
+        snapshot.foreground_operation.is_none() && snapshot.queued_operations.is_empty(),
+        "{:?}",
+        snapshot.foreground_operation
+    );
+    assert!(ended_backtrack(&snapshot).is_some());
+    assert_eq!(surface_user_items(&thread), 1, "the second turn is cut");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "third"));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn a_backtrack_that_cannot_end_as_the_conversation_opens_holds_no_later_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a backtrack ended after the open",
+        )
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "first"));
+    assert!(surface_turn_succeeds(&attachment, "second"));
+
+    // Esc saves its rewind, but no try of the removal commits: the rows stay
+    // until the conversation opens again.
+    surface::JsonlSurfaceCommitLedger::inject_item_removal_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("Esc")
+            .map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+    surface::JsonlSurfaceCommitLedger::clear_item_removal_append_failures(transcript_path.clone());
+    assert!(matches!(
+        ended_backtrack(
+            &fresh_surface_attachment(&thread.surface())
+                .baseline
+                .snapshot
+        ),
+        Some(surface::OperationTerminal::Failed { .. })
+    ));
+    assert_eq!(surface_user_items(&thread), 2);
+    drop(attachment);
+    drop(thread);
+    host.shutdown().expect("shutdown runtime host");
+
+    // Opening it again cuts the rows, and no try of that cut's end commits.
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    let host = RuntimeHost::start().expect("start runtime host again");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "a backtrack ended after the open",
+        )
+        .expect("open the conversation again");
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+
+    // The actor ends that operation, and the next turn runs.
+    wait_for_kept_surface_effect(&thread, |snapshot| {
+        matches!(
+            ended_backtrack(snapshot),
+            Some(surface::OperationTerminal::Succeeded { .. })
+        )
+        .then_some(())
+    });
+    assert_eq!(surface_user_items(&thread), 1, "the second turn is cut");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "third"));
+    assert_eq!(
+        surface_user_items(&thread),
+        2,
+        "the first and third turns stay"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+fn test_absolute_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(name)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecoveryMatrixCase {
+    Valid,
+    Missing,
+    Executing,
+    Unsafe,
+    Unsupported,
+    StaleContext,
+}
+
+fn recovery_matrix_fence() -> surface::SurfaceOperationFence {
+    surface::SurfaceOperationFence {
+        thread_id: surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes())
+            .unwrap(),
+        thread_owner_epoch: surface::ThreadOwnerEpoch::new(1),
+        operation_id: surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .unwrap(),
+        generation_id: surface::SurfaceGenerationId::new(0),
+    }
+}
+
+fn recovery_matrix_authority(
+    fence: &surface::SurfaceOperationFence,
+) -> surface::AuthorityFingerprint {
+    surface::AuthorityFingerprint::new(
+        fence.operation_id.clone(),
+        surface::Sha256Digest::new([1; 32]),
+        surface::Sha256Digest::new([2; 32]),
+        surface::CanonicalPath::try_new(test_absolute_path("deepanvil-t025-authority")).unwrap(),
+        surface::Sha256Digest::new([3; 32]),
+        surface::PolicyEpoch::try_new(1).unwrap(),
+        surface::Sha256Digest::new([4; 32]),
+        surface::Sha256Digest::new([5; 32]),
+        surface::Sha256Digest::new([6; 32]),
+    )
+}
+
+fn recovery_matrix_tool() -> surface::SurfaceToolRequest {
+    surface::SurfaceToolRequest {
+        tool_call_id: surface::SurfaceToolCallId::try_new("t025-call").unwrap(),
+        source_response_id: None,
+        turn_id: surface::SurfaceTurnId::new(),
+        name: surface::NonEmptyText::try_new("bash").unwrap(),
+        action: surface::SurfaceToolAction::Shell,
+        target: Some(surface::DisplayText::new("cargo check")),
+        raw_arguments: surface::DisplayText::new("{}"),
+        arguments_digest: surface::Sha256Digest::new([7; 32]),
+    }
+}
+
+fn recovery_matrix_request_and_intent(
+    kind: surface::SurfaceInteractionKind,
+    fence: &surface::SurfaceOperationFence,
+) -> (
+    surface::SurfaceInteractionRequest,
+    surface::DurableInteractionContinuationIntent,
+) {
+    match kind {
+        surface::SurfaceInteractionKind::ToolApproval => {
+            let tool = recovery_matrix_tool();
+            let authority = recovery_matrix_authority(fence);
+            (
+                surface::SurfaceInteractionRequest::ToolApproval {
+                    tool: tool.clone(),
+                    description: surface::DisplayText::new("run check"),
+                    preview: None,
+                    authority: authority.clone(),
+                    mcp_definition_changed: false,
+                },
+                surface::DurableInteractionContinuationIntent::ToolInvocation(
+                    surface::ToolInvocationIntent::before_invocation(tool, authority),
+                ),
+            )
+        }
+        surface::SurfaceInteractionKind::PermissionRequest => {
+            let tool = recovery_matrix_tool();
+            let authority = recovery_matrix_authority(fence);
+            let permissions = surface::SurfacePermissionProfile::empty();
+            (
+                surface::SurfaceInteractionRequest::PermissionRequest {
+                    tool_call_id: tool.tool_call_id.clone(),
+                    context: surface::SurfacePermissionContext::foreground_for_tool(
+                        &tool,
+                        surface::SurfacePermissionOrigin::Unknown,
+                    ),
+                    reason: Some(surface::DisplayText::new("sandbox retry")),
+                    permissions: permissions.clone(),
+                    authority: authority.clone(),
+                },
+                surface::DurableInteractionContinuationIntent::PermissionRetry(
+                    surface::PermissionRetryIntent::pre_side_effect(
+                        tool,
+                        permissions,
+                        surface::PermissionRetryOverlay::empty(),
+                        authority,
+                    ),
+                ),
+            )
+        }
+        surface::SurfaceInteractionKind::UserInput => {
+            let question = surface::NonEmptyText::try_new("continue?").unwrap();
+            (
+                surface::SurfaceInteractionRequest::UserInput {
+                    question: question.clone(),
+                    suggestions: vec![surface::DisplayText::new("yes")],
+                },
+                surface::DurableInteractionContinuationIntent::ContinuationTurn(
+                    surface::ContinuationTurnIntent::user_input(
+                        surface::NonEmptyText::try_new("t025-user-input").unwrap(),
+                        question,
+                        vec![surface::DisplayText::new("yes")],
+                    ),
+                ),
+            )
+        }
+        surface::SurfaceInteractionKind::McpElicitation => {
+            let server_name = surface::NonEmptyText::try_new("t025-server").unwrap();
+            let request_id = surface::NonEmptyText::try_new("t025-mcp").unwrap();
+            let message = surface::DisplayText::new("provide value");
+            let request = surface::SurfaceMcpElicitationRequest::Form {
+                requested_schema: None,
+                supported_schema: None,
+            };
+            (
+                surface::SurfaceInteractionRequest::McpElicitation {
+                    server_name: server_name.clone(),
+                    server_request_id: request_id.clone(),
+                    message: message.clone(),
+                    request: request.clone(),
+                },
+                surface::DurableInteractionContinuationIntent::ContinuationTurn(
+                    surface::ContinuationTurnIntent::mcp_elicitation(
+                        server_name,
+                        request_id,
+                        message,
+                        request,
+                    ),
+                ),
+            )
+        }
+        surface::SurfaceInteractionKind::BackgroundApproval => {
+            unreachable!("background approval is outside the T025 matrix")
+        }
+    }
+}
+
+fn recovery_matrix_disposition(
+    kind: surface::SurfaceInteractionKind,
+    capsule: Vec<u8>,
+) -> surface::InteractionUnavailableDisposition {
+    match kind {
+        surface::SurfaceInteractionKind::ToolApproval => {
+            surface::InteractionUnavailableDisposition::RestartableToolApproval { capsule }
+        }
+        surface::SurfaceInteractionKind::PermissionRequest => {
+            surface::InteractionUnavailableDisposition::RestartablePermissionRequest { capsule }
+        }
+        surface::SurfaceInteractionKind::UserInput => {
+            surface::InteractionUnavailableDisposition::RestartableUserInput { capsule }
+        }
+        surface::SurfaceInteractionKind::McpElicitation => {
+            surface::InteractionUnavailableDisposition::RestartableMcpElicitation { capsule }
+        }
+        surface::SurfaceInteractionKind::BackgroundApproval => {
+            unreachable!("background approval is outside the T025 matrix")
+        }
+    }
+}
+
+fn recovery_matrix_interaction(
+    kind: surface::SurfaceInteractionKind,
+    case: RecoveryMatrixCase,
+) -> (
+    surface::SurfaceInteractionView,
+    surface::Sha256Digest,
+    Option<ColdRecoveryCheckpointFailure>,
+) {
+    let interaction_id =
+        surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .unwrap();
+    let fence = recovery_matrix_fence();
+    let (request, intent) = recovery_matrix_request_and_intent(kind, &fence);
+    let captured_fingerprint = surface::Sha256Digest::new([25; 32]);
+    let restartable = surface::DurableInteractionContinuationCapsule::try_new_restartable(
+        interaction_id.clone(),
+        fence.clone(),
+        request.clone(),
+        captured_fingerprint.clone(),
+        intent,
+    )
+    .unwrap();
+    let (capsule, observed_fingerprint, expected) = match case {
+        RecoveryMatrixCase::Valid => {
+            (restartable.encode().unwrap(), captured_fingerprint, None)
+        }
+        RecoveryMatrixCase::Missing => {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&restartable.encode().unwrap()).unwrap();
+            value["intent"] = serde_json::Value::Null;
+            (
+                serde_json::to_vec(&value).unwrap(),
+                captured_fingerprint,
+                Some(ColdRecoveryCheckpointFailure::Missing),
+            )
+        }
+        RecoveryMatrixCase::Executing
+        | RecoveryMatrixCase::Unsafe
+        | RecoveryMatrixCase::Unsupported => {
+            let (disposition, expected) = match case {
+                RecoveryMatrixCase::Executing => (
+                    surface::DurableInteractionContinuationDisposition::Executing,
+                    ColdRecoveryCheckpointFailure::Executing,
+                ),
+                RecoveryMatrixCase::Unsafe => (
+                    surface::DurableInteractionContinuationDisposition::Unsafe,
+                    ColdRecoveryCheckpointFailure::Unsafe,
+                ),
+                RecoveryMatrixCase::Unsupported => (
+                    surface::DurableInteractionContinuationDisposition::Unsupported,
+                    ColdRecoveryCheckpointFailure::Unsupported,
+                ),
+                _ => unreachable!(),
+            };
+            let fail_closed =
+                surface::DurableInteractionContinuationCapsule::try_new_fail_closed(
+                    interaction_id.clone(),
+                    fence.clone(),
+                    request.clone(),
+                    disposition,
+                )
+                .unwrap();
+            (
+                fail_closed.encode().unwrap(),
+                captured_fingerprint,
+                Some(expected),
+            )
+        }
+        RecoveryMatrixCase::StaleContext => (
+            restartable.encode().unwrap(),
+            surface::Sha256Digest::new([26; 32]),
+            Some(ColdRecoveryCheckpointFailure::StaleContext),
+        ),
+    };
+    (
+        surface::SurfaceInteractionView {
+            interaction_id,
+            revision: surface::InteractionRevision::try_new(3).unwrap(),
+            fence,
+            kind,
+            request,
+            route: surface::SurfaceInteractionRoute::Unassigned {
+                epoch: surface::ResponseRouteEpoch::try_new(7).unwrap(),
+            },
+            lifecycle: surface::SurfaceInteractionLifecycle::Requested,
+            recovery_disposition: recovery_matrix_disposition(kind, capsule),
+        },
+        observed_fingerprint,
+        expected,
+    )
+}
+
+#[test]
+fn cold_recovery_checkpoint_matrix_classifies_all_interactions() {
+    let kinds = [
+        surface::SurfaceInteractionKind::ToolApproval,
+        surface::SurfaceInteractionKind::PermissionRequest,
+        surface::SurfaceInteractionKind::UserInput,
+        surface::SurfaceInteractionKind::McpElicitation,
+    ];
+    let cases = [
+        RecoveryMatrixCase::Valid,
+        RecoveryMatrixCase::Missing,
+        RecoveryMatrixCase::Executing,
+        RecoveryMatrixCase::Unsafe,
+        RecoveryMatrixCase::Unsupported,
+        RecoveryMatrixCase::StaleContext,
+    ];
+
+    for kind in kinds {
+        for case in cases {
+            let (interaction, observed_fingerprint, expected) =
+                recovery_matrix_interaction(kind, case);
+            let actual =
+                classify_restartable_cold_recovery_capsule(&interaction, &observed_fingerprint)
+                    .err();
+            assert_eq!(actual, expected, "kind={kind:?} case={case:?}");
+        }
+    }
+}
+
+#[test]
+fn cold_recovery_projection_dispositions_fail_closed() {
+    assert_eq!(
+        tool_checkpoint_projection_failure(
+            surface::ToolInvocationRecoveryDisposition::RestartableBeforeInvocation,
+        ),
+        None
+    );
+    assert_eq!(
+        tool_checkpoint_projection_failure(
+            surface::ToolInvocationRecoveryDisposition::FailClosedStarted,
+        ),
+        Some(ColdRecoveryCheckpointFailure::Executing)
+    );
+    assert_eq!(
+        tool_checkpoint_projection_failure(
+            surface::ToolInvocationRecoveryDisposition::FailClosedExecuting,
+        ),
+        Some(ColdRecoveryCheckpointFailure::Executing)
+    );
+    assert_eq!(
+        tool_checkpoint_projection_failure(
+            surface::ToolInvocationRecoveryDisposition::FailClosedUnsafe,
+        ),
+        Some(ColdRecoveryCheckpointFailure::Unsafe)
+    );
+    assert_eq!(
+        permission_checkpoint_projection_failure(
+            surface::PermissionRetryRecoveryDisposition::RestartablePreSideEffect,
+        ),
+        None
+    );
+    assert_eq!(
+        permission_checkpoint_projection_failure(
+            surface::PermissionRetryRecoveryDisposition::FailClosedExecuting,
+        ),
+        Some(ColdRecoveryCheckpointFailure::Executing)
+    );
+    assert_eq!(
+        permission_checkpoint_projection_failure(
+            surface::PermissionRetryRecoveryDisposition::FailClosedUnsafe,
+        ),
+        Some(ColdRecoveryCheckpointFailure::Unsafe)
+    );
+}
+
+#[test]
+fn cold_recovery_failure_merge_is_idempotent_and_deterministic() {
+    let operation_id = recovery_matrix_fence().operation_id;
+    let mut failures = HashMap::new();
+    for failure in [
+        ColdRecoveryCheckpointFailure::Missing,
+        ColdRecoveryCheckpointFailure::Missing,
+        ColdRecoveryCheckpointFailure::Unsupported,
+        ColdRecoveryCheckpointFailure::Unsafe,
+        ColdRecoveryCheckpointFailure::StaleContext,
+    ] {
+        merge_cold_recovery_checkpoint_failure(&mut failures, operation_id.clone(), failure);
+    }
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures.get(&operation_id),
+        Some(&ColdRecoveryCheckpointFailure::Unsafe)
+    );
+    let diagnostic = failures[&operation_id].diagnostic();
+    assert_eq!(
+        diagnostic.as_str(),
+        "cold recovery rejected durable interaction checkpoint: Unsafe"
+    );
+    assert!(!diagnostic.as_str().contains("answer"));
+}
+
+fn continuation_recovery_fixture() -> (
+    surface::SurfaceSnapshot,
+    surface::SurfaceInteractionId,
+    surface::SurfaceOperationFence,
+    surface::SurfaceInteractionResolutionReceipt,
+    surface::DurableInteractionContinuationAnswer,
+) {
+    let config = surface_test_config(
+        test_absolute_path("deepanvil-t022-continuation-recovery"),
+        HistoryMode::Disabled,
+    );
+    let snapshot = initial_surface_snapshot(
+        surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
+        surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+        surface::ThreadOwnerEpoch::new(1),
+        surface::ThreadPersistence::EphemeralAttached,
+        &config,
+        "T022 continuation recovery",
+        None,
+    )
+    .unwrap();
+    let interaction_id =
+        surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .unwrap();
+    let fence = surface::SurfaceOperationFence {
+        thread_id: snapshot.thread.thread_id.clone(),
+        thread_owner_epoch: snapshot.thread.owner_epoch,
+        operation_id: surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .unwrap(),
+        generation_id: surface::SurfaceGenerationId::new(0),
+    };
+    let request = surface::SurfaceInteractionRequest::UserInput {
+        question: surface::NonEmptyText::try_new("continue after recovery?").unwrap(),
+        suggestions: Vec::new(),
+    };
+    let capsule = surface::DurableInteractionContinuationCapsule::try_new(
+        interaction_id.clone(),
+        fence.clone(),
+        request,
+        surface::Sha256Digest::new([22; 32]),
+    )
+    .unwrap();
+    let receipt = surface::SurfaceInteractionResolutionReceipt {
+        response_id: surface::SurfaceResponseId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .unwrap(),
+        receipt_id: surface::SurfaceResponseReceiptId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .unwrap(),
+        kind: surface::SurfaceInteractionKind::UserInput,
+        safe_projection: surface::SurfaceInteractionSafeProjection::UserInput {
+            answered: true,
+        },
+    };
+    let answer = surface::DurableInteractionContinuationAnswer::try_new(
+        &capsule,
+        &receipt,
+        &surface::SurfaceClientInteractionAnswer::UserInput {
+            decision: surface::SurfaceUserInputDecision::Answer(surface::DisplayText::new(
+                "continue",
+            )),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    (snapshot, interaction_id, fence, receipt, answer)
+}
+
+#[test]
+fn continuation_resolution_crash_recovers_pending_durable_answer() {
+    let (snapshot, interaction_id, fence, receipt, answer) = continuation_recovery_fixture();
+    let resolved = runtime_surface_event_batch(
+        &snapshot,
+        vec![(
+            surface::SurfaceScope::Generation { fence },
+            surface::SurfaceEvent::Interaction(surface::InteractionPatch::Resolved {
+                interaction_id: interaction_id.clone(),
+                expected_revision: surface::InteractionRevision::try_new(1).unwrap(),
+                next_revision: surface::InteractionRevision::try_new(2).unwrap(),
+                receipt: receipt.clone(),
+                continuation: Some(answer.clone()),
+            }),
+        )],
+        None,
+    );
+
