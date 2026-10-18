@@ -2601,3 +2601,870 @@ fn plan_context(conversation: &Conversation) -> Option<String> {
 
 /// `Esc` and `/rewind` cut the conversation in memory where the file cuts
 /// it, so what only memory holds stays with the kept turns: a prompt with
+/// something that looks like a secret, as typed, for the model and for the
+/// input; a tool's image; the plan a kept turn made; the goal's and MCP's
+/// context. What a removed turn brought goes with it: its plan, its image
+/// and what it read from outside. A load gives the same messages.
+#[test]
+fn a_cut_keeps_what_memory_holds_of_the_kept_turns() {
+    use deepanvil_core::conversation::{ImageDetail, ImageInput, ImageSource};
+    use deepanvil_core::external_content::{ExternalSource, mark};
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    let token = format!("ghp_{}", "Ab1".repeat(12));
+    let second = format!("prompt 2 deploys with {token}");
+    let third = format!("prompt 3 deploys again with {token}");
+    let (plan_2_call, plan_2_result, plan_2) = plan_update("plan-2", "Look around");
+    let (plan_3_call, plan_3_result, plan_3) = plan_update("plan-3", "Fix it");
+    let shot = Message::Tool {
+        tool_call_id: "shot".into(),
+        content: "screenshot taken".into(),
+        images: vec![ImageInput {
+            source: ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+            detail: ImageDetail::High,
+        }],
+        terminal: None,
+        pinned: false,
+    };
+    live_turn(
+        &mut session,
+        vec![
+            Message::user(second.clone()),
+            plan_2_call,
+            plan_2_result,
+            calling("shot", "screenshot", "{}"),
+            shot,
+            reply("reply 2"),
+        ],
+    );
+    session
+        .conversation_mut()
+        .replace_plan_state(plan_2.clone());
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    live_turn(
+        &mut session,
+        vec![
+            Message::user(third.clone()),
+            plan_3_call,
+            plan_3_result,
+            calling("fetch", "web_fetch", "{}"),
+            result_of("fetch", &mark(&page, "Page.")),
+            reply("reply 3"),
+        ],
+    );
+    let conversation = session.conversation_mut();
+    conversation.replace_plan_state(plan_3);
+    conversation.note_external_read(&page);
+    conversation.replace_goal_state(Some("Ship the fix.".into()));
+    conversation.mcp_instructions = vec![("docs".into(), "Search the docs first.".into())];
+    let has_goal = |conversation: &Conversation| {
+        conversation
+            .internal_context
+            .get(deepanvil_core::conversation::GOAL_CONTEXT_FRAGMENT_ID)
+            .is_some()
+    };
+    let images = |conversation: &Conversation| {
+        conversation
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    images, content, ..
+                } if !images.is_empty() => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some(third.as_str()), "the input");
+    let conversation = session.conversation();
+    assert!(
+        conversation
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::User { content, .. } if *content == second)),
+        "the model reads the kept prompt as typed"
+    );
+    assert_eq!(images(conversation), ["screenshot taken"]);
+    assert_eq!(plan_context(conversation), Some(plan_2));
+    assert!(has_goal(conversation));
+    assert_eq!(conversation.mcp_instructions.len(), 1);
+    assert!(conversation.external_reads().is_empty());
+    assert_eq!(short_texts(conversation), loaded_texts(&fixture));
+
+    let target = fixture.users()[1].0.clone();
+    let outcome = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Conversation, false)
+        .expect("rewind");
+    assert_eq!(
+        outcome.prompt.as_deref(),
+        Some(second.as_str()),
+        "the input"
+    );
+    let conversation = session.conversation();
+    assert_eq!(
+        plan_context(conversation),
+        None,
+        "the plan went with its turn"
+    );
+    assert!(images(conversation).is_empty());
+    assert!(has_goal(conversation));
+    assert_eq!(conversation.mcp_instructions.len(), 1);
+    assert_eq!(
+        short_texts(conversation),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(loaded_texts(&fixture), short_texts(conversation));
+}
+
+/// An `update_plan` call that failed, with a plan that reads well, and its
+/// result.
+fn failed_plan_update(id: &str, step: &str) -> (Message, Message) {
+    let arguments = format!(r#"{{"plan":[{{"step":"{step}","status":"in_progress"}}]}}"#);
+    let request = ToolRequest {
+        id: id.into(),
+        name: ToolName::UpdatePlan,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(arguments.clone()),
+    };
+    let failed = deepanvil_core::tool_types::ToolResult::failed(&request, "cancelled", None);
+    (
+        calling(id, "update_plan", &arguments),
+        Message::Tool {
+            tool_call_id: id.into(),
+            content: "ERROR: cancelled".into(),
+            images: Vec::new(),
+            terminal: Some(failed.terminal().clone()),
+            pinned: false,
+        },
+    )
+}
+
+/// A failed `update_plan` call made no plan: a cut that removes one keeps
+/// the plan there was, and one that keeps one does not read its plan.
+#[test]
+fn a_failed_plan_update_is_no_plan() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    let (made_call, made_result, made) = plan_update("plan-2", "Look around");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 2".to_string()),
+            made_call,
+            made_result,
+            reply("reply 2"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(made.clone());
+    let (failed_call, failed_result) = failed_plan_update("plan-3", "Never made");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 3".to_string()),
+            failed_call,
+            failed_result,
+            reply("reply 3"),
+        ],
+    );
+    let (later_call, later_result, later) = plan_update("plan-4", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 4".to_string()),
+            later_call,
+            later_result,
+            reply("reply 4"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(later);
+
+    session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(
+        plan_context(session.conversation()),
+        Some(made.clone()),
+        "the kept failed call made no plan"
+    );
+    session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(
+        plan_context(session.conversation()),
+        Some(made),
+        "the removed failed call made no plan"
+    );
+}
+
+/// When a compaction took the `update_plan` call that made the plan out of
+/// the conversation, a cut that keeps no such call keeps the plan as it is,
+/// as the plan from before the removed turn is not known: the model went on
+/// with a plan after the compaction. A removed turn whose call failed made
+/// no plan, so the plan is the one from before it.
+#[test]
+fn a_cut_after_a_compaction_keeps_the_plan() {
+    let long = "long words ".repeat(2000);
+    for removed_call in ["failed", "made"] {
+        let (fixture, mut session, config) = compactable_session();
+        let (made_call, made_result, made) = plan_update("plan-9", "Look around");
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt 9 {long}")),
+                made_call,
+                made_result,
+                reply(&format!("reply 9 {long}")),
+            ],
+        );
+        session.conversation_mut().replace_plan_state(made.clone());
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt 10 {long}")),
+                reply(&format!("reply 10 {long}")),
+            ],
+        );
+        compact(&mut session, &config);
+        let calls = |conversation: &Conversation| {
+            conversation
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+                })
+                .count()
+        };
+        assert_eq!(
+            calls(session.conversation()),
+            0,
+            "the compaction took the call"
+        );
+        assert_eq!(plan_context(session.conversation()), Some(made.clone()));
+        let (call, result, plan) = match removed_call {
+            "failed" => {
+                let (call, result) = failed_plan_update("plan-11", "Never made");
+                (call, result, made.clone())
+            }
+            _ => plan_update("plan-11", "Fix it"),
+        };
+        live_turn(
+            &mut session,
+            vec![
+                Message::user("prompt 11".to_string()),
+                call,
+                result,
+                reply("reply 11"),
+            ],
+        );
+        session.conversation_mut().replace_plan_state(plan.clone());
+
+        let prompt = session.backtrack_last_user(&config).expect("Esc");
+        assert_eq!(prompt.as_deref(), Some("prompt 11"), "{removed_call}");
+        assert_eq!(
+            plan_context(session.conversation()),
+            Some(plan),
+            "{removed_call}"
+        );
+        drop(fixture);
+    }
+}
+
+/// The notes of a switch into and out of plan mode are pinned, but stand
+/// for no summary: Esc of a later turn that made the plan removes it, as a
+/// reload has none.
+#[test]
+fn a_plan_mode_note_stands_for_no_summary() {
+    use deepanvil_core::approval_types::ApprovalMode;
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    for (turn, mode) in [(2, ApprovalMode::Plan), (3, ApprovalMode::AutoEdit)] {
+        let note = crate::agent_common::plan_mode_switch_note(session.conversation(), mode)
+            .expect("a switch of plan mode");
+        live_turn(
+            &mut session,
+            vec![
+                Message::pinned_system(note),
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let (call, result, plan) = plan_update("plan-4", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 4".to_string()),
+            call,
+            result,
+            reply("reply 4"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(plan);
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 4"));
+    assert_eq!(
+        plan_context(session.conversation()),
+        None,
+        "the plan went with its turn"
+    );
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(plan_context(loaded.conversation()), None, "a reload");
+}
+
+/// What a hook adds to a conversation is pinned too, but stands for no
+/// summary: Esc of a later turn that made the plan removes it, as a reload
+/// has none.
+#[test]
+fn what_a_hook_added_stands_for_no_summary() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    let outcome = crate::hooks::HookOutcome {
+        injected_context: vec!["The build is green.".to_string()],
+        ..Default::default()
+    };
+    let added = crate::hooks::conversation_with_hook_context(&Conversation::new(), &outcome)
+        .messages
+        .pop()
+        .expect("the hook's context");
+    live_turn(
+        &mut session,
+        vec![
+            added,
+            Message::user("prompt 2".to_string()),
+            reply("reply 2"),
+        ],
+    );
+    let (call, result, plan) = plan_update("plan-3", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 3".to_string()),
+            call,
+            result,
+            reply("reply 3"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(plan);
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 3"));
+    assert_eq!(
+        plan_context(session.conversation()),
+        None,
+        "the plan went with its turn"
+    );
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(plan_context(loaded.conversation()), None, "a reload");
+}
+
+/// When the conversation in memory does not hold what the file holds before
+/// the cut, a cut rebuilds the conversation from the file, as a load does.
+#[test]
+fn a_cut_rebuilds_from_the_file_when_memory_differs() {
+    let mut fixture = Fixture::new();
+    for turn in 1..=3 {
+        fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+    }
+    let (mut session, config) = resumed_session(&fixture);
+    for message in &mut session.conversation_mut().messages {
+        if let Message::Assistant {
+            content: Some(content),
+            ..
+        } = message
+            && content == "reply 1"
+        {
+            *content = "a reply only memory holds".into();
+        }
+    }
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 3"));
+    assert_eq!(
+        short_texts(session.conversation()),
+        [
+            "user: prompt 1",
+            "assistant: reply 1",
+            "user: prompt 2",
+            "assistant: reply 2"
+        ]
+    );
+    assert_eq!(loaded_texts(&fixture), short_texts(session.conversation()));
+}
+
+/// "Summarize up to" a message summarizes the conversation before it, not
+/// DeepAnvil's own instructions: a conversation saves its system prompt first,
+/// and the summary leaves it out. Before, the summarizer got the system
+/// prompt with the rest, and with the mock provider gave no summary.
+#[test]
+fn summarize_up_to_leaves_out_the_saved_system_prompt() {
+    use crate::controller::{ThreadTurnExecutor, ThreadTurnRequest};
+
+    let home = tempfile::tempdir().expect("a DeepAnvil home");
+    let _home_guard = redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().expect("a workspace");
+    let mut config = deepanvil_core::config::RunConfig {
+        provider: deepanvil_core::config::ProviderKind::Mock,
+        ..deepanvil_core::config::RunConfig::default()
+    };
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.history_mode = deepanvil_core::config::HistoryMode::Record;
+    let mut session =
+        InteractiveSession::new_with_preloaded(&config, "summarize", None).expect("a session");
+    let mut lifecycle = crate::runtime_lifecycle::RuntimeSessionLifecycle::new("summarize");
+    for prompt in ["first prompt", "second prompt", "third prompt"] {
+        ThreadTurnExecutor::new(&config, &mut session, &mut lifecycle)
+            .run_request(&ThreadTurnRequest::new(prompt), std::io::sink())
+            .expect("the turn ran");
+    }
+    let path = session
+        .writer_path()
+        .expect("a saved session")
+        .to_path_buf();
+    let saved = load_session(session.session_id().expect("an id")).expect("the file");
+    assert!(
+        saved.messages[0].system_prompt_record().is_some(),
+        "the file starts with the saved system prompt"
+    );
+    let third = read_effective_user_messages(&path).expect("the list")[2]
+        .message_id
+        .clone();
+
+    session
+        .rewind_to_checkpoint(&config, &third, RewindMode::SummarizeUpTo, false)
+        .expect("summarize up to the third prompt");
+
+    let texts = texts_and_summaries(session.conversation());
+    assert_eq!(texts[0], "summary", "{texts:?}");
+    assert_eq!(texts[1], "user: third prompt", "{texts:?}");
+}
+
+/// A live turn that writes `edits`, each a file and what it holds after,
+/// and saves its file checkpoint as the runtime does at the turn's end.
+/// Returns the id of its prompt.
+fn editing_turn(
+    session: &mut InteractiveSession,
+    config: &deepanvil_core::config::RunConfig,
+    prompt: &str,
+    edits: &[(&str, &str)],
+) -> String {
+    live_turn(session, vec![Message::user(prompt.to_string())]);
+    let writer = session.writer_mut().expect("a saved session");
+    let id = writer.last_committed_message_id().expect("the prompt");
+    let cwd = config
+        .cwd
+        .as_deref()
+        .expect("a cwd")
+        .canonicalize()
+        .expect("canonical cwd");
+    let conversation = session.conversation().clone();
+    let turn = crate::rewind::begin_turn(config, &cwd, &id, &conversation, session.writer_mut())
+        .expect("a checkpoint");
+    for (name, text) in edits {
+        turn.capture_pre_image(&cwd, &write_request(name));
+        std::fs::write(cwd.join(name), text).expect("written");
+    }
+    let done = reply(&format!("done: {prompt}"));
+    let writer = session.writer_mut().expect("a saved session");
+    writer.append_message(&done).expect("saved");
+    session.conversation_mut().messages.push(done);
+    turn.finish(session)
+        .expect("saved")
+        .expect("the turn changed files");
+    id
+}
+
+/// What `name` holds in the fixture's workspace.
+fn workspace_text(fixture: &Fixture, name: &str) -> String {
+    std::fs::read_to_string(fixture.cwd().join(name)).expect("a workspace file")
+}
+
+/// Restoring files goes back to how they were when the message was sent:
+/// from its own checkpoint and the ones saved after it. Before, the
+/// checkpoints were picked by the message's place among the person's
+/// messages, which starts again after Esc, so a restore to a new second
+/// prompt went back to before the second prompt Esc took back.
+#[test]
+fn restoring_files_after_esc_goes_back_to_the_message_only() {
+    let fixture = Fixture::new();
+    fixture.write_workspace_file("kept.txt", "kept 0\n");
+    fixture.write_workspace_file("file.txt", "version 1\n");
+    let (mut session, config) = resumed_session(&fixture);
+    editing_turn(
+        &mut session,
+        &config,
+        "first prompt",
+        &[("kept.txt", "kept 1\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "second prompt",
+        &[("file.txt", "version 2\n")],
+    );
+    // Esc takes the second prompt back and leaves the files as they are.
+    session.backtrack_last_user(&config).expect("taken back");
+    let again = editing_turn(
+        &mut session,
+        &config,
+        "second prompt again",
+        &[("file.txt", "version 3\n")],
+    );
+
+    session
+        .rewind_to_checkpoint(&config, &again, RewindMode::Code, false)
+        .expect("files restored");
+
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 2\n");
+    assert_eq!(workspace_text(&fixture, "kept.txt"), "kept 1\n");
+}
+
+/// The same after `/compact`, after which the place of a message among the
+/// person's messages starts again from the ones it kept.
+#[test]
+fn restoring_files_after_compact_goes_back_to_the_message_only() {
+    let (fixture, mut session, config) = compactable_session();
+    fixture.write_workspace_file("kept.txt", "kept 0\n");
+    fixture.write_workspace_file("file.txt", "version 0\n");
+    editing_turn(
+        &mut session,
+        &config,
+        "prompt 9",
+        &[("file.txt", "version 1\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "prompt 10",
+        &[("file.txt", "version 2\n"), ("kept.txt", "kept 1\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "prompt 11",
+        &[("file.txt", "version 3\n")],
+    );
+    compact(&mut session, &config);
+    let target = editing_turn(
+        &mut session,
+        &config,
+        "prompt 12",
+        &[("file.txt", "version 4\n")],
+    );
+    let ordinals = read_snapshots(&fixture.transcript)
+        .expect("the checkpoints")
+        .iter()
+        .map(|snapshot| snapshot.ordinal)
+        .collect::<Vec<_>>();
+    assert!(ordinals[3] < ordinals[0], "{ordinals:?}");
+
+    session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Code, false)
+        .expect("files restored");
+
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
+    assert_eq!(workspace_text(&fixture, "kept.txt"), "kept 1\n");
+}
+
+/// Restoring files to a checkpoint that retention evicted is refused, for
+/// the code and for both, in a dry run too, and nothing in the workspace
+/// changes: its pre-images may be gone, so a restore would undo later work
+/// and skip the rest. The conversation can still be rewound there.
+#[test]
+fn restoring_files_to_an_evicted_checkpoint_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_workspace_file("file.txt", "version 1\n");
+    let (mut session, config) = resumed_session(&fixture);
+    let first = editing_turn(
+        &mut session,
+        &config,
+        "first prompt",
+        &[("file.txt", "version 2\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "second prompt",
+        &[("file.txt", "version 3\n"), ("later.txt", "made later\n")],
+    );
+    crate::rewind::enforce_snapshot_retention_with_limit(
+        session.writer_mut().expect("a saved session"),
+        &fixture.session_id,
+        1,
+    )
+    .expect("retention");
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("the checkpoints");
+    assert!(views[0].snapshot_evicted);
+    let saved = std::fs::read_to_string(&fixture.transcript).expect("the file");
+
+    for mode in [RewindMode::Code, RewindMode::Both] {
+        for dry_run in [true, false] {
+            let error = session
+                .rewind_to_checkpoint(&config, &first, mode, dry_run)
+                .expect_err("refused");
+            let case = format!("{mode:?}, dry run {dry_run}: {error}");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{case}");
+            assert!(error.to_string().contains("snapshot_evicted"), "{case}");
+        }
+    }
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
+    assert_eq!(workspace_text(&fixture, "later.txt"), "made later\n");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("the file"),
+        saved,
+        "no rewind is saved"
+    );
+
+    session
+        .rewind_to_checkpoint(&config, &first, RewindMode::Conversation, false)
+        .expect("the conversation is rewound");
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
+}
+
+/// Retention keeps the checkpoints saved last, and their pre-images, also
+/// when the place of their message starts again. Before, it kept the ones
+/// with the highest place, and dropped the checkpoint saved last.
+#[test]
+fn retention_keeps_the_checkpoints_saved_last() {
+    let mut fixture = Fixture::new();
+    for index in 0..3 {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let store = fixture.store();
+    let mut blobs = Vec::new();
+    // The last is saved after `/compact`: its place starts again.
+    for ((message_id, _), ordinal) in fixture.users().into_iter().zip([5, 6, 0]) {
+        let blob = store
+            .put_bytes(format!("before {ordinal}\n").as_bytes(), None)
+            .expect("pre-image blob");
+        let entry = SnapshotFileEntry {
+            pre: Some(blob_ref(&PreImage::Blob(blob.clone()))),
+            post_sha256: None,
+        };
+        let record = fixture.snapshot_record(
+            message_id,
+            ordinal,
+            vec![(format!("file{ordinal}.txt"), entry)],
+            None,
+        );
+        fixture
+            .writer
+            .append_file_snapshot(record)
+            .expect("snapshot record");
+        blobs.push(blob);
+    }
+
+    crate::rewind::enforce_snapshot_retention_with_limit(
+        &mut fixture.writer,
+        &fixture.session_id,
+        2,
+    )
+    .expect("retention");
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    let evicted = views
+        .iter()
+        .map(|view| view.snapshot_evicted)
+        .collect::<Vec<_>>();
+    assert_eq!(evicted, [true, false, false]);
+    assert!(store.read_blob(&blobs[0]).is_err(), "collected");
+    assert_eq!(store.read_blob(&blobs[2]).expect("kept"), b"before 0\n");
+}
+
+/// A retention record of an earlier version names an ordinal only: it
+/// still evicts the checkpoints saved before it with that ordinal or a
+/// lower one, and not one saved after it whose ordinal started again.
+#[test]
+fn a_retention_record_of_an_earlier_version_evicts_what_it_did() {
+    let mut fixture = Fixture::new();
+    for index in 0..3 {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let users = fixture.users();
+    let save = |fixture: &mut Fixture, user: usize, ordinal: u32| {
+        let record = fixture.snapshot_record(users[user].0.clone(), ordinal, Vec::new(), None);
+        fixture
+            .writer
+            .append_file_snapshot(record)
+            .expect("snapshot record");
+    };
+    save(&mut fixture, 0, 0);
+    save(&mut fixture, 1, 1);
+    fixture
+        .writer
+        .append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
+            schema_version: 1,
+            session_id: fixture.session_id.clone(),
+            evicted_through_ordinal: 0,
+            evicted_snapshots: None,
+            recorded_at: chrono::Utc::now(),
+        })
+        .expect("retention record");
+    save(&mut fixture, 2, 0);
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    let evicted = views
+        .iter()
+        .map(|view| view.snapshot_evicted)
+        .collect::<Vec<_>>();
+    assert_eq!(evicted, [true, false, false]);
+}
+
+/// An earlier version could evict a checkpoint and keep one saved before it:
+/// after `/compact` the ordinals started again, and it kept the highest.
+/// Restoring files to the kept one needs what every later one saved, so it
+/// is refused as evicted too, before any file changes.
+#[test]
+fn a_checkpoint_with_an_evicted_one_after_it_cannot_be_restored() {
+    let mut fixture = Fixture::new();
+    for index in 0..3 {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let users = fixture.users();
+    for (user, ordinal) in [(0, 1), (1, 2), (2, 0)] {
+        let record = fixture.snapshot_record(users[user].0.clone(), ordinal, Vec::new(), None);
+        fixture
+            .writer
+            .append_file_snapshot(record)
+            .expect("snapshot record");
+    }
+    fixture
+        .writer
+        .append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
+            schema_version: 1,
+            session_id: fixture.session_id.clone(),
+            evicted_through_ordinal: 1,
+            evicted_snapshots: None,
+            recorded_at: chrono::Utc::now(),
+        })
+        .expect("retention record");
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    let shown = views
+        .iter()
+        .map(|view| (view.snapshot_evicted, view.files_available))
+        .collect::<Vec<_>>();
+    assert_eq!(shown, [(true, false); 3]);
+    let (mut session, config) = resumed_session(&fixture);
+    let error = session
+        .rewind_to_checkpoint(&config, &users[1].0, RewindMode::Code, false)
+        .expect_err("refused");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    assert!(error.to_string().contains("snapshot_evicted"), "{error}");
+}
+
+/// "Summarize up to" a message after `/compact` summarizes what the
+/// compaction had summarized too: the summary the conversation holds goes
+/// in front of what was said before the message, as the model reads it.
+/// Before, only the messages went, and the compaction's summary was then
+/// dropped with the summary state.
+#[test]
+fn a_summary_up_to_a_message_after_compact_keeps_what_the_compaction_summarized() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let held = session.conversation().summary.clone();
+    let parts = held
+        .baseline
+        .iter()
+        .chain(&held.deltas)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!parts.is_empty(), "the compaction summarized");
+    for turn in [9, 10] {
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let target = read_effective_user_messages(&fixture.transcript)
+        .expect("the list")
+        .into_iter()
+        .find(|user| user.prompt == "prompt 10")
+        .expect("prompt 10")
+        .message_id;
+    let split = crate::thread_store::read_transcript_split_at_message(&fixture.transcript, &target)
+        .expect("a split");
+
+    let said = crate::rewind::said_up_to(&split.before)
+        .iter()
+        .map(|message| match message {
+            Message::System { content, .. } | Message::User { content, .. } => content.clone(),
+            Message::Assistant { content, .. } => content.clone().unwrap_or_default(),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for part in &parts {
+        assert!(said.contains(part.trim()), "{part:?} is not in {said:?}");
+    }
+    let summary_at = said.find(parts[0].trim()).expect("the summary");
+    assert!(summary_at < said.find("prompt 9").expect("prompt 9"));
+}
+
+/// A fork starts a turn only at a person's prompt or at the prompt of a
+/// turn DeepAnvil started, as a wake: not at what DeepAnvil adds inside a turn, as
+/// the description of an image or a skill invoked with an argument. Before,
+/// each of those started a turn of its own in the fork.
+#[test]
+fn a_fork_starts_turns_only_at_prompts() {
+    use deepanvil_core::conversation::{SKILL_INVOCATION_PREFIX, UserOrigin};
+
+    let digest = "a".repeat(64);
+    let mut fixture = Fixture::new();
+    fixture.writer.enter_turn(TurnId::new());
+    for message in [
+        Message::user("prompt 1 with an image".to_string()),
+        Message::user(format!(
+            "[Image analysis:{digest}]\na chart\n[/Image analysis:{digest}]"
+        ))
+        .with_user_origin(UserOrigin::DeepAnvil),
+        reply("reply 1"),
+    ] {
+        fixture.writer.append_message(&message).expect("message");
+    }
+    fixture.writer.enter_turn(TurnId::new());
+    for message in [
+        Message::user("prompt 2 $skill an argument".to_string()),
+        Message::pinned_user(format!(
+            "{SKILL_INVOCATION_PREFIX}{digest} null]\nthe skill, with an argument"
+        ))
+        .with_user_origin(UserOrigin::DeepAnvil),
+        reply("reply 2"),
+    ] {
+        fixture.writer.append_message(&message).expect("message");
+    }
+    fixture.append_turn_from(
+        UserOrigin::DeepAnvil,
+        crate::runtime_host::ALARM_WAKE_PROMPT,
+        "the alarm fired",
+    );
+    fixture.append_turn("prompt 4", "reply 4");
+
+    let (fork, _config) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let parent_turns = shown_turns(&fixture.session_id);
+    assert_eq!(parent_turns.len(), 4);
+    assert_eq!(shown_turns(&fork_id), parent_turns);
+}
