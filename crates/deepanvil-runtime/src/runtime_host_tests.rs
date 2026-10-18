@@ -25122,3 +25122,813 @@ fn capability_loss_append_failure_retries_under_sustained_command_traffic() {
         let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
         match thread
             .command_tx
+            .try_send(ThreadCommand::SurfaceActorTestProbe {
+                operation_id: operation_id.clone(),
+                reply: reply_tx,
+            }) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Closed(_)) => panic!("runtime command mailbox closed"),
+        }
+    }
+    let probe_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let after_traffic = loop {
+        match thread.surface_actor_probe_for_test(operation_id.clone()) {
+            Ok(probe) => break probe,
+            Err(RuntimeHostError::MailboxFull { .. }) if Instant::now() < probe_deadline => {
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("probe after sustained command traffic failed: {error}"),
+        }
+    };
+    assert!(
+        after_traffic.pending_capability_loss.is_none(),
+        "expired capability-loss retry was starved by command traffic"
+    );
+    let automatic_deadline = Instant::now() + Duration::from_millis(750);
+    let mut automatic_route = None;
+    let mut automatic_commit = None;
+    while Instant::now() < automatic_deadline && automatic_route.is_none() {
+        while let Some(item) = fallback_subscription.try_recv() {
+            if let surface::SurfaceSubscriptionItem::Batch { batch } = item {
+                for event in batch.events.as_slice() {
+                    if let surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::RouteChanged {
+                            interaction_id,
+                            route,
+                            ..
+                        },
+                    ) = &event.event
+                        && interaction_id == &interaction.interaction_id
+                    {
+                        automatic_route = Some(route.clone());
+                        automatic_commit = Some((
+                            batch.commit_class.clone(),
+                            batch.cursor_after.clone(),
+                            batch.batch_digest.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        std::thread::yield_now();
+    }
+    if automatic_route.is_none() {
+        let _ = surface.detach(
+            &origin.client,
+            surface::DetachRequest {
+                request_id: surface_request_id(),
+            },
+        );
+        let _ = collect_surface_interaction_route(
+            &mut fallback_subscription,
+            &interaction.interaction_id,
+        );
+    }
+
+    for _ in 0..32 {
+        let churn = fresh_surface_interaction_attachment(&surface);
+        let churn_subscription = surface
+            .claim_subscription(&churn.subscription)
+            .expect("claim churn subscription");
+        drop(churn_subscription);
+    }
+    let _ = committed_surface_value(
+        fallback
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id.clone(),
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Answer(
+                        surface::DisplayText::new("fallback"),
+                    ),
+                },
+            )
+            .expect("respond after capability-loss retry"),
+    );
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("fallback".to_string())
+    );
+    let duplicate_route_commits = std::iter::from_fn(|| fallback_subscription.try_recv())
+        .filter_map(|item| match item {
+            surface::SurfaceSubscriptionItem::Batch { batch } => Some(batch),
+            surface::SurfaceSubscriptionItem::ProviderRetry { .. }
+            | surface::SurfaceSubscriptionItem::Gap { .. }
+            | surface::SurfaceSubscriptionItem::Sealed { .. } => None,
+        })
+        .map(|batch| {
+            batch
+                .events
+                .as_slice()
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        &event.event,
+                        surface::SurfaceEvent::Interaction(
+                            surface::InteractionPatch::RouteChanged {
+                                interaction_id,
+                                ..
+                            }
+                        ) if interaction_id == &interaction.interaction_id
+                    )
+                })
+                .count()
+        })
+        .sum::<usize>();
+    let _ = fallback
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait terminal operation");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(
+        matches!(
+            automatic_route,
+            Some(surface::SurfaceInteractionRoute::Exclusive {
+                ref attachment_id,
+                epoch,
+            }) if attachment_id == &fallback.attachment_id
+                && epoch == surface::ResponseRouteEpoch::try_new(2).unwrap()
+        ),
+        "capability-loss retry required an external command"
+    );
+    let pending = pending.expect("failed capability-loss transition was not retained");
+    assert_eq!(pending.attachment_id, origin.attachment_id);
+    let (commit_class, cursor_after, batch_digest) =
+        automatic_commit.expect("automatic route commit identity was not observed");
+    assert!(matches!(
+        commit_class,
+        surface::CommitClass::Recorded { commit_id, .. } if commit_id == pending.commit_id
+    ));
+    assert_eq!(cursor_after, pending.cursor_after);
+    assert_eq!(batch_digest, pending.batch_digest);
+    assert_eq!(
+        duplicate_route_commits, 0,
+        "duplicate loss hints committed another route transition"
+    );
+}
+
+#[test]
+fn capability_change_wake_is_bounded_outside_full_command_mailbox() {
+    let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+    let (capability_change_tx, mut capability_change_rx) = tokio_mpsc::channel(1);
+    let dispatcher = ThreadSurfaceDispatcher {
+        command_tx: command_tx.clone(),
+        capability_change_tx,
+    };
+    let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+    command_tx
+        .blocking_send(ThreadCommand::SurfaceActorTestProbe {
+            operation_id: surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("generated UUID is v7"),
+            reply: reply_tx,
+        })
+        .expect("fill runtime command mailbox");
+
+    for _ in 0..1_024 {
+        surface::RuntimeSurfaceCommandDispatcher::notify_interaction_capability_changed(
+            &dispatcher,
+        );
+    }
+
+    assert!(matches!(
+        command_rx.try_recv(),
+        Ok(ThreadCommand::SurfaceActorTestProbe { .. })
+    ));
+    assert!(command_rx.try_recv().is_err());
+    assert_eq!(capability_change_rx.try_recv(), Ok(()));
+    assert!(capability_change_rx.try_recv().is_err());
+}
+
+#[test]
+fn provider_step_ingress_backpressures_through_full_mailbox() {
+    let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+    let fence = recovery_matrix_fence();
+    let (prefill_reply_tx, _prefill_reply_rx) = mpsc::sync_channel(1);
+    command_tx
+        .blocking_send(ThreadCommand::SurfaceActorTestProbe {
+            operation_id: fence.operation_id.clone(),
+            reply: prefill_reply_tx,
+        })
+        .expect("fill runtime command mailbox");
+
+    let ingress = RuntimeSurfaceProviderResponseIngress {
+        command_tx,
+        fence: fence.clone(),
+    };
+    let identity = ModelResponseIdentity::new(deepanvil_core::thread_identity::TurnId::new());
+    let send_thread = std::thread::spawn(move || {
+        surface::RuntimeProviderResponseIngress::commit_provider_steps(
+            &ingress,
+            &identity,
+            &[ProviderStep::MessageDelta("delta".to_string())],
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !send_thread.is_finished(),
+        "provider delta must wait while the actor mailbox is full"
+    );
+    assert!(matches!(
+        command_rx.blocking_recv(),
+        Some(ThreadCommand::SurfaceActorTestProbe { .. })
+    ));
+    send_thread
+        .join()
+        .expect("provider sender joins")
+        .expect("provider delta is delivered after capacity returns");
+    assert!(matches!(
+        command_rx.blocking_recv(),
+        Some(ThreadCommand::SurfaceCommitProviderStep {
+            fence: delivered_fence,
+            steps,
+            reply: None,
+            ..
+        }) if delivered_fence == fence
+            && matches!(steps.as_slice(), [ProviderStep::MessageDelta(text)] if text == "delta")
+    ));
+}
+
+#[test]
+fn subagent_activity_ingress_waits_for_parent_mailbox_capacity() {
+    let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+    let fence = recovery_matrix_fence();
+    let (reply, _probe) = mpsc::sync_channel(1);
+    command_tx
+        .blocking_send(ThreadCommand::SurfaceActorTestProbe {
+            operation_id: fence.operation_id.clone(),
+            reply,
+        })
+        .unwrap();
+    let ingress = RuntimeSurfaceSubagentActivityIngress {
+        command_tx,
+        fence: fence.clone(),
+        seen: Default::default(),
+    };
+    let event = SubagentActivityEvent::new(
+        surface::SurfaceTaskId::try_new("task-child").unwrap(),
+        surface::SurfaceSubagentId::try_new("task-child").unwrap(),
+        crate::agent_continuation::AgentAttemptId::new(),
+        TurnId::new(),
+        1,
+        SubagentActivityOwner::Generation {
+            operation_id: fence.operation_id.clone(),
+        },
+        crate::child_agent_types::SubagentActivityPayload::PhaseChanged {
+            phase: surface::SurfaceSubagentPhase::Thinking,
+            turn: None,
+        },
+    );
+    let commit_id = event.surface_commit_id.clone();
+    let (done, result) = mpsc::channel();
+    let sender = std::thread::spawn(move || {
+        done.send(surface::RuntimeSubagentActivityIngress::commit_activity(
+            &ingress, event,
+        ))
+        .unwrap();
+    });
+    assert!(matches!(
+        result.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(matches!(
+        command_rx.blocking_recv(),
+        Some(ThreadCommand::SurfaceActorTestProbe { .. })
+    ));
+    let Some(ThreadCommand::SurfaceCommitSubagentActivity { event, reply, .. }) =
+        command_rx.blocking_recv()
+    else {
+        panic!("the child activity must reach the parent when it has capacity");
+    };
+    assert_eq!(event.surface_commit_id, commit_id);
+    reply.send(Ok(SubagentActivityReceipt::Committed)).unwrap();
+    sender.join().unwrap();
+    assert_eq!(
+        result.recv().unwrap().unwrap(),
+        SubagentActivityReceipt::Committed
+    );
+}
+
+#[test]
+fn thread_command_send_retries_through_full_mailbox_and_fails_on_closed() {
+    let probe_command =
+        |reply: mpsc::SyncSender<SurfaceActorTestProbe>| ThreadCommand::SurfaceActorTestProbe {
+            operation_id: surface::SurfaceOperationId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .expect("generated UUID is v7"),
+            reply,
+        };
+
+    // Full-then-drain: a live thread's full mailbox must BACKPRESSURE the
+    // surface command (wait for a slot), never masquerade as a dead
+    // runtime via RuntimeUnavailable.
+    let (command_tx, mut command_rx) = tokio_mpsc::channel(1);
+    let (prefill_reply_tx, _prefill_reply_rx) = mpsc::sync_channel(1);
+    command_tx
+        .blocking_send(probe_command(prefill_reply_tx))
+        .expect("fill runtime command mailbox");
+    let sender = command_tx.clone();
+    let (queued_reply_tx, queued_reply_rx) = mpsc::sync_channel(1);
+    let send_thread = std::thread::spawn(move || {
+        send_thread_command_retrying_full(&sender, probe_command(queued_reply_tx))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !send_thread.is_finished(),
+        "a full mailbox must backpressure the send, not fail it"
+    );
+    let drained = command_rx
+        .blocking_recv()
+        .expect("drain the pre-filled command");
+    assert!(matches!(
+        drained,
+        ThreadCommand::SurfaceActorTestProbe { .. }
+    ));
+    let sent = send_thread.join().expect("backpressured send thread joins");
+    assert!(
+        sent.is_ok(),
+        "the send completes once the mailbox drains a slot"
+    );
+    assert!(queued_reply_rx.try_recv().is_err());
+
+    // Closed: a dead thread still fails immediately with the closed
+    // mailbox (which dispatch surfaces as RuntimeUnavailable).
+    drop(command_rx);
+    let (closed_reply_tx, _closed_reply_rx) = mpsc::sync_channel(1);
+    let closed = send_thread_command_retrying_full(&command_tx, probe_command(closed_reply_tx));
+    assert!(
+        matches!(closed, Err(TrySendError::Closed(_))),
+        "a closed mailbox must surface as closed, got {closed:?}"
+    );
+}
+
+#[test]
+fn distinct_capability_loss_is_reconciled_after_retained_retry() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reconcile queued capability losses",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let origin = fresh_surface_interaction_attachment(&surface);
+    let fallback = fresh_surface_interaction_attachment(&surface);
+    let observer = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    );
+    let mut origin_subscription = surface
+        .claim_subscription(&origin.subscription)
+        .expect("claim origin subscription");
+    let fallback_subscription = surface
+        .claim_subscription(&fallback.subscription)
+        .expect("claim fallback subscription");
+    let mut observer_subscription = surface
+        .claim_subscription(&observer.subscription)
+        .expect("claim observer subscription");
+    let reserved = committed_surface_value(
+        origin
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &origin.baseline.snapshot,
+                    "reconcile both lost responders",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        origin
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut origin_subscription);
+    surface::JsonlSurfaceCommitLedger::inject_interaction_route_append_failure_once(
+        transcript_path,
+    );
+    drop(origin_subscription);
+
+    let pending = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe retained origin capability-loss transition")
+        .pending_capability_loss
+        .expect("failed origin capability-loss transition was not retained");
+    assert_eq!(pending.attachment_id, origin.attachment_id);
+    drop(fallback_subscription);
+
+    let automatic_deadline = Instant::now() + Duration::from_millis(750);
+    let mut automatic_answer = None;
+    let mut origin_retry_commit = None;
+    let mut route_change_count = 0;
+    let mut cancellation_count = 0;
+    while Instant::now() < automatic_deadline && automatic_answer.is_none() {
+        while let Some(item) = observer_subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            for event in batch.events.as_slice() {
+                match &event.event {
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::RouteChanged {
+                            interaction_id,
+                            route,
+                            ..
+                        },
+                    ) if interaction_id == &interaction.interaction_id => {
+                        route_change_count += 1;
+                        if matches!(
+                            route,
+                            surface::SurfaceInteractionRoute::Exclusive {
+                                attachment_id,
+                                epoch,
+                            } if attachment_id == &fallback.attachment_id
+                                && *epoch == surface::ResponseRouteEpoch::try_new(2).unwrap()
+                        ) {
+                            origin_retry_commit = Some((
+                                batch.commit_class.clone(),
+                                batch.cursor_after.clone(),
+                                batch.batch_digest.clone(),
+                            ));
+                        }
+                    }
+                    surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::Cancelled {
+                            interaction_id,
+                            reason: surface::InteractionCancelReason::CapabilityUnavailable,
+                            ..
+                        },
+                    ) if interaction_id == &interaction.interaction_id => {
+                        cancellation_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        automatic_answer = answer_rx.try_recv().ok();
+        std::thread::yield_now();
+    }
+    let reconciled_without_external_hint = automatic_answer.is_some();
+    if automatic_answer.is_none() {
+        let _ = surface.detach(
+            &fallback.client,
+            surface::DetachRequest {
+                request_id: surface_request_id(),
+            },
+        );
+        automatic_answer = Some(
+            answer_rx
+                .recv_timeout(SURFACE_TEST_TIMEOUT)
+                .expect("cleanup capability-loss hint did not wake waiter"),
+        );
+    }
+    while let Some(item) = observer_subscription.try_recv() {
+        let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+            continue;
+        };
+        for event in batch.events.as_slice() {
+            match &event.event {
+                surface::SurfaceEvent::Interaction(
+                    surface::InteractionPatch::RouteChanged {
+                        interaction_id,
+                        route,
+                        ..
+                    },
+                ) if interaction_id == &interaction.interaction_id => {
+                    route_change_count += 1;
+                    if matches!(
+                        route,
+                        surface::SurfaceInteractionRoute::Exclusive {
+                            attachment_id,
+                            epoch,
+                        } if attachment_id == &fallback.attachment_id
+                            && *epoch == surface::ResponseRouteEpoch::try_new(2).unwrap()
+                    ) {
+                        origin_retry_commit = Some((
+                            batch.commit_class.clone(),
+                            batch.cursor_after.clone(),
+                            batch.batch_digest.clone(),
+                        ));
+                    }
+                }
+                surface::SurfaceEvent::Interaction(surface::InteractionPatch::Cancelled {
+                    interaction_id,
+                    reason: surface::InteractionCancelReason::CapabilityUnavailable,
+                    ..
+                }) if interaction_id == &interaction.interaction_id => {
+                    cancellation_count += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    for _ in 0..32 {
+        let churn = fresh_surface_interaction_attachment(&surface);
+        let churn_subscription = surface
+            .claim_subscription(&churn.subscription)
+            .expect("claim churn subscription");
+        drop(churn_subscription);
+    }
+    let _ = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("barrier after duplicate capability-loss hints");
+    let duplicate_events = std::iter::from_fn(|| observer_subscription.try_recv())
+        .filter_map(|item| match item {
+            surface::SurfaceSubscriptionItem::Batch { batch } => Some(batch),
+            surface::SurfaceSubscriptionItem::ProviderRetry { .. }
+            | surface::SurfaceSubscriptionItem::Gap { .. }
+            | surface::SurfaceSubscriptionItem::Sealed { .. } => None,
+        })
+        .flat_map(|batch| batch.events.as_slice().to_vec())
+        .filter(|event| {
+            matches!(
+                &event.event,
+                surface::SurfaceEvent::Interaction(
+                    surface::InteractionPatch::RouteChanged { interaction_id, .. }
+                        | surface::InteractionPatch::Cancelled { interaction_id, .. }
+                ) if interaction_id == &interaction.interaction_id
+            )
+        })
+        .count();
+    let _ = observer
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait terminal operation");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(
+        reconciled_without_external_hint,
+        "fallback capability loss was dropped while origin retry was retained"
+    );
+    assert_eq!(automatic_answer, Some(None));
+    let (commit_class, cursor_after, batch_digest) =
+        origin_retry_commit.expect("origin retry route-to-fallback batch was not observed");
+    assert!(matches!(
+        commit_class,
+        surface::CommitClass::Recorded { commit_id, .. } if commit_id == pending.commit_id
+    ));
+    assert_eq!(cursor_after, pending.cursor_after);
+    assert_eq!(batch_digest, pending.batch_digest);
+    assert_eq!(route_change_count, 2);
+    assert_eq!(cancellation_count, 1);
+    assert_eq!(duplicate_events, 0);
+}
+
+#[test]
+fn detach_append_failure_finalizes_without_client_retry() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
+        answer_tx,
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "detach append failure retries internally",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let origin = fresh_surface_interaction_attachment(&surface);
+    let fallback = fresh_surface_interaction_attachment(&surface);
+    let mut origin_subscription = surface
+        .claim_subscription(&origin.subscription)
+        .expect("claim origin subscription");
+    let mut fallback_subscription = surface
+        .claim_subscription(&fallback.subscription)
+        .expect("claim fallback subscription");
+    let reserved = committed_surface_value(
+        origin
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &origin.baseline.snapshot,
+                    "detach after capability-loss append failure",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        origin
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+    let interaction = collect_requested_surface_interaction(&mut origin_subscription);
+    surface::JsonlSurfaceCommitLedger::inject_interaction_route_append_failure_once(
+        transcript_path,
+    );
+    let detach_request = surface::DetachRequest {
+        request_id: surface_request_id(),
+    };
+    let initial = surface.detach(&origin.client, detach_request.clone());
+    assert!(matches!(
+        initial,
+        surface::DetachResult::StaleAttachment { .. }
+    ));
+    let automatic_deadline = Instant::now() + Duration::from_millis(750);
+    let mut automatic_route = None;
+    while Instant::now() < automatic_deadline && automatic_route.is_none() {
+        while let Some(item) = fallback_subscription.try_recv() {
+            if let surface::SurfaceSubscriptionItem::Batch { batch } = item {
+                for event in batch.events.as_slice() {
+                    if let surface::SurfaceEvent::Interaction(
+                        surface::InteractionPatch::RouteChanged {
+                            interaction_id: candidate,
+                            route,
+                            ..
+                        },
+                    ) = &event.event
+                        && candidate == &interaction.interaction_id
+                    {
+                        automatic_route = Some(route.clone());
+                    }
+                }
+            }
+        }
+        std::thread::yield_now();
+    }
+    let finalized_without_client_retry = automatic_route.is_some();
+    if automatic_route.is_none() {
+        let _ = surface.detach(&origin.client, detach_request.clone());
+        automatic_route = Some(collect_surface_interaction_route(
+            &mut fallback_subscription,
+            &interaction.interaction_id,
+        ));
+    }
+    let already_detached = surface.detach(
+        &origin.client,
+        surface::DetachRequest {
+            request_id: surface_request_id(),
+        },
+    );
+    let _ = committed_surface_value(
+        fallback
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id,
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Answer(
+                        surface::DisplayText::new("fallback"),
+                    ),
+                },
+            )
+            .expect("fallback response after reconciled detach"),
+    );
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("fallback".to_string())
+    );
+    let _ = fallback
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait terminal operation");
+    host.shutdown().expect("shutdown runtime host");
+
+    assert!(
+        finalized_without_client_retry,
+        "detach append failure required an explicit client retry"
+    );
+    assert!(matches!(
+        automatic_route,
+        Some(surface::SurfaceInteractionRoute::Exclusive {
+            attachment_id,
+            epoch,
+        }) if attachment_id == fallback.attachment_id
+            && epoch == surface::ResponseRouteEpoch::try_new(2).unwrap()
+    ));
+    assert!(matches!(
+        already_detached,
+        surface::DetachResult::AlreadyDetached { .. }
+    ));
+}
+
+#[test]
+fn goal_continuation_preflight_has_no_outer_turn_limit() {
+    let baseline = GoalContinuationPreflight {
+        cancelled: false,
+        disposition: GoalTurnDisposition::Advanced,
+        queued_user_input: false,
+        active_workflow: false,
+        plan_mode: false,
+        duplicate_admission: false,
+    };
+    let cases = [
+        (
+            GoalContinuationPreflight {
+                queued_user_input: true,
+                ..baseline.clone()
+            },
+            GoalContinuationRejectCode::QueuedUserInput,
+        ),
+        (
+            GoalContinuationPreflight {
+                plan_mode: true,
+                ..baseline.clone()
+            },
+            GoalContinuationRejectCode::PlanMode,
+        ),
+        (
+            GoalContinuationPreflight {
+                duplicate_admission: true,
+                ..baseline.clone()
+            },
+            GoalContinuationRejectCode::DuplicateAdmission,
+        ),
+    ];
+
+    for (input, expected) in cases {
+        assert!(matches!(
+            goal_continuation_preflight(input),
+            Some(GoalContinuationAdmission::Reject { code, .. }) if code == expected
+        ));
+    }
+    assert_eq!(goal_continuation_preflight(baseline), None);
+}
+
+#[test]
+fn goal_continuation_preflight_admits_only_resumable_budget_ends() {
+    let baseline = GoalContinuationPreflight {
+        cancelled: false,
+        disposition: GoalTurnDisposition::Advanced,
+        queued_user_input: false,
+        active_workflow: false,
+        plan_mode: false,
+        duplicate_admission: false,
+    };
+
+    // Success remains admissible.
+    assert_eq!(goal_continuation_preflight(baseline.clone()), None);
+
+    // A resumable typed budget stop is an interruption, not a block.
+    assert_eq!(
+        goal_continuation_preflight(GoalContinuationPreflight {
+            disposition: GoalTurnDisposition::Interrupted {
+                reason: crate::lifecycle::TurnEndReason::Unclassified,
+            },
+            ..baseline.clone()
+        }),
+        None
+    );
+
+    // Cost budget, Failed, Cancelled, and other non-resumable ends reject.
+    assert!(matches!(
+        goal_continuation_preflight(GoalContinuationPreflight {
+            disposition: GoalTurnDisposition::Blocked {
+                status: RunStatus::Failed,
+                reason: crate::lifecycle::TurnEndReason::CostBudgetExhausted,
+            },
+            ..baseline.clone()
+        }),
+        Some(GoalContinuationAdmission::Reject { code, .. })
+            if code == GoalContinuationRejectCode::NonSuccessfulTurn
+    ));
+}
+
+#[test]
+fn goal_finish_command_digest_binds_progress_and_usage() {
+    let input = test_goal_finish_input();
+    let baseline = surface_goal_finish_command_digest(&input);
+
+    let mut changed_progress = input.clone();
+    changed_progress.progress.gap_fingerprint = Some("gap:changed".to_string());
+    assert_ne!(
+        surface_goal_finish_command_digest(&changed_progress),
+        baseline,
+        "a different restart progress barrier must not replay under the same digest"
+    );
+
+    let mut changed_usage = input;
+    changed_usage.usage.output_tokens += 1;
