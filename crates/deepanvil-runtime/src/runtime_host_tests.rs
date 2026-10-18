@@ -12162,3 +12162,813 @@ fn denied_background_approval_retries_exact_terminal_batch() {
         .expect("start denied approval retry thread");
     let transcript_path = SessionStore::new()
         .load_session(thread.thread_id())
+        .expect("load denied approval retry transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_tool_delay_ms 250 task_list",
+                ),
+            )
+            .expect("reserve denied approval operation"),
+    );
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit denied approval operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("denied approval operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer denied approval operation"),
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let (interaction_id, task_id) = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        if let Some(interaction) = snapshot.interactions.iter().find(|interaction| {
+            interaction.fence.operation_id == reserved.operation_id
+                && interaction.kind == surface::SurfaceInteractionKind::BackgroundApproval
+                && matches!(
+                    interaction.lifecycle,
+                    surface::SurfaceInteractionLifecycle::Requested
+                )
+        }) {
+            let task = snapshot
+                .tasks
+                .iter()
+                .find(|task| {
+                    task.parent_operation.as_ref() == Some(&reserved.operation_id)
+                        && task.status == surface::SurfaceTaskStatus::ApprovalRequired
+                })
+                .expect("denied approval task is projected");
+            break (interaction.interaction_id.clone(), task.task_id.clone());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "denied background approval did not become durable"
+        );
+        std::thread::yield_now();
+    };
+    surface::JsonlSurfaceCommitLedger::inject_terminal_append_failure_once(transcript_path);
+    detach_surface_attachment(&surface, &attachment);
+    let responder = fresh_background_approval_attachment(&surface);
+    foreground_background_approval_task(&responder, &interaction_id);
+    let response = committed_surface_value(
+        responder
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction_id,
+                surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                    decision: surface::SurfaceAllowDeny::Deny,
+                    confirmed_mcp_definition_digest: None,
+                },
+            )
+            .expect("commit denied background interaction"),
+    );
+    assert!(matches!(
+        response.disposition,
+        surface::RespondInteractionDisposition::Resolved { .. }
+    ));
+    let terminal = responder
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
+        .expect("wait checkpoint-retried denial terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User,
+                }
+            )
+    ));
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .expect("denied approval task remains projected");
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+    host.shutdown()
+        .expect("shutdown denied approval retry host");
+}
+
+#[test]
+fn older_incomplete_background_completion_cannot_orphan_a_new_transfer() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start transfer ordering host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "serialize provider completion before transfer",
+        )
+        .expect("start transfer ordering thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load transfer ordering transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+
+    let first = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "mock_stream_tool_delay_ms 800 task_list",
+                ),
+            )
+            .expect("reserve first provider operation"),
+    );
+    let first_admission = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                first.operation_id.clone(),
+                first.lease.lease_id,
+            )
+            .expect("admit first provider operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = first_admission
+    else {
+        panic!("first provider operation was queued");
+    };
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer first provider operation"),
+    );
+    surface::JsonlSurfaceCommitLedger::inject_provider_completion_checkpoint_failures(
+        transcript_path,
+        5,
+    );
+
+    let baseline = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let second = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &baseline,
+                    "mock_stream_delay_ms 2000 test_surface_suspension_delay_ms=1000",
+                ),
+            )
+            .expect("reserve second provider operation"),
+    );
+    let second_admission = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                second.operation_id.clone(),
+                second.lease.lease_id,
+            )
+            .expect("admit second provider operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = second_admission
+    else {
+        panic!("second provider operation was queued");
+    };
+    let second_transfer = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("older exact retry must retain the second transfer owner"),
+    );
+    assert!(matches!(
+        second_transfer,
+        surface::TransferBackgroundOutput::HandedOff { background_fence, .. }
+            if background_fence.operation_fence.operation_id == second.operation_id
+    ));
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let first_interaction = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        if let Some(interaction) = snapshot.interactions.iter().find(|interaction| {
+            interaction.fence.operation_id == first.operation_id
+                && interaction.kind == surface::SurfaceInteractionKind::BackgroundApproval
+                && matches!(
+                    interaction.lifecycle,
+                    surface::SurfaceInteractionLifecycle::Requested
+                )
+        }) {
+            break interaction.interaction_id.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "older incomplete approval did not settle before the newer transfer"
+        );
+        std::thread::yield_now();
+    };
+    let responder = fresh_background_approval_attachment(&surface);
+    let _ = committed_surface_value(
+        responder
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                first_interaction,
+                surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                    decision: surface::SurfaceAllowDeny::Deny,
+                    confirmed_mcp_definition_digest: None,
+                },
+            )
+            .expect("deny older approval after newer transfer"),
+    );
+    let first_terminal = responder
+        .client
+        .wait_operation_terminal(surface_request_id(), first.operation_id)
+        .expect("wait first provider terminal");
+    assert!(matches!(
+        first_terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User,
+                }
+            )
+    ));
+    let second_terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), second.operation_id)
+        .expect("wait second provider terminal");
+    assert!(matches!(
+        second_terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    host.shutdown().expect("shutdown transfer ordering host");
+}
+
+const RELEASE_MARKER_REPLY_PREFIX: &str = "Mock release-marker stream started.";
+const RELEASE_MARKER_REPLY_COMPLETE: &str =
+    "Mock release-marker stream started.Mock release-marker stream completed.";
+
+#[test]
+fn the_background_reply_waits_to_be_saved_until_the_foreground_turn_ends() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(
+        surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+        "background reply order",
+    ).unwrap();
+    let handle = thread.surface();
+    let attachment = fresh_surface_attachment(&handle);
+    let background_release = ReleaseMarker(cwd.path().join("release-background"));
+    let foreground_release = ReleaseMarker(cwd.path().join("release-foreground"));
+    let background_prompt = format!("mock_stream_release_marker {}", background_release.0.display());
+    let foreground_prompt = format!("mock_stream_release_marker {}", foreground_release.0.display());
+    let (background, fence) = admit_surface_turn(&handle, &attachment, &background_prompt);
+    let _ = committed_surface_value(attachment.client.transfer_background(
+        surface_request_id(), surface::BackgroundTarget::ActiveGeneration { fence },
+    ).unwrap());
+    let (foreground, fence) = admit_surface_turn(&handle, &attachment, &foreground_prompt);
+    wait_for_background_cancel_race_prefix(&handle, &fence);
+    background_release.release();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let attached = fresh_surface_attachment_with_capabilities(
+            &handle, BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        );
+        let landed = attached.baseline.snapshot.items.iter().any(|item| matches!(
+            item, surface::SurfaceItem::AssistantMessage { text, .. }
+            if text.as_str() == RELEASE_MARKER_REPLY_COMPLETE
+        ));
+        detach_surface_attachment(&handle, &attached);
+        if landed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the surface did not show the background reply");
+        std::thread::yield_now();
+    }
+    let saved = || SessionStore::new().load_session(thread.thread_id()).unwrap().messages;
+    assert!(!saved().iter().any(|message| matches!(message, Message::Assistant { .. })));
+    foreground_release.release();
+    for operation in [foreground, background] {
+        assert!(matches!(attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(),
+            surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ));
+    }
+    thread.snapshot().expect("the idle actor has settled history");
+    let saved = saved();
+    let foreground = saved.iter().position(|message| message.content_str() == Some(&foreground_prompt)).unwrap();
+    let kept = &saved[foreground + 1..];
+    assert!(matches!(kept, [Message::Assistant { .. }, Message::System { .. }, Message::Assistant { .. }]));
+    assert_eq!(kept[0].content_str(), Some(RELEASE_MARKER_REPLY_COMPLETE));
+    assert_eq!(kept[2].content_str(), Some(RELEASE_MARKER_REPLY_COMPLETE));
+    let prompt: String = background_prompt.chars().take(80).collect();
+    assert_eq!(kept[1].content_str(), Some(format!(
+        "[The next message is your reply to an earlier message of the user: \"{prompt}\". That turn ran in the background while the conversation went on.]"
+    ).as_str()));
+    host.shutdown().unwrap();
+}
+
+// Dropping the sender lets the worker report the already durable outcome.
+fn hold_provider_completion_notification(
+    operation_id: &surface::SurfaceOperationId,
+) -> mpsc::Sender<()> {
+    let (release, gate) = mpsc::channel();
+    held_provider_completion_notifications()
+        .lock()
+        .unwrap()
+        .insert(operation_id.clone(), gate);
+    release
+}
+
+#[test]
+fn accepted_provider_background_cancel_wins_a_ready_completion() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start provider cancel race host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "cancel ready provider completion",
+        )
+        .expect("start provider cancel race thread");
+    let release = ReleaseMarker(cwd.path().join("release-provider"));
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    &format!("mock_stream_release_marker {}", release.0.display()),
+                ),
+            )
+            .expect("reserve provider cancel race operation"),
+    );
+    let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit provider cancel race operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("provider cancel race operation was queued");
+    };
+    wait_for_background_cancel_race_prefix(&surface, &first_generation);
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("transfer provider cancel race operation"),
+    );
+    let task_id = fresh_surface_attachment(&surface)
+        .baseline
+        .snapshot
+        .background_operations[0]
+        .task_id
+        .clone()
+        .expect("transferred task");
+    release.release();
+    let outcome =
+        wait_for_durable_provider_task_outcome(&thread, &task_id, TaskStatus::Completed);
+    assert_eq!(
+        outcome
+            .response
+            .unwrap()
+            .response
+            .assistant_content
+            .as_deref(),
+        Some(RELEASE_MARKER_REPLY_COMPLETE),
+    );
+    let cancelled = committed_surface_value(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), reserved.operation_id.clone())
+            .expect("cancel ready provider completion"),
+    );
+    assert!(matches!(
+        cancelled,
+        surface::CancelOperationOutput::Accepted { .. }
+    ));
+    drop(hold_notification);
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
+        .expect("wait provider cancel race terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Cancelled { .. })
+    ));
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let operation = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| operation.operation_id == reserved.operation_id)
+        .expect("cancelled provider operation remains in history");
+    assert!(
+        operation.pending_control.is_none(),
+        "terminal provider cancel must consume its control intent"
+    );
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
+        .expect("cancelled provider task remains projected");
+    assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
+    assert_background_cancel_race_reply(&snapshot, &thread);
+    host.shutdown().expect("shutdown provider cancel race host");
+}
+
+fn wait_for_durable_provider_task_outcome(
+    thread: &RuntimeThreadHandle,
+    task_id: &surface::SurfaceTaskId,
+    status: TaskStatus,
+) -> DurableTypedProviderOutcome {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        if let Some(outcome) = thread
+            .task_registry()
+            .typed_provider_outcome(task_id.as_str())
+            && outcome.status == status
+        {
+            return outcome;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "provider outcome did not become durable"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_background_cancel_race_prefix(
+    surface: &surface::RuntimeSurfaceHandle,
+    fence: &surface::SurfaceOperationFence,
+) {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        if snapshot.assistant_streams.iter().any(|stream| {
+            &stream.fence == fence && stream.text.as_str() == RELEASE_MARKER_REPLY_PREFIX
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "provider prefix did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_background_cancel_race_reply(
+    snapshot: &surface::SurfaceSnapshot,
+    thread: &RuntimeThreadHandle,
+) {
+    let replies: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            surface::SurfaceItem::AssistantMessage {
+                text, cut_short, ..
+            } => Some((text.as_str(), *cut_short)),
+            _ => None,
+        })
+        .collect();
+    let expected = [(
+        RELEASE_MARKER_REPLY_PREFIX,
+        Some(deepanvil_core::conversation::CutShort::Interrupted),
+    )];
+    assert_eq!(replies, expected);
+    thread.snapshot().expect("the idle actor has settled history");
+    let transcript = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap();
+    let replies: Vec<_> = transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant {
+                content: Some(text),
+                cut_short,
+                ..
+            } => Some((text.as_str(), *cut_short)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, expected);
+    assert_eq!(
+        transcript
+            .semantic_events
+            .iter()
+            .filter(|event| event.payload["cut_short"] == "interrupted")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn typed_task_foreground_commits_ownership_before_registry_visibility() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start typed task foreground host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "foreground typed provider task",
+        )
+        .expect("start typed task foreground thread");
+    let release = ReleaseMarker(cwd.path().join("release-provider"));
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageTask,
+        ]),
+    );
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim typed task foreground subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    &format!("mock_stream_release_marker {}", release.0.display()),
+                ),
+            )
+            .expect("reserve typed task foreground operation"),
+    );
+    let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
+    let admitted = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed task foreground operation"),
+    );
+    let surface::AdmissionOutput::Admitted {
+        first_generation, ..
+    } = admitted
+    else {
+        panic!("typed task foreground operation was queued");
+    };
+    wait_for_background_cancel_race_prefix(&surface, &first_generation);
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation.clone(),
+                },
+            )
+            .expect("transfer typed task foreground operation"),
+    );
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| task.parent_operation.as_ref() == Some(&reserved.operation_id))
+        .cloned()
+        .expect("typed provider task is projected");
+    assert!(task.backgrounded);
+    let foregrounded = committed_surface_value(
+        attachment
+            .client
+            .task_control(
+                surface_request_id(),
+                surface::TaskControlAction::Foreground {
+                    fence: surface::SurfaceTaskFence {
+                        task_id: task.task_id.clone(),
+                        task_revision: task.revision,
+                        background_owner: task.background_fence.clone(),
+                    },
+                },
+            )
+            .expect("foreground typed provider task"),
+    );
+    assert!(!foregrounded.task.backgrounded);
+    assert!(foregrounded.cursor.next_seq > snapshot.cursor.next_seq);
+    assert!(
+        !thread
+            .task_registry()
+            .get(task.task_id.as_str())
+            .expect("runtime task registry keeps provider task")
+            .is_backgrounded,
+        "registry visibility must follow the durable surface ownership commit"
+    );
+    release.release();
+    let delta_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let saw_foreground_delta = subscription.try_recv().is_some_and(|item| {
+            matches!(
+                item,
+                surface::SurfaceSubscriptionItem::Batch { batch }
+                    if batch.events.as_slice().iter().any(|event| {
+                        matches!(
+                            &event.event,
+                            surface::SurfaceEvent::Assistant(
+                                surface::AssistantPatch::Delta { text, .. }
+                            ) if text.as_str() == "Mock release-marker stream completed."
+                        )
+                    })
+            )
+        });
+        if saw_foreground_delta {
+            break;
+        }
+        assert!(
+            Instant::now() < delta_deadline,
+            "foregrounded provider delta must commit through the typed surface before completion notification"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let preterminal = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    assert!(
+        preterminal
+            .operation_history
+            .iter()
+            .find(|operation| operation.operation_id == reserved.operation_id)
+            .is_some_and(|operation| operation.terminal.is_none()),
+        "foreground delta must be visible before provider terminalization"
+    );
+    let duplicate = attachment
+        .client
+        .task_control(
+            surface_request_id(),
+            surface::TaskControlAction::Foreground {
+                fence: surface::SurfaceTaskFence {
+                    task_id: foregrounded.task.task_id.clone(),
+                    task_revision: foregrounded.task.revision,
+                    background_owner: foregrounded.task.background_fence.clone(),
+                },
+            },
+        )
+        .expect("duplicate foreground returns typed mutation");
+    assert!(matches!(
+        duplicate,
+        surface::MutationReply::Uncommitted { .. }
+    ));
+    let rebackgrounded = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration {
+                    fence: first_generation,
+                },
+            )
+            .expect("re-background foregrounded provider task"),
+    );
+    let surface::TransferBackgroundOutput::HandedOff {
+        background_fence, ..
+    } = rebackgrounded
+    else {
+        panic!("foregrounded provider re-background was queued");
+    };
+    let rebackgrounded_snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let rebackgrounded_task = rebackgrounded_snapshot
+        .tasks
+        .iter()
+        .find(|candidate| candidate.task_id == task.task_id)
+        .expect("re-backgrounded task remains projected");
+    assert!(rebackgrounded_task.backgrounded);
+    assert!(
+        rebackgrounded_task.background_fence.as_ref() == Some(&background_fence),
+        "task must recover the retained runtime background owner"
+    );
+    drop(hold_notification);
+    let wait_client = attachment.client.clone();
+    let wait_operation_id = reserved.operation_id;
+    let (wait_tx, wait_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = wait_tx
+            .send(wait_client.wait_operation_terminal(surface_request_id(), wait_operation_id));
+    });
+    let terminal = wait_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foregrounded provider terminal timed out")
+        .expect("wait foregrounded provider terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    let completed_snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    assert!(completed_snapshot.items.iter().any(|item| {
+        matches!(
+            item,
+            surface::SurfaceItem::AssistantMessage { text, .. }
+                if text.as_str().contains("Mock release-marker stream completed.")
+        )
+    }));
+    host.shutdown()
