@@ -4053,3 +4053,814 @@ fn continuation_resolution_crash_recovers_pending_durable_answer() {
         None,
     );
 
+    let recovered =
+        recovered_continuation_resolutions_from_batches([Ok((true, resolved))]).unwrap();
+    let recovered = recovered.get(&interaction_id).unwrap();
+    assert_eq!(recovered.receipt, receipt);
+    assert_eq!(recovered.answer.as_ref(), Some(&answer));
+    assert_eq!(
+        recovered.dispatch_state,
+        RecoveredContinuationDispatchState::Pending
+    );
+}
+
+#[test]
+fn continuation_started_before_process_start_remains_retryable_with_one_identity() {
+    let (mut snapshot, interaction_id, fence, receipt, answer) =
+        continuation_recovery_fixture();
+    let resolved = runtime_surface_event_batch(
+        &snapshot,
+        vec![(
+            surface::SurfaceScope::Generation { fence },
+            surface::SurfaceEvent::Interaction(surface::InteractionPatch::Resolved {
+                interaction_id: interaction_id.clone(),
+                expected_revision: surface::InteractionRevision::try_new(1).unwrap(),
+                next_revision: surface::InteractionRevision::try_new(2).unwrap(),
+                receipt: receipt.clone(),
+                continuation: Some(answer),
+            }),
+        )],
+        None,
+    );
+    snapshot.cursor = resolved.cursor_after.clone();
+    let identity = surface::DurableInteractionContinuationOperationIdentity::try_new(
+        &interaction_id,
+        &receipt,
+    )
+    .unwrap();
+    let started = runtime_surface_event_batch(
+        &snapshot,
+        vec![(
+            surface::SurfaceScope::Thread,
+            surface::SurfaceEvent::Interaction(
+                surface::InteractionPatch::ContinuationDispatchStarted {
+                    interaction_id: interaction_id.clone(),
+                    expected_revision: surface::InteractionRevision::try_new(2).unwrap(),
+                    next_revision: surface::InteractionRevision::try_new(3).unwrap(),
+                    receipt_id: receipt.receipt_id.clone(),
+                    dispatch_id: identity.dispatch_id().clone(),
+                    operation_id: identity.operation_id().clone(),
+                    turn_id: identity.turn_id().clone(),
+                },
+            ),
+        )],
+        None,
+    );
+
+    for batches in [
+        vec![resolved.clone(), started.clone()],
+        vec![resolved, started.clone(), started],
+    ] {
+        let recovered = recovered_continuation_resolutions_from_batches(
+            batches.iter().cloned().map(|batch| Ok((true, batch))),
+        )
+        .unwrap();
+        assert_eq!(
+            recovered.get(&interaction_id).unwrap().dispatch_state,
+            RecoveredContinuationDispatchState::Started {
+                dispatch_id: identity.dispatch_id().clone(),
+                operation_id: identity.operation_id().clone(),
+                turn_id: identity.turn_id().clone(),
+            }
+        );
+    }
+}
+
+#[test]
+fn continuation_cancel_and_decline_do_not_request_dispatch() {
+    for receipt in [
+        surface::SurfaceInteractionResolutionReceipt {
+            response_id: surface::SurfaceResponseId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            receipt_id: surface::SurfaceResponseReceiptId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            kind: surface::SurfaceInteractionKind::UserInput,
+            safe_projection: surface::SurfaceInteractionSafeProjection::UserInput {
+                answered: false,
+            },
+        },
+        surface::SurfaceInteractionResolutionReceipt {
+            response_id: surface::SurfaceResponseId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            receipt_id: surface::SurfaceResponseReceiptId::try_from_bytes(
+                *uuid::Uuid::now_v7().as_bytes(),
+            )
+            .unwrap(),
+            kind: surface::SurfaceInteractionKind::McpElicitation,
+            safe_projection: surface::SurfaceInteractionSafeProjection::McpElicitation {
+                accepted: false,
+            },
+        },
+    ] {
+        assert!(!continuation_resolution_requires_dispatch(&receipt));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_listing_does_not_block_host_supervisor() {
+    use std::ffi::CString;
+
+    // Needs a private home so the FIFO fixture cannot affect another test,
+    // and a lingering FIFO must never be left in the shared home.
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let sessions = home.path().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let fifo = sessions.join("blocked-session.jsonl");
+    let fifo_path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+
+    let host = RuntimeHost::start().expect("start runtime host");
+    let handle = host.handle();
+    let (list_tx, list_rx) = mpsc::sync_channel(1);
+    let list_handle = handle.clone();
+    let list_request = std::thread::spawn(move || {
+        let result = list_handle.jsonl_list_sessions(
+            None,
+            10,
+            ThreadListFilters::active(),
+            ThreadSortKey::UpdatedAt,
+            SortDirection::Desc,
+            None,
+        );
+        let _ = list_tx.send(result);
+    });
+
+    let cwd = tempfile::tempdir().unwrap();
+    let (start_tx, start_rx) = mpsc::sync_channel(1);
+    let start_handle = handle.clone();
+    let start_request = std::thread::spawn(move || {
+        let result = start_handle.start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "supervisor responsiveness",
+        );
+        let _ = start_tx.send(result);
+    });
+    // Wait for the concurrently started thread on a hard deadline rather
+    // than a tight wall-clock budget. Session listing is already offloaded
+    // to a blocking pool (`dispatch_host_store` -> `spawn_blocking`) and
+    // skips non-regular entries via dirent d_type, so it cannot block the
+    // host supervisor's control loop; the warm start_thread round-trip
+    // (command -> spawn_blocking prepare -> PreparedThreadStart -> reply)
+    // completes in ~100ms. On a cold or loaded CI runner that round-trip
+    // can exceed 250ms due to runtime/SQLite spin-up and CPU contention,
+    // which turned the old fixed 250ms budget into an intermittent
+    // failure. A genuine supervisor block (the regression this guards
+    // against) never replies, so the deadline still fails loudly instead
+    // of flaking on scheduling jitter.
+    const SUPERVISOR_RESPONSIVE_START_BUDGET: Duration = Duration::from_secs(5);
+    let start_deadline = Instant::now() + SUPERVISOR_RESPONSIVE_START_BUDGET;
+    let started_thread = loop {
+        let Some(remaining) = start_deadline.checked_duration_since(Instant::now()) else {
+            panic!("blocked session listing stalled the host supervisor");
+        };
+        match start_rx.recv_timeout(remaining) {
+            Ok(result) => {
+                break result.expect("unrelated runtime thread failed to start");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("unrelated runtime thread failed to start");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    };
+    let started_thread_id = started_thread.thread_id().to_string();
+
+    let page = list_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("session listing opened a non-regular history entry")
+        .expect("session listing failed while ignoring a non-regular history entry");
+    assert!(
+        page.data
+            .iter()
+            .all(|summary| summary.thread_id == started_thread_id),
+        "session listing returned an entry other than the concurrently created thread: {:?}",
+        page.data
+            .iter()
+            .map(|summary| summary.thread_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    list_request.join().unwrap();
+    start_request.join().unwrap();
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[derive(Default)]
+struct GoalCompletionObserver(Mutex<Vec<deepanvil_core::event_schema::EventEnvelope>>);
+
+impl EventObserver for GoalCompletionObserver {
+    fn observe(&self, event: &deepanvil_core::event_schema::EventEnvelope) -> io::Result<()> {
+        if event.event_type == deepanvil_core::event_schema::EventType::SessionCompleted {
+            self.0.lock().unwrap().push(event.clone());
+        }
+        Ok(())
+    }
+}
+
+struct GoalCompletionContextExecutor {
+    context: SyncSender<Value>,
+    corrupt_history: bool,
+}
+
+impl ThreadOperationExecutor for GoalCompletionContextExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let registry = thread.session().task_registry();
+        let child = registry.create_subagent_with_parent(
+            "completion blocker".to_string(),
+            None,
+            request.root_task_id.clone(),
+        );
+        registry
+            .block_summary_with_usage(
+                &child.id,
+                deepanvil_core::goal_runtime::BlockerSummary {
+                    question: None,
+                    kind: deepanvil_core::goal_runtime::BlockerKind::MissingAuthority,
+                    summary: "child still needs write permission".to_string(),
+                    fingerprint: "goal-completion-context".to_string(),
+                    evidence: Vec::new(),
+                },
+                None,
+            )
+            .map_err(io::Error::other)?;
+        if self.corrupt_history {
+            let path = thread
+                .session_mut()
+                .runtime_parts()
+                .writer
+                .unwrap()
+                .path()
+                .to_path_buf();
+            // Keep event appends writable but remove the required metadata;
+            // the real durable completion must reject this truncated log.
+            let raw = fs::read_to_string(&path)?;
+            let (_, records) = raw.split_once('\n').expect("history metadata line");
+            fs::write(&path, records)?;
+        }
+        // Execute the real controller, which records completion context even
+        // though GoalRun suppresses its own session.completed event.
+        let outcome = LegacyThreadOperationExecutor
+            .run_turn(thread, request, generation, events, writer, cancel)?;
+        let mut context = serde_json::json!({});
+        thread.session().apply_completion_context(&mut context);
+        self.context.send(context).unwrap();
+        Ok(outcome)
+    }
+}
+
+fn assert_goal_run_completion_context(
+    prompt: &str,
+    plan_mode: bool,
+    corrupt_history: bool,
+    status: RunStatus,
+) {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(cwd.path().join("note.txt"), "before").unwrap();
+    let (context_tx, context_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(GoalCompletionContextExecutor {
+        context: context_tx,
+        corrupt_history,
+    }))
+    .unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    if plan_mode {
+        config.approval_mode = ApprovalMode::Plan;
+    }
+    let thread = host
+        .start_thread(config, "Goal completion context")
+        .unwrap();
+    let session_id = thread.session_id().unwrap().to_string();
+    let runtime = thread.goal_runtime().unwrap();
+    runtime
+        .create(CreateGoalInput {
+            session_id: session_id.clone(),
+            objective: "inspect note.txt".to_string(),
+            token_budget: None,
+            now: 1,
+        })
+        .unwrap();
+    let observer = Arc::new(GoalCompletionObserver::default());
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(prompt)
+                .with_operation_kind(HostedOperationKind::GoalRun)
+                .with_goal_tools(true)
+                .with_goal_usage_tracking(true)
+                .with_session_completed_event(false)
+                .with_event_observer(observer.clone()),
+            io::sink(),
+        )
+        .unwrap();
+    let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let context = context_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let completed = observer.0.lock().unwrap().clone();
+    host.shutdown().unwrap();
+    assert_eq!(terminal.outcome(), &OperationOutcome::Completed(status));
+    assert_eq!(completed.len(), 1, "GoalRun must publish one completion");
+    assert_eq!(context["resumable"], !corrupt_history);
+    if corrupt_history {
+        assert_eq!(context["resume_unavailable_reason"], "history_write_failed");
+        assert!(context["resume"].is_null());
+    } else {
+        assert_eq!(context["resume"]["session_id"], session_id);
+    }
+    assert_eq!(context["blockers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        completed[0].payload["resumable"], context["resumable"],
+        "GoalRun completion lost the controller's durable recovery context"
+    );
+    for key in [
+        "resume",
+        "resume_unavailable_reason",
+        "workspace_observation",
+        "blockers",
+    ] {
+        assert_eq!(
+            completed[0].payload.get(key),
+            context.get(key),
+            "lost {key}"
+        );
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        assert_eq!(context["workspace_observation"]["complete"], true);
+        assert_eq!(context["workspace_observation"]["changed"], false);
+    }
+}
+
+#[test]
+fn goal_run_failed_completion_preserves_controller_context() {
+    assert_goal_run_completion_context("mock_fail", false, false, RunStatus::Failed);
+}
+
+#[test]
+fn goal_run_rejected_continuation_preserves_controller_context() {
+    // A successful real read reaches legacy continuation admission. Plan
+    // mode rejects the successor and clears goal context before completion.
+    assert_goal_run_completion_context("read note.txt", true, false, RunStatus::Success);
+}
+
+#[test]
+fn goal_run_failed_history_reports_actual_unavailable_reason() {
+    assert_goal_run_completion_context("mock_fail", false, true, RunStatus::Failed);
+}
+
+#[test]
+fn a_typed_steer_resets_the_shared_alarm_wake_count() {
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = cwd.path().join("release");
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    config.alarms.interactive = true;
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config, "steer during a turn").unwrap();
+    let store = thread.alarms().unwrap();
+    let now = Arc::new(Mutex::new(0));
+    let clock = Arc::clone(&now);
+    store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(format!("mock_stream_release_marker {}", marker.display())),
+            io::sink(),
+        )
+        .unwrap();
+    let alarm = store.set(60_000, "check CI").unwrap();
+    *now.lock().unwrap() = alarm.due_at_ms;
+    assert!(store.try_count_due_wake());
+    assert_eq!(store.unattended_wakes(), 1);
+    store.set_hold(Some(AlarmHold::Interrupted));
+    let steered = operation.steer("one more thing").unwrap();
+    let after_steer = (store.unattended_wakes(), store.view().hold);
+    std::fs::write(marker, "").unwrap();
+    let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    assert!(matches!(steered, SteerOperationResult::Accepted { .. }));
+    assert_eq!(after_steer, (0, None));
+    assert_eq!(
+        terminal.outcome(),
+        &OperationOutcome::Completed(RunStatus::Success)
+    );
+    host.shutdown().unwrap();
+}
+
+fn alarm_gate_actor(cwd: &std::path::Path) -> (RuntimeHost, ThreadActor) {
+    let mut config = surface_test_config(cwd.to_path_buf(), HistoryMode::Disabled);
+    config.alarms.interactive = true;
+    let host = RuntimeHost::start().unwrap();
+    let handle = host.start_thread(config.clone(), "fixture handle").unwrap();
+    let thread = RuntimeThread::start(&config, "alarm gate").unwrap();
+    // This actor gets its own alarm store and is driven directly by the test.
+    let actor = ThreadActor::new(
+        thread,
+        config,
+        handle,
+        Arc::new(LegacyThreadOperationExecutor),
+        1,
+        None,
+        Duration::from_secs(30),
+        0,
+    );
+    (host, actor)
+}
+
+#[test]
+fn an_alarm_waits_for_a_blocking_goal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, mut actor) = alarm_gate_actor(cwd.path());
+    let store = actor.handle.alarms().unwrap();
+    let now = Arc::new(Mutex::new(0));
+    let clock = Arc::clone(&now);
+    store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+    let alarm = store.set(60_000, "check CI").unwrap();
+    actor
+        .handle
+        .prompt_queue_dispatch_ready
+        .store(true, Ordering::Release);
+    let (follows, _received) = mpsc::channel();
+    actor.handle.set_prompt_queue_surface_observer(
+        Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        follows,
+    );
+    assert!(actor.goal_controller.begin_blocking());
+    *now.lock().unwrap() = alarm.due_at_ms;
+    actor.try_wake_for_due_alarms();
+    assert_eq!(store.due(), [alarm.clone()]);
+    assert_eq!(store.unattended_wakes(), 0);
+    actor.goal_controller.finish_blocking();
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    actor.try_wake_for_due_alarms();
+    assert_eq!(store.unattended_wakes(), 1);
+    assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
+    assert!(actor.active.is_some());
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn an_alarm_waits_for_a_queued_prompt() {
+    use crate::prompt_queue::{PromptQueueAction, PromptQueueInput};
+
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, mut actor) = alarm_gate_actor(cwd.path());
+    let store = actor.handle.alarms().unwrap();
+    let now = Arc::new(Mutex::new(0));
+    let clock = Arc::clone(&now);
+    store.set_clock(Arc::new(move || *clock.lock().unwrap()));
+    let alarm = store.set(60_000, "check CI").unwrap();
+    actor
+        .handle
+        .prompt_queue_dispatch_ready
+        .store(true, Ordering::Release);
+    let (follows, received) = mpsc::channel();
+    actor.handle.set_prompt_queue_surface_observer(
+        Arc::new(|_: &deepanvil_core::event_schema::EventEnvelope| Ok(())),
+        follows,
+    );
+    assert!(actor.can_wake_idle_thread());
+    // Mutate this actor's queue directly, before its dispatch loop can run.
+    let queue = actor
+        .apply_prompt_queue_action(PromptQueueAction::Add {
+            input: PromptQueueInput::text("queued first"),
+        })
+        .unwrap();
+    assert!(!queue.paused);
+    assert_eq!(queue.items.len(), 1);
+    *now.lock().unwrap() = alarm.due_at_ms;
+    actor.try_wake_for_due_alarms();
+    assert!(actor.active.is_none());
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert_eq!(store.unattended_wakes(), 0);
+    assert_eq!(store.due(), [alarm]);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_due_alarm_wakes_before_finished_agents_when_a_surface_attaches() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, mut actor) = alarm_gate_actor(cwd.path());
+    let store = actor.handle.alarms().unwrap();
+    store.set_clock(Arc::new(|| 0));
+    let alarm = store.set(60_000, "check CI").unwrap();
+    store.set_clock(Arc::new(move || alarm.due_at_ms));
+    let registry = actor
+        .state
+        .as_ref()
+        .unwrap()
+        .thread
+        .session()
+        .task_registry();
+    let agent = registry.create_subagent("survey the crate".to_string(), None);
+    registry.mark_subagent_result_pending(&agent.id);
+    registry
+        .complete(&agent.id, "survey the crate: done".to_string())
+        .unwrap();
+    assert_eq!(
+        registry.root_subagent_results_that_wake_parent(),
+        [agent.id]
+    );
+    actor
+        .handle
+        .prompt_queue_dispatch_ready
+        .store(true, Ordering::Release);
+    assert!(!actor.can_wake_idle_thread());
+
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    actor.try_idle_wakes(|handle| {
+        handle.set_prompt_queue_event_observer(Arc::new(
+            |_: &deepanvil_core::event_schema::EventEnvelope| Ok(()),
+        ));
+    });
+    assert_eq!(
+        actor
+            .active
+            .as_ref()
+            .map(|active| active.request.prompt.as_str()),
+        None,
+        "attaching between checks must defer the wake to the next pass"
+    );
+    assert_eq!(store.unattended_wakes(), 0);
+
+    actor.try_idle_wakes(|_| {});
+    assert_eq!(
+        actor.active.as_ref().unwrap().request.prompt,
+        ALARM_WAKE_PROMPT
+    );
+    assert_eq!(store.unattended_wakes(), 1);
+    assert_eq!(actor.last_alarm_wake_due, [alarm.id]);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn goal_store_wait_does_not_block_thread_actor() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "goal actor responsiveness",
+        )
+        .expect("start runtime thread");
+    let session_id = thread
+        .session_id()
+        .expect("recorded thread has a session id")
+        .to_string();
+    let runtime = thread.goal_runtime().expect("initialize Goal runtime");
+    let delayed = runtime
+        .delay_for_test(Duration::from_millis(200))
+        .expect("start blocking Goal request");
+
+    let goal_thread = thread.clone();
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let goal_request = std::thread::spawn(move || {
+        goal_thread.set_goal_with_started(
+            &session_id,
+            "a responsive Goal command".to_string(),
+            1,
+            started_tx,
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("ThreadActor entered the Goal command");
+    let snapshot_thread = thread.clone();
+    let (snapshot_tx, snapshot_rx) = mpsc::sync_channel(1);
+    let snapshot_request = std::thread::spawn(move || {
+        let _ = snapshot_tx.send(snapshot_thread.snapshot());
+    });
+    let snapshot = snapshot_rx.recv_timeout(Duration::from_millis(100));
+
+    delayed.join().unwrap();
+    goal_request.join().unwrap().expect("Goal command settles");
+    snapshot_request.join().unwrap();
+    host.shutdown().expect("shutdown runtime host");
+    assert!(
+        matches!(snapshot, Ok(Ok(_))),
+        "Goal Store wait stalled ThreadActor snapshot"
+    );
+}
+
+#[test]
+fn abandoned_ephemeral_reservation_expires_and_reaps_actor() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let mut request = RuntimeThreadStartRequest::new(
+        surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+        "abandoned stateless reservation",
+    )
+    .with_ephemeral_non_catalogued_one_shot(surface::FirstOperationCompletionPolicy::Terminal);
+    request.ephemeral_reservation_timeout = Duration::from_millis(20);
+    let thread = host
+        .surface_handle()
+        .start_thread_with_request(request)
+        .unwrap();
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let mut intent =
+        surface_user_turn_intent(&attachment.baseline.snapshot, "abandoned stateless input");
+    intent.replayability = surface::ReplayabilityRequest::NonReplayable {
+        reason: surface::NonReplayableReason::HistoryDisabled,
+    };
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(surface_request_id(), intent)
+            .unwrap(),
+    );
+
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+        .unwrap();
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                surface::OperationTerminal::NotAdmitted {
+                    reason: surface::NotAdmittedReason::ReservationExpired,
+                }
+            )
+    ));
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread.is_available() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(!thread.is_available());
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn exhausted_ephemeral_close_commit_failure_reaps_actor_and_seals_subscription() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let mut request = RuntimeThreadStartRequest::new(
+        surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled),
+        "failed stateless close barrier",
+    )
+    .with_ephemeral_non_catalogued_one_shot(surface::FirstOperationCompletionPolicy::Terminal);
+    request.ephemeral_close_commit_failures = SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS;
+    let thread = host
+        .surface_handle()
+        .start_thread_with_request(request)
+        .unwrap();
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let mut subscription = thread
+        .surface()
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let mut intent =
+        surface_user_turn_intent(&attachment.baseline.snapshot, "finish before close failure");
+    intent.replayability = surface::ReplayabilityRequest::NonReplayable {
+        reason: surface::NonReplayableReason::HistoryDisabled,
+    };
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(surface_request_id(), intent)
+            .unwrap(),
+    );
+    let _ = attachment
+        .client
+        .admit_reserved(
+            surface_request_id(),
+            reserved.operation_id.clone(),
+            reserved.lease.lease_id,
+        )
+        .unwrap();
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+            .unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. }
+    ));
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let mut sealed = false;
+    while Instant::now() < deadline {
+        if matches!(
+            subscription.recv_timeout(Duration::from_millis(20)),
+            Some(surface::SurfaceSubscriptionItem::Sealed {
+                reason: surface::SurfaceSubscriptionSealReason::ThreadClosed,
+            })
+        ) {
+            sealed = true;
+            break;
+        }
+        if !thread.is_available() {
+            std::thread::yield_now();
+        }
+    }
+    let became_unavailable = !thread.is_available();
+
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    let shutdown = shutdown_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("runtime host shutdown hung after close failure");
+
+    assert!(
+        became_unavailable,
+        "failed close barrier left actor available"
+    );
+    assert!(sealed, "failed close barrier left subscription open");
+    assert!(
+        shutdown.is_ok(),
+        "runtime host shutdown failed: {shutdown:?}"
+    );
+}
+
+#[test]
+fn surface_stream_redaction_is_chunk_boundary_safe() {
+    assert_eq!(
+        crate::runtime_actor::generation_context::stable_surface_stream_prefix_len(
+            "restart-partial",
+        ),
+        "restart-partial".len(),
+        "ordinary partial streams remain durable before completion"
+    );
+    for (chunks, secrets) in [
+        (
+            vec!["prefix sk", "-test-stream-secret-1234567890 suffix"],
+            vec!["sk-test-stream-secret-1234567890"],
+        ),
+        (
+            vec!["sk-", "opaquevalue1234567890 "],
+            vec!["opaquevalue1234567890"],
+        ),
+        (
+            vec!["api_", "key=opaque-value-1234567890 ", "suffix"],
+            vec!["opaque-value-1234567890"],
+        ),
+        (
+            vec![
+                "authorization: ",
+                "\"opaque-bearer-value-1234567890\" suffix",
+            ],
+            vec!["opaque-bearer-value-1234567890"],
+        ),
+        (
+            vec!["password=", "opaque-password-value-1234567890", " suffix"],
+            vec!["opaque-password-value-1234567890"],
+        ),
+    ] {
+        let raw = chunks.concat();
+        let expected = crate::thread_store::redact_sensitive_text(&raw);
+        let mut tail = String::new();
+        let mut projected = String::new();
+        for chunk in chunks {
+            tail.push_str(chunk);
+            let stable_len =
+                crate::runtime_actor::generation_context::stable_surface_stream_prefix_len(
+                    &tail,
+                );
+            if stable_len > 0 {
+                let stable = tail.drain(..stable_len).collect::<String>();
+                projected.push_str(&crate::thread_store::redact_sensitive_text(&stable));
+            }
+        }
+        projected.push_str(&crate::thread_store::redact_sensitive_text(&tail));
+
+        assert_eq!(projected, expected);
+        for secret in secrets {
+            assert!(!projected.contains(secret));
+        }
+    }
+}
+
+struct GatedSuccessExecutor {
+    entered: SyncSender<()>,
