@@ -31602,3 +31602,813 @@ fn the_catalog_includes_prompts() {
         ),
         // A server that offers no prompts adds none.
         catalog_mcp_server(
+            "lookup",
+            cwd.path(),
+            r#"[{"name":"find","inputSchema":{"type":"object"}}]"#,
+        ),
+    ];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp prompts")
+        .expect("start the thread");
+
+    let catalog = wait_for_mcp_startup(&thread.surface());
+
+    assert_eq!(
+        catalog.prompts,
+        [surface::SurfaceMcpPrompt {
+            server: surface_text("docs"),
+            name: surface_text("review_pr"),
+            description: Some(surface::DisplayText::new("Reviews a pull request")),
+            arguments: vec![
+                surface::SurfaceMcpPromptArgument {
+                    name: surface_text("pr"),
+                    description: Some(surface::DisplayText::new("The pull request")),
+                    required: true,
+                },
+                surface::SurfaceMcpPromptArgument {
+                    name: surface_text("branch"),
+                    description: None,
+                    required: false,
+                },
+            ],
+        }]
+    );
+    assert_eq!(
+        catalog.servers,
+        [
+            catalog_server("docs", surface::SurfaceMcpServerStatus::Ready),
+            catalog_server("lookup", surface::SurfaceMcpServerStatus::Ready),
+        ]
+    );
+    assert_eq!(catalog_tool_names(&catalog), ["mcp__lookup__find"]);
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[cfg(unix)]
+#[test]
+fn expand_mcp_prompt_returns_the_expansion() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let prompt = serde_json::json!({"messages": [
+        {"role": "user", "content": {"type": "text", "text": "Review pull request 123 against main."}},
+        {"role": "user", "content": {"type": "image", "data": PNG, "mimeType": "image/png"}}
+    ]});
+    config.mcp_servers = vec![prompt_mcp_server(
+        "docs",
+        cwd.path(),
+        r#"[{"name":"review_pr","arguments":[{"name":"pr","required":true},{"name":"branch"}]}]"#,
+        &prompt.to_string(),
+    )];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp prompt expansion")
+        .expect("start the thread");
+    let surface = thread.surface();
+    wait_for_mcp_startup(&surface);
+    // Expanding a prompt takes the same right as reading a transcript.
+    let reader = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    );
+
+    let expansion = reader.client.expand_mcp_prompt(
+        surface_request_id(),
+        surface_text("docs"),
+        surface_text("review_pr"),
+        vec![
+            ("pr".to_string(), "123".to_string()),
+            ("branch".to_string(), "main".to_string()),
+        ],
+    );
+
+    assert_eq!(
+        expansion,
+        Ok(Ok(surface::SurfaceMcpPromptExpansion {
+            text: "Review pull request 123 against main.".to_string(),
+            images: vec![
+                deepanvil_core::tool_images::tool_image("image/png", PNG.to_string())
+                    .expect("a valid PNG")
+            ],
+        }))
+    );
+    let asked = fs::read_to_string(catalog_mcp_server_dir("docs", cwd.path()).join("requests"))
+        .expect("read the MCP request log")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("a JSON-RPC message")
+        })
+        .filter(|message| message["method"] == "prompts/get")
+        .collect::<Vec<_>>();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        asked[0]["params"],
+        serde_json::json!({"name": "review_pr", "arguments": {"pr": "123", "branch": "main"}})
+    );
+
+    // What the server cannot expand is answered with why.
+    assert_eq!(
+        reader.client.expand_mcp_prompt(
+            surface_request_id(),
+            surface_text("docs"),
+            surface_text("deploy"),
+            Vec::new(),
+        ),
+        Ok(Err(surface::DisplayText::new(
+            "MCP server 'docs' has no prompt named 'deploy'"
+        )))
+    );
+
+    // A client that has left the thread cannot expand prompts.
+    detach_surface_attachment(&surface, &reader);
+    assert_eq!(
+        reader.client.expand_mcp_prompt(
+            surface_request_id(),
+            surface_text("docs"),
+            surface_text("review_pr"),
+            Vec::new(),
+        ),
+        Err(surface::SurfaceClientCommandError::Unauthorized)
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// What the tool of [`slow_mcp_server`] answers.
+#[cfg(unix)]
+const SLOW_MCP_TOOL_OUTPUT: &str = "the slow server answered";
+
+/// A stdio MCP server that answers `initialize` only after
+/// `initialize_delay_secs`, or never when that is `None`, and offers one
+/// tool, `wait`, which answers [`SLOW_MCP_TOOL_OUTPUT`].
+#[cfg(unix)]
+fn slow_mcp_server(
+    name: &str,
+    dir: &std::path::Path,
+    initialize_delay_secs: Option<u64>,
+) -> deepanvil_core::mcp_types::McpServerConfig {
+    let state = catalog_mcp_server_dir(name, dir);
+    fs::create_dir_all(&state).expect("MCP fixture directory");
+    let script = state.join("server.sh");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+delay="$1"
+while IFS= read -r line; do
+  id=${{line#*'"id":'}}
+  id=${{id%%,*}}
+  case "$line" in
+    *'"method":"initialize"'*)
+      : > "$0.initializing"
+      if [ "$delay" != never ]; then
+        while [ -f "$0.held" ]; do sleep 0.05; done
+        sleep "$delay"
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"slow","version":"1"}}}}}}\n' "$id"
+      fi
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"wait","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{SLOW_MCP_TOOL_OUTPUT}"}}]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        ),
+    )
+    .expect("write the MCP fixture");
+    deepanvil_core::mcp_types::McpServerConfig {
+        name: name.to_string(),
+        command: Some("/bin/sh".to_string()),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            initialize_delay_secs
+                .map_or_else(|| "never".to_string(), |delay| delay.to_string()),
+        ],
+        startup_timeout_ms: Some(15_000),
+        tool_timeout_ms: Some(15_000),
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+fn held_mcp_server(
+    name: &str,
+    dir: &std::path::Path,
+) -> (deepanvil_core::mcp_types::McpServerConfig, PathBuf) {
+    let server = slow_mcp_server(name, dir, Some(0));
+    let hold = catalog_mcp_server_dir(name, dir).join("server.sh.held");
+    fs::write(&hold, []).expect("hold initialize until the test releases it");
+    (server, hold)
+}
+
+#[cfg(unix)]
+#[test]
+fn thread_start_does_not_wait_for_servers() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.mcp_servers = vec![slow_mcp_server("slow", cwd.path(), None)];
+    let host = RuntimeHost::start().expect("start runtime host");
+
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp start")
+        .expect("start the thread");
+
+    assert!(
+        thread.mcp_registry().is_starting(),
+        "the server is still connecting"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_catalog_updates_when_a_server_finishes_connecting() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let (server, hold) = held_mcp_server("slow", cwd.path());
+    config.mcp_servers = vec![server];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp catalog updates")
+        .expect("start the thread");
+    let surface = thread.surface();
+
+    wait_for_mcp_catalog(&surface, |catalog| {
+        catalog.servers
+            == [catalog_server(
+                "slow",
+                surface::SurfaceMcpServerStatus::Starting,
+            )]
+    });
+    // Only the server is released. No turn or reconnect can publish Ready
+    // for the idle thread; its registry wake must update the snapshot.
+    fs::remove_file(hold).expect("release initialize after observing Starting");
+    let catalog = wait_for_mcp_catalog(&surface, |catalog| {
+        catalog.servers
+            == [catalog_server(
+                "slow",
+                surface::SurfaceMcpServerStatus::Ready,
+            )]
+    });
+
+    assert_eq!(catalog_tool_names(&catalog), ["mcp__slow__wait"]);
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_first_request_sees_a_slow_servers_tools() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.mcp_servers = vec![slow_mcp_server("slow", cwd.path(), Some(1))];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp first request")
+        .expect("start the thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+
+    // The model calls the server's tool in its first reply, while the
+    // server is still connecting.
+    run_surface_turn_to_success(&surface, &attachment, "mcp__slow__wait");
+
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let results = snapshot
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            surface::SurfaceItem::ToolResultMessage {
+                content, terminal, ..
+            } => Some((terminal.kind, content.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            results.as_slice(),
+            [(surface::SurfaceToolResultKind::Success, content)]
+                if content.contains(SLOW_MCP_TOOL_OUTPUT)
+        ),
+        "{results:?}"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// The tools a turn offers the model are read once its servers have
+/// connected: a server still starting when the turn begins has its tools
+/// in the first request.
+#[cfg(unix)]
+#[test]
+fn the_first_request_offers_a_slow_servers_tools() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.mcp_servers = vec![slow_mcp_server("slow", cwd.path(), Some(1))];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp offered tools")
+        .expect("start the thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    assert!(
+        thread.mcp_registry().is_starting(),
+        "the server is still connecting as the turn starts"
+    );
+
+    // The mock model answers with the names of the tools it is offered.
+    run_surface_turn_to_success(&surface, &attachment, "mock_offered_tools");
+
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let replies = snapshot
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            surface::SurfaceItem::AssistantMessage { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [reply] = replies.as_slice() else {
+        panic!("one reply: {replies:?}");
+    };
+    let offered = reply
+        .strip_prefix("Mock offered tools: ")
+        .unwrap_or_else(|| panic!("not a list of offered tools: {reply}"))
+        .split(", ")
+        .collect::<Vec<_>>();
+    assert!(offered.contains(&"mcp__slow__wait"), "{offered:?}");
+    // The list is the turn's whole tool list, not the MCP tools alone.
+    assert!(offered.contains(&"read_file"), "{offered:?}");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_turn_while_servers_connect_stops_waiting() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    // The server never answers, so it is connecting until its startup
+    // timeout ends it: a turn that waited for it would end no sooner.
+    let server = slow_mcp_server("slow", cwd.path(), None);
+    let startup_timeout = Duration::from_millis(server.startup_timeout_ms.unwrap());
+    config.mcp_servers = vec![server];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp cancel while connecting")
+        .expect("start the thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let (operation_id, _) = admit_surface_turn(&surface, &attachment, "hello");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let cancelled_at = Instant::now();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), operation_id.clone())
+            .expect("cancel the turn"),
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait for the turn");
+
+    let took = cancelled_at.elapsed();
+    let surface::WaitOperationTerminalResult::Terminal { value } = terminal else {
+        panic!("the turn has no terminal");
+    };
+    assert!(
+        matches!(value.terminal, surface::OperationTerminal::Cancelled { .. }),
+        "the turn ended as {:?}",
+        value.terminal
+    );
+    // Stopping takes a few durable commits after the 25 ms wait poll sees
+    // the cancel, which a loaded machine can stretch past a second; waiting
+    // for the server would take its whole startup timeout.
+    assert!(took < startup_timeout / 3, "the turn took {took:?} to stop");
+    assert!(
+        thread.mcp_registry().is_starting(),
+        "the server is still connecting"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hung_server_fails_after_its_startup_timeout_and_the_turn_goes_on() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let mut hung = slow_mcp_server("hung", cwd.path(), None);
+    hung.startup_timeout_ms = Some(300);
+    config.mcp_servers = vec![hung];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp hung server")
+        .expect("start the thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+
+    let started = Instant::now();
+    run_surface_turn_to_success(&surface, &attachment, "hello");
+
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "the turn took {took:?}");
+    let catalog = wait_for_mcp_startup(&surface);
+    assert!(
+        matches!(
+            catalog.servers.as_slice(),
+            [surface::SurfaceMcpServer {
+                name,
+                status: surface::SurfaceMcpServerStatus::Failed { message },
+                ..
+            }] if name.as_str() == "hung" && message.as_str().contains("timed out")
+        ),
+        "{:?}",
+        catalog.servers
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A stdio MCP server that reads the `initialize` request and exits
+/// without answering it.
+#[cfg(unix)]
+fn exiting_mcp_server(
+    name: &str,
+    dir: &std::path::Path,
+) -> deepanvil_core::mcp_types::McpServerConfig {
+    let state = catalog_mcp_server_dir(name, dir);
+    fs::create_dir_all(&state).expect("MCP fixture directory");
+    let script = state.join("server.sh");
+    fs::write(&script, "#!/bin/sh\nread -r line\nexit 0\n").expect("write the MCP fixture");
+    deepanvil_core::mcp_types::McpServerConfig {
+        name: name.to_string(),
+        command: Some("/bin/sh".to_string()),
+        args: vec![script.to_string_lossy().into_owned()],
+        startup_timeout_ms: Some(15_000),
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_startup_warnings_come_once_startup_ends() {
+    use deepanvil_mcp::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let remote = OAuthTestServer::start(OAuthTestBehavior::default());
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.mcp_servers = vec![
+        exiting_mcp_server("broken", cwd.path()),
+        deepanvil_core::mcp_types::McpServerConfig {
+            name: "gone".to_string(),
+            command: Some(
+                cwd.path()
+                    .join("missing-server")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        },
+        remote.config("remote"),
+        slow_mcp_server("slow", cwd.path(), Some(2)),
+    ];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp startup warnings")
+        .expect("start the thread");
+    let (report_tx, report_rx) = mpsc::channel();
+    thread.on_mcp_startup_warnings(move |warnings| {
+        let _ = report_tx.send(warnings);
+    });
+
+    // Nothing is said while a server is still connecting, and the thread
+    // start says nothing of the servers.
+    assert!(report_rx.recv_timeout(Duration::from_millis(500)).is_err());
+    assert!(thread.mcp_registry().is_starting());
+    assert!(
+        thread
+            .startup_warnings()
+            .iter()
+            .all(|warning| !warning.contains("MCP")),
+        "{:?}",
+        thread.startup_warnings()
+    );
+
+    let warnings = report_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("the warnings once startup ends");
+    assert!(
+        matches!(
+            warnings.as_slice(),
+            [broken, gone, remote]
+                if broken == "MCP server 'broken': MCP server closed stdout"
+                    && gone.starts_with("failed to start MCP server 'gone': ")
+                    && remote
+                        == &format!(
+                            "MCP server requires login: run '{} mcp login remote', or log in from /mcp",
+                            deepanvil_core::brand::launched_command_name()
+                        )
+        ),
+        "{warnings:?}"
+    );
+    // Said once: the report is dropped, with its sender, once it has run
+    // on the thread that ended startup.
+    assert_eq!(
+        report_rx.recv_timeout(SURFACE_TEST_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    // Asked after startup, the same warnings come at once.
+    let (late_tx, late_rx) = mpsc::channel();
+    thread.on_mcp_startup_warnings(move |warnings| {
+        let _ = late_tx.send(warnings);
+    });
+    assert_eq!(late_rx.try_recv(), Ok(warnings));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// The startup warnings of `thread`, as a surface that shows it hears
+/// them.
+#[cfg(unix)]
+fn mcp_startup_warnings_of(thread: &RuntimeThreadHandle) -> Vec<String> {
+    let (report_tx, report_rx) = mpsc::channel();
+    thread.on_mcp_startup_warnings(move |warnings| {
+        let _ = report_tx.send(warnings);
+    });
+    report_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("the warnings once startup ends")
+}
+
+#[cfg(unix)]
+#[test]
+fn the_startup_estimate_counts_external_tools() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    let tools = (0..10)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("lookup_{i}"), "inputSchema": {"type": "object"},
+            })
+        })
+        .collect::<Vec<_>>();
+    config.mcp_servers = vec![catalog_mcp_server(
+        "docs",
+        cwd.path(),
+        &serde_json::to_string(&tools).unwrap(),
+    )];
+    config.external_tools = (0..125)
+        .map(|i| deepanvil_core::external_config::ExternalToolConfig {
+            name: format!("external_{i}"),
+            description: "Lookup".into(),
+            command: "lookup".into(),
+            action_kind: deepanvil_core::approval_types::ActionKind::Read,
+            schema: serde_json::json!({}),
+        })
+        .collect();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp startup estimate")
+        .unwrap();
+    let warnings = mcp_startup_warnings_of(&thread);
+    host.shutdown().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("10 MCP tools")
+                && warning.contains("125 configured external tools")),
+        "{warnings:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_startup_warnings_stay_those_startup_left() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.mcp_servers = vec![catalog_mcp_server(
+        "docs",
+        cwd.path(),
+        r#"[{"name":"lookup","inputSchema":{"type":"object"}}]"#,
+    )];
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(config, "mcp startup warnings stay")
+        .expect("start the thread");
+    assert_eq!(mcp_startup_warnings_of(&thread), Vec::<String>::new());
+
+    // The server now lists its tools wrongly, so connecting it again
+    // fails, after startup.
+    fs::write(
+        catalog_mcp_server_dir("docs", cwd.path()).join("tools.json"),
+        "not a tool list",
+    )
+    .expect("break the MCP tool list");
+    assert!(thread.mcp_registry().reconnect_server("docs").is_err());
+
+    // A surface that shows the thread again, and `deepanvil exec`, hear what
+    // startup left, not what went wrong since.
+    assert_eq!(mcp_startup_warnings_of(&thread), Vec::<String>::new());
+    assert_eq!(
+        thread.wait_for_mcp_startup_warnings(&|| false),
+        Some(Vec::new())
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn recorded_surface_resume_replays_metadata_changed_across_wall_clock_advance() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let caps = BTreeSet::from([
+        surface::SurfaceCapability::ReadSnapshot,
+        surface::SurfaceCapability::ManageThreadSettings,
+        surface::SurfaceCapability::ManageSessionCatalog,
+        surface::SurfaceCapability::ManageSessionLifecycle,
+    ]);
+
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "initial conversation",
+        )
+        .expect("start recorded thread");
+    let session_id = thread.session_id().expect("recorded session id");
+    let attachment = fresh_surface_attachment_with_capabilities(&thread.surface(), caps.clone());
+    committed_surface_value(
+        attachment
+            .client
+            .update_session_metadata(
+                surface_request_id(),
+                surface::SessionMetadataPrecondition::Exact {
+                    revision: attachment.baseline.snapshot.thread.metadata_revision,
+                },
+                surface::SessionMetadataPatch::SetTitle {
+                    title: surface::DisplayText::new("renamed once"),
+                },
+            )
+            .expect("rename conversation once"),
+    );
+    host.shutdown().expect("shutdown initial host");
+
+    std::thread::sleep(Duration::from_millis(20));
+
+    let resumed_host = RuntimeHost::start().expect("start first resume host");
+    let resumed = resumed_host
+        .handle()
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.to_string()),
+            ),
+            "renamed once",
+        )
+        .expect("resume conversation after metadata change");
+    let first_attachment =
+        fresh_surface_attachment_with_capabilities(&resumed.surface(), caps.clone());
+    let first_thread = &first_attachment.baseline.snapshot.thread;
+    assert_eq!(first_thread.title.as_str(), "renamed once");
+    assert_eq!(first_thread.metadata_revision.get(), 2);
+    assert!(first_thread.created_at <= first_thread.updated_at);
+
+    committed_surface_value(
+        first_attachment
+            .client
+            .update_session_metadata(
+                surface_request_id(),
+                surface::SessionMetadataPrecondition::Exact {
+                    revision: first_thread.metadata_revision,
+                },
+                surface::SessionMetadataPatch::SetTitle {
+                    title: surface::DisplayText::new("renamed twice"),
+                },
+            )
+            .expect("rename conversation twice"),
+    );
+    resumed_host.shutdown().expect("shutdown first resume host");
+
+    std::thread::sleep(Duration::from_millis(20));
+
+    let second_host = RuntimeHost::start().expect("start second resume host");
+    let second = second_host
+        .handle()
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.to_string()),
+            ),
+            "renamed twice",
+        )
+        .expect("resume conversation after second metadata change");
+    let second_attachment = fresh_surface_attachment_with_capabilities(&second.surface(), caps);
+    let second_thread = &second_attachment.baseline.snapshot.thread;
+    assert_eq!(second_thread.title.as_str(), "renamed twice");
+    assert_eq!(second_thread.metadata_revision.get(), 3);
+    assert!(second_thread.created_at <= second_thread.updated_at);
+    second_host.shutdown().expect("shutdown second resume host");
+}
+
+#[test]
+fn surface_history_shows_external_text_without_the_marker_the_model_reads() {
+    let source =
+        deepanvil_core::external_content::ExternalSource::new("lookup", Some("from MCP server docs"));
+    let history = surface_history_messages(&[
+        Message::Tool {
+            tool_call_id: "lookup".to_string(),
+            content: format!(
+                "ERROR: {}",
+                deepanvil_core::external_content::mark(&source, "server said no")
+            ),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        },
+        Message::system(format!(
+            "<task-notification>Child agent a finished:\n{}</task-notification>",
+            deepanvil_core::external_content::mark_repeatably(&source, "the report")
+        )),
+        Message::user(format!(
+            "use @memo\n\n<mcp_resource server=\"docs\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+            deepanvil_core::external_content::mark(&source, "the memo")
+        )),
+    ])
+    .expect("history");
+
+    let [
+        surface::SurfaceHistoryMessage::Tool { content, .. },
+        surface::SurfaceHistoryMessage::System {
+            content: notice, ..
+        },
+        surface::SurfaceHistoryMessage::User {
+            content: prompt, ..
+        },
+    ] = history.as_slice()
+    else {
+        panic!("a tool message, a notice and a prompt: {history:?}");
+    };
+    assert_eq!(content.as_str(), "ERROR: server said no");
+    assert_eq!(
+        notice.as_str(),
+        "<task-notification>Child agent a finished:\nthe report</task-notification>"
+    );
+    assert_eq!(
+        prompt.as_str(),
+        "use @memo\n\n<mcp_resource server=\"docs\" uri=\"memo://one\">\nthe memo\n</mcp_resource>"
+    );
+}
