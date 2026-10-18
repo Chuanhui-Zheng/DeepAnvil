@@ -21072,3 +21072,813 @@ fn run_reservation_terminal_failure_child() -> ! {
             .reserve_operation(
                 surface_request_id(),
                 surface_user_turn_intent(&attachment.baseline.snapshot, "remain queued"),
+            )
+            .expect("reserve queued operation"),
+    );
+
+    let waiter_client = attachment.client.clone();
+    let waiter_operation_id = reserved.operation_id.clone();
+    let (waiter_tx, waiter_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result =
+            waiter_client.wait_operation_terminal(surface_request_id(), waiter_operation_id);
+        let _ = waiter_tx.send(result);
+    });
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread
+        .surface_actor_probe_for_test(reserved.operation_id.clone())
+        .expect("probe registered waiter")
+        .waiter_count
+        != 1
+    {
+        if Instant::now() >= deadline {
+            eprintln!("reservation terminal waiter was not registered");
+            std::process::exit(101);
+        }
+        std::thread::yield_now();
+    }
+
+    surface::JsonlSurfaceCommitLedger::inject_terminal_append_failure_once(transcript_path);
+    terminal_failure_child_check(
+        matches!(
+            attachment
+                .client
+                .cancel_operation(surface_request_id(), reserved.operation_id.clone()),
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        ),
+        "pre-admission cancel unexpectedly committed Terminal",
+    );
+    let result = match waiter_rx.recv_timeout(SURFACE_TEST_TIMEOUT) {
+        Ok(Ok(result)) => result,
+        _ => {
+            eprintln!("reservation terminal waiter did not receive failure");
+            std::process::exit(101);
+        }
+    };
+    terminal_failure_child_check(
+        matches!(
+            &result,
+            surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                operation_id,
+                ..
+            } if operation_id == &reserved.operation_id
+        ),
+        "reservation waiter did not receive TerminalCommitFailure",
+    );
+    let replayed = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
+        .expect("replay reservation TerminalCommitFailure");
+    terminal_failure_child_check(
+        replayed == result,
+        "later reservation waiter did not receive byte-identical failure",
+    );
+    let failed = fresh_surface_attachment(&surface);
+    let operation = failed
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(failed.baseline.snapshot.queued_operations.iter())
+        .chain(failed.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == reserved.operation_id)
+        .expect("failed reservation remains visible");
+    terminal_failure_child_check(
+        matches!(operation.phase, surface::OperationPhase::Finalizing { .. }),
+        "failed reservation did not remain Finalizing",
+    );
+    terminal_failure_child_check(
+        operation.terminal.is_none(),
+        "failed reservation fabricated Terminal",
+    );
+    terminal_failure_child_check(
+        matches!(
+            attachment.client.reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&failed.baseline.snapshot, "must reject"),
+            ),
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        ),
+        "reservation failure barrier accepted new reserve",
+    );
+    terminal_failure_child_check(
+        matches!(
+            attachment.client.admit_reserved(
+                surface_request_id(),
+                queued.operation_id,
+                queued.lease.lease_id,
+            ),
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        ),
+        "reservation failure barrier accepted queued admit",
+    );
+    let finalization = operation.finalization.as_ref().unwrap();
+    std::fs::write(
+        reservation_terminal_failure_fixture_path(),
+        serde_json::to_vec(&(
+            thread.thread_id().to_string(),
+            reserved.operation_id,
+            finalization.finalize_intent_id.clone(),
+            finalization.terminal_commit_id.clone(),
+        ))
+        .unwrap(),
+    )
+    .expect("write reservation terminal failure fixture");
+    terminal_failure_child_check(
+        thread.shutdown().is_err(),
+        "thread close crossed reservation terminal failure barrier",
+    );
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    terminal_failure_child_check(
+        matches!(
+            shutdown_rx.recv_timeout(Duration::from_millis(500)),
+            Ok(Err(_))
+        ),
+        "host shutdown did not report the reservation terminal failure barrier",
+    );
+    std::process::exit(0)
+}
+
+fn run_reservation_terminal_recovery_child() -> ! {
+    let (thread_id, operation_id, finalize_intent_id, terminal_commit_id):
+        ReservationTerminalFailureFixture = serde_json::from_slice(
+        &std::fs::read(reservation_terminal_failure_fixture_path())
+            .expect("read reservation terminal failure fixture"),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start recovery runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "recover reservation Terminal",
+        )
+        .expect("resume failed reservation");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let operation = attachment
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(attachment.baseline.snapshot.queued_operations.iter())
+        .chain(attachment.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("recovered reservation operation");
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    let finalization = operation.finalization.as_ref().unwrap();
+    assert_eq!(finalization.finalize_intent_id, finalize_intent_id);
+    assert_eq!(finalization.terminal_commit_id, terminal_commit_id);
+    assert!(matches!(
+        operation.terminal.as_ref().map(|record| &record.terminal),
+        Some(surface::OperationTerminal::NotAdmitted {
+            reason: surface::NotAdmittedReason::CancelledBeforeAdmission,
+        })
+    ));
+    host.shutdown().expect("shutdown recovered host");
+    std::process::exit(0)
+}
+
+type PreparedTerminalFixture = (
+    String,
+    surface::SurfaceOperationId,
+    surface::SurfaceFinalizeIntentId,
+    surface::SurfaceCommitId,
+    surface::ThreadOwnerEpoch,
+);
+
+fn prepared_terminal_fixture_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("prepared Terminal DEEPANVIL_HOME"))
+        .join("runtime-host-prepared-terminal.json")
+}
+
+fn run_prepared_terminal_failure_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let executor = Arc::new(GatedSuccessExecutor {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    });
+    let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "prepared terminal owner transition",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "prepare Terminal"),
+            )
+            .expect("reserve operation"),
+    );
+    let admission = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit operation"),
+    );
+    assert!(matches!(
+        admission,
+        surface::AdmissionOutput::Admitted { .. }
+    ));
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not start");
+
+    let waiter_client = attachment.client.clone();
+    let waiter_operation_id = reserved.operation_id.clone();
+    let (waiter_tx, waiter_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result =
+            waiter_client.wait_operation_terminal(surface_request_id(), waiter_operation_id);
+        let _ = waiter_tx.send(result);
+    });
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while thread
+        .surface_actor_probe_for_test(reserved.operation_id.clone())
+        .expect("probe registered waiter")
+        .waiter_count
+        != 1
+    {
+        if Instant::now() >= deadline {
+            eprintln!("prepared Terminal waiter was not registered");
+            std::process::exit(101);
+        }
+        std::thread::yield_now();
+    }
+
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failure_once(transcript_path);
+    release_tx.send(()).expect("release successful executor");
+    let result = match waiter_rx.recv_timeout(SURFACE_TEST_TIMEOUT) {
+        Ok(Ok(result)) => result,
+        _ => {
+            eprintln!("prepared Terminal waiter did not receive failure");
+            std::process::exit(101);
+        }
+    };
+    terminal_failure_child_check(
+        matches!(
+            result,
+            surface::WaitOperationTerminalResult::TerminalCommitFailure { .. }
+        ),
+        "checkpoint failure did not surface TerminalCommitFailure",
+    );
+    let failed = fresh_surface_attachment(&surface);
+    let operation = failed
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(failed.baseline.snapshot.queued_operations.iter())
+        .chain(failed.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == reserved.operation_id)
+        .expect("prepared Terminal operation remains visible");
+    let finalization = operation
+        .finalization
+        .as_ref()
+        .expect("prepared Terminal finalization record");
+    std::fs::write(
+        prepared_terminal_fixture_path(),
+        serde_json::to_vec(&(
+            thread.thread_id().to_string(),
+            reserved.operation_id,
+            finalization.finalize_intent_id.clone(),
+            finalization.terminal_commit_id.clone(),
+            failed.baseline.snapshot.thread.owner_epoch,
+        ))
+        .unwrap(),
+    )
+    .expect("write prepared Terminal fixture");
+    std::process::exit(0)
+}
+
+fn run_prepared_terminal_recovery_child() -> ! {
+    let (thread_id, operation_id, finalize_intent_id, terminal_commit_id, previous_owner_epoch):
+        PreparedTerminalFixture = serde_json::from_slice(
+        &std::fs::read(prepared_terminal_fixture_path())
+            .expect("read prepared Terminal fixture"),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start recovery runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "recover prepared Terminal",
+        )
+        .expect("resume prepared Terminal operation");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let operation = attachment
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(attachment.baseline.snapshot.queued_operations.iter())
+        .chain(attachment.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("recovered prepared Terminal operation");
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    let finalization = operation.finalization.as_ref().unwrap();
+    assert_eq!(finalization.finalize_intent_id, finalize_intent_id);
+    assert_eq!(finalization.terminal_commit_id, terminal_commit_id);
+    assert!(
+        attachment.baseline.snapshot.thread.owner_epoch > previous_owner_epoch,
+        "cold recovery did not materialize the acquired owner epoch"
+    );
+    let next = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "next operation"),
+            )
+            .expect("reserve under recovered owner epoch"),
+    );
+    let _ = attachment
+        .client
+        .cancel_operation(surface_request_id(), next.operation_id)
+        .expect("terminalize next reservation");
+    host.shutdown().expect("shutdown recovered host");
+    std::process::exit(0)
+}
+
+type TerminalFailureFixture = (
+    String,
+    surface::SurfaceOperationId,
+    surface::SurfaceFinalizeIntentId,
+    surface::SurfaceCommitId,
+);
+
+fn terminal_failure_fixture_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("DEEPANVIL_HOME").expect("terminal failure DEEPANVIL_HOME"))
+        .join("runtime-host-terminal-failure.json")
+}
+
+fn run_terminal_failure_child() -> ! {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let executor = Arc::new(GatedSuccessExecutor {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    });
+    let host = RuntimeHost::start_with_executor(executor).expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "terminal append failure",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load recorded runtime thread")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "finish durably"),
+            )
+            .expect("reserve operation"),
+    );
+    let queued = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "remain queued"),
+            )
+            .expect("reserve queued operation"),
+    );
+    let admission = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id.clone(),
+            )
+            .expect("admit operation"),
+    );
+    assert!(matches!(
+        admission,
+        surface::AdmissionOutput::Admitted { .. }
+    ));
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("executor did not start");
+    let completion = thread
+        .surface_actor_probe_for_test(reserved.operation_id.clone())
+        .expect("probe active surface operation")
+        .legacy_completion
+        .expect("active legacy completion");
+
+    let waiter_client = attachment.client.clone();
+    let waiter_operation_id = reserved.operation_id.clone();
+    let (waiter_tx, waiter_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result =
+            waiter_client.wait_operation_terminal(surface_request_id(), waiter_operation_id);
+        let _ = waiter_tx.send(result);
+    });
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let probe = thread
+            .surface_actor_probe_for_test(reserved.operation_id.clone())
+            .expect("probe registered waiter");
+        if probe.waiter_count == 1 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("registered terminal waiter was not observed");
+            std::process::exit(101);
+        }
+        std::thread::yield_now();
+    }
+
+    surface::JsonlSurfaceCommitLedger::inject_terminal_append_failure_once(transcript_path);
+    release_tx.send(()).expect("release successful executor");
+    let result = match waiter_rx.recv_timeout(SURFACE_TEST_TIMEOUT) {
+        Ok(result) => result.expect("wait operation terminal command"),
+        Err(error) => {
+            eprintln!("registered terminal waiter was not woken: {error}");
+            std::process::exit(101);
+        }
+    };
+    terminal_failure_child_check(
+        matches!(
+            &result,
+            surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                operation_id,
+                ..
+            } if operation_id == &reserved.operation_id
+        ),
+        "registered waiter did not receive TerminalCommitFailure",
+    );
+    let replayed = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id.clone())
+        .expect("replay terminal commit failure");
+    terminal_failure_child_check(
+        replayed == result,
+        "later waiter did not receive the byte-identical terminal commit failure",
+    );
+    terminal_failure_child_check(
+        completion.try_terminal().is_none(),
+        "legacy completion was set before durable Terminal",
+    );
+    let after_failure = fresh_surface_attachment(&surface);
+    let operation = after_failure
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(after_failure.baseline.snapshot.queued_operations.iter())
+        .chain(after_failure.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == reserved.operation_id)
+        .expect("failed operation remains in snapshot");
+    terminal_failure_child_check(
+        matches!(operation.phase, surface::OperationPhase::Finalizing { .. }),
+        "durable operation did not remain Finalizing",
+    );
+    terminal_failure_child_check(
+        operation.terminal.is_none(),
+        "durable operation exposed Terminal after failed append",
+    );
+    let repair = match &result {
+        surface::WaitOperationTerminalResult::TerminalCommitFailure { repair, .. } => {
+            repair.clone()
+        }
+        _ => unreachable!(),
+    };
+    terminal_failure_child_check(
+        matches!(
+            attachment.client.retry_finalization(repair.clone()),
+            Err(surface::SurfaceClientCommandError::Unauthorized)
+        ),
+        "RetryFinalization bypassed RepairThread capability",
+    );
+    let repair_attachment = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::RepairThread,
+        ]),
+    );
+    let exact_retry = repair_attachment
+        .client
+        .retry_finalization(repair)
+        .expect("dispatch exact RetryFinalization");
+    terminal_failure_child_check(
+        matches!(
+            exact_retry,
+            surface::MutationReply::Uncommitted {
+                mutation: surface::UncommittedMutation::Invalid { ref error, .. },
+            } if error.error().code == surface::SurfaceMutationErrorCode::IllegalState
+        ),
+        "exact live RetryFinalization did not fail closed in durable Finalizing",
+    );
+    let stale_retry = repair_attachment
+        .client
+        .retry_finalization(surface::RetryFinalizationToken::new(
+            surface_request_id(),
+            after_failure.baseline.snapshot.thread.thread_id.clone(),
+            queued.operation_id.clone(),
+            surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .expect("generated UUID is v7"),
+            after_failure.baseline.snapshot.thread.owner_epoch,
+            surface::Sha256Digest::new([0; 32]),
+        ))
+        .expect("dispatch stale RetryFinalization");
+    terminal_failure_child_check(
+        matches!(stale_retry, surface::MutationReply::Uncommitted { .. }),
+        "stale live RetryFinalization mutated the durable operation",
+    );
+    let after_retry = fresh_surface_attachment(&surface);
+    terminal_failure_child_check(
+        after_retry.baseline.cursor == after_failure.baseline.cursor,
+        "RetryFinalization changed the durable cursor",
+    );
+
+    terminal_failure_child_check(
+        matches!(
+            attachment.client.reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&after_failure.baseline.snapshot, "must be rejected"),
+            ),
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        ),
+        "terminal commit barrier accepted a new reservation",
+    );
+    terminal_failure_child_check(
+        matches!(
+            attachment.client.admit_reserved(
+                surface_request_id(),
+                queued.operation_id.clone(),
+                queued.lease.lease_id,
+            ),
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+        ),
+        "terminal commit barrier accepted queued admission",
+    );
+    let finalization = operation
+        .finalization
+        .as_ref()
+        .expect("Finalizing operation has finalization record");
+    std::fs::write(
+        terminal_failure_fixture_path(),
+        serde_json::to_vec(&(
+            thread.thread_id().to_string(),
+            reserved.operation_id.clone(),
+            finalization.finalize_intent_id.clone(),
+            finalization.terminal_commit_id.clone(),
+        ))
+        .unwrap(),
+    )
+    .expect("write terminal failure fixture");
+    terminal_failure_child_check(
+        thread.shutdown().is_err(),
+        "thread close succeeded through terminal commit barrier",
+    );
+    let (shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = shutdown_tx.send(host.shutdown());
+    });
+    terminal_failure_child_check(
+        matches!(
+            shutdown_rx.recv_timeout(Duration::from_millis(500)),
+            Ok(Err(_))
+        ),
+        "host shutdown did not report the terminal commit barrier",
+    );
+    std::process::exit(0)
+}
+
+fn run_terminal_failure_recovery_child() -> ! {
+    let (thread_id, operation_id, finalize_intent_id, terminal_commit_id):
+        TerminalFailureFixture = serde_json::from_slice(
+        &std::fs::read(terminal_failure_fixture_path())
+            .expect("read terminal failure fixture"),
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start recovery runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "recover terminal append failure",
+        )
+        .expect("resume Finalizing operation");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let operation = attachment
+        .baseline
+        .snapshot
+        .foreground_operation
+        .iter()
+        .chain(attachment.baseline.snapshot.queued_operations.iter())
+        .chain(attachment.baseline.snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("recovered operation remains visible");
+    assert!(matches!(operation.phase, surface::OperationPhase::Terminal));
+    let finalization = operation
+        .finalization
+        .as_ref()
+        .expect("recovered operation finalization record");
+    assert_eq!(finalization.finalize_intent_id, finalize_intent_id);
+    assert_eq!(finalization.terminal_commit_id, terminal_commit_id);
+    assert_eq!(
+        operation
+            .terminal
+            .as_ref()
+            .expect("recovered durable Terminal")
+            .finalize_intent_id,
+        finalize_intent_id
+    );
+    let terminal = match attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id.clone())
+        .expect("wait recovered Terminal")
+    {
+        surface::WaitOperationTerminalResult::Terminal { value } => value,
+        _ => panic!("recovered operation did not return Terminal"),
+    };
+    assert!(matches!(
+        terminal.commit_class,
+        surface::CommitClass::Recorded { commit_id, .. }
+            if commit_id == terminal_commit_id
+    ));
+    host.shutdown().expect("shutdown recovered host");
+    std::process::exit(0)
+}
+
+#[test]
+fn exact_selector_stale_revision_is_non_consuming() {
+    assert_exact_selector_rejection_is_non_consuming(
+        ExactSelectorCorruption::Revision,
+        true,
+        surface::SurfaceMutationErrorCode::StaleRevision,
+    );
+}
+
+#[test]
+fn exact_selector_wrong_response_token_is_non_consuming() {
+    assert_exact_selector_rejection_is_non_consuming(
+        ExactSelectorCorruption::ResponseToken,
+        false,
+        surface::SurfaceMutationErrorCode::WrongResponseToken,
+    );
+}
+
+#[test]
+fn exact_selector_stale_route_epoch_is_non_consuming() {
+    assert_exact_selector_rejection_is_non_consuming(
+        ExactSelectorCorruption::RouteEpoch,
+        true,
+        surface::SurfaceMutationErrorCode::StaleResponseRoute,
+    );
+}
+
+#[test]
+fn exact_selector_wrong_operation_fence_is_non_consuming() {
+    assert_exact_selector_rejection_is_non_consuming(
+        ExactSelectorCorruption::OperationFence,
+        true,
+        surface::SurfaceMutationErrorCode::StaleFence,
+    );
+}
+
+#[test]
+fn exact_selector_wrong_grant_token_is_non_consuming() {
+    assert_exact_selector_rejection_is_non_consuming(
+        ExactSelectorCorruption::GrantToken,
+        false,
+        surface::SurfaceMutationErrorCode::WrongAttachment,
+    );
+}
+
+#[test]
+fn terminal_interactions_scrub_private_resident_state_before_waiter_wake() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (first_answer_tx, first_answer_rx) = mpsc::sync_channel(1);
+    let (second_answer_tx, second_answer_rx) = mpsc::sync_channel(1);
+    let (continue_tx, continue_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(SequentialUserInputExecutor {
+        first_answer_tx,
+        second_answer_tx,
+        continue_second: Mutex::new(continue_rx),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "scrub terminal interaction secrets",
+        )
+        .expect("start recorded runtime thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_interaction_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim interaction subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "request sequential private interactions",
+                ),
+            )
+            .expect("reserve typed operation"),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .expect("admit typed operation"),
+    );
+
+    let first = collect_requested_surface_interaction(&mut subscription);
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                first.interaction_id,
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Answer(
+                        surface::DisplayText::new("first secret"),
+                    ),
+                },
+            )
+            .expect("resolve first typed interaction"),
+    );
+    assert_eq!(
+        first_answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("first secret".to_string())
+    );
+    let after_first = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe after first interaction")
+        .secret_bearing_interaction_count;
+
+    continue_tx.send(()).expect("release second interaction");
+    let second = collect_requested_surface_interaction(&mut subscription);
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                second.interaction_id,
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Answer(
+                        surface::DisplayText::new("second secret"),
+                    ),
+                },
+            )
+            .expect("resolve second typed interaction"),
+    );
+    assert_eq!(
+        second_answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        Some("second secret".to_string())
+    );
+    let after_second = thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe after second interaction")
+        .secret_bearing_interaction_count;
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait terminal operation");
+    host.shutdown().expect("shutdown runtime host");
