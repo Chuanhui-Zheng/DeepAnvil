@@ -8108,3 +8108,814 @@ fn typed_manual_compaction_cancel_settles_context_before_cancelled_terminal() {
         .expect("executor observed manual compaction cancel");
     completed_rx
         .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("manual compaction executor completed");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), output.operation_id.clone())
+        .expect("wait manual compaction terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(
+                value.terminal,
+                surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User
+                }
+            )
+    ));
+    let refreshed = fresh_surface_attachment(&surface);
+    assert_eq!(
+        refreshed.baseline.snapshot.context.compaction,
+        surface::CompactionState::Idle
+    );
+    assert_ne!(
+        refreshed.baseline.snapshot.context.window_id, initial_window_id,
+        "successful compaction must advance the model-visible context identity"
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn typed_manual_compaction_completion_append_failure_retries_before_terminal() {
+    let cwd = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(2);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(GatedSuccessExecutor {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }))
+    .expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry typed manual compaction completion",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let mut subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim manual compaction subscription");
+    let compact_request_id = surface_request_id();
+    let output = committed_surface_value(
+        attachment
+            .client
+            .manual_compact(
+                compact_request_id.clone(),
+                attachment.baseline.snapshot.context.revision,
+            )
+            .expect("start typed manual compaction"),
+    );
+    entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("manual compaction entered executor");
+    surface::JsonlSurfaceCommitLedger::inject_manual_compaction_completion_append_failures(
+        transcript_path,
+        2,
+    );
+    release_tx.send(()).expect("release manual compaction");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let probe = thread
+            .surface_actor_probe_for_test(output.operation_id.clone())
+            .expect("probe retained manual compaction completion");
+        if probe.pending_manual_compaction_completion {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "manual compaction completion was not retained for retry"
+        );
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        attachment.client.reserve_operation(
+            surface_request_id(),
+            surface_user_turn_intent(
+                &attachment.baseline.snapshot,
+                "must not advance the cursor during compaction retry",
+            ),
+        ),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), output.operation_id.clone())
+        .expect("wait retried manual compaction terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "completion retry must not execute compaction again"
+    );
+    let replayed = committed_surface_value(
+        attachment
+            .client
+            .manual_compact(
+                compact_request_id,
+                attachment.baseline.snapshot.context.revision,
+            )
+            .expect("replay typed manual compaction request"),
+    );
+    assert_eq!(replayed.operation_id, output.operation_id);
+    assert_eq!(replayed.admitted_cursor, output.admitted_cursor);
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "idempotent request replay must not execute compaction again"
+    );
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let mut events = Vec::new();
+    loop {
+        while let Some(item) = subscription.try_recv() {
+            if let surface::SurfaceSubscriptionItem::Batch { batch } = item {
+                events.extend(batch.events.as_slice().iter().cloned());
+            }
+        }
+        if events.iter().any(|envelope| {
+            matches!(
+                &envelope.event,
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                    record
+                }) if record.operation_id == output.operation_id
+            )
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "manual compaction subscription did not publish terminal"
+        );
+        std::thread::yield_now();
+    }
+    let completed = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, envelope)| {
+            matches!(
+                &envelope.event,
+                surface::SurfaceEvent::Context(surface::SurfaceContextSnapshot {
+                    compaction: surface::CompactionState::Completed {
+                        operation_id,
+                        ..
+                    },
+                    ..
+                }) if operation_id == &output.operation_id
+            )
+            .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        completed.len(),
+        1,
+        "completion batch must commit exactly once"
+    );
+    let terminal_index = events
+        .iter()
+        .position(|envelope| {
+            matches!(
+                &envelope.event,
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                    record
+                }) if record.operation_id == output.operation_id
+            )
+        })
+        .expect("terminal event");
+    assert!(
+        completed[0] < terminal_index,
+        "completion fact must be durable before terminal"
+    );
+
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn host_shutdown_bounds_persistent_workflow_completion_failure() {
+    if !crate::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(
+        workflow_dir.join("bounded-shutdown.js"),
+        "export const meta = { name: 'bounded-shutdown', description: 'bounded shutdown', phases: ['main'] };\nexport default 'done';",
+    )
+    .unwrap();
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start workflow runtime");
+    let thread = host
+        .start_thread(config, "bounded workflow shutdown")
+        .expect("start workflow thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load workflow transcript")
+        .path;
+    surface::JsonlSurfaceCommitLedger::inject_workflow_completion_append_failures(
+        transcript_path,
+        100,
+    );
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageWorkflow,
+        ]),
+    );
+    let output = committed_surface_value(
+        attachment
+            .client
+            .workflow_control(
+                surface_request_id(),
+                surface::WorkflowControlAction::Launch {
+                    catalog_entry_id: surface::SurfaceCatalogEntryId::try_new(
+                        "bounded-shutdown",
+                    )
+                    .unwrap(),
+                    observed_catalog_revision: surface::WorkflowCatalogRevision::try_new(1)
+                        .unwrap(),
+                    args: Vec::new(),
+                    parent: None,
+                },
+            )
+            .expect("launch typed workflow"),
+    );
+    let operation_id = output.operation_id.expect("workflow operation");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while !thread
+        .surface_actor_probe_for_test(operation_id.clone())
+        .expect("probe workflow completion")
+        .pending_workflow_completion
+    {
+        assert!(
+            Instant::now() < deadline,
+            "workflow completion failure was not retained for retry"
+        );
+        std::thread::yield_now();
+    }
+
+    let shutdown_started = Instant::now();
+    assert!(
+        host.shutdown().is_err(),
+        "persistent workflow completion failure must fail shutdown"
+    );
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(3),
+        "workflow completion recovery must not keep HostShutdown pending forever"
+    );
+}
+
+#[test]
+fn workflow_cancel_checkpoint_failure_retries_exact_batch_before_signalling_worker() {
+    if !crate::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_deepanvil_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let workflow_dir = cwd.path().join(".deepanvil").join("workflows");
+    std::fs::create_dir_all(&workflow_dir).unwrap();
+    std::fs::write(
+        workflow_dir.join("retry-cancel.js"),
+        "export const meta = { name: 'retry-cancel', description: 'retry cancel', phases: ['main'] };\nexport default await phase('main', async () => new Promise((resolve) => setTimeout(() => resolve('done'), 30000)));",
+    )
+    .unwrap();
+    deepanvil_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        deepanvil_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .unwrap();
+    let (foreground_entered_tx, foreground_entered_rx) = mpsc::sync_channel(1);
+    let (foreground_release_tx, foreground_release_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(GatedSuccessExecutor {
+        entered: foreground_entered_tx,
+        release: Mutex::new(foreground_release_rx),
+    }))
+    .expect("start workflow cancel retry runtime");
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let thread = host
+        .start_thread(config, "retry workflow cancellation")
+        .expect("start recorded workflow thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load workflow transcript")
+        .path;
+    let surface_handle = thread.surface();
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageWorkflow,
+        ]),
+    );
+    let initial_cursor = attachment.baseline.cursor.clone();
+    let mut subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim workflow cancellation subscription");
+    let workflow = committed_surface_value(
+        attachment
+            .client
+            .workflow_control(
+                surface_request_id(),
+                surface::WorkflowControlAction::Launch {
+                    catalog_entry_id: surface::SurfaceCatalogEntryId::try_new("retry-cancel")
+                        .unwrap(),
+                    observed_catalog_revision: surface::WorkflowCatalogRevision::try_new(1)
+                        .unwrap(),
+                    args: Vec::new(),
+                    parent: None,
+                },
+            )
+            .expect("launch cancellable workflow"),
+    );
+    let workflow_operation_id = workflow.operation_id.expect("workflow operation");
+    let foreground = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(
+                    &attachment.baseline.snapshot,
+                    "keep foreground active during workflow cancel recovery",
+                ),
+            )
+            .expect("reserve foreground turn"),
+    );
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                foreground.operation_id.clone(),
+                foreground.lease.lease_id,
+            )
+            .expect("admit foreground turn"),
+    );
+    foreground_entered_rx
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground turn did not enter executor");
+
+    surface::JsonlSurfaceCommitLedger::inject_terminal_checkpoint_failure_once(
+        transcript_path.clone(),
+    );
+    assert!(matches!(
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), workflow_operation_id.clone()),
+        Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+    ));
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let recovered_control = loop {
+        let mut found = None;
+        while let Some(item) = subscription.try_recv() {
+            let surface::SurfaceSubscriptionItem::Batch { batch } = item else {
+                continue;
+            };
+            if batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Operation(
+                        surface::OperationPatch::ControlIntentCommitted {
+                            operation_id,
+                            intent: surface::PendingControlIntent::Terminalize {
+                                cause: surface::TerminalizationCause::UserCancel,
+                                ..
+                            },
+                            ..
+                        }
+                    ) if operation_id == &workflow_operation_id
+                )
+            }) {
+                found = Some(batch);
+                break;
+            }
+        }
+        if found.is_some() || Instant::now() >= deadline {
+            break found;
+        }
+        std::thread::yield_now();
+    };
+    if recovered_control.is_none() {
+        foreground_release_tx
+            .send(())
+            .expect("release foreground after failed assertion");
+        let _ = host.shutdown();
+        panic!("prepared workflow cancellation was not retried");
+    }
+    let recovered_control = recovered_control.expect("checked recovered workflow control");
+    let during_cancel = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    assert_eq!(
+        during_cancel
+            .foreground_operation
+            .as_ref()
+            .map(|operation| &operation.operation_id),
+        Some(&foreground.operation_id),
+        "background recovery must not cancel the active foreground operation"
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), workflow_operation_id.clone())
+        .expect("wait recovered workflow cancellation");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Cancelled {
+                    reason: surface::CancelReason::User
+                },
+                ..
+            }
+        }
+    ));
+    foreground_release_tx
+        .send(())
+        .expect("release foreground after background cancellation");
+    let _ = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), foreground.operation_id)
+        .expect("wait foreground terminal");
+    let recovered =
+        surface::JsonlSurfaceCommitLedger::new(transcript_path, initial_cursor.clone())
+            .recover_batches()
+            .expect("read recovered workflow cancellation ledger");
+    let exact = recovered
+        .committed
+        .iter()
+        .filter(|batch| {
+            batch.events.as_slice().iter().any(|event| {
+                matches!(
+                    &event.event,
+                    surface::SurfaceEvent::Operation(
+                        surface::OperationPatch::ControlIntentCommitted {
+                            operation_id,
+                            ..
+                        }
+                    ) if operation_id == &workflow_operation_id
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].commit_class, recovered_control.commit_class);
+    assert_eq!(exact[0].cursor_before, recovered_control.cursor_before);
+    assert_eq!(exact[0].cursor_after, recovered_control.cursor_after);
+    assert_eq!(exact[0].batch_digest, recovered_control.batch_digest);
+
+    host.shutdown()
+        .expect("shutdown workflow cancel retry host");
+}
+
+#[test]
+fn active_host_shutdown_settles_prepared_workflow_cancel_before_terminalizing_foreground() {
+    if !crate::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let _env = crate::history::lock_test_env();
+    let fixture = checkpoint_failed_workflow_cancel_with_active_foreground(2);
+    let shutdown_started = Instant::now();
+    fixture
+        .host
+        .shutdown()
+        .expect("transient prepared workflow cancel must settle during host shutdown");
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(3),
+        "prepared workflow cancel must not make host shutdown unbounded"
+    );
+    fixture
+        .foreground_cancel_observed
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground executor did not observe host shutdown");
+    fixture
+        .foreground_completed
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground executor did not join during host shutdown");
+    let recovered = surface::JsonlSurfaceCommitLedger::new(
+        fixture.transcript_path,
+        fixture.prepared_control.cursor_before.clone(),
+    )
+    .recover_batches()
+    .expect("read settled workflow cancel");
+    assert!(recovered.prepared.is_none());
+    assert_eq!(
+        recovered
+            .committed
+            .iter()
+            .filter(|batch| {
+                batch.commit_class == fixture.prepared_control.commit_class
+                    && batch.batch_digest == fixture.prepared_control.batch_digest
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn persistent_workflow_cancel_wins_completed_before_reap_during_cold_restart() {
+    if !crate::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let _env = crate::history::lock_test_env();
+    let fixture = checkpoint_failed_workflow_cancel_with_active_foreground(100);
+    let session_id = fixture.thread.thread_id().to_string();
+    let resume_cwd = fixture.cwd.path().to_path_buf();
+    let transcript_path = fixture.transcript_path.clone();
+    let operation_id = fixture.workflow_operation_id.clone();
+    let task_id = fixture.task_id.clone();
+    let workflow_run_id = fixture.workflow_run_id.clone();
+    let prepared = fixture.prepared_control.clone();
+    let shutdown_started = Instant::now();
+    let error = fixture
+        .host
+        .shutdown()
+        .expect_err("persistent workflow cancel recovery must retain cold-restart ownership");
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(3),
+        "persistent workflow cancel recovery must leave live shutdown in bounded time"
+    );
+    assert!(
+        matches!(
+            error,
+            RuntimeHostError::ThreadStartFailed { ref message }
+                if message.contains(
+                    "typed workflow cancellation recovery was retained for cold restart"
+                )
+        ),
+        "unexpected cold-handoff error: {error}"
+    );
+    fixture
+        .foreground_cancel_observed
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground executor did not observe bounded host shutdown");
+    fixture
+        .foreground_completed
+        .recv_timeout(SURFACE_TEST_TIMEOUT)
+        .expect("foreground executor did not join before cold handoff");
+
+    surface::JsonlSurfaceCommitLedger::clear_terminal_checkpoint_failures(
+        transcript_path.clone(),
+    );
+    TaskRegistry::new_persistent(
+        session_id.clone(),
+        fixture._home.path().join("task-sessions"),
+    )
+    .expect("reopen durable workflow task registry")
+    .complete(
+        task_id.as_str(),
+        "worker completed before actor reaped the outcome".to_string(),
+    )
+    .expect("persist completed-before-reap workflow outcome");
+    let resumed_host = RuntimeHost::start_with_executor(Arc::new(PanicExecutor))
+        .expect("start cold recovery runtime");
+    let resumed = resumed_host
+        .start_thread(
+            surface_test_config(resume_cwd, HistoryMode::Resume(session_id)),
+            "recover prepared workflow cancellation",
+        )
+        .expect("resume prepared workflow cancellation");
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &resumed.surface(),
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let operation = snapshot
+        .foreground_operation
+        .iter()
+        .chain(snapshot.queued_operations.iter())
+        .chain(snapshot.operation_history.iter())
+        .find(|operation| operation.operation_id == operation_id)
+        .expect("cold recovery must retain the workflow operation");
+    assert!(matches!(
+        operation
+            .terminal
+            .as_ref()
+            .map(|terminal| &terminal.terminal),
+        Some(surface::OperationTerminal::Cancelled {
+            reason: surface::CancelReason::User
+        })
+    ));
+    assert!(snapshot.tasks.iter().any(|task| {
+        task.task_id == task_id && task.status == surface::SurfaceTaskStatus::Stopped
+    }));
+    assert!(snapshot.workflows.iter().any(|workflow| {
+        workflow.workflow_run_id == workflow_run_id
+            && workflow.status == surface::SurfaceWorkflowStatus::Stopped
+    }));
+    let recovered =
+        surface::JsonlSurfaceCommitLedger::new(transcript_path, prepared.cursor_before.clone())
+            .recover_batches()
+            .expect("read cold-recovered workflow cancellation");
+    assert!(recovered.prepared.is_none());
+    let exact = recovered
+        .committed
+        .iter()
+        .filter(|batch| {
+            batch.commit_class == prepared.commit_class
+                && batch.batch_digest == prepared.batch_digest
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].cursor_before, prepared.cursor_before);
+    assert_eq!(exact[0].cursor_after, prepared.cursor_after);
+    resumed_host
+        .shutdown()
+        .expect("shutdown cold recovery runtime");
+}
+
+#[test]
+fn typed_manual_compaction_history_failure_keeps_conversation_and_context_recoverable() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(config.clone(), "fail manual compaction history")
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript = SessionStore::new()
+        .load_session(&thread_id)
+        .expect("load runtime transcript");
+    let before_messages = transcript.messages.clone();
+    crate::thread_store::SessionWriter::inject_manual_compaction_snapshot_failure_once(
+        transcript.path,
+    );
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let output = committed_surface_value(
+        attachment
+            .client
+            .manual_compact(
+                surface_request_id(),
+                attachment.baseline.snapshot.context.revision,
+            )
+            .expect("start typed manual compaction"),
+    );
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), output.operation_id)
+        .expect("wait failed manual compaction terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Failed { .. })
+    ));
+    let settled = fresh_surface_attachment(&surface);
+    assert!(matches!(
+        settled.baseline.snapshot.context.compaction,
+        surface::CompactionState::Idle
+    ));
+    thread
+        .shutdown()
+        .expect("shutdown failed compaction thread");
+    host.shutdown().expect("shutdown failed compaction host");
+
+    let recovered = SessionStore::new()
+        .load_session(&thread_id)
+        .expect("reload failed compaction transcript");
+    assert_eq!(
+        format!("{:?}", recovered.messages),
+        format!("{before_messages:?}")
+    );
+    let resumed_host = RuntimeHost::start().expect("start recovery host");
+    let resumed = resumed_host
+        .start_thread(
+            RunConfig {
+                history_mode: HistoryMode::Resume(thread_id),
+                ..config
+            },
+            "recover failed manual compaction",
+        )
+        .expect("resume failed manual compaction thread");
+    assert_eq!(
+        resumed
+            .snapshot()
+            .expect("read recovered runtime snapshot")
+            .messages()
+            .len(),
+        before_messages.len()
+    );
+    resumed.shutdown().expect("shutdown recovered thread");
+    resumed_host.shutdown().expect("shutdown recovered host");
+}
+
+#[test]
+fn a_resumed_turn_offers_ask_user_question_only_when_a_client_can_answer() {
+    // A resumed turn starts again, so it checks the attached clients again.
+    for can_answer in [false, true] {
+        let cwd = tempfile::tempdir().unwrap();
+        let (offered_tx, offered_rx) = mpsc::sync_channel(2);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(SuspendThenReportQuestionOfferExecutor {
+                calls: AtomicUsize::new(0),
+                offered: offered_tx,
+            }))
+            .expect("start runtime host");
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "resume and check the question offer",
+            )
+            .expect("start recorded runtime thread");
+        let surface = thread.surface();
+        let attachment = if can_answer {
+            fresh_surface_interaction_attachment(&surface)
+        } else {
+            fresh_surface_attachment(&surface)
+        };
+        let _subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .expect("claim subscription");
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(&attachment.baseline.snapshot, "resume me"),
+                )
+                .expect("reserve typed operation"),
+        );
+        let operation_id = reserved.operation_id.clone();
+        let _ = committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    operation_id.clone(),
+                    reserved.lease.lease_id,
+                )
+                .expect("admit typed operation"),
+        );
+        assert_eq!(
+            offered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+            (0, can_answer),
+            "first turn, client can answer: {can_answer}"
+        );
+        thread
+            .suspend_surface_operation_for_test(operation_id.clone())
+            .expect("suspend typed operation");
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            let recovery = fresh_surface_attachment_with_capabilities(
+                &surface,
+                BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+            )
+            .baseline
+            .snapshot
+            .recoverable_user_operation()
+            .expect("suspended operation is recoverable");
+            match attachment
+                .client
+                .resume_recoverable(surface_request_id(), recovery)
+            {
+                Ok(resumed) => {
+                    let _ = committed_surface_value(resumed);
+                    break;
+                }
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("resume failed: {error:?}"),
+            }
+        }
+        assert_eq!(
+            offered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+            (1, can_answer),
+            "resumed turn, client can answer: {can_answer}"
+        );
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .expect("wait resumed operation terminal");
+        assert!(matches!(
+            terminal,
