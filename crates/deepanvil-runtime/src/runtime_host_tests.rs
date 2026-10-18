@@ -11352,3 +11352,813 @@ fn assert_v0_5_23_can_read_kept_reply(
         event: PreviousSurfaceEvent,
     }
 
+    #[derive(Deserialize)]
+    struct PreviousBatch {
+        version: u8,
+        commit_class: surface::CommitClass,
+        event_count: u32,
+        batch_digest: Sha256Digest,
+        events: Vec<PreviousEnvelope>,
+    }
+
+    #[derive(Serialize)]
+    struct PreviousCanonicalEventDigest<'a> {
+        version: u8,
+        scope: &'a PreviousScope,
+        event: &'a PreviousSurfaceEvent,
+    }
+
+    #[derive(Serialize)]
+    struct PreviousCanonicalBatchDigest<'a> {
+        version: u8,
+        event_digests: &'a [Sha256Digest],
+        event_count: u32,
+        commit_class: &'a surface::CommitClass,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type")]
+    enum PreviousSemanticEvent {
+        #[serde(rename = "model.response.completed")]
+        ModelResponseCompleted {
+            payload: PreviousCompletedModelResponse,
+        },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type")]
+    enum PreviousRecord {
+        #[serde(rename = "event.semantic")]
+        SemanticEvent { event: PreviousSemanticEvent },
+        #[serde(rename = "runtime.surface_commit.prepared")]
+        SurfaceCommitPrepared {
+            event_count: u32,
+            batch_digest: Vec<u8>,
+            batch: PreviousBatch,
+        },
+    }
+
+    let mut previous_completion = None;
+    let mut previous_response = None;
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let is_completion_batch = record["batch"]["events"].as_array().is_some_and(|events| {
+            events.iter().any(|envelope| {
+                let assistant = &envelope["event"]["Assistant"];
+                envelope.get("cut_short").is_some()
+                    || assistant.get("ResponseCompleted").is_some()
+                    || assistant.get("ResponseKept").is_some()
+            })
+        });
+        if record["event"]["type"] != "model.response.completed" && !is_completion_batch {
+            continue;
+        }
+
+        match serde_json::from_str::<PreviousRecord>(line)
+            .expect("v0.5.23 must decode the persisted completion record")
+        {
+            PreviousRecord::SemanticEvent {
+                event: PreviousSemanticEvent::ModelResponseCompleted { payload },
+            } => {
+                assert!(record["event"]["payload"]["cut_short"].is_string());
+                assert_eq!(payload.assistant_content.as_deref(), Some(expected_text));
+                assert_eq!(payload.assistant_reasoning.as_deref(), expected_reasoning);
+                assert!(payload.tool_calls.is_empty());
+                assert!(previous_completion.replace(payload.identity).is_none());
+            }
+            PreviousRecord::SurfaceCommitPrepared {
+                event_count,
+                batch_digest,
+                batch,
+            } => {
+                assert_eq!(batch.version, 1);
+                assert_eq!(batch.events.len(), event_count as usize);
+                assert_eq!(batch.event_count, event_count);
+                assert_eq!(batch.batch_digest.as_bytes().as_slice(), batch_digest);
+
+                let event_digests: Vec<_> = batch
+                    .events
+                    .iter()
+                    .map(|envelope| {
+                        let canonical = PreviousCanonicalEventDigest {
+                            version: 1,
+                            scope: &envelope.scope,
+                            event: &envelope.event,
+                        };
+                        Sha256Digest::digest(serde_json::to_vec(&canonical).unwrap())
+                    })
+                    .collect();
+                let canonical = PreviousCanonicalBatchDigest {
+                    version: 1,
+                    event_digests: &event_digests,
+                    event_count,
+                    commit_class: &batch.commit_class,
+                };
+                assert_eq!(
+                    Sha256Digest::digest(serde_json::to_vec(&canonical).unwrap()),
+                    batch.batch_digest,
+                    "v0.5.23 must reproduce the persisted completion batch digest"
+                );
+                let mut responses =
+                    batch
+                        .events
+                        .into_iter()
+                        .filter_map(|envelope| match envelope.event {
+                            PreviousSurfaceEvent::Assistant(
+                                PreviousAssistantPatch::ResponseCompleted { response },
+                            ) => Some(response),
+                            _ => None,
+                        });
+                let response = responses.next().expect("v0.5.23 surface completion");
+                assert!(responses.next().is_none());
+                assert!(previous_response.replace(response).is_none());
+            }
+        }
+    }
+    let identity = previous_completion.expect("v0.5.23 semantic completion");
+    let response = previous_response.expect("v0.5.23 surface completion");
+    let item = response
+        .message_item
+        .expect("v0.5.23 assistant message item");
+    assert_eq!(item.text.as_str(), expected_text);
+    assert_eq!(
+        response
+            .reasoning_item
+            .as_ref()
+            .map(|item| item.content.as_str()),
+        expected_reasoning,
+    );
+    assert!(response.tool_calls.is_empty());
+    assert_eq!(
+        serde_json::to_value(item.id).unwrap(),
+        serde_json::to_value(identity.item_ids.conversation_item_id).unwrap(),
+    );
+}
+
+#[test]
+fn an_empty_plan_at_the_output_limit_fails_as_before() {
+    assert_kept_reply(KeptReplyFixture::EmptyPlanAtLimit, 0, None);
+}
+
+#[test]
+fn a_cancelled_reply_keeps_only_the_text_published_before_a_pending_plan() {
+    assert_kept_reply(
+        KeptReplyFixture::PendingPlanOnCancel,
+        1,
+        Some(("First point.", Some("Thinking"), "interrupted")),
+    );
+}
+
+enum KeptReplyFixture {
+    Mock(&'static str),
+    DeepSeek { partial_tool: bool, length: bool },
+    BackgroundAtLimit,
+    BackgroundCancelled,
+    ForegroundedBackgroundCancelled,
+    EmptyPlanAtLimit,
+    PendingPlanOnCancel,
+}
+
+fn assert_kept_reply(
+    fixture: KeptReplyFixture,
+    cancels: usize,
+    kept: Option<(&str, Option<&str>, &str)>,
+) {
+    assert_kept_reply_with_transcript(fixture, cancels, kept, |_| {});
+}
+
+fn assert_kept_reply_with_transcript(
+    fixture: KeptReplyFixture,
+    cancels: usize,
+    kept: Option<(&str, Option<&str>, &str)>,
+    check_transcript: impl FnOnce(&std::path::Path),
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let (release, hold) = mpsc::channel();
+    let foreground = matches!(fixture, KeptReplyFixture::ForegroundedBackgroundCancelled);
+    let background = matches!(
+        fixture,
+        KeptReplyFixture::BackgroundAtLimit | KeptReplyFixture::BackgroundCancelled
+    ) || foreground;
+    let (prompt, server) = match fixture {
+        KeptReplyFixture::Mock(prompt) => (prompt, None),
+        KeptReplyFixture::DeepSeek { .. }
+        | KeptReplyFixture::BackgroundAtLimit
+        | KeptReplyFixture::BackgroundCancelled
+        | KeptReplyFixture::ForegroundedBackgroundCancelled
+        | KeptReplyFixture::EmptyPlanAtLimit
+        | KeptReplyFixture::PendingPlanOnCancel => {
+            let (partial_tool, length) = match fixture {
+                KeptReplyFixture::DeepSeek {
+                    partial_tool,
+                    length,
+                } => (partial_tool, length),
+                KeptReplyFixture::BackgroundAtLimit => (true, true),
+                KeptReplyFixture::EmptyPlanAtLimit => (false, true),
+                _ => (true, false),
+            };
+            let text = match fixture {
+                KeptReplyFixture::EmptyPlanAtLimit => "<proposed_plan></proposed_plan>",
+                KeptReplyFixture::PendingPlanOnCancel => "First point.<proposed_plan>pending",
+                _ if length => "First point",
+                _ => "First point.",
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            config.provider = ProviderKind::DeepSeek;
+            config.api_key = Some("test-only".into());
+            config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(SURFACE_TEST_TIMEOUT)).unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let mut body = String::from(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking\"},\"finish_reason\":null}]}\n\n",
+                );
+                if partial_tool {
+                    body.push_str("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"task_list\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n");
+                }
+                body.push_str(&format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "choices": [{ "delta": { "content": text }, "finish_reason": null }]
+                    })
+                ));
+                if length && !background {
+                    body.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}").unwrap();
+                if !length || background {
+                    let _ = hold.recv_timeout(SURFACE_TEST_TIMEOUT);
+                }
+                if foreground {
+                    stream.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\" Second point.\"},\"finish_reason\":null}]}\n\n").unwrap();
+                    let _ = hold.recv_timeout(SURFACE_TEST_TIMEOUT);
+                }
+                if background && length {
+                    stream.write_all(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n").unwrap();
+                }
+            });
+            ("Explain in detail", Some(server))
+        }
+    };
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config, "cut short reply").unwrap();
+    let surface = thread.surface();
+    let attachment = if foreground {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageTask,
+            ]),
+        )
+    } else {
+        fresh_surface_attachment(&surface)
+    };
+    let (operation_id, fence) = admit_surface_turn(&surface, &attachment, prompt);
+    let snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    if cancels > 0 || background {
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        let channel = if kept.is_some() {
+            surface::AssistantChannel::Message
+        } else {
+            surface::AssistantChannel::Reasoning
+        };
+        while !snapshot().assistant_streams.iter().any(|stream| {
+            stream.fence == fence
+                && stream.channel == channel
+                && !stream.text.as_str().is_empty()
+        }) {
+            assert!(Instant::now() < deadline, "provider stream never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if background {
+            committed_surface_value(
+                attachment
+                    .client
+                    .transfer_background(
+                        surface_request_id(),
+                        surface::BackgroundTarget::ActiveGeneration {
+                            fence: fence.clone(),
+                        },
+                    )
+                    .unwrap(),
+            );
+            if cancels == 0 {
+                release.send(()).unwrap();
+            }
+        }
+        if foreground {
+            let task = snapshot()
+                .tasks
+                .iter()
+                .find(|task| task.parent_operation.as_ref() == Some(&operation_id))
+                .cloned()
+                .expect("transferred task");
+            committed_surface_value(
+                attachment
+                    .client
+                    .task_control(
+                        surface_request_id(),
+                        surface::TaskControlAction::Foreground {
+                            fence: surface::SurfaceTaskFence {
+                                task_id: task.task_id,
+                                task_revision: task.revision,
+                                background_owner: task.background_fence,
+                            },
+                        },
+                    )
+                    .unwrap(),
+            );
+            release.send(()).unwrap();
+            while !snapshot().assistant_streams.iter().any(|stream| {
+                stream.fence == fence && stream.text.as_str() == "First point. Second point."
+            }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "foregrounded delta never arrived"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        for n in 0..cancels {
+            if foreground {
+                let task = snapshot()
+                    .tasks
+                    .iter()
+                    .find(|task| task.parent_operation.as_ref() == Some(&operation_id))
+                    .cloned()
+                    .expect("foregrounded task");
+                committed_surface_value(
+                    attachment
+                        .client
+                        .task_control(
+                            surface_request_id(),
+                            surface::TaskControlAction::Stop {
+                                fence: surface::SurfaceTaskFence {
+                                    task_id: task.task_id,
+                                    task_revision: task.revision,
+                                    background_owner: task.background_fence,
+                                },
+                            },
+                        )
+                        .unwrap(),
+                );
+                continue;
+            }
+            let result = attachment
+                .client
+                .cancel_operation(surface_request_id(), operation_id.clone());
+            if n == 0 {
+                assert!(matches!(
+                    committed_surface_value(result.unwrap()),
+                    surface::CancelOperationOutput::Accepted { .. }
+                ));
+            }
+        }
+    }
+    let surface::WaitOperationTerminalResult::Terminal { value } = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .unwrap()
+    else {
+        panic!("turn reached no terminal");
+    };
+    let _ = release.send(());
+    if let Some(server) = server {
+        server.join().unwrap();
+    }
+    if cancels > 0 {
+        assert!(matches!(
+            value.terminal,
+            surface::OperationTerminal::Cancelled {
+                reason: surface::CancelReason::User
+            }
+        ));
+    } else {
+        let surface::OperationTerminal::Failed { class, message } = value.terminal else {
+            panic!("unexpected terminal: {:?}", value.terminal);
+        };
+        assert_eq!(class, surface::FailureClass::Provider);
+        assert!(message.as_str().contains("Response truncated: model hit max_tokens limit (finish_reason=length)"), "{message:?}");
+    }
+    let snapshot = snapshot();
+    assert!(snapshot.tools.is_empty());
+    // A background terminal can arrive before the idle actor journals the reply.
+    thread.snapshot().expect("the idle actor has settled history");
+    let transcript = SessionStore::new()
+        .load_session(thread.thread_id())
+        .unwrap();
+    let assistant: Vec<_> = transcript
+        .messages
+        .iter()
+        .filter(|message| matches!(message, Message::Assistant { .. }))
+        .collect();
+    if let Some((text, reasoning, reason)) = kept {
+        assert_eq!(assistant.len(), 1);
+        let Message::Assistant {
+            content,
+            reasoning_content,
+            tool_calls,
+            ..
+        } = assistant[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(content.as_deref(), Some(text));
+        assert_eq!(reasoning_content.as_deref(), reasoning);
+        assert!(tool_calls.is_empty());
+        let event = transcript
+            .semantic_events
+            .iter()
+            .find(|event| event.payload["assistant_content"] == text)
+            .expect("durable assistant response");
+        assert_eq!(event.payload["cut_short"], reason);
+    } else {
+        assert!(assistant.is_empty());
+        assert!(
+            snapshot
+                .assistant_streams
+                .iter()
+                .filter(|stream| stream.fence == fence)
+                .all(|stream| stream.state == surface::SurfaceAssistantStreamState::Discarded)
+        );
+    }
+    let thread_id = thread.thread_id().to_string();
+    thread.shutdown().unwrap();
+    host.shutdown().unwrap();
+    check_transcript(&transcript.path);
+
+    if let Some((expected_text, _, expected_reason)) = kept {
+        let resumed_host = RuntimeHost::start().unwrap();
+        let resumed = resumed_host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+                "resume cut short reply",
+            )
+            .unwrap();
+        let snapshot = fresh_surface_attachment(&resumed.surface())
+            .baseline
+            .snapshot;
+        let kept_items = snapshot
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                surface::SurfaceItem::AssistantMessage {
+                    text,
+                    cut_short: Some(reason),
+                    ..
+                } => Some((text.as_str(), *reason)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let reason = serde_json::from_value(serde_json::json!(expected_reason)).unwrap();
+        assert_eq!(kept_items, [(expected_text, reason)]);
+        resumed_host.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn cancelling_a_turn_ends_its_running_sync_agent_as_cancelled() {
+    // Cancelled mid-answer, as an Esc while the agent thinks is.
+    cancel_a_turn_running_a_sync_agent(|agent| agent.child_thread_id.is_some());
+}
+
+#[test]
+fn cancelling_a_turn_as_its_sync_agent_starts_ends_the_agent_as_cancelled() {
+    cancel_a_turn_running_a_sync_agent(|_| true);
+}
+
+fn cancel_a_turn_running_a_sync_agent(ready: impl Fn(&surface::SurfaceSubagent) -> bool) {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start cancelled agent host");
+    let thread = host
+        .start_thread(config, "cancelled sync agent")
+        .expect("start cancelled agent thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let (operation_id, _) = admit_surface_turn(
+        &surface,
+        &attachment,
+        "subagent sync mock_stream_delay_ms 10000",
+    );
+    let snapshot = || {
+        fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot
+    };
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    while !snapshot()
+        .subagents
+        .iter()
+        .any(|agent| agent.status == surface::SurfaceSubagentStatus::Running && ready(agent))
+    {
+        assert!(Instant::now() < deadline, "the agent never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(matches!(
+        committed_surface_value(
+            attachment
+                .client
+                .cancel_operation(surface_request_id(), operation_id.clone())
+                .expect("cancel the turn"),
+        ),
+        surface::CancelOperationOutput::Accepted { .. }
+    ));
+    let surface::WaitOperationTerminalResult::Terminal { value } = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait for the cancelled turn")
+    else {
+        panic!("the cancelled turn reached no terminal");
+    };
+
+    assert!(
+        matches!(
+            value.terminal,
+            surface::OperationTerminal::Cancelled {
+                reason: surface::CancelReason::User,
+            }
+        ),
+        "{:?}",
+        value.terminal
+    );
+    let snapshot = snapshot();
+    assert!(
+        snapshot
+            .subagents
+            .iter()
+            .all(|agent| agent.status == surface::SurfaceSubagentStatus::Cancelled),
+        "{:?}",
+        snapshot.subagents
+    );
+    assert!(
+        snapshot
+            .tasks
+            .iter()
+            .filter(|task| task.task_type == surface::SurfaceTaskType::Subagent)
+            .all(|task| task.status == surface::SurfaceTaskStatus::Cancelled),
+        "{:?}",
+        snapshot
+            .tasks
+            .iter()
+            .map(|task| task.status)
+            .collect::<Vec<_>>()
+    );
+    host.shutdown().expect("shutdown cancelled agent host");
+}
+
+#[test]
+fn a_finished_agents_session_is_read_without_taking_its_thread() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().unwrap();
+    host.handle().keep_subagents_in_process();
+    let parent = host.start_thread(config, "parent").unwrap();
+    let surface = parent.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    run_surface_turn_to_success(&surface, &attachment, "subagent sync mock_usage");
+    let marker = cwd.path().join("release-main");
+    let (operation, _) = admit_surface_turn(
+        &surface,
+        &attachment,
+        &format!("mock_stream_release_marker {}", marker.display()),
+    );
+    let snapshot = fresh_surface_attachment_with_capabilities(
+        &surface,
+        BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+    )
+    .baseline
+    .snapshot;
+    let child = &snapshot.subagents[0];
+    let id =
+        uuid::Uuid::from_bytes(*child.child_thread_id.as_ref().unwrap().as_bytes()).to_string();
+    assert_eq!(
+        snapshot.foreground_operation.as_ref().unwrap().operation_id,
+        operation
+    );
+    let transcript = surface::RuntimeSurfaceHostHandle::load_saved_session(&id).unwrap();
+    assert_eq!(transcript.meta.session_id, id);
+    assert_eq!(
+        transcript.meta.parent_id.as_deref(),
+        Some(parent.thread_id())
+    );
+    assert!(transcript.messages.iter().any(|message| matches!(message, deepanvil_core::conversation::Message::Assistant {content:Some(text),..} if text.contains("usage accounting"))));
+    std::fs::write(marker, "done").unwrap();
+    assert!(
+        matches!(attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(), surface::WaitOperationTerminalResult::Terminal {value} if matches!(value.terminal, surface::OperationTerminal::Succeeded {..}))
+    );
+    run_surface_turn_to_success(&surface, &attachment, "mock_usage");
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_finished_sync_agents_transcript_is_read_from_its_child_session() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let host = RuntimeHost::start().expect("start finished agent host");
+    let thread = host
+        .start_thread(config, "finished agent transcript")
+        .expect("start finished agent thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    run_surface_turn_to_success(&surface, &attachment, "subagent sync mock_usage");
+
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let agent = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        if let Some(agent) = snapshot.tasks.iter().find(|task| {
+            task.task_type == surface::SurfaceTaskType::Subagent
+                && task.status == surface::SurfaceTaskStatus::Completed
+        }) {
+            break agent.clone();
+        }
+        assert!(Instant::now() < deadline, "the agent never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let transcript = attachment
+        .client
+        .read_task_transcript(surface_request_id(), agent.task_id.clone(), agent.revision)
+        .expect("read the agent's transcript");
+    match transcript {
+        // A sync agent keeps no continuation: its child thread's recorded
+        // conversation is the transcript.
+        surface::SurfaceReadResult::Found { value, .. } => {
+            assert!(value.complete);
+            // It opens with the task, as the parent delegated it, not the
+            // role context the runtime pins ahead of it.
+            assert!(matches!(
+                value.items.iter().find(|item| matches!(
+                    item,
+                    surface::TaskTranscriptItem::User { .. }
+                )),
+                Some(surface::TaskTranscriptItem::User { content })
+                    if content.as_str() == "mock_usage"
+            ));
+            assert!(
+                value
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, surface::TaskTranscriptItem::Assistant { .. }))
+            );
+        }
+        surface::SurfaceReadResult::NotFound { error, .. }
+        | surface::SurfaceReadResult::Invalid { error, .. }
+        | surface::SurfaceReadResult::Stale { error, .. }
+        | surface::SurfaceReadResult::Unavailable { error, .. } => {
+            panic!("transcript read failed: {}", error.message.as_str())
+        }
+    }
+    host.shutdown().expect("shutdown finished agent host");
+}
+
+#[test]
+fn a_backgrounded_turn_that_reuses_an_earlier_tool_call_id_suspends_and_resumes() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start reused tool id host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "reused tool call id",
+        )
+        .expect("start reused tool id thread");
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+
+    // The mock names every tool call "mock-tool-1": the first turn
+    // commits that id to the surface.
+    run_surface_turn_to_success(&surface, &attachment, "task_list");
+
+    // The second reuses it, and is moved to the background mid-request.
+    let (second, generation) = admit_surface_turn(
+        &surface,
+        &attachment,
+        "mock_stream_tool_delay_ms 500 task_list",
+    );
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .transfer_background(
+                surface_request_id(),
+                surface::BackgroundTarget::ActiveGeneration { fence: generation },
+            )
+            .expect("transfer second turn"),
+    );
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    let interaction = loop {
+        let snapshot = fresh_surface_attachment_with_capabilities(
+            &surface,
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        )
+        .baseline
+        .snapshot;
+        let parked = snapshot.interactions.iter().find(|interaction| {
+            interaction.fence.operation_id == second
+                && interaction.kind == surface::SurfaceInteractionKind::BackgroundApproval
+        });
+        if let Some(parked) = parked {
+            break parked.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the backgrounded turn never parked: its completion could not be committed"
+        );
+        std::thread::yield_now();
+    };
+    let surface::SurfaceInteractionRequest::BackgroundApproval { tool, .. } =
+        &interaction.request
+    else {
+        panic!("parked on something other than a background approval");
+    };
+    assert!(
+        tool.tool_call_id.as_str().starts_with("mock-tool-1@"),
+        "the reused id is renamed: {}",
+        tool.tool_call_id.as_str()
+    );
+
+    detach_surface_attachment(&surface, &attachment);
+    let responder = fresh_background_approval_attachment(&surface);
+    foreground_background_approval_task(&responder, &interaction.interaction_id);
+    let _ = committed_surface_value(
+        responder
+            .client
+            .respond_interaction_by_id(
+                surface_request_id(),
+                interaction.interaction_id.clone(),
+                surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                    confirmed_mcp_definition_digest: None,
+                },
+            )
+            .expect("approve the parked tool call"),
+    );
+    assert!(matches!(
+        responder
+            .client
+            .wait_operation_terminal(surface_request_id(), second)
+            .expect("wait resumed turn"),
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+    ));
+    host.shutdown().expect("shutdown reused tool id host");
+}
+
+#[test]
+fn denied_background_approval_retries_exact_terminal_batch() {
+    let _test_env = crate::history::lock_test_env();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start denied approval retry host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "retry denied background approval",
+        )
+        .expect("start denied approval retry thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
